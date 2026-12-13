@@ -650,6 +650,78 @@ output_ports: [out]
     }
 }
 
+#[test]
+fn poller_receive_functions_reject_null_output_without_consuming_packets() {
+    common::register_test_kernels();
+    unsafe {
+        let graph = lmflow_graph_new();
+        let yaml = cs(r#"
+nodes:
+  - { name: pass, kernel: PassThrough, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+"#);
+        assert_eq!(lmflow_graph_init_from_yaml(graph, yaml.as_ptr()), 0);
+        let output = cs("out");
+        let poller = lmflow_graph_add_poller(graph, output.as_ptr());
+        assert!(!poller.is_null(), "{}", last_error());
+        assert_eq!(lmflow_graph_start(graph), 0);
+
+        let input_name = cs("in");
+        let input = lmflow_graph_input(graph, input_name.as_ptr());
+        assert!(!input.is_null(), "{}", last_error());
+        for i in 0..3i32 {
+            assert_eq!(lmflow_input_send(input, make_int_packet(i, i as i64)), 0);
+        }
+        assert_eq!(lmflow_graph_wait_until_idle(graph), 0);
+        assert_eq!(lmflow_graph_total_queued(graph), 3);
+
+        assert_eq!(
+            lmflow_poller_next_status(poller, std::ptr::null_mut()),
+            lmflow::status::code::INVALID_ARG
+        );
+        assert!(last_error().contains("output packet pointer is null"));
+        assert_eq!(lmflow_graph_total_queued(graph), 3);
+
+        assert_eq!(
+            lmflow_poller_try_next_status(poller, std::ptr::null_mut()),
+            lmflow::status::code::INVALID_ARG
+        );
+        assert!(last_error().contains("output packet pointer is null"));
+        assert_eq!(lmflow_graph_total_queued(graph), 3);
+
+        assert_eq!(
+            lmflow_poller_next_timeout(poller, std::ptr::null_mut(), 1000),
+            lmflow::status::code::INVALID_ARG
+        );
+        assert!(last_error().contains("output packet pointer is null"));
+        assert_eq!(lmflow_graph_total_queued(graph), 3);
+
+        let mut packet = LMFlowPacket::default();
+        assert_eq!(lmflow_poller_next_status(poller, &mut packet), 0);
+        assert_eq!(*(packet.payload as *const i32), 0);
+        assert_eq!(packet.timestamp, 0);
+        lmflow_packet_drop(&mut packet);
+
+        assert_eq!(lmflow_poller_next_timeout(poller, &mut packet, 1000), 0);
+        assert_eq!(*(packet.payload as *const i32), 1);
+        assert_eq!(packet.timestamp, 1);
+        lmflow_packet_drop(&mut packet);
+
+        assert_eq!(lmflow_poller_try_next_status(poller, &mut packet), 0);
+        assert_eq!(*(packet.payload as *const i32), 2);
+        assert_eq!(packet.timestamp, 2);
+        lmflow_packet_drop(&mut packet);
+        assert_eq!(lmflow_graph_total_queued(graph), 0);
+
+        lmflow_graph_close_all_inputs(graph);
+        assert_eq!(lmflow_graph_wait_done(graph), 0);
+        lmflow_input_free(input);
+        lmflow_poller_free(poller);
+        lmflow_graph_free(graph);
+    }
+}
+
 /// 与 examples/cpp/hello_world/hello_world_host.cc 等价的完整流程。
 #[test]
 fn full_pipeline_through_c_abi() {
