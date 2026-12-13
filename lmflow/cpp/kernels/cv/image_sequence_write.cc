@@ -45,6 +45,9 @@ class ImageSequenceWriteKernel : public lmflow::Kernel {
   }
 
   lmflow::Status Process(lmflow::Context &cc) override {
+    if (exhausted_)
+      return cc.Fail("ImageSequenceWrite sequence index overflow");
+
     lmflow::Packet packet = cc.TakeInput(0);
     LMFlowBuffer buffer{};
     LMFLOW_RET_CHECK_MSG(cc, packet.AsBuffer(&buffer),
@@ -73,8 +76,11 @@ class ImageSequenceWriteKernel : public lmflow::Kernel {
     }
 
     cc.CounterAdd("images_written");
-    if (next_index_ > std::numeric_limits<int64_t>::max() - step_)
-      return cc.Fail("ImageSequenceWrite sequence index overflow");
+    if (next_index_ > std::numeric_limits<int64_t>::max() - step_) {
+      // The current index is valid; only another input would overflow.
+      exhausted_ = true;
+      return lmflow::Status::Ok();
+    }
     next_index_ += step_;
     return lmflow::Status::Ok();
   }
@@ -84,6 +90,7 @@ class ImageSequenceWriteKernel : public lmflow::Kernel {
   lmflow::detail::ColorOrder color_order_ = lmflow::detail::ColorOrder::kRgb;
   int64_t next_index_ = 0;
   int64_t step_ = 1;
+  bool exhausted_ = false;
   int64_t quality_ = 90;
 };
 } // namespace

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -617,6 +618,83 @@ void TestImageSequenceRoundTrip(const fs::path &dir) {
           "auto sequence did not stop at the first missing index");
 }
 
+void TestImageSequenceWriteIndexExhaustion(const fs::path &dir) {
+  const int64_t max_index = std::numeric_limits<int64_t>::max();
+  const int64_t shape[3]{1, 1, 3};
+  const std::vector<uint8_t> pixels{1, 2, 3};
+
+  const auto run_case = [&](const std::string &name, int64_t start,
+                            int64_t step, int successful_writes) {
+    const auto run_graph = [&](const fs::path &output_dir, int input_count,
+                               bool expect_success) {
+      const std::string yaml = std::string(R"(
+    nodes:
+      - name: write
+        kernel: ImageSequenceWrite
+        input_ports: [image]
+        output_ports: []
+        options:
+          pattern: )") + YamlQuote((output_dir / "out_%019d.png").string()) +
+                               R"(
+          start: )" + std::to_string(start) +
+                               R"(
+          step: )" + std::to_string(step) +
+                               R"(
+    input_ports: [image]
+    output_ports: []
+  )";
+      lmflow::Graph graph = lmflow::Graph::from_yaml(yaml.c_str());
+      lmflow::Input input = graph.input("image");
+      Require(graph.start().ok(),
+              name + " start failed: " + graph.last_error());
+      for (int i = 0; i < input_count; ++i) {
+        LMFlowBuffer buffer{};
+        lmflow::Packet packet =
+            lmflow::Packet::NewBuffer(3, shape, LMFLOW_DTYPE_U8, &buffer);
+        Require(!packet.IsEmpty(), name + " input allocation failed");
+        std::memcpy(buffer.data, pixels.data(), pixels.size());
+        Require(input.send(std::move(packet).At(i + 1)).ok(),
+                name + " send failed: " + graph.last_error());
+      }
+
+      const lmflow::Status status = graph.finish();
+      if (expect_success) {
+        Require(status.ok(),
+                name + " final valid write failed: " + graph.last_error());
+      } else {
+        Require(!status.ok(),
+                name + " exhausted writer unexpectedly succeeded");
+        Require(
+            std::string(graph.last_error()).find("sequence index overflow") !=
+                std::string::npos,
+            name + " overflow error is not descriptive: " + graph.last_error());
+      }
+
+      size_t file_count = 0;
+      for (const auto &entry : fs::directory_iterator(output_dir)) {
+        (void)entry;
+        ++file_count;
+      }
+      Require(file_count == static_cast<size_t>(successful_writes),
+              name + " produced an unexpected number of output files");
+      for (int i = 0; i < successful_writes; ++i) {
+        const int64_t index = start + static_cast<int64_t>(i) * step;
+        char filename[64];
+        std::snprintf(filename, sizeof(filename), "out_%019lld.png",
+                      static_cast<long long>(index));
+        Require(fs::exists(output_dir / filename),
+                name + " missing output for index " + std::to_string(index));
+      }
+    };
+
+    run_graph(dir / (name + "-success"), successful_writes, true);
+    run_graph(dir / (name + "-overflow"), successful_writes + 1, false);
+  };
+
+  run_case("sequence-write-max", max_index, 1, 1);
+  run_case("sequence-write-max-minus-step", max_index - 7, 7, 2);
+}
+
 void TestImageSequenceFailures(const fs::path &dir) {
   const auto expect_start_failure = [](const std::string &yaml,
                                        const std::string &text) {
@@ -993,6 +1071,7 @@ int main() {
     TestMemoryCodecRoundTrip();
     TestGeometryBlock();
     TestImageSequenceRoundTrip(dir);
+    TestImageSequenceWriteIndexExhaustion(dir);
     TestImageSequenceFailures(dir);
     TestImageToAsciiImageAndVideoFrames();
     TestImageKernelConfigFailures();
