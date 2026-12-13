@@ -638,7 +638,8 @@ const char* lmflow_ctx_options_json(const LMFlowContext*);
  *
  * 必须在 lmflow_graph_start 之前设置(之后返回 LMFLOW_ERR_STATE)。
  * 调用即消费 pkt 的所有权,**无论返回 OK 或错误**,调用方都不得再 drop。
- * 设置成功后引擎持有到 graph 释放;同名重复设置以最后一次为准。 */
+ * 设置成功后引擎持有到 graph 释放;同名重复设置以最后一次为准。
+ * 被替换的旧 pkt 在释放内部锁后销毁,其外部 buffer release_fn 可重入本接口。 */
 LMFlowStatus lmflow_graph_set_side_packet(LMFlowGraph*, const char* name, LMFlowPacket pkt);
 
 /* 算子在 open/process/close 内按名字读取(**借用**,不得 drop)。

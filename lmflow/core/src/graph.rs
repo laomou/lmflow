@@ -254,22 +254,28 @@ impl Graph {
 
     /// 注入常量输入。必须在 `start` 之前。
     pub fn set_side_packet(&self, name: &str, pkt: Packet) -> Result<()> {
-        let _registration = self.inner.try_registration("set_side_packet")?;
-        if self.state() != State::Initialized {
-            return Err(Error::State(
-                "side packets must be injected before start".into(),
-            ));
-        }
-        crate::packet::validate_type_id(pkt.type_id()).map_err(|error| {
-            Error::InvalidArg(format!(
-                "side packet `{name}` carries an invalid type: {error}"
-            ))
-        })?;
-        self.inner
-            .side_packets
-            .lock()
-            .expect("side packet lock poisoned")
-            .insert(name.to_string(), pkt);
+        let replaced = {
+            let _registration = self.inner.try_registration("set_side_packet")?;
+            if self.state() != State::Initialized {
+                return Err(Error::State(
+                    "side packets must be injected before start".into(),
+                ));
+            }
+            crate::packet::validate_type_id(pkt.type_id()).map_err(|error| {
+                Error::InvalidArg(format!(
+                    "side packet `{name}` carries an invalid type: {error}"
+                ))
+            })?;
+            self.inner
+                .side_packets
+                .lock()
+                .expect("side packet lock poisoned")
+                .insert(name.to_string(), pkt)
+        };
+        // A replaced packet can run a synchronous external release callback. Drop it
+        // only after both the map and lifecycle guards are gone so the callback may
+        // safely re-enter graph APIs.
+        drop(replaced);
         Ok(())
     }
 
