@@ -216,11 +216,12 @@ pub unsafe extern "C" fn lmflow_poller_next_status(
         let Some(poller) = poller_ref(p) else {
             return fail(Error::InvalidArg("poller handle is null".into()));
         };
+        if out.is_null() {
+            return fail(Error::InvalidArg("output packet pointer is null".into()));
+        }
         match poller.next_result() {
             Ok(Some(pkt)) => {
-                if !out.is_null() {
-                    *out = own_packet(pkt);
-                }
+                *out = own_packet(pkt);
                 code::OK
             }
             Ok(None) => code::CLOSED,
@@ -238,11 +239,12 @@ pub unsafe extern "C" fn lmflow_poller_try_next_status(
         let Some(poller) = poller_ref(p) else {
             return fail(Error::InvalidArg("poller handle is null".into()));
         };
+        if out.is_null() {
+            return fail(Error::InvalidArg("output packet pointer is null".into()));
+        }
         match poller.try_next_result() {
             Ok(Some(pkt)) => {
-                if !out.is_null() {
-                    *out = own_packet(pkt);
-                }
+                *out = own_packet(pkt);
                 code::OK
             }
             Ok(None) => {
@@ -277,11 +279,12 @@ pub unsafe extern "C" fn lmflow_poller_next_timeout(
         let Some(poller) = poller_ref(p) else {
             return fail(Error::InvalidArg("poller handle is null".into()));
         };
+        if out.is_null() {
+            return fail(Error::InvalidArg("output packet pointer is null".into()));
+        }
         match poller.next_timeout(std::time::Duration::from_millis(timeout_ms.max(0) as u64)) {
             Ok(Some(pkt)) => {
-                if !out.is_null() {
-                    *out = own_packet(pkt);
-                }
+                *out = own_packet(pkt);
                 code::OK
             }
             Ok(None) => code::CLOSED,
