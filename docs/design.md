@@ -331,6 +331,8 @@ bool       lmflow_ctx_has_side_packet(const LMFlowContext*, const char* name);
   `TOPOLOGY` / `COMPACT` / `DIAGNOSTICS` 三档。返回值同 dump(线程局部,不得 free)。
   统计视图可在图运行期间随时调用(读原子快照)。
 - 日志回调:引擎保证调用时**不持有任何内部锁**,故回调里可安全抢 GIL / 加锁。
+  替换或清除会等待旧注册的已开始分发结束,正常返回后即可释放旧 `user`;回调内注销只等待
+  其他线程,当前 `user` 仍须存活到该回调返回。
 
 ---
 
