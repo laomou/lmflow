@@ -468,6 +468,11 @@ class Kernel:
     graph start, ``process`` once per packet (or per aligned timestamp), ``close``
     once at input-close.
 
+    These methods run synchronously on an engine callback thread. Do not call
+    :meth:`Graph.close` from inside them: closing waits for the callback to return and
+    would deadlock. Such calls raise ``RuntimeError`` and leave the graph open; close it
+    from the owning thread after the callback has returned.
+
     Exceptions raised in these methods are caught, turned into a kernel failure, and
     folded into the graph-level error — they never cross the FFI boundary and crash.
     """
@@ -600,12 +605,18 @@ class Graph:
         self.close()
 
     def close(self) -> None:
-        """Stop the graph and release resources. Cancels unfinished work; idempotent."""
+        """Stop the graph and release resources. Cancels unfinished work; idempotent.
+
+        Calling this from a Python kernel ``open`` / ``process`` / ``close`` callback
+        raises ``RuntimeError`` and leaves the graph open, because native close must wait
+        for that callback to return. Close the graph from outside the callback instead.
+        """
         if not self._closed:
+            # Keep the wrapper open if native close rejects callback-context shutdown.
+            self._g.close()
             self._closed = True
             if self._async_driver is not None:
                 self._async_driver.close()
-            self._g.close()
 
     def __del__(self) -> None:  # pragma: no cover - 兜底,时机不保证
         try:
