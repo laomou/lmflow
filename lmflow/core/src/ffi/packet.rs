@@ -1097,6 +1097,10 @@ pub unsafe extern "C" fn lmflow_packet_as_buffer(
     out: *mut LMFlowBuffer,
 ) -> bool {
     guard_val(false, || {
+        if out.is_null() {
+            last_error::set("lmflow_packet_as_buffer: out is null");
+            return false;
+        }
         if pkt.is_null() {
             return false;
         }
@@ -1119,6 +1123,11 @@ pub unsafe extern "C" fn lmflow_packet_make_mutable_buffer(
     out: *mut LMFlowBuffer,
 ) -> i32 {
     guard(|| {
+        if out.is_null() {
+            return fail(Error::InvalidArg(
+                "lmflow_packet_make_mutable_buffer: out is null".into(),
+            ));
+        }
         if pkt.is_null() {
             return fail(Error::InvalidArg("pkt is null".into()));
         }

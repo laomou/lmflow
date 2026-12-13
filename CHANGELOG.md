@@ -12,6 +12,10 @@ to each GitHub Release.
 
 ### Fixed
 
+- **Packet buffer view FFI rejects null output pointers.** `lmflow_packet_as_buffer`
+  and `lmflow_packet_make_mutable_buffer` now fail before inspecting or mutating
+  the packet, so a rejected request leaves packet storage and ownership unchanged.
+
 - **`VideoEncode` preserves input presentation timestamps and gaps.** Output PTS is normalized to the
   first frame and retains variable-frame-rate cadence instead of being rebuilt from the frame index.
   Duplicate or decreasing timestamps are rejected, and the final frame uses the nominal duration from
