@@ -14,6 +14,12 @@ to each GitHub Release.
 
 - **Python C ABI callback trampolines contain all exceptions.** Kernel construction/destruction, contract and lifecycle callbacks, NumPy buffer release, graph observers/wakeups, and logging now catch standard and non-standard exceptions before they can cross the C ABI boundary. Regression tests inject both exception kinds at every callback stage.
 
+- **Timestamp-bound subscriber state tracks remaining pollers and observers.** Dropping the last timestamp-bound poller clears the scheduler fast-path flag only when no other timestamp-bound poller or observer remains, restoring timestamp-bound publication without races.
+
+- **DOT output escapes control characters in labels and identifiers.** Newlines, carriage returns, tabs, and other control characters are encoded without changing intentional literal backslash sequences, with unit and Graphviz-backed regressions.
+
+- **Native FFmpeg release archives record their exact runtime ABI requirements.** `FFMPEG-ABI.txt` lists build-time versions and each media plugin's required shared-library ABI majors; documentation now distinguishes the FFmpeg 5.1+ build minimum from runtime compatibility and the separate Python FFmpeg 7.x loader.
+
 - **Python log callback replacement is GIL-safe and interpreter-safe.** Replacing or clearing the callback releases the GIL while the native runtime waits for in-flight dispatches, and the previous callable stays alive until quiescence. The global callback reference is released during `atexit` rather than by a static destructor after interpreter finalization, preventing replacement deadlocks and shutdown crashes.
 
 - **Executor startup is now transactional.** Worker creation failures return an error before the graph enters `Running`; partially started thread pools are stopped, drained, and joined, earlier executors are rolled back, and the graph can retry from `Initialized` without leaked workers or unserviceable queues.

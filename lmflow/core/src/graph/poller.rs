@@ -333,16 +333,17 @@ impl Graph {
             active: AtomicBool::new(true),
             observe_timestamp_bounds,
         });
+        let mut pollers = self.inner.edges[edge]
+            .pollers
+            .lock()
+            .expect("poller list lock poisoned");
         if observe_timestamp_bounds {
             self.inner.edges[edge]
                 .has_timestamp_bound_subscriber
                 .store(true, Ordering::Relaxed);
         }
-        self.inner.edges[edge]
-            .pollers
-            .lock()
-            .expect("poller list lock poisoned")
-            .push(inner.clone());
+        pollers.push(inner.clone());
+        drop(pollers);
         Ok(Poller {
             graph: self.inner.clone(),
             inner,
@@ -505,10 +506,26 @@ impl Drop for Poller {
     fn drop(&mut self) {
         self.inner.active.store(false, Ordering::SeqCst);
         let edge = &self.graph.edges[self.inner.edge];
-        edge.pollers
-            .lock()
-            .expect("poller list lock poisoned")
-            .retain(|poller| !Arc::ptr_eq(poller, &self.inner));
+        let mut pollers = edge.pollers.lock().expect("poller list lock poisoned");
+        pollers.retain(|poller| !Arc::ptr_eq(poller, &self.inner));
+        if self.inner.observe_timestamp_bounds {
+            let observers = edge.observers.lock().expect("observer list lock poisoned");
+            let has_timestamp_bound_subscriber =
+                pollers.iter().any(|poller| poller.observe_timestamp_bounds)
+                    || observers.iter().any(|observer| match observer {
+                        super::Observer::C {
+                            observe_timestamp_bounds,
+                            ..
+                        }
+                        | super::Observer::Rust {
+                            observe_timestamp_bounds,
+                            ..
+                        } => *observe_timestamp_bounds,
+                    });
+            edge.has_timestamp_bound_subscriber
+                .store(has_timestamp_bound_subscriber, Ordering::Relaxed);
+        }
+        drop(pollers);
         self.inner.clear(&self.graph);
         self.graph.notify_activity();
     }
@@ -541,4 +558,78 @@ pub struct PollerBackpressureStatsSnapshot {
     pub blocked_for_us: u64,
     pub block_events: u64,
     pub total_blocked_us: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Once;
+
+    use super::*;
+    use crate::{register_kernel, Kernel, KernelContract, KernelCtx};
+
+    #[derive(Default)]
+    struct TimestampFlagPassThrough;
+
+    impl Kernel for TimestampFlagPassThrough {
+        fn get_contract(contract: &mut KernelContract) {
+            contract.input_any(0);
+            contract.output_any(0);
+        }
+
+        fn process(&mut self, context: &mut KernelCtx) -> Result<()> {
+            context.forward(0, 0)
+        }
+    }
+
+    fn graph() -> Graph {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            register_kernel::<TimestampFlagPassThrough>("TimestampFlagPassThrough").unwrap();
+        });
+        Graph::from_yaml(
+            "nodes:\n  - { name: k, kernel: TimestampFlagPassThrough, input_ports: [in], output_ports: [out] }\n\
+             input_ports: [in]\noutput_ports: [out]\n",
+        )
+        .unwrap()
+    }
+
+    fn has_timestamp_bound_subscriber(graph: &Graph) -> bool {
+        let edge = graph.inner.output_by_name["out"];
+        graph.inner.edges[edge]
+            .has_timestamp_bound_subscriber
+            .load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn timestamp_bound_flag_tracks_last_poller() {
+        let graph = graph();
+        assert!(!has_timestamp_bound_subscriber(&graph));
+
+        let ordinary = graph.add_poller("out").unwrap();
+        assert!(!has_timestamp_bound_subscriber(&graph));
+
+        let timestamp = graph.add_poller_with_timestamp_bounds("out").unwrap();
+        assert!(has_timestamp_bound_subscriber(&graph));
+        drop(ordinary);
+        assert!(has_timestamp_bound_subscriber(&graph));
+        drop(timestamp);
+        assert!(!has_timestamp_bound_subscriber(&graph));
+    }
+
+    #[test]
+    fn timestamp_bound_flag_preserves_other_pollers_and_observers() {
+        let graph = graph();
+        let first = graph.add_poller_with_timestamp_bounds("out").unwrap();
+        let second = graph.add_poller_with_timestamp_bounds("out").unwrap();
+        drop(first);
+        assert!(has_timestamp_bound_subscriber(&graph));
+        drop(second);
+        assert!(!has_timestamp_bound_subscriber(&graph));
+
+        graph.observe_with_timestamp_bounds("out", |_| {}).unwrap();
+        assert!(has_timestamp_bound_subscriber(&graph));
+        let timestamp = graph.add_poller_with_timestamp_bounds("out").unwrap();
+        drop(timestamp);
+        assert!(has_timestamp_bound_subscriber(&graph));
+    }
 }

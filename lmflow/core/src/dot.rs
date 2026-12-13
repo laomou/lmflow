@@ -5,7 +5,23 @@ pub(crate) const PORT_COLOR: &str = "#777777";
 pub(crate) const BACK_EDGE_COLOR: &str = "#7b61a8";
 
 pub(crate) fn escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\\\t"),
+            ch if ch.is_control() => {
+                use std::fmt::Write;
+                write!(escaped, "\\\\u{:04x}", ch as u32)
+                    .expect("writing a DOT escape to a String cannot fail");
+            }
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 pub(crate) fn begin(name: &str, label: Option<&str>) -> String {
@@ -186,4 +202,25 @@ pub(crate) fn render_plan(plan: &crate::config::GraphPlan) -> String {
     }
     dot.push_str("}\n");
     dot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape;
+
+    #[test]
+    fn escape_encodes_dot_syntax_and_control_characters() {
+        assert_eq!(escape("plain"), "plain");
+        assert_eq!(escape("quote\" slash\\"), "quote\\\" slash\\\\");
+        assert_eq!(escape("line\nreturn\rtab\t"), "line\\nreturn\\rtab\\\\t");
+        assert_eq!(
+            escape("controls:\u{0001}\u{0007}\u{0008}\u{000b}\u{000c}\u{001b}\u{007f}\u{0085}"),
+            "controls:\\\\u0001\\\\u0007\\\\u0008\\\\u000b\\\\u000c\\\\u001b\\\\u007f\\\\u0085"
+        );
+    }
+
+    #[test]
+    fn escape_preserves_literal_backslash_sequences() {
+        assert_eq!(escape(r"literal\n and \u0001"), r"literal\\n and \\u0001");
+    }
 }

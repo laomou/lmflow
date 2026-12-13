@@ -82,3 +82,33 @@ output_ports: [result]
         "Graphviz SVG should retain hover details"
     );
 }
+
+#[test]
+fn graphviz_renders_control_characters_in_labels() {
+    let graph = common::graph_from_yaml(
+        r#"
+nodes:
+  - name: "node\nname\r\t\u0001"
+    kernel: PassThrough
+    input_ports: ["in\nport"]
+    output_ports: ["out\rport"]
+  - { name: sink, kernel: Sink, input_ports: ["out\rport"] }
+input_ports: ["in\nport"]
+"#,
+    )
+    .unwrap();
+
+    let dot = graph.to_dot();
+    assert!(dot.contains("node\\nname\\r\\\\t\\\\u0001"));
+    assert!(dot.contains("in\\nport"));
+    assert!(dot.contains("out\\rport"));
+    assert!(!dot.contains("node\nname"));
+    assert!(!dot.contains('\u{0001}'));
+
+    let Some(svg) = render_svg(&dot) else {
+        return;
+    };
+    assert!(svg.contains("<svg"));
+    assert!(svg.contains("node"));
+    assert!(svg.contains("name"));
+}

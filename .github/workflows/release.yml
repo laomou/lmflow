@@ -115,6 +115,11 @@ jobs:
           cmake "${ARGS[@]}"
           cmake --build build-native --config Release --parallel
           cmake --install build-native --config Release --prefix sdk
+
+      - name: 记录 FFmpeg ABI 要求
+        if: matrix.plugins == 'ON'
+        run: bash .github/scripts/write_ffmpeg_abi_manifest.sh sdk
+
       - name: 验证 CLI 与插件包
         # aarch64 SDK 在 x86_64 runner 上交叉编译,不能在宿主机执行;只校验归档内容。
         if: matrix.cli == 'ON' && matrix.smoke == 'ON'
@@ -159,6 +164,11 @@ jobs:
             test -d "$PKG/bin/kernels"
           else
             test ! -e "$PKG/bin/lmflow"
+          fi
+          if [ "${{ matrix.plugins }}" = "ON" ]; then
+            test -s "$PKG/FFMPEG-ABI.txt"
+          else
+            test ! -e "$PKG/FFMPEG-ABI.txt"
           fi
           tar czf "$PKG.tar.gz" "$PKG"
           ls -l "$PKG.tar.gz"

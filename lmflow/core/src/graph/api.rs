@@ -55,16 +55,17 @@ impl GraphInner {
             .output_by_name
             .get(port)
             .ok_or_else(|| Error::NotFound(format!("graph output port `{port}` does not exist")))?;
+        let mut observers = self.edges[edge]
+            .observers
+            .lock()
+            .expect("observer list lock poisoned");
         if observe_timestamp_bounds {
             self.edges[edge]
                 .has_timestamp_bound_subscriber
                 .store(true, Ordering::Relaxed);
         }
-        self.edges[edge]
-            .observers
-            .lock()
-            .expect("observer list lock poisoned")
-            .push(observer);
+        observers.push(observer);
+        drop(observers);
         Ok(())
     }
 

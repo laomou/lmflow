@@ -281,11 +281,12 @@ C/C++ and mobile hosts don't use pip — they use the **headers + library** dire
 lmflow-v0.4.1-linux-x86_64/
 ├── bin/lmflow          executable CLI (desktop archives)
 ├── bin/kernels/       liblmflow_cpp_plugin + optional media plugins
+├── FFMPEG-ABI.txt     exact native FFmpeg runtime ABI requirements (FFmpeg variants)
 ├── include/lmflow/   flow.h · flow.hpp · flow_platform_log.hpp
 └── lib/       liblmflow_core.a · liblmflow_kernels.a · liblmflow.so
 ```
 
-Desktop archives load all 26 base/image C++ kernels from `bin/kernels/liblmflow_cpp_plugin` and keep only the two Rust file adapters built into `bin/lmflow`. FFmpeg variants are published as `lmflow-<version>-linux-x86_64-ffmpeg.tar.gz` and `lmflow-<version>-macos-arm64-ffmpeg.tar.gz`; they add all 11 audio/video kernels as separate plugins under `bin/kernels/` while keeping `bin/lmflow` FFmpeg-free. Keep that directory beside the executable. The archives do not bundle FFmpeg; the target machine still needs the FFmpeg 5.1+ shared libraries (for example, `sudo apt install ffmpeg` on Debian/Ubuntu or `brew install ffmpeg` on macOS).
+Desktop archives load all 26 base/image C++ kernels from `bin/kernels/liblmflow_cpp_plugin` and keep only the two Rust file adapters built into `bin/lmflow`. FFmpeg variants are published as `lmflow-<version>-linux-x86_64-ffmpeg.tar.gz` and `lmflow-<version>-macos-arm64-ffmpeg.tar.gz`; they add all 11 audio/video kernels as separate plugins under `bin/kernels/` while keeping `bin/lmflow` FFmpeg-free. Keep that directory beside the executable. The archives do not bundle FFmpeg; the target machine must provide the exact FFmpeg shared-library ABI majors recorded in the archive's root-level `FFMPEG-ABI.txt`. FFmpeg 5.1+ is only the build-time minimum, not a runtime compatibility guarantee; choose system packages with the listed ABI majors.
 
 iOS and Android archives contain the SDK libraries but do not ship the desktop CLI.
 
@@ -334,7 +335,7 @@ The main build switches are:
 - `LMFLOW_BUILD_PYTHON=ON`: build the Python extension, which always loads the bundled base/image kernels from `liblmflow_cpp_plugin`. Python requires `LMFLOW_BUILD_SHARED_LIBS=ON`.
 - `LMFLOW_BUILD_FFMPEG_PLUGINS=ON` (default: `OFF`): build the optional media kernels as plugins for enabled hosts. CLI plugins are installed under `bin/kernels/`. Python plugins are installed under `lmflow/kernels/` and load FFmpeg 7.x at runtime; CMake warns and skips only those Python plugins if FFmpeg 7.x development files are unavailable. At least one plugin host must be enabled.
 
-The CLI FFmpeg plugins require FFmpeg 5.1+ as an external target-platform dependency discovered with `pkg-config`; install the development packages (including `libavdevice`) before enabling them. Python plugin mode compiles against FFmpeg 7.x headers but does not link FFmpeg into the extension or plugins. `lmflow::kernels` remains available for native consumers that explicitly want static bundled-kernel registration; `lmflow::lmflow` is core-only. See [the FFmpeg examples](lmflow/examples/ffmpeg/README.md) for plugin packaging, audio/video graphs, and platform notes.
+The CLI FFmpeg plugins require FFmpeg 5.1+ development files as an external build-time dependency discovered with `pkg-config`; install the development packages (including `libavdevice`) before enabling them. The target runtime must provide the exact shared-library ABI majors recorded in the release archive's `FFMPEG-ABI.txt`; a different FFmpeg major is not guaranteed to be ABI-compatible. For local builds, inspect the installed plugins with `readelf -d` or `otool -L`; the manifest is generated during release packaging. Python plugin mode compiles against FFmpeg 7.x headers but does not link FFmpeg into the extension or plugins. `lmflow::kernels` remains available for native consumers that explicitly want static bundled-kernel registration; `lmflow::lmflow` is core-only. See [the FFmpeg examples](lmflow/examples/ffmpeg/README.md) for plugin packaging, audio/video graphs, and platform notes.
 
 Consumers choose the desired boundary:
 
