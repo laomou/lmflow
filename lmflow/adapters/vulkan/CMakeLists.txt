@@ -101,6 +101,34 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
       lmflow_vulkan_failure_init
       PROPERTIES SKIP_RETURN_CODE 77)
 
+    # Fully fake the Context constructor/destructor Vulkan ABI so partial
+    # construction cleanup is deterministic and runs without a GPU.
+    add_executable(lmflow_vulkan_construction_failure_test
+      tests/construction_failure_test.cc)
+    target_link_libraries(lmflow_vulkan_construction_failure_test PRIVATE lmflow::vulkan)
+    add_dependencies(lmflow_vulkan_construction_failure_test flow_engine)
+    target_link_options(lmflow_vulkan_construction_failure_test PRIVATE
+      "LINKER:--wrap=vkCreateInstance"
+      "LINKER:--wrap=vkDestroyInstance"
+      "LINKER:--wrap=vkEnumeratePhysicalDevices"
+      "LINKER:--wrap=vkGetPhysicalDeviceProperties"
+      "LINKER:--wrap=vkGetPhysicalDeviceQueueFamilyProperties"
+      "LINKER:--wrap=vkGetPhysicalDeviceFeatures2"
+      "LINKER:--wrap=vkGetPhysicalDeviceMemoryProperties"
+      "LINKER:--wrap=vkCreateDevice"
+      "LINKER:--wrap=vkDestroyDevice"
+      "LINKER:--wrap=vkGetDeviceQueue"
+      "LINKER:--wrap=vkGetDeviceProcAddr"
+      "LINKER:--wrap=vkDeviceWaitIdle"
+      "LINKER:--wrap=vkCreateSemaphore"
+      "LINKER:--wrap=vkDestroySemaphore"
+      "LINKER:--wrap=vkCreateCommandPool"
+      "LINKER:--wrap=vkDestroyCommandPool"
+      "LINKER:--wrap=vkCreateDescriptorPool"
+      "LINKER:--wrap=vkDestroyDescriptorPool")
+    add_test(NAME lmflow_vulkan_construction_failure_test
+      COMMAND lmflow_vulkan_construction_failure_test)
+
     add_executable(lmflow_vulkan_exception_test tests/exception_test.cc)
     target_include_directories(lmflow_vulkan_exception_test PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/tests")
