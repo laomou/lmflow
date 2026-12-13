@@ -769,18 +769,24 @@ impl GraphInner {
         {
             return;
         }
-        let callback = self
+        let callback_guard = self
             .wakeup_callback
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let Some(callback) = callback.as_ref() else {
+        let Some(callback) = callback_guard.as_ref() else {
             self.wakeup_pending.store(false, Ordering::Release);
             return;
         };
         // 持锁调用是刻意的：clear_wakeup_callback 必须等已进入的回调返回，C/Python
         // 宿主随后才能安全释放 user 指针。回调契约禁止重入 graph API，只允许投递事件。
-        if catch_unwind(AssertUnwindSafe(|| callback())).is_err() {
+        let panicked = catch_unwind(AssertUnwindSafe(|| callback())).is_err();
+        if panicked {
             self.wakeup_pending.store(false, Ordering::Release);
+        }
+        // Host log callbacks must never run under an engine-internal lock. In particular, a log
+        // callback may wait for another thread that is clearing or replacing this callback.
+        drop(callback_guard);
+        if panicked {
             runtime::log_warn("graph wakeup callback panicked; wakeup re-armed");
         }
     }

@@ -12,6 +12,8 @@ to each GitHub Release.
 
 ### Fixed
 
+- **Wakeup callback panic logging no longer holds the wakeup callback mutex.** The callback lock is released before the host log callback runs, so a log callback can safely wait for another thread that clears or replaces the wakeup callback.
+
 - **Replacing a graph side packet no longer runs release callbacks under graph locks.** The previous
   packet is dropped after the side-packet and lifecycle guards are released, so an external buffer
   release callback can safely re-enter `lmflow_graph_set_side_packet` instead of deadlocking.
