@@ -12,6 +12,10 @@ to each GitHub Release.
 
 ### Fixed
 
+- **KernelRunner side-packet ownership is explicit.** The C ABI documentation now states that
+  `lmflow_kernel_runner_set_side_packet` consumes the packet on success and error, including invalid
+  runner handles and side-packet names; C ABI regressions verify exactly-once release on those paths.
+
 - **Packet buffer view FFI rejects null output pointers.** `lmflow_packet_as_buffer`
   and `lmflow_packet_make_mutable_buffer` now fail before inspecting or mutating
   the packet, so a rejected request leaves packet storage and ownership unchanged.

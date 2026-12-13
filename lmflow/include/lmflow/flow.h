@@ -766,6 +766,7 @@ LMFlowKernelRunner* lmflow_kernel_runner_new(
 void lmflow_kernel_runner_free(LMFlowKernelRunner*);
 LMFlowStatus lmflow_kernel_runner_set_options_json(
     LMFlowKernelRunner*, const char* options_json);
+/* 调用即消费 packet 所有权，无论返回成功或错误（包括 runner 为 NULL 或 name 无效）。 */
 LMFlowStatus lmflow_kernel_runner_set_side_packet(
     LMFlowKernelRunner*, const char* name, LMFlowPacket packet);
 LMFlowStatus lmflow_kernel_runner_start(LMFlowKernelRunner*);
