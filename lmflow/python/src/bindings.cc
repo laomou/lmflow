@@ -1413,13 +1413,13 @@ void log_trampoline(void* /*user*/, LMFlowLogLevel level, const char* msg) noexc
   try {
     if (g_log_callback_disabled.load(std::memory_order_acquire) || !Py_IsInitialized()) return;
     gil.emplace();
-    inject_callback_fault("log");
     if (g_log_callback_disabled.load(std::memory_order_acquire) || !Py_IsInitialized() ||
         !g_log_cb) {
       return;
     }
     // Keep the callable alive even if it clears or replaces itself reentrantly.
     py::object callback = *g_log_cb;
+    inject_callback_fault("log");
     callback(static_cast<int>(level), std::string(msg ? msg : ""));
   } catch (py::error_already_set& error) {
     discard_python_callback_exception(error, "lmflow: log callback raised an exception");
