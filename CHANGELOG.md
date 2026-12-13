@@ -12,6 +12,10 @@ to each GitHub Release.
 
 ### Fixed
 
+- **Replacing a graph side packet no longer runs release callbacks under graph locks.** The previous
+  packet is dropped after the side-packet and lifecycle guards are released, so an external buffer
+  release callback can safely re-enter `lmflow_graph_set_side_packet` instead of deadlocking.
+
 - **KernelRunner side-packet ownership is explicit.** The C ABI documentation now states that
   `lmflow_kernel_runner_set_side_packet` consumes the packet on success and error, including invalid
   runner handles and side-packet names; C ABI regressions verify exactly-once release on those paths.

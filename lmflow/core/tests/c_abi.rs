@@ -8,7 +8,7 @@ mod common;
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
     mpsc, Arc, Barrier, Condvar, Mutex, Once,
 };
 use std::time::Duration;
@@ -385,6 +385,102 @@ fn adopted_buffer_packet() -> (LMFlowPacket, Arc<AtomicUsize>) {
         assert!(!packet.payload.is_null(), "{}", last_error());
         (packet, releases)
     }
+}
+
+struct ReentrantSidePacketRelease {
+    graph: *mut LMFlowGraph,
+    name: CString,
+    bytes: Vec<u8>,
+    releases: Arc<AtomicUsize>,
+    completed: Arc<AtomicBool>,
+    status: Arc<AtomicI32>,
+}
+
+unsafe extern "C" fn release_reentrant_side_packet(user_data: *mut c_void) {
+    let owner = Box::from_raw(user_data as *mut ReentrantSidePacketRelease);
+    owner.releases.fetch_add(1, Ordering::SeqCst);
+    let status = unsafe {
+        lmflow_graph_set_side_packet(
+            owner.graph,
+            owner.name.as_ptr(),
+            lmflow_packet_from_i64(2, 0),
+        )
+    };
+    owner.status.store(status, Ordering::SeqCst);
+    owner.completed.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn replacing_side_packet_drops_old_packet_outside_graph_locks() {
+    register_test_kernels();
+    let graph = lmflow_graph_new();
+    assert!(!graph.is_null());
+    let yaml = cs(
+        "nodes:\n  - { name: n, kernel: CAbiI64Pass, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
+    );
+    unsafe {
+        assert_eq!(lmflow_graph_init_from_yaml(graph, yaml.as_ptr()), 0);
+    }
+
+    let name = cs("side");
+    let releases = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicBool::new(false));
+    let reentry_status = Arc::new(AtomicI32::new(i32::MIN));
+    let mut owner = Box::new(ReentrantSidePacketRelease {
+        graph,
+        name: name.clone(),
+        bytes: vec![7],
+        releases: releases.clone(),
+        completed: completed.clone(),
+        status: reentry_status.clone(),
+    });
+    let buffer = LMFlowBuffer {
+        data: owner.bytes.as_mut_ptr() as *mut c_void,
+        shape: [1, 0, 0, 0, 0, 0, 0, 0],
+        strides: [1, 0, 0, 0, 0, 0, 0, 0],
+        ndim: 1,
+        dtype: 0,
+        ..Default::default()
+    };
+    let old_packet = unsafe {
+        lmflow_packet_adopt_buffer(
+            &buffer,
+            0,
+            Some(release_reentrant_side_packet),
+            Box::into_raw(owner) as *mut c_void,
+        )
+    };
+    assert!(!old_packet.payload.is_null(), "{}", unsafe { last_error() });
+    assert_eq!(
+        unsafe { lmflow_graph_set_side_packet(graph, name.as_ptr(), old_packet) },
+        0
+    );
+
+    let graph_handle = graph as usize;
+    let worker_name = name.clone();
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let status = unsafe {
+            lmflow_graph_set_side_packet(
+                graph_handle as *mut LMFlowGraph,
+                worker_name.as_ptr(),
+                lmflow_packet_from_i64(2, 0),
+            )
+        };
+        tx.send(status).unwrap();
+    });
+    let status = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("replacing a side packet deadlocked in its release callback");
+    worker
+        .join()
+        .expect("side packet replacement worker panicked");
+
+    assert_eq!(status, 0);
+    assert!(completed.load(Ordering::SeqCst));
+    assert_eq!(reentry_status.load(Ordering::SeqCst), 0);
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    unsafe { lmflow_graph_free(graph) };
 }
 
 unsafe extern "C" fn c_contract_error(_factory: *mut c_void, contract: *mut LMFlowContract) {

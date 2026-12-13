@@ -1001,6 +1001,10 @@ before `start`:
 LMFlowStatus lmflow_graph_set_side_packet(LMFlowGraph*, const char* name, LMFlowPacket pkt);
 ```
 
+The call consumes `pkt` on every return path. Setting the same name again replaces the previous
+value. The replaced packet is dropped after the internal side-packet and lifecycle locks are
+released, so its external buffer release callback may safely re-enter `lmflow_graph_set_side_packet`.
+
 ## Observability
 
 The engine cannot interrupt a stuck kernel, so it makes stuckness *visible*. If a kernel blocks on a
