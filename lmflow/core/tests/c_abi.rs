@@ -371,6 +371,22 @@ fn adopted_u8_buffer(
     (buffer, Box::into_raw(owner) as *mut c_void, releases)
 }
 
+fn adopted_buffer_packet() -> (LMFlowPacket, Arc<AtomicUsize>) {
+    unsafe {
+        let (buffer, user_data, releases) = adopted_u8_buffer(
+            vec![1],
+            [1, 0, 0, 0, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0, 0, 0, 0],
+            1,
+            false,
+        );
+        let packet =
+            lmflow_packet_adopt_buffer(&buffer, 0, Some(release_adopted_buffer), user_data);
+        assert!(!packet.payload.is_null(), "{}", last_error());
+        (packet, releases)
+    }
+}
+
 unsafe extern "C" fn c_contract_error(_factory: *mut c_void, contract: *mut LMFlowContract) {
     lmflow_contract_set_error(contract, c"C GetContract marker".as_ptr());
 }
@@ -524,6 +540,42 @@ fn kernel_runner_drives_registered_kernel_through_c_abi() {
         assert_eq!(lmflow_kernel_runner_close(runner), 0);
         lmflow_kernel_runner_free(runner);
     }
+}
+
+#[test]
+fn kernel_runner_side_packet_consumes_packet_on_null_runner() {
+    let (packet, releases) = adopted_buffer_packet();
+    let status = unsafe {
+        lmflow_kernel_runner_set_side_packet(std::ptr::null_mut(), c"side".as_ptr(), packet)
+    };
+    assert_eq!(status, lmflow::status::code::INVALID_ARG);
+    assert_eq!(
+        releases.load(Ordering::SeqCst),
+        1,
+        "a null runner must still consume the side packet exactly once"
+    );
+    assert!(unsafe { last_error() }.contains("kernel runner handle is null"));
+}
+
+#[test]
+fn kernel_runner_side_packet_consumes_packet_on_null_name() {
+    register_test_kernels();
+    let name = cs("CAbiI64Pass");
+    let runner = unsafe { lmflow_kernel_runner_new(name.as_ptr(), 1, 1) };
+    assert!(!runner.is_null(), "{}", unsafe { last_error() });
+
+    let (packet, releases) = adopted_buffer_packet();
+    let status = unsafe { lmflow_kernel_runner_set_side_packet(runner, std::ptr::null(), packet) };
+    let message = unsafe { last_error() };
+    unsafe { lmflow_kernel_runner_free(runner) };
+
+    assert_eq!(status, lmflow::status::code::INVALID_ARG);
+    assert_eq!(
+        releases.load(Ordering::SeqCst),
+        1,
+        "an invalid side-packet name must still consume the packet exactly once"
+    );
+    assert!(message.contains("side packet name is null"), "{message}");
 }
 
 fn test_context(options: &str) -> lmflow::context::Context {

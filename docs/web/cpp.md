@@ -665,7 +665,9 @@ not emit their initialization packets again.
 KernelRunner retains fatal Open callback and output-validation errors: later Open/Process calls
 return the original error. Recreate the runner after correcting the cause. Close still cleans up
 a successfully opened kernel whose initialization output failed validation, without publishing
-cleanup output. Missing required side packets can be supplied before retrying Open.
+cleanup output. Missing required side packets can be supplied before retrying Open. The C ABI function
+`lmflow_kernel_runner_set_side_packet` consumes the supplied packet on every return path, including
+an invalid runner handle or side-packet name; callers must not drop it after the call.
 
 ```cpp
 #include "lmflow/flow.hpp"
