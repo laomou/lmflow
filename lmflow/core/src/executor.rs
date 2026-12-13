@@ -20,6 +20,8 @@ mod thread_pool;
 pub use delegating::DelegatingExecutor;
 pub(crate) use stats::ExecutorStatsSnapshot;
 pub use thread_pool::ThreadPool;
+#[cfg(test)]
+pub(crate) use thread_pool::{fail_spawn_at_for_test, reset_spawn_failure_for_test};
 
 /// 引擎隐式默认执行器的名字。
 ///
@@ -81,9 +83,26 @@ impl Executor {
     }
 
     /// 拉起工作线程。委托执行器是 no-op:宿主线程早就在跑,不由引擎创建。
-    pub fn start(&self, graph: Weak<GraphInner>) {
+    pub fn start(&self, graph: Weak<GraphInner>) -> Result<(), String> {
         if let Self::Pool(pool) = self {
-            pool.start(graph);
+            pool.start(graph)
+                .map_err(|error| format!("failed to start executor {}: {error}", self.name()))?;
+        }
+        Ok(())
+    }
+
+    /// 回滚尚未进入 Running 的执行器；已永久关停的线程池保持关停。
+    pub(crate) fn abort_start(&self) {
+        if let Self::Pool(pool) = self {
+            pool.abort_start();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_count(&self) -> usize {
+        match self {
+            Self::Pool(pool) => pool.worker_count(),
+            Self::Delegating(_) => 0,
         }
     }
 

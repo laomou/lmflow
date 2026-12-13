@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
@@ -9,6 +10,24 @@ use crate::graph::{GraphInner, NodeId};
 
 use super::platform::{pin_current_thread_to, set_current_thread_rt_priority};
 use super::stats::{ExecutorStats, ExecutorStatsSnapshot};
+
+#[cfg(test)]
+thread_local! {
+    static SPAWN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FAIL_SPAWN_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_spawn_failure_for_test() {
+    SPAWN_ATTEMPTS.with(|attempts| attempts.set(0));
+    FAIL_SPAWN_AT.with(|fail_at| fail_at.set(None));
+}
+
+#[cfg(test)]
+pub(crate) fn fail_spawn_at_for_test(index: usize) {
+    SPAWN_ATTEMPTS.with(|attempts| attempts.set(0));
+    FAIL_SPAWN_AT.with(|fail_at| fail_at.set(Some(index)));
+}
 
 #[derive(Clone, Copy)]
 enum Task {
@@ -138,16 +157,36 @@ impl ThreadPool {
         self.priority
     }
 
-    /// 拉起工作线程。必须在 `Arc<GraphInner>` 已存在之后调用。
-    pub fn start(&self, graph: Weak<GraphInner>) {
+    /// 拉起工作线程。必须在 Arc<GraphInner> 已存在之后调用。
+    ///
+    /// 任一线程创建失败都会停止并回收本次已经创建的线程，允许调用方回滚后重试。
+    pub fn start(&self, graph: Weak<GraphInner>) -> io::Result<()> {
         let mut handles = self
             .threads
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if !handles.is_empty() {
-            return;
+            return Ok(());
+        }
+        if self.shared.stop.load(Ordering::SeqCst) {
+            return Err(io::Error::other("thread pool has been shut down"));
         }
         for index in 0..self.num_threads {
+            #[cfg(test)]
+            {
+                let attempt = SPAWN_ATTEMPTS.with(|attempts| {
+                    attempts.set(attempts.get() + 1);
+                    attempts.get()
+                });
+                if FAIL_SPAWN_AT.with(|fail_at| fail_at.get()) == Some(attempt) {
+                    let error = io::Error::other(format!(
+                        "failed to spawn worker {index} for executor {}: injected spawn failure",
+                        self.name
+                    ));
+                    self.abort_start_locked(&mut handles);
+                    return Err(error);
+                }
+            }
             let shared = self.shared.clone();
             let graph = graph.clone();
             let thread_name = format!("{}-{index}", self.name);
@@ -157,20 +196,79 @@ impl ThreadPool {
                 Some(self.affinity[index % self.affinity.len()])
             };
             let priority = self.priority;
-            let handle = std::thread::Builder::new()
-                .name(thread_name)
-                .spawn(move || {
-                    if let Some(cpu) = cpu {
-                        pin_current_thread_to(cpu);
+            let handle =
+                match std::thread::Builder::new()
+                    .name(thread_name.clone())
+                    .spawn(move || {
+                        if let Some(cpu) = cpu {
+                            pin_current_thread_to(cpu);
+                        }
+                        if priority > 0 {
+                            set_current_thread_rt_priority(priority);
+                        }
+                        worker(shared, graph);
+                    }) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        let error = io::Error::new(
+                            error.kind(),
+                            format!(
+                                "failed to spawn worker {index} for executor {}: {error}",
+                                self.name
+                            ),
+                        );
+                        self.abort_start_locked(&mut handles);
+                        return Err(error);
                     }
-                    if priority > 0 {
-                        set_current_thread_rt_priority(priority);
-                    }
-                    worker(shared, graph);
-                })
-                .expect("failed to create worker thread");
+                };
             handles.push(handle);
         }
+        Ok(())
+    }
+
+    fn stop_and_join_locked(&self, handles: &mut Vec<JoinHandle<()>>, clear_queue: bool) {
+        {
+            let mut queue = self
+                .shared
+                .queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.shared.stop.store(true, Ordering::SeqCst);
+            if clear_queue {
+                let dropped = queue.ready.len() + queue.delayed.len();
+                queue.ready.clear();
+                queue.delayed.clear();
+                self.shared.stats.dropped(dropped);
+            }
+        }
+        self.shared.cv.notify_all();
+        for handle in handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
+    fn abort_start_locked(&self, handles: &mut Vec<JoinHandle<()>>) {
+        self.stop_and_join_locked(handles, true);
+        self.shared.stop.store(false, Ordering::SeqCst);
+    }
+
+    /// 回滚尚未进入 Running 的线程池，使其可以在下一次 start 时重新创建线程。
+    pub(crate) fn abort_start(&self) {
+        let mut handles = self
+            .threads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !handles.is_empty() {
+            self.abort_start_locked(&mut handles);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_count(&self) -> usize {
+        self.threads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
     }
 
     /// 投递一个就绪节点。关停后返回 `false`。
@@ -290,25 +388,11 @@ impl ThreadPool {
 
     /// 关停并 join。幂等。
     pub fn shutdown(&self) {
-        {
-            let _queue = self
-                .shared
-                .queue
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            self.shared.stop.store(true, Ordering::SeqCst);
-        }
-        self.shared.cv.notify_all();
-        let handles = {
-            let mut handles = self
-                .threads
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            std::mem::take(&mut *handles)
-        };
-        for handle in handles {
-            let _ = handle.join();
-        }
+        let mut handles = self
+            .threads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.stop_and_join_locked(&mut handles, false);
     }
 }
 

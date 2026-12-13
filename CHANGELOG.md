@@ -12,6 +12,8 @@ to each GitHub Release.
 
 ### Fixed
 
+- **Executor startup is now transactional.** Worker creation failures return an error before the graph enters `Running`; partially started thread pools are stopped, drained, and joined, earlier executors are rolled back, and the graph can retry from `Initialized` without leaked workers or unserviceable queues.
+
 - **Wakeup callback panic logging no longer holds the wakeup callback mutex.** The callback lock is released before the host log callback runs, so a log callback can safely wait for another thread that clears or replaces the wakeup callback.
 
 - **Replacing a graph side packet no longer runs release callbacks under graph locks.** The previous

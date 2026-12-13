@@ -333,6 +333,22 @@ impl GraphInner {
         let sp = Arc::new(provided.clone());
         drop(provided);
 
+        // 先把所有会用到的执行器拉起来。此时仍是 Initialized，也没有任务被提交；
+        // 任一 worker 创建失败都可以完整回滚，不会留下 Open 产物或半启动的调度状态。
+        let weak = Arc::downgrade(self);
+        for (executor_id, executor) in self.executors.iter().enumerate() {
+            if self.nodes.iter().any(|node| node.executor == executor_id) {
+                if let Err(error) = executor.start(weak.clone()) {
+                    for (id, executor) in self.executors.iter().enumerate() {
+                        if self.nodes.iter().any(|node| node.executor == id) {
+                            executor.abort_start();
+                        }
+                    }
+                    return Err(Error::State(error));
+                }
+            }
+        }
+
         // 把 side packets 灌进各节点的**所有** context 槽,然后 open(用槽 0,串行)。
         // reset 重跑时算子实例被保留、`opened` 仍为 true —— 那种情况下**跳过 open**
         // (不重跑 open 正是 reset 省重载模型的价值),只重灌 side packet + 复位槽。
@@ -359,6 +375,11 @@ impl GraphInner {
                     unsafe { node.ctx_slot(0) }.discard_staging();
                 }
                 self.shared.record_error(e.clone());
+                for (id, executor) in self.executors.iter().enumerate() {
+                    if self.nodes.iter().any(|node| node.executor == id) {
+                        executor.abort_start();
+                    }
+                }
                 return Err(e);
             }
             let ctx = unsafe { node.ctx_slot(0) };
@@ -397,13 +418,6 @@ impl GraphInner {
             .lock()
             .expect("DOT interval lock poisoned") = dot::DotIntervalBaselines::default();
 
-        // 拉起真正有节点归属的执行器。必须在 Arc 存在之后:工作线程持 Weak,避免 Arc 环。
-        let weak = Arc::downgrade(self);
-        for (executor_id, executor) in self.executors.iter().enumerate() {
-            if self.nodes.iter().any(|node| node.executor == executor_id) {
-                executor.start(weak.clone());
-            }
-        }
         self.resume_blocked_flushes();
         // 源节点(0 输入)无输入触发,须在此显式起调度。
         // 之后由 finish→schedule_node 自我续产,直到内核 source_done() 或图被 cancel。
@@ -422,7 +436,8 @@ impl GraphInner {
     /// 否则返回 `Error::State`。宿主通常先 `wait_done()` 再 `reset()`。
     ///
     /// **不碰线程池**:worker 随图存活、此刻都 park 在 condvar 上、`stop` 仍为 false,
-    /// 下一轮 `start` 直接复用(见 executor.rs 模块头);shutdown+join 只发生在 Drop。
+    /// 下一轮 `start` 直接复用(见 executor.rs 模块头);正常 shutdown+join 发生在 Drop。
+    /// 若上一轮因 worker 创建失败而回滚，线程已被 join，下一次 `start` 会重新创建。
     pub(super) fn reset(&self) -> Result<()> {
         let _lifecycle = self.try_lifecycle_op("reset")?;
         // 1. 校验静止。in_flight==0 且委托队列为空 ⇒ 没有 worker 在 run_node 中途,
