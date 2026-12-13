@@ -794,6 +794,201 @@ bool HasEncoder(const char* name) {
   return avcodec_find_encoder_by_name(name) != nullptr;
 }
 
+void RequireVideoPacketTimeline(
+    const std::vector<uint8_t>& bytes, AVCodecID expected_codec,
+    const std::vector<lmflow::ffmpeg::VideoFrame>& frames,
+    bool check_final_duration, const std::string& label) {
+  std::string error;
+  lmflow::ffmpeg::MemoryInput memory(bytes);
+  AVFormatContext* format = nullptr;
+  Require(memory.Open(&format, &error),
+          "failed to open " + label + " timestamp fixture: " + error);
+  lmflow::ffmpeg::FormatContextPtr format_holder(format);
+  const int stream_index =
+      av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+  Require(stream_index >= 0, label + " has no video stream");
+  AVStream* stream = format->streams[stream_index];
+  Require(stream->codecpar->codec_id == expected_codec,
+          label + " has the wrong codec");
+
+  const int64_t origin_us = frames.front().timestamp_us;
+  const AVRational microsecond_time_base{1, 1000000};
+  const int64_t nominal_duration_us =
+      lmflow::ffmpeg::NominalVideoFrameDurationUs(frames.front().fps_num,
+                                                 frames.front().fps_den);
+  size_t index = 0;
+  int64_t last_end_pts = AV_NOPTS_VALUE;
+  for (;;) {
+    lmflow::ffmpeg::PacketPtr packet(av_packet_alloc());
+    Require(packet != nullptr, "av_packet_alloc failed for " + label);
+    const int result = av_read_frame(format, packet.get());
+    if (result == AVERROR_EOF) break;
+    Require(result >= 0, "failed to read " + label + " packet: " +
+                             lmflow::ffmpeg::AvError(result));
+    if (packet->stream_index != stream_index) continue;
+    Require(index < frames.size(), label + " has too many packets");
+    const int64_t pts_us = frames[index].timestamp_us - origin_us;
+    const int64_t duration_us =
+        index + 1 < frames.size()
+            ? frames[index + 1].timestamp_us - frames[index].timestamp_us
+            : nominal_duration_us;
+    const int64_t expected_pts =
+        av_rescale_q(pts_us, microsecond_time_base, stream->time_base);
+    const int64_t expected_duration =
+        av_rescale_q(duration_us, microsecond_time_base, stream->time_base);
+    Require(packet->pts == expected_pts,
+            label + " packet " + std::to_string(index) + " PTS changed: got " +
+                std::to_string(packet->pts) + ", expected " +
+                std::to_string(expected_pts));
+    Require(packet->duration > 0,
+            label + " packet " + std::to_string(index) +
+                " has no positive duration");
+    if (index + 1 < frames.size() || check_final_duration) {
+      const int64_t duration_difference =
+          packet->duration > expected_duration
+              ? packet->duration - expected_duration
+              : expected_duration - packet->duration;
+      Require(duration_difference <= 1,
+              label + " packet " + std::to_string(index) +
+                  " duration changed: got " +
+                  std::to_string(packet->duration) + ", expected " +
+                  std::to_string(expected_duration) + " (time_base " +
+                  std::to_string(stream->time_base.num) + "/" +
+                  std::to_string(stream->time_base.den) + ", input gap " +
+                  std::to_string(duration_us) + "us)");
+    }
+    last_end_pts = packet->pts + packet->duration;
+    ++index;
+  }
+  Require(index == frames.size(),
+          label + " changed the packet/frame count: got " +
+              std::to_string(index) + ", expected " +
+              std::to_string(frames.size()));
+  if (check_final_duration && last_end_pts != AV_NOPTS_VALUE &&
+      format->duration != AV_NOPTS_VALUE) {
+    const int64_t container_end = av_rescale_q(
+        format->duration, AVRational{1, AV_TIME_BASE}, stream->time_base);
+    const int64_t duration_difference =
+        container_end > last_end_pts ? container_end - last_end_pts
+                                     : last_end_pts - container_end;
+    Require(duration_difference <= 1,
+            label + " container duration changed: got " +
+                std::to_string(container_end) + ", expected " +
+                std::to_string(last_end_pts));
+  }
+}
+
+void RequireDecodedVideoTimeline(
+    const std::vector<uint8_t>& bytes,
+    const std::vector<lmflow::ffmpeg::VideoFrame>& frames,
+    const std::string& label) {
+  std::string error;
+  lmflow::ffmpeg::VideoDecoder decoder;
+  Require(decoder.OpenMemory(bytes, &error),
+          "failed to open " + label + " decoded timestamp fixture: " + error);
+  const int64_t origin_us = frames.front().timestamp_us;
+  size_t index = 0;
+  for (;;) {
+    lmflow::ffmpeg::VideoFrame frame;
+    bool eof = false;
+    Require(decoder.NextFrame(&frame, &eof, &error),
+            "failed to decode " + label + " timestamp fixture: " + error);
+    if (eof) break;
+    Require(index < frames.size(), label + " decoded too many frames");
+    Require(frame.timestamp_us == frames[index].timestamp_us - origin_us,
+            label + " decoded frame " + std::to_string(index) +
+                " timestamp changed: got " +
+                std::to_string(frame.timestamp_us) + ", expected " +
+                std::to_string(frames[index].timestamp_us - origin_us));
+    ++index;
+  }
+  Require(index == frames.size(),
+          label + " decoded the wrong number of frames: got " +
+              std::to_string(index) + ", expected " +
+              std::to_string(frames.size()));
+}
+
+void TestVideoEncoderRejectsInvalidTimestamps() {
+  Require(lmflow::ffmpeg::NominalVideoFrameDurationUs(6, 1) == 166667,
+          "nominal duration for 6 fps is incorrect");
+  Require(lmflow::ffmpeg::NominalVideoFrameDurationUs(30000, 1001) == 33367,
+          "nominal duration for 30000/1001 fps is incorrect");
+  Require(lmflow::ffmpeg::NominalVideoFrameDurationUs(1, 1) == 1000000,
+          "nominal duration for 1 fps is incorrect");
+  Require(lmflow::ffmpeg::NominalVideoFrameDurationUs(0, 1) == 0,
+          "invalid frame rate should not produce a nominal duration");
+
+  std::string error;
+  const std::vector<lmflow::ffmpeg::VideoFrame> frames = MakeVideoFrames();
+
+  lmflow::ffmpeg::VideoFrame negative = frames.front();
+  negative.timestamp_us = -1;
+  lmflow::ffmpeg::VideoEncoder negative_encoder(AV_CODEC_ID_H264, "mp4");
+  Require(!negative_encoder.AddFrame(negative, &error) &&
+              error.find("timestamps must be non-negative") != std::string::npos,
+          "VideoEncoder accepted a negative timestamp");
+
+  lmflow::ffmpeg::VideoEncoder duplicate_encoder(AV_CODEC_ID_H264, "mp4");
+  Require(duplicate_encoder.AddFrame(frames.front(), &error),
+          "failed to add first duplicate-timestamp frame: " + error);
+  Require(!duplicate_encoder.AddFrame(frames.front(), &error) &&
+              error.find("timestamps must be strictly increasing") !=
+                  std::string::npos,
+          "VideoEncoder accepted duplicate timestamps");
+
+  lmflow::ffmpeg::VideoEncoder decreasing_encoder(AV_CODEC_ID_H264, "mp4");
+  Require(decreasing_encoder.AddFrame(frames[1], &error),
+          "failed to add first decreasing-timestamp frame: " + error);
+  lmflow::ffmpeg::VideoFrame earlier = frames.front();
+  Require(!decreasing_encoder.AddFrame(earlier, &error) &&
+              error.find("timestamps must be strictly increasing") !=
+                  std::string::npos,
+          "VideoEncoder accepted decreasing timestamps");
+
+  std::printf("ffmpeg_graph_test: invalid video timestamps rejected\n");
+}
+
+void TestVideoTimestampPreservation(const TempDir& dir) {
+  if (!HasEncoder("libx264") || !HasEncoder("libx265")) {
+    std::printf("ffmpeg_graph_test: skip video timestamp preservation; "
+                "libx264/libx265 are unavailable\n");
+    return;
+  }
+
+  std::vector<lmflow::ffmpeg::VideoFrame> frames = MakeVideoFrames();
+  constexpr int64_t kTimestampOriginUs = 500000;
+  constexpr int64_t kFrameGapsUs[] = {100000, 300000, 50000, 350000, 125000};
+  int64_t timestamp_us = kTimestampOriginUs;
+  for (size_t index = 0; index < frames.size(); ++index) {
+    frames[index].timestamp_us = timestamp_us;
+    if (index + 1 < frames.size()) timestamp_us += kFrameGapsUs[index];
+  }
+
+  std::vector<uint8_t> h264;
+  std::string error;
+  lmflow::ffmpeg::VideoEncoder encoder(AV_CODEC_ID_H264, "mp4");
+  for (const auto& frame : frames) {
+    Require(encoder.AddFrame(frame, &error),
+            "failed to add variable-timestamp H.264 frame: " + error);
+  }
+  Require(encoder.Finish(&h264, &error),
+          "failed to finish variable-timestamp H.264: " + error);
+  RequireVideoPacketTimeline(h264, AV_CODEC_ID_H264, frames, true,
+                             "direct H.264 output");
+
+  const fs::path h264_input = dir.path() / "vfr-input-h264.mp4";
+  const fs::path h265_output = dir.path() / "vfr-output-h265.mp4";
+  WriteFile(h264_input, h264);
+  RunGraph(VideoGraph(h264_input, "h264", "h265", h265_output),
+           "variable-timestamp H.264 to H.265 graph");
+  const std::vector<uint8_t> h265 = ReadFile(h265_output);
+  RequireVideoPacketTimeline(h265, AV_CODEC_ID_H265, frames, false,
+                             "transcoded H.265 output");
+  RequireDecodedVideoTimeline(h265, frames, "transcoded H.265 output");
+
+  std::printf("ffmpeg_graph_test: variable video timestamps preserved\n");
+}
+
 void TestVideoRoundTrip(const TempDir& dir) {
   if (!HasEncoder("libx264") || !HasEncoder("libx265")) {
     std::printf("ffmpeg_graph_test: skip H.264/H.265 round-trip; "
@@ -1008,6 +1203,8 @@ int main(int argc, char** argv) {
     TestAudioDecoderTimestampDiscontinuity();
     TestAudioDecoderResampledTimestamps(dir);
     TestAudioEncoderPacketTimestamps();
+    TestVideoEncoderRejectsInvalidTimestamps();
+    TestVideoTimestampPreservation(dir);
     TestVideoRoundTrip(dir);
     TestMediaMux(dir);
     return 0;

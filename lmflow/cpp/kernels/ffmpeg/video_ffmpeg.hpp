@@ -22,6 +22,13 @@ struct VideoFrame {
   int64_t timestamp_us = 0;
 };
 
+inline int64_t NominalVideoFrameDurationUs(int fps_num, int fps_den) {
+  if (fps_num <= 0 || fps_den <= 0) return 0;
+  return std::max<int64_t>(
+      1, av_rescale_q(1, AVRational{fps_den, fps_num},
+                      AVRational{1, 1000000}));
+}
+
 inline bool ExtractVideoPacket(const lmflow::Packet& packet, VideoFrame* frame,
                                std::string* error) {
   LMFlowBuffer buffer{};
@@ -264,8 +271,7 @@ class VideoDecoder {
     output->fps_den = fps_den_;
     output->timestamp_us = TimestampUs(frame->best_effort_timestamp,
                                        stream_time_base_, fallback_us_);
-    const int64_t duration_us = av_rescale_q(
-        fps_den_, AVRational{fps_num_, 1}, AVRational{1, 1000000});
+    const int64_t duration_us = NominalVideoFrameDurationUs(fps_num_, fps_den_);
     fallback_us_ = NextFallbackTimestampUs(output->timestamp_us, duration_us);
     return true;
   }
@@ -302,6 +308,14 @@ class VideoEncoder {
     }
     if ((frame.width & 1) || (frame.height & 1)) {
       if (error) *error = "H.264/H.265 encoding requires even width and height";
+      return false;
+    }
+    if (frame.timestamp_us < 0) {
+      if (error) *error = "video frame timestamps must be non-negative";
+      return false;
+    }
+    if (!frames_.empty() && frame.timestamp_us <= frames_.back().timestamp_us) {
+      if (error) *error = "video frame timestamps must be strictly increasing";
       return false;
     }
     if (width_ == 0) {
@@ -346,7 +360,9 @@ class VideoEncoder {
     context->width = width_;
     context->height = height_;
     context->pix_fmt = AV_PIX_FMT_YUV420P;
-    context->time_base = AVRational{fps_den_, fps_num_};
+    // Microsecond PTS preserves variable frame spacing. fps remains metadata for
+    // the nominal duration of the final frame.
+    context->time_base = AVRational{1, 1000000};
     context->framerate = AVRational{fps_num_, fps_den_};
     context->bit_rate = 4000000;
     context->gop_size = 12;
@@ -394,8 +410,21 @@ class VideoEncoder {
       return false;
     }
 
-    int64_t frame_index = 0;
-    for (const VideoFrame& input : frames_) {
+    const int64_t timestamp_origin_us = frames_.front().timestamp_us;
+    const int64_t nominal_duration_us =
+        NominalVideoFrameDurationUs(fps_num_, fps_den_);
+    for (size_t index = 0; index < frames_.size(); ++index) {
+      const VideoFrame& input = frames_[index];
+      const int64_t pts_us = input.timestamp_us - timestamp_origin_us;
+      const int64_t duration_us =
+          index + 1 < frames_.size()
+              ? frames_[index + 1].timestamp_us - input.timestamp_us
+              : nominal_duration_us;
+      if (duration_us <= 0 ||
+          pts_us > std::numeric_limits<int64_t>::max() - duration_us) {
+        if (error) *error = "video frame timestamps cannot be represented";
+        return false;
+      }
       result = av_frame_make_writable(frame.get());
       if (result < 0) {
         if (error) *error = "av_frame_make_writable failed: " + AvError(result);
@@ -410,10 +439,17 @@ class VideoEncoder {
         if (error) *error = "sws_scale(video encoder) failed";
         return false;
       }
-      frame->pts = frame_index++;
-      if (!SendFrame(frame.get(), context.get(), format, stream, error)) return false;
+      frame->pts = pts_us;
+      // AVFrame::duration is an int, while packet durations below retain the
+      // full int64 microsecond gap.
+      frame->duration = static_cast<int>(
+          std::min<int64_t>(duration_us, std::numeric_limits<int>::max()));
+      if (!SendFrame(frame.get(), context.get(), format, stream, duration_us,
+                     error)) {
+        return false;
+      }
     }
-    if (!SendFrame(nullptr, context.get(), format, stream, error)) return false;
+    if (!SendFrame(nullptr, context.get(), format, stream, 0, error)) return false;
     result = av_write_trailer(format);
     if (result < 0) {
       if (error) *error = "av_write_trailer failed: " + AvError(result);
@@ -424,7 +460,7 @@ class VideoEncoder {
 
  private:
   bool SendFrame(AVFrame* frame, AVCodecContext* codec, AVFormatContext* format,
-                 AVStream* stream, std::string* error) {
+                 AVStream* stream, int64_t duration_us, std::string* error) {
     int result = avcodec_send_frame(codec, frame);
     if (result < 0) {
       if (error) *error = "avcodec_send_frame failed: " + AvError(result);
@@ -442,6 +478,7 @@ class VideoEncoder {
         if (error) *error = "avcodec_receive_packet failed: " + AvError(result);
         return false;
       }
+      if (duration_us > 0) packet->duration = duration_us;
       av_packet_rescale_ts(packet.get(), codec->time_base, stream->time_base);
       packet->stream_index = stream->index;
       result = av_interleaved_write_frame(format, packet.get());

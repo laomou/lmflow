@@ -12,6 +12,12 @@ to each GitHub Release.
 
 ### Fixed
 
+- **`VideoEncode` preserves input presentation timestamps and gaps.** Output PTS is normalized to the
+  first frame and retains variable-frame-rate cadence instead of being rebuilt from the frame index.
+  Duplicate or decreasing timestamps are rejected, and the final frame uses the nominal duration from
+  `video.fps_num` / `video.fps_den`. Video decoder fallback timestamps now use the same correct nominal
+  frame duration.
+
 - **Empty Mat ROIs no longer form out-of-allocation pointers.** ROI views with zero width,
   zero height, or zero HWC channels keep the parent data pointer because they contain no
   elements to address.
