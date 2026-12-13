@@ -170,6 +170,113 @@ fn graph_free_waits_for_running_kernel_before_returning() {
     }
 }
 
+#[test]
+fn graph_free_waits_for_start_blocked_in_open_and_cancels_it() {
+    register_test_kernels();
+    *CABI_OPEN_STATE.lock().unwrap() = (false, false);
+
+    let graph = lmflow_graph_new();
+    let yaml = cs(
+        "nodes:\n  - { name: n, kernel: CAbiBlockingOpen, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
+    );
+    let poller = unsafe {
+        assert!(!graph.is_null());
+        assert_eq!(lmflow_graph_init_from_yaml(graph, yaml.as_ptr()), 0);
+        let poller = lmflow_graph_add_poller(graph, c"out".as_ptr());
+        assert!(!poller.is_null());
+        poller
+    };
+
+    let start_handle = graph as usize;
+    let (start_tx, start_rx) = mpsc::channel();
+    let starter = std::thread::spawn(move || {
+        let status = unsafe { lmflow_graph_start(start_handle as *mut LMFlowGraph) };
+        start_tx.send(status).unwrap();
+    });
+
+    let entered = {
+        let state = CABI_OPEN_STATE.lock().unwrap();
+        let (state, _) = CABI_OPEN_CHANGED
+            .wait_timeout_while(state, Duration::from_secs(2), |state| !state.0)
+            .unwrap();
+        state.0
+    };
+    assert!(entered, "blocking Open callback did not start");
+
+    let free_handle = graph as usize;
+    let (free_tx, free_rx) = mpsc::channel();
+    let freer = std::thread::spawn(move || {
+        unsafe { lmflow_graph_free(free_handle as *mut LMFlowGraph) };
+        free_tx.send(()).unwrap();
+    });
+
+    // Free must cancel before it waits, and the retained poller observes that
+    // cancellation without racing registry lookup against the free call.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut packet = LMFlowPacket::default();
+    let mut status = lmflow::status::code::WOULD_BLOCK;
+    while status == lmflow::status::code::WOULD_BLOCK && std::time::Instant::now() < deadline {
+        status = unsafe { lmflow_poller_try_next_status(poller, &mut packet) };
+        if status == lmflow::status::code::WOULD_BLOCK {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(
+        status,
+        lmflow::status::code::CANCELLED,
+        "free did not cancel a start blocked in Open"
+    );
+    assert!(
+        matches!(
+            free_rx.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "lmflow_graph_free returned while an admitted Open callback was still running"
+    );
+
+    {
+        let mut state = CABI_OPEN_STATE.lock().unwrap();
+        state.1 = true;
+        CABI_OPEN_CHANGED.notify_all();
+    }
+    assert_eq!(
+        start_rx.recv_timeout(Duration::from_secs(2)),
+        Ok(lmflow::status::code::CANCELLED)
+    );
+    assert_eq!(free_rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+    starter.join().expect("graph starter panicked");
+    freer.join().expect("graph freer panicked");
+    unsafe { lmflow_poller_free(poller) };
+}
+
+static CABI_OPEN_STATE: Mutex<(bool, bool)> = Mutex::new((false, false));
+static CABI_OPEN_CHANGED: Condvar = Condvar::new();
+
+#[derive(Default)]
+struct CAbiBlockingOpen;
+
+impl Kernel for CAbiBlockingOpen {
+    fn get_contract(contract: &mut KernelContract) {
+        contract.input_type(0, type_id::I64);
+        contract.output_type(0, type_id::I64);
+    }
+
+    fn open(&mut self, _context: &mut KernelCtx) -> lmflow::Result<()> {
+        let mut state = CABI_OPEN_STATE.lock().unwrap();
+        state.0 = true;
+        CABI_OPEN_CHANGED.notify_all();
+        while !state.1 {
+            state = CABI_OPEN_CHANGED.wait(state).unwrap();
+        }
+        drop(state);
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+        context.forward(0, 0)
+    }
+}
+
 #[derive(Default)]
 struct CAbiI64Pass;
 
@@ -263,6 +370,7 @@ fn register_test_kernels() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         register_kernel::<CAbiI64Pass>("CAbiI64Pass").unwrap();
+        register_kernel::<CAbiBlockingOpen>("CAbiBlockingOpen").unwrap();
         register_kernel::<CAbiBlockingPass>("CAbiBlockingPass").unwrap();
         register_kernel::<CAbiBufferPoolProbe>("CAbiBufferPoolProbe").unwrap();
     });

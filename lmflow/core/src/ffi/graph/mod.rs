@@ -6,8 +6,9 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::graph::{Graph, Poller, State};
 use crate::runtime;
@@ -37,9 +38,94 @@ pub struct GraphSlot {
     // Protect initialization and snapshot acquisition only; never hold this lock while
     // running graph operations that may block, pump work, or invoke callbacks.
     graph: std::sync::Mutex<Option<Graph>>,
-    // Set when free removes the slot from the registry. Late initialization attempts
-    // must not install a new graph after shutdown has started.
-    freeing: AtomicBool,
+    // Admission and shutdown share one lock so free cannot observe zero active operations
+    // while a new operation is between checking `freeing` and incrementing the count.
+    operations: Mutex<OperationState>,
+    operations_cv: Condvar,
+}
+
+#[derive(Default)]
+struct OperationState {
+    active: usize,
+    freeing: bool,
+}
+
+struct GraphOperation {
+    slot: Arc<GraphSlot>,
+}
+
+impl Drop for GraphOperation {
+    fn drop(&mut self) {
+        let mut operations = self
+            .slot
+            .operations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        operations.active -= 1;
+        if operations.active == 0 {
+            self.slot.operations_cv.notify_all();
+        }
+    }
+}
+
+impl GraphSlot {
+    fn begin_operation(self: &Arc<Self>) -> Option<GraphOperation> {
+        let mut operations = self
+            .operations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if operations.freeing {
+            return None;
+        }
+        operations.active += 1;
+        Some(GraphOperation {
+            slot: Arc::clone(self),
+        })
+    }
+
+    fn begin_free(&self) {
+        self.operations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .freeing = true;
+    }
+
+    fn wait_for_operations(&self) {
+        let mut operations = self
+            .operations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while operations.active != 0 {
+            operations = self
+                .operations_cv
+                .wait(operations)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn take_graph(&self) -> Option<Graph> {
+        self.graph
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+/// A graph snapshot plus the admission token that keeps its slot operation alive.
+///
+/// The token intentionally lives as long as the snapshot: callers may block in graph
+/// callbacks, and `lmflow_graph_free` must not shut the graph down underneath them.
+pub(super) struct AdmittedGraph {
+    graph: Graph,
+    _operation: GraphOperation,
+}
+
+impl Deref for AdmittedGraph {
+    type Target = Graph;
+
+    fn deref(&self) -> &Self::Target {
+        &self.graph
+    }
 }
 
 fn graph_slots() -> &'static Mutex<HashMap<usize, Arc<GraphSlot>>> {
@@ -79,17 +165,24 @@ pub(super) fn free_slot(g: *mut LMFlowGraph) {
     let Some(slot) = slot else {
         return;
     };
-    slot.freeing.store(true, Ordering::SeqCst);
-    // Take the owning graph before dropping the slot. Otherwise an in-flight call that
-    // still holds an Arc<GraphSlot> could become its final owner and run shutdown on the
-    // wrong thread after lmflow_graph_free has returned.
-    let graph = slot
-        .graph
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
+
+    // Reject new admissions before taking the graph. Operations admitted before this
+    // point keep their snapshot alive until their entire callback returns.
+    slot.begin_free();
+    let graph = slot.take_graph();
+    if let Some(graph) = graph.as_ref() {
+        // Unblock waits and make a start that is currently inside Open observe
+        // cancellation before it can publish Running. Shutdown itself happens only
+        // after every admitted operation has returned.
+        graph.cancel();
+    }
+    slot.wait_for_operations();
+
+    // An admitted init_from_yaml/file may have installed a graph after the first take.
+    let late_graph = slot.take_graph();
     // Graph shutdown can join workers; never run it while holding the registry or slot lock.
     drop(graph);
+    drop(late_graph);
     drop(slot);
 }
 
@@ -111,10 +204,14 @@ fn with_graph<F: FnOnce(&Graph) -> i32>(g: *mut LMFlowGraph, f: F) -> i32 {
     }
 }
 
-// Return a non-owning graph snapshot. The slot Arc keeps the slot memory alive while
-// an in-flight operation runs, but only the explicit free path owns graph shutdown.
-pub(super) fn graph_of(g: *mut LMFlowGraph) -> Option<Graph> {
+// Return a non-owning graph snapshot with an admission token held for the lifetime
+// of the returned value. Only the explicit free path owns graph shutdown.
+pub(super) fn graph_of(g: *mut LMFlowGraph) -> Option<AdmittedGraph> {
     let slot = slot(g)?;
-    let graph = slot.graph.lock().ok()?.as_ref().map(Graph::snapshot);
-    graph
+    let operation = slot.begin_operation()?;
+    let graph = slot.graph.lock().ok()?.as_ref().map(Graph::snapshot)?;
+    Some(AdmittedGraph {
+        graph,
+        _operation: operation,
+    })
 }

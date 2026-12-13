@@ -42,9 +42,9 @@ pub unsafe extern "C" fn lmflow_graph_init_from_yaml(
         let Ok(mut graph) = slot.graph.lock() else {
             return fail(Error::State("graph slot lock poisoned".into()));
         };
-        if slot.freeing.load(Ordering::SeqCst) {
+        let Some(_operation) = slot.begin_operation() else {
             return fail(Error::State("graph is being freed".into()));
-        }
+        };
         if graph.is_some() {
             return fail(Error::State("graph already initialized".into()));
         }
@@ -73,9 +73,9 @@ pub unsafe extern "C" fn lmflow_graph_init_from_yaml_file(
         let Ok(mut graph) = slot.graph.lock() else {
             return fail(Error::State("graph slot lock poisoned".into()));
         };
-        if slot.freeing.load(Ordering::SeqCst) {
+        let Some(_operation) = slot.begin_operation() else {
             return fail(Error::State("graph is being freed".into()));
-        }
+        };
         if graph.is_some() {
             return fail(Error::State("graph already initialized".into()));
         }
