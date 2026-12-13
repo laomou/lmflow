@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 import sys
 import threading
@@ -242,6 +243,11 @@ class TYieldSource(lmflow.Kernel):
 CANCEL_STARTED = threading.Event()
 CANCEL_RELEASE = threading.Event()
 
+CALLBACK_CLOSE_GRAPH = None
+CALLBACK_CLOSE_PHASE = None
+CALLBACK_CLOSE_ERRORS = []
+CALLBACK_CLOSE_CALLED = threading.Event()
+
 NUMPY_HOLD_STARTED = threading.Event()
 NUMPY_HOLD_RELEASE = threading.Event()
 
@@ -257,6 +263,31 @@ class THoldNumpyInput(lmflow.Kernel):
         NUMPY_HOLD_STARTED.set()
         NUMPY_HOLD_RELEASE.wait(timeout=5.0)
         del packet
+
+
+@lmflow.kernel("TCloseFromCallback")
+class TCloseFromCallback(lmflow.Kernel):
+    def _attempt_graph_close(self):
+        CALLBACK_CLOSE_CALLED.set()
+        try:
+            CALLBACK_CLOSE_GRAPH.close()
+        except RuntimeError as error:
+            CALLBACK_CLOSE_ERRORS.append(str(error))
+        else:
+            CALLBACK_CLOSE_ERRORS.append("close unexpectedly succeeded")
+
+    def open(self, cc):
+        if CALLBACK_CLOSE_PHASE == "open":
+            self._attempt_graph_close()
+
+    def process(self, cc):
+        if CALLBACK_CLOSE_PHASE == "process":
+            self._attempt_graph_close()
+        cc.forward(0, 0)
+
+    def close(self, cc):
+        if CALLBACK_CLOSE_PHASE == "close":
+            self._attempt_graph_close()
 
 
 @lmflow.kernel("TCancelSlow")
@@ -281,6 +312,43 @@ output_ports: [out]
 
 def one_node(kernel: str, opts: str = "") -> str:
     return ONE_NODE.format(kernel=kernel, opts=opts)
+
+
+def _callback_close_probe(executor: str, phase: str) -> None:
+    """Run in a subprocess so a regression deadlock cannot hang the test suite."""
+    global CALLBACK_CLOSE_GRAPH, CALLBACK_CLOSE_PHASE, CALLBACK_CLOSE_ERRORS
+    CALLBACK_CLOSE_PHASE = phase
+    CALLBACK_CLOSE_ERRORS = []
+    CALLBACK_CLOSE_CALLED.clear()
+    executor_options = ", num_threads: 1" if executor == "ThreadPoolExecutor" else ""
+    g = graph(
+        f"""
+executors:
+  - {{ name: worker, type: {executor}{executor_options} }}
+nodes:
+  - {{ name: n, kernel: TCloseFromCallback, executor: worker, input_ports: [in], output_ports: [out] }}
+input_ports: [in]
+output_ports: [out]
+"""
+    )
+    CALLBACK_CLOSE_GRAPH = g
+    g.start()
+    if phase == "process":
+        g.input("in").send(1, ts=0)
+    # ThreadPool callbacks run asynchronously; DelegatingExecutor callbacks need an
+    # explicit pump before input close. This is harmless for the ThreadPool case.
+    g.pump_steps(16)
+    g.close_all_inputs()
+    g.wait_done(timeout=3.0)
+
+    assert CALLBACK_CLOSE_CALLED.wait(timeout=1.0), f"{phase} callback did not run"
+    assert len(CALLBACK_CLOSE_ERRORS) == 1, CALLBACK_CLOSE_ERRORS
+    assert "Graph.close() cannot be called from a Python kernel callback" in (
+        CALLBACK_CLOSE_ERRORS[0]
+    ), CALLBACK_CLOSE_ERRORS
+    assert g._closed is False, "rejected callback close marked the wrapper closed"
+    g.close()
+    assert g._closed is True
 
 
 # ---------------------------------------------------------------- 基本
@@ -1729,6 +1797,34 @@ output_ports: [out]
 
 
 class GraphCloseConcurrencyTests(unittest.TestCase):
+    def _assert_callback_close_rejected(self, executor: str) -> None:
+        tests_dir = os.path.dirname(os.path.abspath(__file__))
+        for phase in ("open", "process", "close"):
+            with self.subTest(executor=executor, phase=phase):
+                script = (
+                    "import sys\n"
+                    f"sys.path.insert(0, {tests_dir!r})\n"
+                    "import test_lmflow\n"
+                    f"test_lmflow._callback_close_probe({executor!r}, {phase!r})\n"
+                )
+                completed = subprocess.run(
+                    [sys.executable, "-c", script],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                )
+                self.assertEqual(
+                    completed.returncode,
+                    0,
+                    msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+                )
+
+    def test_thread_pool_rejects_graph_close_from_kernel_callbacks(self):
+        self._assert_callback_close_rejected("ThreadPoolExecutor")
+
+    def test_delegating_executor_rejects_graph_close_from_kernel_callbacks(self):
+        self._assert_callback_close_rejected("DelegatingExecutor")
+
     def test_close_after_normal_completion_preserves_poller_eof(self):
         g = graph(one_node("TDouble"))
         out = g.add_poller("out")

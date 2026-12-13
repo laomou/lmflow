@@ -634,6 +634,22 @@ class Context {
 
 namespace {
 
+// Graph.close() waits for active native calls to return.  A Python kernel callback runs
+// inside one of those calls, so closing from the callback would wait for itself.  Keep
+// this thread-local rather than graph-specific because the C ABI callback context does
+// not expose graph identity.
+thread_local unsigned python_kernel_callback_depth = 0;
+
+class PythonKernelCallbackScope {
+ public:
+  PythonKernelCallbackScope() { ++python_kernel_callback_depth; }
+  ~PythonKernelCallbackScope() { --python_kernel_callback_depth; }
+  PythonKernelCallbackScope(const PythonKernelCallbackScope&) = delete;
+  PythonKernelCallbackScope& operator=(const PythonKernelCallbackScope&) = delete;
+};
+
+bool in_python_kernel_callback() { return python_kernel_callback_depth != 0; }
+
 struct PyKernelReg {
   py::object cls;
   std::string name;
@@ -672,6 +688,7 @@ LMFlowStatus py_invoke(void* self, LMFlowContext* ctx, const char* method) {
     auto* obj = static_cast<py::object*>(self);
     if (!py::hasattr(*obj, method)) return LMFLOW_OK;  // open/close 可选
     Context pc(ctx);
+    PythonKernelCallbackScope callback_scope;
     obj->attr(method)(py::cast(pc, py::return_value_policy::move));
     return LMFLOW_OK;
   } catch (py::error_already_set& e) {
@@ -922,7 +939,15 @@ class Graph {
     g_ = lmflow_graph_new();
     if (!g_) throw std::runtime_error(std::string("lmflow_graph_new failed: ") + lmflow_last_error());
   }
-  ~Graph() { close(); }
+  ~Graph() {
+    // A callback can drop the last Python reference to its graph.  Rejecting close in
+    // that context is preferable to self-deadlock; never let the exception escape a
+    // destructor (the native handle intentionally leaks in this unsupported path).
+    try {
+      close();
+    } catch (...) {
+    }
+  }
 
   Graph(const Graph&) = delete;
   Graph& operator=(const Graph&) = delete;
@@ -1112,6 +1137,12 @@ class Graph {
   /// Close is a barrier: reject new calls, cancel first to unblock active waiters, then wait
   /// for every borrowed native handle to return before clearing callbacks and freeing the slot.
   void close() {
+    if (in_python_kernel_callback()) {
+      throw std::runtime_error(
+          "Graph.close() cannot be called from a Python kernel callback "
+          "(open/process/close): close waits for the callback itself to return. "
+          "Close the graph from outside the callback after it returns.");
+    }
     LMFlowGraph* graph = nullptr;
     {
       std::unique_lock<std::mutex> lock(calls_mutex_);
@@ -1490,5 +1521,7 @@ PYBIND11_MODULE(_lmflow, m) {
       .def("last_error", &Graph::last_error)
       .def("dropped_count", &Graph::dropped_count)
       .def("counter_value", &Graph::counter_value)
-      .def("close", &Graph::close);
+      .def("close", &Graph::close,
+           "Stop the graph and release resources. Raises RuntimeError when called from a "
+           "Python kernel callback, because close must wait for that callback to return.");
 }
