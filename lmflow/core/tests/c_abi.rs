@@ -900,6 +900,53 @@ fn buffer_alloc_view_and_cow() {
 }
 
 #[test]
+fn buffer_view_apis_reject_null_output_without_mutating_packet() {
+    unsafe {
+        let shape = [2i64, 3];
+        let mut buffer = LMFlowBuffer::default();
+        let mut packet =
+            lmflow_packet_new_buffer(2, shape.as_ptr(), 7 /*F32*/, 0, &mut buffer);
+        assert!(
+            !packet.owner.is_null(),
+            "allocation failed: {}",
+            last_error()
+        );
+
+        assert!(!lmflow_packet_as_buffer(&packet, std::ptr::null_mut()));
+        assert!(last_error().contains("lmflow_packet_as_buffer: out is null"));
+
+        let mut view = LMFlowBuffer::default();
+        assert!(lmflow_packet_as_buffer(&packet, &mut view));
+        let original_data = view.data;
+
+        let mut shared = lmflow_packet_clone(&packet);
+        assert_eq!(
+            lmflow_packet_make_mutable_buffer(&mut shared, std::ptr::null_mut()),
+            lmflow::status::code::INVALID_ARG
+        );
+        assert!(last_error().contains("lmflow_packet_make_mutable_buffer: out is null"));
+
+        // A rejected mutable request must not perform CoW or consume the packet.
+        let mut unchanged = LMFlowBuffer::default();
+        assert!(lmflow_packet_as_buffer(&shared, &mut unchanged));
+        assert_eq!(unchanged.data, original_data);
+
+        let mut mutable = LMFlowBuffer::default();
+        assert_eq!(
+            lmflow_packet_make_mutable_buffer(&mut shared, &mut mutable),
+            lmflow::status::code::OK
+        );
+        assert_ne!(
+            mutable.data, original_data,
+            "the valid request should perform CoW"
+        );
+
+        lmflow_packet_drop(&mut shared);
+        lmflow_packet_drop(&mut packet);
+    }
+}
+
+#[test]
 fn buffer_storage_is_aligned_for_every_dtype() {
     for dtype in 0..=8 {
         let alignment = lmflow_dtype_align(dtype);

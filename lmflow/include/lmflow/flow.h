@@ -301,7 +301,7 @@ typedef void (*LMFlowBufferReleaseFn)(void* user_data);
 LMFlowPacket lmflow_packet_adopt_buffer(const LMFlowBuffer* src, int64_t ts,
                                         LMFlowBufferReleaseFn release_fn, void* user_data);
 
-/* 取只读视图;非 BUFFER 包返回 false。视图在包存活期间有效。
+/* 取只读视图;非 BUFFER 包或 out 为 NULL 时返回 false。视图在包存活期间有效。
  * **只读契约**:payload 是引用计数共享的(扇出时多个下游持同一份),
  * 经本函数拿到的 data 不得写入 —— 要就地改写请走 lmflow_packet_make_mutable_buffer。 */
 bool lmflow_packet_as_buffer(const LMFlowPacket* pkt, LMFlowBuffer* out);
@@ -322,7 +322,7 @@ bool lmflow_packet_as_buffer(const LMFlowPacket* pkt, LMFlowBuffer* out);
 /* 引用计数 +1,得到一份**调用方拥有**的包(不拷贝数据)。用完须 emit/send 或 lmflow_packet_drop。 */
 LMFlowPacket lmflow_packet_clone(const LMFlowPacket* pkt);
 
-/* 取得独占可写视图(CoW)。
+/* 取得独占可写视图(CoW)。out 为 NULL 时返回 LMFLOW_ERR_INVALID_ARG,且不修改 pkt。
  *  - 引用数 == 1 → 原地返回可写视图,**零拷贝**;
  *  - 引用数 > 1  → 复制一份,*pkt 改为指向副本,再返回其可写视图。
  * 前置条件:pkt 必须为调用方所拥有(owner 非空或自建包),不能是借用的输入包。
