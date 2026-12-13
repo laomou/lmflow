@@ -1399,12 +1399,14 @@ complete codec can replace the isolated implementation in `lmflow/cpp/kernels/cv
 
 ### Optional FFmpeg audio/video kernels
 
-These eleven C++ kernels require FFmpeg 5.1+ for CLI plugin builds, or FFmpeg 7.x for Python runtime
-plugins. FFmpeg is an external system dependency and is not vendored. Build them as separate
-audio/video plugins with `LMFLOW_BUILD_FFMPEG_PLUGINS=ON`: `bin/lmflow` stays FFmpeg-free and loads
-the CLI plugins from `bin/kernels/`, while Python loads its runtime-loader plugins from the
-package `kernels/` directory. The target machine must provide compatible FFmpeg shared libraries
-at runtime.
+These eleven C++ kernels require FFmpeg 5.1+ development files for CLI plugin builds, or FFmpeg 7.x
+for Python runtime plugins. FFmpeg is an external system dependency and is not vendored. Build them
+as separate audio/video plugins with `LMFLOW_BUILD_FFMPEG_PLUGINS=ON`: `bin/lmflow` stays
+FFmpeg-free and loads the CLI plugins from `bin/kernels/`, while Python loads its runtime-loader
+plugins from the package `kernels/` directory. Native CLI plugins link directly to the build host's
+FFmpeg shared libraries, so the target machine must provide the exact ABI majors listed in the
+release archive's `FFMPEG-ABI.txt`; FFmpeg 5.1+ is only the build minimum. Python wheels use a
+separate FFmpeg 7.x runtime loader and are not covered by that native manifest.
 
 | Kernel | Input → output |
 | --- | --- |

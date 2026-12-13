@@ -157,7 +157,7 @@ impl ThreadPool {
         self.priority
     }
 
-    /// 拉起工作线程。必须在 Arc<GraphInner> 已存在之后调用。
+    /// 拉起工作线程。必须在 `Arc<GraphInner>` 已存在之后调用。
     ///
     /// 任一线程创建失败都会停止并回收本次已经创建的线程，允许调用方回滚后重试。
     pub fn start(&self, graph: Weak<GraphInner>) -> io::Result<()> {

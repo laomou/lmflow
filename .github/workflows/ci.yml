@@ -589,6 +589,8 @@ jobs:
       - name: 插件包安装后可发现基础与 FFmpeg 算子
         run: |
           cmake --install build-ffmpeg-plugins --prefix /tmp/lmflow-ffmpeg-plugin-sdk
+          bash .github/scripts/write_ffmpeg_abi_manifest.sh /tmp/lmflow-ffmpeg-plugin-sdk
+          grep -q 'Required runtime shared libraries' /tmp/lmflow-ffmpeg-plugin-sdk/FFMPEG-ABI.txt
           /tmp/lmflow-ffmpeg-plugin-sdk/bin/lmflow kernels --json > /tmp/lmflow-plugin-kernels.json
           for kernel in ImageSequenceRead ImageSequenceWrite ImageToAscii \
             AudioCapture AudioFileRead AudioFileWrite AudioDecode AudioEncode \

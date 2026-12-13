@@ -271,11 +271,12 @@ C/C++ 或移动端宿主不走 pip —— 直接用**头文件 + 库**。每个 
 lmflow-v0.4.1-linux-x86_64/
 ├── bin/lmflow          可执行 CLI（桌面归档）
 ├── bin/kernels/       liblmflow_cpp_plugin + 可选音视频插件
+├── FFMPEG-ABI.txt     原生 FFmpeg 运行时 ABI 要求（FFmpeg 变体）
 ├── include/lmflow/   flow.h · flow.hpp · flow_platform_log.hpp
 └── lib/       liblmflow_core.a · liblmflow_kernels.a · liblmflow.so
 ```
 
-桌面归档从 `bin/kernels/liblmflow_cpp_plugin` 加载全部 26 个基础/图像 C++ 算子，`bin/lmflow` 只内置两个 Rust 文件适配器。FFmpeg 变体发布为 `lmflow-<版本>-linux-x86_64-ffmpeg.tar.gz` 和 `lmflow-<版本>-macos-arm64-ffmpeg.tar.gz`，额外在 `bin/kernels/` 安装全部 11 个音视频插件，同时保持 `bin/lmflow` 不依赖 FFmpeg。复制或移动归档时请保留可执行文件旁的该目录。归档不捆绑 FFmpeg；目标机器仍需安装 FFmpeg 5.1+ 动态库（例如 Debian/Ubuntu 执行 `sudo apt install ffmpeg`，macOS 执行 `brew install ffmpeg`）。
+桌面归档从 `bin/kernels/liblmflow_cpp_plugin` 加载全部 26 个基础/图像 C++ 算子，`bin/lmflow` 只内置两个 Rust 文件适配器。FFmpeg 变体发布为 `lmflow-<版本>-linux-x86_64-ffmpeg.tar.gz` 和 `lmflow-<版本>-macos-arm64-ffmpeg.tar.gz`，额外在 `bin/kernels/` 安装全部 11 个音视频插件，同时保持 `bin/lmflow` 不依赖 FFmpeg。复制或移动归档时请保留可执行文件旁的该目录。归档不捆绑 FFmpeg；目标机器必须提供与归档根目录 `FFMPEG-ABI.txt` 完全一致的 FFmpeg 动态库 ABI 主版本。FFmpeg 5.1+ 仅是构建时最低要求，不代表运行时兼容；请选择提供清单所列 ABI 主版本的系统包。
 
 iOS 和 Android 归档只包含 SDK 库，不附带桌面 CLI。
 
@@ -323,7 +324,7 @@ cmake --install build --prefix /opt/lmflow   # → headers + lib + bin/lmflow + 
 - `LMFLOW_BUILD_PYTHON=ON`：构建 Python 扩展，始终从 `liblmflow_cpp_plugin` 加载捆绑的基础/图像算子。Python 要求 `LMFLOW_BUILD_SHARED_LIBS=ON`。
 - `LMFLOW_BUILD_FFMPEG_PLUGINS=ON`（默认：`OFF`）：按已启用的宿主构建可选媒体算子插件。CLI 插件安装到 `bin/kernels/`；Python 插件安装到 `lmflow/kernels/` 并在运行时加载 FFmpeg 7.x。缺少 FFmpeg 7.x 开发文件时 CMake 只警告并跳过 Python 插件，基础扩展仍可构建。至少需要启用一种插件宿主。
 
-CLI FFmpeg 插件需要 FFmpeg 5.1+ 作为目标平台外部依赖，通过 `pkg-config` 发现；启用前请安装 FFmpeg 开发包（包括 `libavdevice`）。Python 插件模式使用 FFmpeg 7.x 头文件编译，但不会把 FFmpeg 链入扩展或插件。需要静态捆绑算子注册的原生消费者可显式链接 `lmflow::kernels`；`lmflow::lmflow` 只包含 core。插件打包方式、音视频图与平台说明见 [FFmpeg 示例](lmflow/examples/ffmpeg/README.md)。
+CLI FFmpeg 插件需要 FFmpeg 5.1+ 开发文件作为构建时外部依赖，通过 `pkg-config` 发现；启用前请安装 FFmpeg 开发包（包括 `libavdevice`）。目标运行时必须提供与发布归档 `FFMPEG-ABI.txt` 完全一致的动态库 ABI 主版本；不同 FFmpeg 主版本不保证 ABI 兼容。本地构建可用 `readelf -d` 或 `otool -L` 检查已安装插件的依赖；该清单在发布打包时生成。Python 插件模式使用 FFmpeg 7.x 头文件编译，但不会把 FFmpeg 链入扩展或插件。需要静态捆绑算子注册的原生消费者可显式链接 `lmflow::kernels`；`lmflow::lmflow` 只包含 core。插件打包方式、音视频图与平台说明见 [FFmpeg 示例](lmflow/examples/ffmpeg/README.md)。
 
 消费者按边界选择：
 
