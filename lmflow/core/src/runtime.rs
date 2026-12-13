@@ -1,9 +1,10 @@
 //! 运行期共享设施:日志接收器、图级共享状态、C 字符串驻留。
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use crate::buffer_pool::BufferPool;
 use crate::config::GraphConfig;
@@ -18,29 +19,104 @@ pub const LOG_DEBUG: i32 = 3;
 
 type LogFn = unsafe extern "C" fn(*mut c_void, i32, *const std::ffi::c_char);
 
+thread_local! {
+    /// 当前线程在各注册上嵌套执行日志回调的层数。回调内替换 sink 时只排除自己，
+    /// 不能把其它注册的当前回调也算进旧注册，否则可能漏等另一个线程的分发。
+    static LOG_CALLBACK_DEPTH: RefCell<HashMap<*const LogDispatches, usize>> =
+        RefCell::new(HashMap::new());
+}
+
+/// 一次注册的日志分发计数。替换 sink 后,旧注册仍可能被已经快照它的 `log()` 使用,
+/// 因此旧注册必须单独等待其活动分发归零,而不是粗暴地持锁调用回调。
+#[derive(Default)]
+struct LogDispatches {
+    active: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl LogDispatches {
+    fn enter(&self) {
+        *self.active.lock().expect("log dispatch lock poisoned") += 1;
+        let key = self as *const Self;
+        LOG_CALLBACK_DEPTH.with(|depth| *depth.borrow_mut().entry(key).or_default() += 1);
+    }
+
+    fn leave(&self) {
+        let key = self as *const Self;
+        LOG_CALLBACK_DEPTH.with(|depth| {
+            let mut depth = depth.borrow_mut();
+            let current = depth.get_mut(&key).expect("log callback depth underflow");
+            *current -= 1;
+            if *current == 0 {
+                depth.remove(&key);
+            }
+        });
+        let mut active = self.active.lock().expect("log dispatch lock poisoned");
+        *active -= 1;
+        drop(active);
+        self.idle.notify_all();
+    }
+
+    fn wait_for_quiescence(&self) {
+        // 只排除当前线程在本注册上的回调栈,避免回调内注销自己时死锁。
+        let key = self as *const Self;
+        let current =
+            LOG_CALLBACK_DEPTH.with(|depth| depth.borrow().get(&key).copied().unwrap_or(0));
+        let mut active = self.active.lock().expect("log dispatch lock poisoned");
+        while *active > current {
+            active = self.idle.wait(active).expect("log dispatch lock poisoned");
+        }
+    }
+}
+
+struct DispatchGuard(Arc<LogDispatches>);
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
 struct LogSink {
     cb: Option<LogFn>,
     user: *mut c_void,
+    dispatches: Arc<LogDispatches>,
 }
+
+impl LogSink {
+    fn new(cb: Option<LogFn>, user: *mut c_void) -> Self {
+        Self {
+            cb,
+            user,
+            dispatches: Arc::new(LogDispatches::default()),
+        }
+    }
+}
+
 // 安全性:user 是宿主提供的不透明指针,引擎只原样回传。
 unsafe impl Send for LogSink {}
 
-static LOG: Mutex<LogSink> = Mutex::new(LogSink {
-    cb: None,
-    user: std::ptr::null_mut(),
-});
+static LOG: LazyLock<Mutex<LogSink>> =
+    LazyLock::new(|| Mutex::new(LogSink::new(None, std::ptr::null_mut())));
 
 /// 是否装了 sink 的**无锁快路标志**。没装时(默认)`log()` 靠它直接返回,不必去抢
 /// 那把进程级 `LOG` 互斥锁 —— 算子里的 `cc.Log` 可能是**每包**调用的,让默认零配置
 /// 的用户每包抢一次全局锁是不能接受的。仅作快路提示,权威值仍在 `LOG` 里。
 static LOG_SET: AtomicBool = AtomicBool::new(false);
 
+/// 替换或清除日志回调,并等待使用旧 `(cb, user)` 的已开始分发全部结束。
+///
+/// 正常调用方返回后即可释放旧 `user`。若从日志回调内部调用,当前回调无法等待自身,
+/// 此时只等待其他线程;调用方仍须保证 `user` 至少存活到当前回调返回。
 pub fn set_log_callback(cb: Option<LogFn>, user: *mut c_void) {
-    let mut sink = LOG.lock().expect("log lock poisoned");
-    sink.cb = cb;
-    sink.user = user;
-    // 先改 sink 再放标志:置位后 log() 才会去读,故不会读到半成品。
-    LOG_SET.store(cb.is_some(), Ordering::Release);
+    let previous = {
+        let mut sink = LOG.lock().expect("log lock poisoned");
+        let previous = std::mem::replace(&mut *sink, LogSink::new(cb, user));
+        // 先改 sink 再放标志:置位后 log() 才会去读,故不会读到半成品。
+        LOG_SET.store(cb.is_some(), Ordering::Release);
+        previous
+    };
+    previous.dispatches.wait_for_quiescence();
 }
 
 /// 当前是否装了日志 sink。**给算子做「格式化之前先问一句」用** ——
@@ -62,14 +138,19 @@ pub fn log(level: i32, msg: &str) {
     if !LOG_SET.load(Ordering::Acquire) {
         return;
     }
-    let (cb, user) = {
+    let (cb, user, dispatches) = {
         let sink = LOG.lock().expect("log lock poisoned");
-        (sink.cb, sink.user)
+        let Some(cb) = sink.cb else {
+            return;
+        };
+        // 必须在释放 LOG 前登记:否则替换者可能看到 active == 0 并提前返回,
+        // 宿主随即可释放 user,而这条分发稍后才开始调用旧回调。
+        sink.dispatches.enter();
+        (cb, sink.user, Arc::clone(&sink.dispatches))
     };
-    if let Some(f) = cb {
-        if let Ok(c) = CString::new(msg) {
-            unsafe { f(user, level, c.as_ptr()) };
-        }
+    let _guard = DispatchGuard(dispatches);
+    if let Ok(c) = CString::new(msg) {
+        unsafe { cb(user, level, c.as_ptr()) };
     }
 }
 

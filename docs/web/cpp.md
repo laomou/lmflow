@@ -1149,6 +1149,12 @@ The callback may fire on any worker thread, so it must be thread-safe. The engin
 lock** while calling it, which means locking or acquiring the GIL inside is safe and cannot form a
 lock-order cycle with the engine. Do not call `lmflow_graph_*` from inside it.
 
+Replacing or clearing the sink waits for dispatches that already started with the old `(cb, user)`
+to finish. After `lmflow_set_log_callback` returns, the caller may reclaim the old `user` pointer.
+If the setter is called from inside the callback itself, the current callback cannot be awaited; the
+setter waits only for other threads, and the caller must keep `user` alive until the current callback
+returns.
+
 On a platform with a system logger, one line is enough:
 
 ```cpp
