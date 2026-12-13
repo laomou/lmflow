@@ -31,6 +31,8 @@ mod build;
 mod dot;
 mod introspect;
 mod lifecycle;
+#[cfg(test)]
+mod lifecycle_tests;
 mod node;
 mod poller;
 mod scheduler;
