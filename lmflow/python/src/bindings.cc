@@ -26,6 +26,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -1248,16 +1249,67 @@ extern "C" void lmflow_register_cv_test_kernels(void);
 #endif
 
 namespace {
-py::object g_log_cb;
+// The pointer itself is trivially destructible. The owned py::object is released by
+// cleanup_log_callback() during atexit, or intentionally leaked if teardown is bypassed;
+// destroying a static py::object after interpreter finalization is undefined behavior.
+py::object* g_log_cb = nullptr;
+std::atomic<bool> g_log_callback_disabled{false};
 
 void log_trampoline(void* /*user*/, LMFlowLogLevel level, const char* msg) {
+  if (g_log_callback_disabled.load(std::memory_order_acquire) || !Py_IsInitialized()) return;
   py::gil_scoped_acquire gil;
-  if (!g_log_cb || g_log_cb.is_none()) return;
+  if (g_log_callback_disabled.load(std::memory_order_acquire) || !Py_IsInitialized() ||
+      !g_log_cb) {
+    return;
+  }
+  // Keep the callable alive even if it clears or replaces itself reentrantly.
+  py::object callback = *g_log_cb;
   try {
-    g_log_cb(static_cast<int>(level), std::string(msg ? msg : ""));
+    callback(static_cast<int>(level), std::string(msg ? msg : ""));
   } catch (py::error_already_set& e) {
     e.discard_as_unraisable("lmflow: log callback raised an exception");
   }
+}
+
+void set_python_log_callback(const py::object& cb) {
+  // atexit may run while a native worker is still finishing a callback. Do not let a
+  // late Python caller install a new process-global callback during interpreter teardown.
+  if (g_log_callback_disabled.load(std::memory_order_acquire)) return;
+
+  py::object* replacement = cb.is_none() ? nullptr : new py::object(cb);
+  py::object* previous = g_log_cb;
+  g_log_cb = replacement;
+  bool install_trampoline = replacement != nullptr;
+
+  // Native replacement waits for old dispatches without holding the GIL. Concurrent
+  // setters can swap the Python pointer while this thread waits, so reconcile the
+  // native enabled/disabled state with the latest Python state before returning.
+  for (;;) {
+    {
+      py::gil_scoped_release unlock;
+      lmflow_set_log_callback(install_trampoline ? &log_trampoline : nullptr, nullptr);
+    }
+    const bool current = g_log_cb != nullptr;
+    if (current == install_trampoline) break;
+    install_trampoline = current;
+  }
+
+  // Native quiescence has completed and every in-flight trampoline holds its own
+  // reference, so dropping the old global reference is safe on this thread.
+  delete previous;
+}
+
+void cleanup_log_callback() {
+  g_log_callback_disabled.store(true, std::memory_order_release);
+  py::object* previous = g_log_cb;
+  g_log_cb = nullptr;
+  {
+    // Let any native log dispatch that is waiting for the GIL observe the disabled
+    // flag and finish before the native runtime drops its callback pointer.
+    py::gil_scoped_release unlock;
+    lmflow_set_log_callback(nullptr, nullptr);
+  }
+  delete previous;
 }
 }  // namespace
 
@@ -1267,6 +1319,13 @@ using namespace lmflow_python;
 
 PYBIND11_MODULE(_lmflow, m) {
   m.doc() = "Python bindings for the lmflow engine (pybind11)";
+
+  // A subinterpreter can reinitialize this extension after a previous interpreter
+  // finalized. Never touch a py::object from that older interpreter; atexit normally
+  // cleared it, and bypassed teardown deliberately leaks it instead.
+  g_log_cb = nullptr;
+  g_log_callback_disabled.store(false, std::memory_order_release);
+  py::module_::import("atexit").attr("register")(py::cpp_function(&cleanup_log_callback));
 
   // 算子失败(LMFLOW_ERR_KERNEL)有自己的异常类,好让宿主把「算子炸了」与 cancel / 状态错误
   // 区分开 —— 从前它们一律塌成裸 RuntimeError。基类取 RuntimeError,故旧代码不受影响。
@@ -1300,15 +1359,10 @@ PYBIND11_MODULE(_lmflow, m) {
         "Register a Python class as a kernel");
   m.def(
       "set_log_callback",
-      [](const py::object& cb) {
-        g_log_cb = cb;
-        if (cb.is_none()) {
-          lmflow_set_log_callback(nullptr, nullptr);
-        } else {
-          lmflow_set_log_callback(&log_trampoline, nullptr);
-        }
-      },
-      py::arg("cb"), "Set the log callback fn(level, msg); pass None to go silent");
+      &set_python_log_callback,
+      py::arg("cb"),
+      "Set the log callback fn(level, msg); pass None to go silent. "
+      "Replacement releases the GIL while waiting for in-flight callbacks to finish.");
   m.def(
       "type_id",
       [](const std::string& stable_name) {

@@ -550,7 +550,10 @@ def set_log_callback(fn: Callable[[int, str], Any] | None) -> None:
     """Set the log callback ``fn(level, message)``; pass ``None`` to go silent.
 
     The callback may run on any worker thread (the engine holds no internal lock
-    while calling it).
+    while calling it). Replacing or clearing it waits for in-flight callbacks to
+    finish and releases the GIL while waiting, so native workers can complete.
+    The previous callable is released only after that quiescence point. An installed
+    callback is also cleared during interpreter shutdown.
     """
     _native.set_log_callback(fn)
 

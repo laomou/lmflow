@@ -12,6 +12,8 @@ to each GitHub Release.
 
 ### Fixed
 
+- **Python log callback replacement is GIL-safe and interpreter-safe.** Replacing or clearing the callback releases the GIL while the native runtime waits for in-flight dispatches, and the previous callable stays alive until quiescence. The global callback reference is released during `atexit` rather than by a static destructor after interpreter finalization, preventing replacement deadlocks and shutdown crashes.
+
 - **Executor startup is now transactional.** Worker creation failures return an error before the graph enters `Running`; partially started thread pools are stopped, drained, and joined, earlier executors are rolled back, and the graph can retry from `Initialized` without leaked workers or unserviceable queues.
 
 - **Wakeup callback panic logging no longer holds the wakeup callback mutex.** The callback lock is released before the host log callback runs, so a log callback can safely wait for another thread that clears or replaces the wakeup callback.
