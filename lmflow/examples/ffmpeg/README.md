@@ -117,11 +117,12 @@ gaps, overlaps, and nonzero timeline origins are not preserved; the encoded audi
 timeline starts at zero. MP3 encoder delay and padding can make decoded timestamps
 start after zero and extend the duration beyond the input sample count.
 
-`VideoEncode` encodes frames in arrival order at a constant frame rate derived from
-`video.fps_num` / `video.fps_den`. Input presentation timestamps and gaps are not
-preserved; output starts at zero. Transcoding variable-frame-rate input therefore
-produces constant-frame-rate output. Timestamp-preserving or gap-preserving encoding
-is not currently supported.
+`VideoEncode` preserves input presentation timing. It normalizes the first frame to
+PTS zero and keeps each subsequent frame's `timestamp_us` gap, so variable-frame-rate
+or timestamp-gapped input remains variable-frame-rate output. Frame timestamps must
+be non-negative and strictly increasing; duplicate or decreasing timestamps are
+rejected. `video.fps_num` / `video.fps_den` remains stream rate metadata and supplies
+the nominal duration of the final frame.
 
 ## Run
 

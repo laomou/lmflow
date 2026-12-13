@@ -71,7 +71,7 @@ at runtime and skip media kernels when unavailable. Confirm the names with
 | `VideoFileRead` | Read a video file into one `BYTES` packet. |
 | `VideoFileWrite` | Write encoded video `BYTES` packets to a file. |
 | `VideoDecode` | Decode H.264 or H.265 `BYTES` to RGB24 `BUFFER` packets; set `format: h264` or `format: h265`. |
-| `VideoEncode` | Encode RGB24 frames to H.264 or H.265 MP4 `BYTES` at stream close; set `format: h264` or `format: h265`. |
+| `VideoEncode` | Encode RGB24 frames to H.264 or H.265 MP4 `BYTES` at stream close; set `format: h264` or `format: h265`. Preserves relative input PTS/gaps, normalizes the first frame to zero, and requires non-negative strictly increasing timestamps. |
 | `MediaMux` | Stream-copy encoded video and audio `BYTES` inputs into one MP4 `BYTES` packet at close. |
 
 See `lmflow/examples/ffmpeg/README.md` for options, packet metadata, platform

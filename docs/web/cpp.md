@@ -1410,9 +1410,11 @@ at runtime.
 
 `AudioEncode` concatenates PCM samples in arrival order and starts the output timeline at zero; input
 timestamps, gaps, overlaps, and nonzero origins are not preserved. MP3 encoder delay/padding applies.
-`VideoEncode` emits constant-frame-rate output from zero using `video.fps_num` / `video.fps_den`; input
-presentation timestamps and gaps are not preserved. Timestamp-preserving or gap-preserving encoding is
-not currently supported.
+`VideoEncode` preserves input presentation timing: it normalizes the first frame to PTS zero and keeps
+subsequent `timestamp_us` gaps, including variable-frame-rate cadence. Frame timestamps must be
+non-negative and strictly increasing; duplicate or decreasing timestamps are rejected.
+`video.fps_num` / `video.fps_den` remains stream rate metadata and supplies the nominal duration of the
+final frame.
 
 See [`lmflow/examples/ffmpeg/`](https://github.com/laomou/lmflow/tree/main/lmflow/examples/ffmpeg)
 for graph examples, options, packet metadata, platform capture defaults, and the current
