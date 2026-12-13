@@ -390,6 +390,12 @@ impl GraphInner {
             }
         }
 
+        // Free may cancel the graph while Open is blocked in a host callback. Do not
+        // publish Running or reserve scheduler state after that shutdown request.
+        if self.shared.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
         // Finish all Open callbacks before publishing initialization output.
         // Reserve slot 0 so Process/Close cannot reset staging under backpressure.
         for &i in &open_outputs {
@@ -410,7 +416,16 @@ impl GraphInner {
         for i in 0..self.nodes.len() {
             self.mark_close_candidate(i);
         }
-        self.set_state(State::Running);
+        // Serialize the final cancellation check with Graph::cancel, which sets the
+        // cancellation flag while holding the same state lock. Either start publishes
+        // Running first and cancel follows, or start observes cancellation and abstains.
+        {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            if self.shared.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            *state = State::Running;
+        }
         self.run_started_us
             .store(self.epoch_us().saturating_add(1), Ordering::Relaxed);
         *self

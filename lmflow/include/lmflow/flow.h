@@ -675,7 +675,8 @@ LMFlowStatus lmflow_graph_start(LMFlowGraph*);
  * 保留 —— 宿主可复用同一 poller 句柄取下一轮输出。 */
 LMFlowStatus lmflow_graph_reset(LMFlowGraph*);
 /* 释放图句柄:未结束时先 cancel + wait;正常完成状态保留。
- * 可与其他图 API 调用并发:释放会拒绝之后的新调用,已进入的调用持有内部快照并安全完成。
+ * 可与其他图 API 调用并发:释放会拒绝之后的新调用,并等待已进入的调用返回后才完成关停;
+ * 若某个调用阻塞在内核回调中,free 也会等待该回调返回。等待期间不持有图槽注册表或图槽锁。
  * 句柄是 opaque token,不要解引用;free 后不得再发起新操作(会返回默认值/无效句柄错误)。 */
 void lmflow_graph_free(LMFlowGraph*);
 
