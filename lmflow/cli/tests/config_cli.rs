@@ -259,7 +259,7 @@ nodes:
   - name: source
     kernel: NotLinked
     input_policy: { type: immediate }
-    max_in_flight: 2
+    max_in_flight: 1
     rate: 30
     output_ports: [unused]
 input_ports: [orphan]
@@ -273,7 +273,7 @@ output_ports: []
     assert!(output.status.success(), "{output:?}");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["nodes"][0]["input_policy"], "immediate");
-    assert_eq!(value["nodes"][0]["max_in_flight"], 2);
+    assert_eq!(value["nodes"][0]["max_in_flight"], 1);
     assert_eq!(value["nodes"][0]["rate_hz"], 30.0);
     assert_eq!(value["executors"][0]["affinity"], serde_json::json!([1, 3]));
     assert_eq!(value["executors"][0]["priority"], 7);

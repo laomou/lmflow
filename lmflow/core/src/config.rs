@@ -549,6 +549,13 @@ impl GraphConfig {
                         n.rate
                     )));
                 }
+                if n.max_in_flight > 1 {
+                    return Err(Error::InvalidArg(format!(
+                        "{node_path}.rate (node `{who}`): rate cannot be combined with max_in_flight > 1 (got {}); \
+                         set max_in_flight: 1 so source process starts remain serialized",
+                        n.max_in_flight
+                    )));
+                }
                 source_rate_period(n.rate)
                     .map_err(|error| error.context(format!("{node_path}.rate (node `{who}`)")))?;
             }
@@ -929,9 +936,16 @@ impl GraphPlan {
                 }
             }
         }
+        let mut graph_output_names = BTreeSet::new();
         for (index, declaration) in config.output_ports.iter().enumerate() {
             let spec = parse_port_spec(declaration)
                 .map_err(|error| error.context(format!("output_ports[{index}]")))?;
+            if !graph_output_names.insert(spec.name.clone()) {
+                return Err(Error::InvalidArg(format!(
+                    "output_ports[{index}]: graph output port `{}` is declared more than once",
+                    spec.name
+                )));
+            }
             if !known_edges.contains(&spec.name) {
                 let suggestion = crate::diagnostic::did_you_mean(
                     &spec.name,

@@ -53,6 +53,80 @@ nodes:
 }
 
 #[test]
+fn preflight_rejects_duplicate_subgraph_input_boundary_names() {
+    let error = GraphConfig::preflight_from_yaml(
+        r#"
+subgraphs:
+  DuplicateInput:
+    input_ports: [x, x]
+    output_ports: [out]
+    nodes:
+      - { name: inner, kernel: NotLinkedYet, input_ports: [x], output_ports: [out] }
+nodes:
+  - { name: inst, type: DuplicateInput, input_ports: [left, right], output_ports: [result] }
+input_ports: [left, right]
+output_ports: [result]
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("subgraphs.DuplicateInput.input_ports"),
+        "{error}"
+    );
+    assert!(
+        error.contains("duplicate boundary port name `x`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn preflight_rejects_duplicate_subgraph_output_boundary_names() {
+    let error = GraphConfig::preflight_from_yaml(
+        r#"
+subgraphs:
+  DuplicateOutput:
+    input_ports: [in]
+    output_ports: [out, out]
+    nodes:
+      - { name: inner, kernel: NotLinkedYet, input_ports: [in], output_ports: [out] }
+nodes:
+  - { name: inst, type: DuplicateOutput, input_ports: [left], output_ports: [first, second] }
+input_ports: [left]
+output_ports: [first, second]
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("subgraphs.DuplicateOutput.output_ports"),
+        "{error}"
+    );
+    assert!(
+        error.contains("duplicate boundary port name `out`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn preflight_rejects_duplicate_graph_output_names() {
+    let error = GraphConfig::preflight_from_yaml(
+        r#"
+nodes:
+  - { name: pass, kernel: NotLinkedYet, output_ports: [out] }
+output_ports: [out, out]
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("output_ports[1]"), "{error}");
+    assert!(
+        error.contains("graph output port `out` is declared more than once"),
+        "{error}"
+    );
+}
+
+#[test]
 fn preflight_accepts_graph_input_as_graph_output() {
     GraphConfig::preflight_from_yaml(
         r#"
