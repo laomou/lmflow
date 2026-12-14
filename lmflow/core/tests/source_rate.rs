@@ -124,6 +124,26 @@ fn rate_on_non_source_rejected() {
     assert!(err.contains("rate only applies to source"), "{err}");
 }
 
+/// rate 与并行源调用不能共存:否则调度器会在首个回调设置 source_waiting 前
+/// 连续认领多个槽,破坏 process 启动间隔保证。建图期明确拒绝。
+#[test]
+fn rate_with_parallel_source_is_rejected() {
+    let err = Graph::from_yaml(
+        r#"
+executors:
+  - { name: cpu, type: ThreadPoolExecutor, num_threads: 4 }
+nodes:
+  - { name: s, kernel: PassThrough, input_ports: [], output_ports: [out], executor: cpu, rate: 10.0, max_in_flight: 4 }
+output_ports: [out]
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("nodes[0].rate"), "{err}");
+    assert!(err.contains("max_in_flight > 1"), "{err}");
+    assert!(err.contains("max_in_flight: 1"), "{err}");
+}
+
 /// rate = NaN → 建图期报错(NaN 比较恒假,不能被放行成「不限速」)。
 #[test]
 fn nan_rate_rejected() {

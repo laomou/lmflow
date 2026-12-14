@@ -322,9 +322,15 @@ fn bind_boundary(
     boundary: &[String],
     external: &[String],
 ) -> Result<()> {
+    let mut seen = BTreeSet::new();
     for (b, e) in boundary.iter().zip(external.iter()) {
         let bn = parse_port_spec(b)?.name;
         let en = parse_port_spec(e)?.name;
+        if !seen.insert(bn.clone()) {
+            return Err(Error::InvalidArg(format!(
+                "duplicate boundary port name `{bn}`"
+            )));
+        }
         map.insert(bn, en);
     }
     Ok(())
