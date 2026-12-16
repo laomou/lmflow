@@ -1138,7 +1138,7 @@ pub unsafe extern "C" fn lmflow_packet_make_mutable_buffer(
             ));
         }
         // 取回所有权 → CoW → 再交还
-        let mut p = take_packet(*fp);
+        let mut p = take_packet(std::mem::take(fp));
         let r = match p.make_mutable_buffer() {
             Ok(view) => {
                 fill_buffer_view(out, view);
@@ -1167,7 +1167,7 @@ pub unsafe extern "C" fn lmflow_packet_make_mutable_bytes(
                 "make_mutable requires a caller-owned packet".into(),
             ));
         }
-        let mut p = take_packet(*fp);
+        let mut p = take_packet(std::mem::take(fp));
         let r = match p.make_mutable_builtin() {
             Ok(Builtin::Bytes(v)) => {
                 if !data.is_null() {

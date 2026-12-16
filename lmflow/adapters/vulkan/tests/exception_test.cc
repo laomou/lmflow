@@ -640,14 +640,14 @@ int TestMappedFailures(const std::shared_ptr<lmflow::vk::Context> &context) {
   CHECK(flush_threw);
   CHECK(g_counts.map == 1);
   CHECK(g_counts.flush == 1);
-  CHECK(g_counts.unmap == 1);
+  CHECK(g_counts.unmap == 0);  // 映射随显存存活,缓存维护失败也不能解除其它使用者的映射
 
   ResetCounts();
   lmflow::vk::detail::CopyMapped(context, slot.memory, host.data(), host.size(),
                                  true, false);
-  CHECK(g_counts.map == 1);
+  CHECK(g_counts.map == 0);  // 复用持久映射,不能对同一 VkDeviceMemory 重复 map
   CHECK(g_counts.flush == 1);
-  CHECK(g_counts.unmap == 1);
+  CHECK(g_counts.unmap == 0);
 
   ResetCounts();
   g_fail = FailPoint::kInvalidate;
@@ -657,14 +657,15 @@ int TestMappedFailures(const std::shared_ptr<lmflow::vk::Context> &context) {
   });
   g_fail = FailPoint::kNone;
   CHECK(invalidate_threw);
-  CHECK(g_counts.map == 1);
+  CHECK(g_counts.map == 0);
   CHECK(g_counts.invalidate == 1);
-  CHECK(g_counts.unmap == 1);
+  CHECK(g_counts.unmap == 0);
 
   {
     std::lock_guard<std::mutex> lock(context->submit_mutex());
     context->DestroySlot(slot);
   }
+  CHECK(g_counts.unmap == 1);  // 只有显存真正释放前才 unmap
   return EXIT_SUCCESS;
 }
 
@@ -682,7 +683,9 @@ int TestDownloadMappedAllocationFailure(
       lmflow::Packet::Make<lmflow::vk::Image>(std::move(image));
 
   ResetCounts();
-  g_alloc_fail_countdown = 0;
+  // 第一次分配是 MappedMemory 控制块,第二次是映射表节点;在 map 成功之后让节点分配失败,
+  // 验证 MapMemory 的异常安全回滚会 unmap,而不是把已映射显存遗漏到设备销毁。
+  g_alloc_fail_countdown = 1;
   const bool threw =
       Throws([&] { lmflow::vk::DownloadMapped(std::move(packet)); });
   g_alloc_fail_countdown = -1;

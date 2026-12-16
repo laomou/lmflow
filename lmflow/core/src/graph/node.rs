@@ -63,9 +63,9 @@ pub enum InputPolicy {
     /// 摄像头 30fps 而算子只跑 10fps 时,无界队列会让内存无限增长,丢旧帧才是正确取舍。
     /// 就绪条件同 `Sync`。
     FixedSize { capacity: usize },
-    /// **部分对齐**:把输入口划成若干组,每组内各自按时间戳对齐;任一组就绪即触发,
-    /// 且本次只带上该组的口(其余口留空)。分组是输入口的一个**完整划分**(每口恰属一组)。
-    /// 用于「A、B 该配对,C 独立」这类图。存的是输入口序号(建图时由端口名解析)。
+    /// **部分对齐**:把正向输入口划成若干组,每组内各自按时间戳对齐;任一组就绪即触发,
+    /// 且本次只带上该组的口(其余口留空)。分组是正向输入口的一个**完整划分**(每口恰属一组),
+    /// 反馈口不参与对齐。用于「A、B 该配对,C 独立」这类图。存的是输入口序号(建图时由端口名解析)。
     SyncSet { sets: Vec<Vec<usize>> },
     /// **批处理**:攒够 `size` 个**对齐元组**一次交给算子(`process()` 按批读
     /// `input_count`/`input_at`);关流时不足一批也刷出。多输入口时按时间戳对齐
@@ -74,10 +74,12 @@ pub enum InputPolicy {
 }
 
 impl InputPolicy {
-    /// 从配置构造。`ins` 用于把 `sync_set` 里的端口**名字**解析成序号并校验。
+    /// 从配置构造。`ins` 用于把 `sync_set` 里的端口**名字**解析成序号并校验;
+    /// `back_edges` 中的反馈口不参与 `sync_set` 的完整划分。
     pub(super) fn from_config(
         c: &crate::config::InputPolicyConfig,
         ins: &crate::kernel::PortTable,
+        back_edges: &[String],
     ) -> Result<Self> {
         Ok(match c.r#type.as_str() {
             "immediate" => InputPolicy::Immediate,
@@ -106,6 +108,11 @@ impl InputPolicy {
                                 "sync_set references nonexistent input port `{name}`"
                             ))
                         })?;
+                        if back_edges.iter().any(|back_edge| back_edge == name) {
+                            return Err(Error::InvalidArg(format!(
+                                "sync_set back-edge input `{name}` must not appear in a group"
+                            )));
+                        }
                         if seen[idx] {
                             return Err(Error::InvalidArg(format!(
                                 "sync_set input port `{name}` appears in multiple groups (groups must be disjoint)"
@@ -116,9 +123,14 @@ impl InputPolicy {
                     }
                     resolved.push(group);
                 }
-                if let Some(miss) = (0..ins.len()).find(|&i| !seen[i]) {
+                if let Some(miss) = (0..ins.len()).find(|&i| {
+                    !seen[i]
+                        && !back_edges
+                            .iter()
+                            .any(|back_edge| ins.name(i) == Some(back_edge.as_str()))
+                }) {
                     return Err(Error::InvalidArg(format!(
-                        "sync_set must cover all input ports; at least `{}` is missing (put it in its own group to keep it independent)",
+                        "sync_set must cover all forward input ports; at least `{}` is missing (put it in its own group to keep it independent)",
                         ins.name(miss).unwrap_or("?")
                     )));
                 }
@@ -771,5 +783,72 @@ impl Node {
         // 互等对方关闭,谁也关不了(终止死锁)。节点靠正向输入排空即可关闭,级联绕环拆解。
         self.forward_ports()
             .all(|i| self.input_closed[i].load(Ordering::SeqCst) && self.queue_len(i) == 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::PortTable;
+
+    fn ports(names: &[&str]) -> PortTable {
+        PortTable::build(
+            &names
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect::<Vec<_>>(),
+            "test",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sync_set_partitions_only_forward_input_ports() {
+        let config = crate::config::InputPolicyConfig {
+            r#type: "sync_set".into(),
+            sets: vec![vec!["in".into()]],
+            ..Default::default()
+        };
+        let policy =
+            InputPolicy::from_config(&config, &ports(&["in", "feedback"]), &["feedback".into()])
+                .unwrap();
+        assert_eq!(
+            policy,
+            InputPolicy::SyncSet {
+                sets: vec![vec![0]]
+            }
+        );
+    }
+
+    #[test]
+    fn sync_set_rejects_back_edge_group_members() {
+        let config = crate::config::InputPolicyConfig {
+            r#type: "sync_set".into(),
+            sets: vec![vec!["in".into(), "feedback".into()]],
+            ..Default::default()
+        };
+        let error =
+            InputPolicy::from_config(&config, &ports(&["in", "feedback"]), &["feedback".into()])
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("back-edge input `feedback`"), "{error}");
+    }
+
+    #[test]
+    fn sync_set_still_requires_every_forward_input_port() {
+        let config = crate::config::InputPolicyConfig {
+            r#type: "sync_set".into(),
+            sets: vec![vec!["in".into()]],
+            ..Default::default()
+        };
+        let error = InputPolicy::from_config(
+            &config,
+            &ports(&["in", "other", "feedback"]),
+            &["feedback".into()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("forward input ports"), "{error}");
+        assert!(error.contains("`other`"), "{error}");
     }
 }

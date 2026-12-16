@@ -379,6 +379,7 @@ class MemoryInput {
 };
 
 // Writable, seekable AVIOContext backed by a growable byte vector.
+struct MemoryOutputTestAccess;
 class MemoryOutput {
  public:
   MemoryOutput() = default;
@@ -434,6 +435,7 @@ class MemoryOutput {
   }
 
  private:
+  friend struct MemoryOutputTestAccess;
   // FFmpeg 6 exposes the deprecated non-const callback when
   // FF_API_AVIO_WRITE_NONCONST is enabled; newer FFmpeg requires const.
 #if FF_API_AVIO_WRITE_NONCONST
@@ -442,7 +444,8 @@ class MemoryOutput {
   static int Write(void* opaque, const uint8_t* buffer, int size) {
 #endif
     auto* self = static_cast<MemoryOutput*>(opaque);
-    if (!buffer || size < 0) return AVERROR(EINVAL);
+    if (size < 0 || (size > 0 && !buffer)) return AVERROR(EINVAL);
+    if (size == 0) return 0;
     if (self->position_ >= self->write_failure_after_) return AVERROR(EIO);
     try {
       const size_t write_size = static_cast<size_t>(size);
@@ -491,6 +494,16 @@ class MemoryOutput {
   size_t write_failure_after_ = std::numeric_limits<size_t>::max();
   AVFormatContext* context_ = nullptr;
   AVIOContext* io_ = nullptr;
+};
+
+struct MemoryOutputTestAccess {
+  static int Write(MemoryOutput* output, const uint8_t* buffer, int size) {
+#if FF_API_AVIO_WRITE_NONCONST
+    return output->Write(output, const_cast<uint8_t*>(buffer), size);
+#else
+    return output->Write(output, buffer, size);
+#endif
+  }
 };
 
 inline bool OpenInputDevice(const char* format, const char* path,

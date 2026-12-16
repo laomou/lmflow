@@ -1,0 +1,50 @@
+#include "lmflow/plugin.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+
+void require(bool condition, const char *message) {
+  if (!condition)
+    throw std::runtime_error(message);
+}
+
+int g_errors = 0;
+void capture_error(const char *message) {
+  require(message && std::strcmp(
+                         message, "LMFlow kernel plugin ABI version mismatch") == 0,
+          "unexpected plugin ABI diagnostic");
+  ++g_errors;
+}
+
+} // namespace
+
+int main() {
+  try {
+    // Only struct_size is guaranteed to exist in this allocation. The old code read
+    // set_error unconditionally, which AddressSanitizer must flag as a stack-buffer-overflow.
+    alignas(LMFlowKernelPluginApi) std::uint32_t tiny_size = 0;
+    const auto *tiny = reinterpret_cast<const LMFlowKernelPluginApi *>(&tiny_size);
+    require(lmflow::RegisterKernelPlugin(tiny) == LMFLOW_ERR_ABI,
+            "a truncated plugin API without set_error must be rejected safely");
+
+    // Full-size APIs still report ordinary ABI mismatches through set_error.
+    LMFlowKernelPluginApi api{};
+    api.struct_size = sizeof(api);
+    api.abi_version = LMFLOW_KERNEL_PLUGIN_ABI_VERSION + 1;
+    api.set_error = capture_error;
+    require(lmflow::RegisterKernelPlugin(&api) == LMFLOW_ERR_ABI,
+            "a full plugin API with a bad ABI version must be rejected");
+    require(g_errors == 1, "the present set_error callback must be called exactly once");
+
+    std::cout << "plugin_api_test passed\n";
+    return 0;
+  } catch (const std::exception &error) {
+    std::cerr << "plugin_api_test failed: " << error.what() << '\n';
+    return 1;
+  }
+}

@@ -10,6 +10,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ffmpeg/audio_ffmpeg.hpp"
@@ -430,6 +431,118 @@ void CollectPendingAndDrain(lmflow::ffmpeg::AudioDecoder* decoder,
     frames->push_back(std::move(frame));
   }
   Require(error->empty(), "failed to drain synthetic audio decoder: " + *error);
+}
+
+void TestAudioSourcePrimingAndDrainStates() {
+  class PrimingDecoder {
+   public:
+    bool NextFrame(lmflow::ffmpeg::AudioFrame* output, bool* eof,
+                   std::string* error) {
+      *error = "unexpected priming decoder error";
+      if (calls_++ < 2) {
+        output->samples.clear();
+        output->channels = 1;
+        *eof = false;
+        return true;
+      }
+      if (calls_ == 3) {
+        output->samples = {0.25F, -0.5F};
+        output->channels = 1;
+        *eof = false;
+        return true;
+      }
+      *eof = true;
+      return true;
+    }
+
+   private:
+    int calls_ = 0;
+  };
+
+  PrimingDecoder decoder;
+  lmflow::ffmpeg::AudioFrame output;
+  bool eof = true;
+  std::string error;
+  Require(lmflow::ffmpeg::NextNonEmptyAudioFrame(&decoder, &output, &eof,
+                                                 &error),
+          "priming decoder failed before producing samples");
+  Require(!eof && output.samples == std::vector<float>({0.25F, -0.5F}),
+          "audio source did not skip empty non-EOF frames");
+  Require(lmflow::ffmpeg::NextNonEmptyAudioFrame(&decoder, &output, &eof,
+                                                 &error) &&
+              eof,
+          "audio source lost the terminal EOF after priming");
+
+  using lmflow::ffmpeg::AudioDecoder;
+  using lmflow::ffmpeg::AudioDecoderTestAccess;
+  AudioDecoder no_resampler;
+  Require(AudioDecoderTestAccess::DrainStatus(&no_resampler, &output, nullptr) ==
+              AudioDecoderTestAccess::DrainResult::kEof,
+          "draining an absent resampler did not report no-data");
+
+  auto input = MakeSyntheticFrame(AV_SAMPLE_FMT_S16, 48000,
+                                  AV_CH_LAYOUT_MONO, 1024, 0, 0.25F);
+  AudioDecoder resampled;
+  AudioDecoderTestAccess::Configure(&resampled, 48000, 1, 8000, 1);
+  Require(AudioDecoderTestAccess::Convert(&resampled, input.get(), &output,
+                                          &error),
+          "failed to prime resampler drain test: " + error);
+  Require(!output.samples.empty(),
+          "resampler did not produce an initial frame");
+  bool saw_drained_frame = false;
+  for (int i = 0; i < 8; ++i) {
+    const auto status =
+        AudioDecoderTestAccess::DrainStatus(&resampled, &output, nullptr);
+    if (status == AudioDecoderTestAccess::DrainResult::kFrame) {
+      Require(!output.samples.empty(), "drain reported a frame without samples");
+      saw_drained_frame = true;
+      continue;
+    }
+    Require(status == AudioDecoderTestAccess::DrainResult::kEof,
+            "resampler drain returned an unexpected error state");
+    break;
+  }
+  Require(saw_drained_frame, "resampler drain never exposed buffered samples");
+}
+
+void TestAudioS64SaturationAndZeroLengthWrites() {
+  const AVSampleFormat formats[] = {AV_SAMPLE_FMT_S64, AV_SAMPLE_FMT_S64P};
+  for (AVSampleFormat format : formats) {
+    const struct {
+      float input;
+      int64_t expected;
+    } cases[] = {
+        {std::numeric_limits<float>::max(),
+         std::numeric_limits<int64_t>::max()},
+        {-std::numeric_limits<float>::max(),
+         std::numeric_limits<int64_t>::min()},
+        {std::numeric_limits<float>::infinity(),
+         std::numeric_limits<int64_t>::max()},
+        {-std::numeric_limits<float>::infinity(),
+         std::numeric_limits<int64_t>::min()},
+        {1.0F, std::numeric_limits<int64_t>::max()},
+        {-1.0F, std::numeric_limits<int64_t>::min()},
+        {0.5F, int64_t{1} << 62},
+        {std::numeric_limits<float>::quiet_NaN(), 0},
+    };
+    for (const auto& test : cases) {
+      int64_t value = 0;
+      Require(lmflow::ffmpeg::WriteAudioSample(
+                  reinterpret_cast<uint8_t*>(&value), format, test.input),
+              "S64 sample conversion rejected a supported format");
+      Require(value == test.expected,
+              "S64 sample conversion did not saturate safely");
+    }
+  }
+
+  lmflow::ffmpeg::MemoryOutput output;
+  Require(lmflow::ffmpeg::MemoryOutputTestAccess::Write(&output, nullptr, 0) ==
+              0,
+          "zero-length AVIO write with a null buffer failed");
+  Require(lmflow::ffmpeg::MemoryOutputTestAccess::Write(&output, nullptr, 1) < 0,
+          "non-empty AVIO write with a null buffer was accepted");
+  Require(lmflow::ffmpeg::MemoryOutputTestAccess::Write(&output, nullptr, -1) < 0,
+          "negative-length AVIO write was accepted");
 }
 
 void TestAudioDecoderResamplerTransitions() {
@@ -908,6 +1021,48 @@ void RequireDecodedVideoTimeline(
               std::to_string(frames.size()));
 }
 
+void TestVideoTimestampHelpers() {
+  lmflow::ffmpeg::VideoTimestampTracker tracker;
+  const AVRational microseconds{1, 1000000};
+  Require(tracker.Next(AV_NOPTS_VALUE, microseconds, 30, 1) == 0,
+          "PTS-less first video frame must start at timestamp zero");
+  Require(tracker.Next(AV_NOPTS_VALUE, microseconds, 30, 1) == 33333,
+          "PTS-less video frame did not advance by the nominal duration");
+  Require(tracker.Next(100000, microseconds, 30, 1) == 100000,
+          "real video timestamp did not replace the fallback timeline");
+  Require(tracker.Next(AV_NOPTS_VALUE, microseconds, 30, 1) == 133333,
+          "fallback timeline did not resume after a real timestamp");
+
+  std::vector<lmflow::ffmpeg::VideoFrame> frames = MakeVideoFrames();
+  constexpr int64_t origin_us = 500000;
+  constexpr int64_t gaps_us[] = {100000, 300000, 50000, 350000, 125000};
+  int64_t timestamp_us = origin_us;
+  for (size_t index = 0; index < frames.size(); ++index) {
+    frames[index].timestamp_us = timestamp_us;
+    if (index + 1 < frames.size()) timestamp_us += gaps_us[index];
+  }
+  const int64_t nominal_us =
+      lmflow::ffmpeg::NominalVideoFrameDurationUs(6, 1);
+  int64_t relative_pts_us = 0;
+  for (size_t index = 0; index < frames.size(); ++index) {
+    Require(lmflow::ffmpeg::VideoPacketDurationUs(
+                frames, origin_us, nominal_us, relative_pts_us) ==
+                (index + 1 < frames.size() ? gaps_us[index] : nominal_us),
+            "packet duration was not recovered from its own PTS");
+    if (index + 1 < frames.size()) relative_pts_us += gaps_us[index];
+  }
+  Require(lmflow::ffmpeg::VideoPacketDurationUs(frames, origin_us, nominal_us,
+                                                -1) == 100000,
+          "packet before the first input frame used the wrong duration");
+  Require(lmflow::ffmpeg::VideoPacketDurationUs(frames, origin_us, nominal_us,
+                                                relative_pts_us - 1) == 125000,
+          "packet between input frames used the next frame's duration");
+  Require(lmflow::ffmpeg::VideoPacketDurationUs(frames, origin_us, nominal_us,
+                                                relative_pts_us + 1) == nominal_us,
+          "flushed tail packet did not use the nominal duration");
+  std::printf("ffmpeg_graph_test: video timestamp helpers passed\n");
+}
+
 void TestVideoEncoderRejectsInvalidTimestamps() {
   Require(lmflow::ffmpeg::NominalVideoFrameDurationUs(6, 1) == 166667,
           "nominal duration for 6 fps is incorrect");
@@ -1198,11 +1353,14 @@ int main(int argc, char** argv) {
     TestMemoryOutputFlushError();
     const TempDir dir;
     TestAudioRoundTrip(dir);
+    TestAudioSourcePrimingAndDrainStates();
+    TestAudioS64SaturationAndZeroLengthWrites();
     TestAudioDecoderResamplerTransitions();
     TestAudioDecoderTimestampOverflow();
     TestAudioDecoderTimestampDiscontinuity();
     TestAudioDecoderResampledTimestamps(dir);
     TestAudioEncoderPacketTimestamps();
+    TestVideoTimestampHelpers();
     TestVideoEncoderRejectsInvalidTimestamps();
     TestVideoTimestampPreservation(dir);
     TestVideoRoundTrip(dir);

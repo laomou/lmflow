@@ -695,6 +695,87 @@ void TestImageSequenceWriteIndexExhaustion(const fs::path &dir) {
   run_case("sequence-write-max-minus-step", max_index - 7, 7, 2);
 }
 
+void TestImageSequencePlainPlaceholder(const fs::path &dir) {
+  const std::vector<uint8_t> first{1, 2, 3, 4, 5, 6};
+  const std::vector<uint8_t> second{11, 12, 13, 14, 15, 16};
+  Require(WritePng(dir / "plain_0.png", 1, 2, 3, first),
+          "write first plain-placeholder fixture failed");
+  Require(WritePng(dir / "plain_2.png", 1, 2, 3, second),
+          "write second plain-placeholder fixture failed");
+
+  const std::string yaml = std::string(R"(
+    nodes:
+      - name: read
+        kernel: ImageSequenceRead
+        input_ports: []
+        output_ports: [image]
+        options:
+          pattern: )") + YamlQuote((dir / "plain_%d.png").string()) +
+                          R"(
+          start: 0
+          step: 2
+          count: 2
+    input_ports: []
+    output_ports: [image]
+  )";
+  lmflow::Graph graph = lmflow::Graph::from_yaml(yaml.c_str());
+  lmflow::Poller poller = graph.add_poller("image");
+  Require(graph.start().ok(),
+          std::string("plain-placeholder start failed: ") + graph.last_error());
+  auto one = poller.next_timeout(5000);
+  auto two = poller.next_timeout(5000);
+  Require(one.has_value() && two.has_value(),
+          "plain %d placeholder did not emit both frames");
+  Require(graph.finish().ok(),
+          std::string("plain-placeholder finish failed: ") + graph.last_error());
+}
+
+void TestImageSequenceReadIndexExhaustion(const fs::path &dir) {
+  const int64_t max_index = std::numeric_limits<int64_t>::max();
+  const fs::path input_dir = dir / "sequence-read-overflow";
+  fs::create_directories(input_dir);
+  Require(WritePng(input_dir / ("frame_" + std::to_string(max_index) + ".png"),
+                   1, 1, 3, {1, 2, 3}),
+          "write maximum-index sequence fixture failed");
+
+  const auto run_graph = [&](const char *name, int64_t count,
+                             bool expect_success) {
+    const std::string yaml = std::string(R"(
+    nodes:
+      - name: read
+        kernel: ImageSequenceRead
+        input_ports: []
+        output_ports: [image]
+        options:
+          pattern: )") + YamlQuote((input_dir / "frame_%d.png").string()) +
+                            R"(
+          start: )" + std::to_string(max_index) + R"(
+          step: 1
+          count: )" + std::to_string(count) + R"(
+    input_ports: []
+    output_ports: [image]
+  )";
+    lmflow::Graph graph = lmflow::Graph::from_yaml(yaml.c_str());
+    Require(graph.start().ok(),
+            std::string(name) + " start failed: " + graph.last_error());
+    const lmflow::Status status = graph.finish();
+    if (expect_success) {
+      Require(status.ok(),
+              std::string(name) + " failed: " + graph.last_error());
+    } else {
+      Require(!status.ok(),
+              std::string(name) + " silently stopped before requested count");
+      Require(std::string(graph.last_error()).find("sequence index overflow") !=
+                  std::string::npos,
+              std::string(name) + " error is not descriptive: " +
+                  graph.last_error());
+    }
+  };
+
+  run_graph("bounded-sequence-overflow", 2, false);
+  run_graph("unbounded-sequence-max", 0, true);
+}
+
 void TestImageSequenceFailures(const fs::path &dir) {
   const auto expect_start_failure = [](const std::string &yaml,
                                        const std::string &text) {
@@ -1072,6 +1153,8 @@ int main() {
     TestGeometryBlock();
     TestImageSequenceRoundTrip(dir);
     TestImageSequenceWriteIndexExhaustion(dir);
+    TestImageSequencePlainPlaceholder(dir);
+    TestImageSequenceReadIndexExhaustion(dir);
     TestImageSequenceFailures(dir);
     TestImageToAsciiImageAndVideoFrames();
     TestImageKernelConfigFailures();

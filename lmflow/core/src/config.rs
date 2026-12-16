@@ -33,7 +33,7 @@ impl RouteMode {
 }
 
 impl RouteConfig {
-    fn is_implicit_default(&self) -> bool {
+    pub(crate) fn is_implicit_default(&self) -> bool {
         self.mode == RouteMode::First && self.unmatched == "drop" && self.routes.is_empty()
     }
 }
@@ -110,7 +110,8 @@ pub struct InputPolicyConfig {
     pub r#type: String,
     #[serde(default)]
     pub capacity: usize,
-    /// `sync_set` 用:输入口分组(端口名),须完整划分全部输入口。
+    /// `sync_set` 用:正向输入口分组(端口名),须完整划分全部正向输入口;
+    /// 反馈口(`back_edges`)不参与对齐,不得出现在分组中。
     #[serde(default)]
     pub sets: Vec<Vec<String>>,
 }
@@ -650,7 +651,7 @@ impl GraphConfig {
                 )));
             }
 
-            // 反馈环:back_edges 名字须是本节点输入口;须留至少一个正向输入口驱动;不得与 sync_set 冲突。
+            // 反馈环:back_edges 名字须是本节点输入口;须留至少一个正向输入口驱动;不得出现在 sync_set 分组中。
             if !n.back_edges.is_empty() {
                 for be in &n.back_edges {
                     if !port_names.contains(be) {
@@ -868,6 +869,9 @@ fn validate_manual_blocks(config: &GraphConfig) -> Result<()> {
 
 impl GraphPlan {
     pub fn build(config: GraphConfig) -> Result<Self> {
+        // YAML entry points validate before returning, but Rust callers may construct
+        // GraphConfig directly. Keep the same invariants at the common build boundary.
+        config.check_supported()?;
         validate_manual_blocks(&config)?;
         config.validate_preflight()?;
         let mut known_edges = BTreeSet::new();
@@ -1326,11 +1330,16 @@ fn validate_preflight_executors(config: &GraphConfig) -> Result<()> {
             )));
         }
         if node.input_policy.r#type == "sync_set" {
-            let ports: BTreeSet<String> = node
+            let all_ports: BTreeSet<String> = node
                 .input_ports
                 .iter()
                 .map(|declaration| parse_port_spec(declaration).map(|spec| spec.name))
                 .collect::<Result<_>>()?;
+            let ports: BTreeSet<String> = all_ports
+                .iter()
+                .filter(|name| !node.back_edges.contains(*name))
+                .cloned()
+                .collect();
             let mut seen = BTreeSet::new();
             for (group_index, group) in node.input_policy.sets.iter().enumerate() {
                 if group.is_empty() {
@@ -1339,9 +1348,14 @@ fn validate_preflight_executors(config: &GraphConfig) -> Result<()> {
                     )));
                 }
                 for name in group {
-                    if !ports.contains(name) {
+                    if !all_ports.contains(name) {
                         return Err(Error::InvalidArg(format!(
                                 "{node_path}.input_policy.sets[{group_index}]: unknown input port `{name}`"
+                            )));
+                    }
+                    if node.back_edges.contains(name) {
+                        return Err(Error::InvalidArg(format!(
+                                "{node_path}.input_policy.sets[{group_index}]: back-edge input `{name}` must not appear in a sync_set group"
                             )));
                     }
                     if !seen.insert(name) {
@@ -1353,7 +1367,7 @@ fn validate_preflight_executors(config: &GraphConfig) -> Result<()> {
             }
             if let Some(name) = ports.iter().find(|name| !seen.contains(*name)) {
                 return Err(Error::InvalidArg(format!(
-                    "{node_path}.input_policy.sets: input port `{name}` is not assigned to a group"
+                    "{node_path}.input_policy.sets: forward input port `{name}` is not assigned to a group"
                 )));
             }
         }

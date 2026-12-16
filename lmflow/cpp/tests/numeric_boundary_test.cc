@@ -137,6 +137,25 @@ void ExpectOverflow(lmflow::Graph& graph, const std::string& context) {
   }
 }
 
+void TestFilterTimestampOverflow() {
+  lmflow::KernelRunner runner("FilterKernel");
+  Check(runner.set_options_json(R"({"threshold":0})").ok(),
+        "FilterKernel options failed");
+  Check(runner.start().ok(), "FilterKernel failed to start");
+  Check(runner.add_input(0, lmflow::Packet::FromI64(-1)).ok(),
+        "FilterKernel input failed");
+  const lmflow::Status status =
+      runner.process(std::numeric_limits<int64_t>::max());
+  if (status.code() != LMFLOW_ERR_KERNEL) {
+    throw std::runtime_error("FilterKernel timestamp bound: expected "
+                             "LMFLOW_ERR_KERNEL, got " +
+                             std::to_string(status.code()));
+  }
+  const char* error = lmflow_last_error();
+  Check(error && std::strstr(error, "overflow"),
+        "FilterKernel missing timestamp bound overflow diagnostic");
+}
+
 void TestScaleOverflow() {
   for (int64_t value : {std::numeric_limits<int64_t>::max(),
                         std::numeric_limits<int64_t>::min()}) {
@@ -324,6 +343,7 @@ int main() {
     TestClampRoundBoundaries();
     TestCheckedArithmetic();
     TestStringifyKernel();
+    TestFilterTimestampOverflow();
     TestScaleOverflow();
     TestZipOverflow();
     TestBatchSumOverflow();

@@ -14,7 +14,7 @@ use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::{GraphConfig, StatsLevel};
 use crate::context::Context;
@@ -48,6 +48,14 @@ use subscription::{Observer, OutputSubscription};
 
 pub type NodeId = usize;
 pub type EdgeId = usize;
+
+/// Convert a relative timeout into an optional absolute deadline.
+///
+/// `Instant` has a platform-dependent finite range. A timeout too large to represent is treated
+/// as unbounded rather than panicking in the public Rust API or crossing the C ABI.
+pub(crate) fn deadline_after(timeout: Duration) -> Option<Instant> {
+    Instant::now().checked_add(timeout)
+}
 
 // ---------------------------------------------------------------- 图
 
@@ -450,15 +458,13 @@ impl Graph {
     /// A synchronous callback already executing on this thread cannot be preempted.
     /// Timing out leaves pending work available for a later wait or cancellation.
     pub fn wait_done_timeout(&self, timeout: std::time::Duration) -> Result<()> {
-        self.inner
-            .wait_done(Some(std::time::Instant::now() + timeout))
+        self.inner.wait_done(deadline_after(timeout))
     }
 
     /// Wait for idle with a timeout checked between delegated callbacks.
     /// A synchronous callback already executing on this thread cannot be preempted.
     pub fn wait_until_idle_timeout(&self, timeout: std::time::Duration) -> Result<()> {
-        self.inner
-            .wait_until_idle(Some(std::time::Instant::now() + timeout))
+        self.inner.wait_until_idle(deadline_after(timeout))
     }
 
     pub fn pause(&self) {

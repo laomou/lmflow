@@ -20,6 +20,8 @@ class ClampKernel : public lmflow::Kernel {
   lmflow::Status Process(lmflow::Context& cc) override {
     LMFlowBuffer in{};
     LMFLOW_RET_CHECK_MSG(cc, cc.Input(0).AsBuffer(&in), "input is not a buffer");
+    LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::is_cpu_buffer_with_data(in),
+                         "input buffer must be CPU-backed with non-null data");
     LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::is_math_dtype(in.dtype),
                          "input dtype is not a supported numeric dtype");
     LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::is_contiguous(in), "input buffer must be contiguous");
@@ -27,7 +29,9 @@ class ClampKernel : public lmflow::Kernel {
     LMFlowBuffer out{};
     lmflow::Packet p = lmflow::Packet::NewBuffer(in.ndim, in.shape, in.dtype, &out);
     LMFLOW_RET_CHECK_MSG(cc, !p.IsEmpty(), "failed to allocate output buffer");
-    const int64_t n = lmflow_bufutil::elem_count(in);
+    int64_t n = 0;
+    LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::elem_count(in, &n),
+                         "input buffer shape is invalid or overflows");
     const size_t es = lmflow_dtype_size(in.dtype);
     const auto* src = static_cast<const uint8_t*>(in.data);
     auto* dst = static_cast<uint8_t*>(out.data);

@@ -210,7 +210,7 @@ impl GraphInner {
                 outputs: output_edges,
                 in_ports: ins.clone(),
                 executor,
-                policy: InputPolicy::from_config(&n.input_policy, &ins)?,
+                policy: InputPolicy::from_config(&n.input_policy, &ins, &n.back_edges)?,
                 input_types: contract.input_types.clone(),
                 output_types: contract.output_types.clone(),
                 kernel,

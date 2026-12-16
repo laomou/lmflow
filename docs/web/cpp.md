@@ -552,7 +552,10 @@ The callback may run on an engine worker thread. On failure no ownership is tran
 
 Adopted buffers preserve non-contiguous, negative and zero strides. A writable, exclusively owned
 adopted buffer remains zero-copy through `lmflow_packet_make_mutable_buffer`; a read-only or shared
-buffer is copied into packed engine storage before mutation.
+buffer is copied into packed engine storage before mutation. `BufferTryElementCount` validates
+`ndim`, non-negative dimensions and multiplication overflow before returning a count;
+`BufferElementCount` returns 0 for an invalid layout. `BufferIsContiguous` performs the same shape
+validation and rejects stride arithmetic overflow rather than wrapping.
 
 ### Typed matrices
 
@@ -969,7 +972,7 @@ Graph fields: `executors`, `nodes`, `subgraphs`, `include`, `input_ports`, `outp
 | `sync` | default — fire when every input port has a packet, aligned by timestamp |
 | `immediate` | each input port fires independently, waiting for no one |
 | `fixed_size` | bounded, **dropping the oldest** when full; `capacity` required |
-| `sync_set` | grouped alignment: `sets` partitions the ports; aligned within a group, independent across groups; use it only when groups must not wait for one another, since one set covering all ports is equivalent to default `sync` |
+| `sync_set` | grouped alignment: `sets` partitions the forward input ports only (back-edge ports are excluded and must not appear in a group); aligned within a group, independent across groups; use it only when groups must not wait for one another, since one set covering all forward ports is equivalent to default `sync` |
 | `batch` | accumulate `capacity` timestamp-aligned packets and deliver them in one activation; multiple input ports are supported |
 
 `fixed_size` is **deliberately lossy** and does not block upstream, which is what makes it the
@@ -990,9 +993,12 @@ warning and `lmflow_graph_dropped_count` counts them.
 - **`back_edges`** — names an input port as a latest-value feedback register: capacity 1, keeps the
   newest value, consumed once, and excluded from readiness, termination and timestamp alignment.
   This is what allows a topology to contain a cycle; a cycle not broken by a back edge is still
-  rejected at build time.
+  rejected at build time. Programmatic `GraphConfig` values passed to `GraphPlan::build` receive the same configuration validation as YAML entry points.
 - **`subgraphs` / `type` / `include`** — define a reusable subgraph once and instantiate it with
-  `type:`; it is inlined at graph-build time, so the runtime never sees a subgraph.
+  `type:`; it is inlined at graph-build time, so the runtime never sees a subgraph. Boundary input
+  and output names must be disjoint. Instance nodes cannot set `executor`, `max_in_flight`,
+  `options`, `input_policy`, `input_queues`, `back_edges`, `on_error`, `rate`, or `route`; configure
+  those controls on the inner nodes instead.
 
 Side packets carry constants that `options` cannot express — a loaded model, for instance. Set them
 before `start`:
@@ -1232,7 +1238,9 @@ is valid only while the underlying `Packet` lives. `CvWrap` accepts only CPU lay
 `cv::Mat` can represent without copying: pixels and channels must be contiguous, and the row
 stride must be non-negative and at least the packed row size. Row padding is valid. Negative or
 zero row strides on non-empty views, transposed/planar layouts, column padding, and unsupported
-shapes or channel counts are rejected with `std::invalid_argument`.
+shapes or channel counts are rejected with `std::invalid_argument`. `PacketFromMat` accepts only
+2-D Mats. `CvMutable` and `NewMatPacket` reject a null output pointer; `NewMatPacket` throws
+`std::runtime_error` if engine allocation fails, before touching the output Mat.
 
 Use `AdoptMat(std::move(mat))` when an existing OpenCV allocation should enter the graph without
 copying. It retains a `cv::Mat` header, so normal Mats and non-contiguous ROIs remain alive through

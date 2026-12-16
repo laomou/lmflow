@@ -3,6 +3,7 @@ mod common;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use lmflow::config::{GraphConfig, GraphPlan};
 use lmflow::{DotView, PollerOptions, PollerOverflow};
 
 fn render_svg(dot: &str) -> Option<String> {
@@ -111,4 +112,46 @@ input_ports: ["in\nport"]
     assert!(svg.contains("<svg"));
     assert!(svg.contains("node"));
     assert!(svg.contains("name"));
+}
+
+#[test]
+fn graphviz_escapes_plan_and_runtime_route_labels() {
+    let yaml = r#"
+nodes:
+  - name: "route\"\\\nnode"
+    type: route
+    input_ports: ["in\"\\\nport"]
+    output_ports: ["out\"\\\nport", other]
+    mode: first
+    unmatched: other
+    routes:
+      - to: "out\"\\\nport"
+        when: { metadata: "meta\"\\\nkey", op: eq, value: x }
+input_ports: ["in\"\\\nport"]
+output_ports: ["out\"\\\nport", other]
+"#;
+    let escaped_meta = concat!("meta", "\\\"", "\\\\", "\\n", "key");
+    let escaped_node = concat!("route", "\\\"", "\\\\", "\\n", "node");
+    let escaped_port = concat!("out", "\\\"", "\\\\", "\\n", "port");
+    let double_escaped_meta = escaped_meta.replace('\\', "\\\\").replace('"', "\\\"");
+    let double_escaped_port = escaped_port.replace('\\', "\\\\").replace('"', "\\\"");
+
+    let plan_dot = GraphPlan::build(GraphConfig::from_yaml(yaml).unwrap())
+        .unwrap()
+        .to_dot();
+    assert!(plan_dot.contains(escaped_meta), "{plan_dot}");
+    assert!(plan_dot.contains(escaped_port), "{plan_dot}");
+    assert!(!plan_dot.contains(&double_escaped_meta), "{plan_dot}");
+    assert!(!plan_dot.contains("meta\"\\\nkey"), "{plan_dot}");
+    render_svg(&plan_dot).expect("Graphviz remains available");
+
+    let graph = lmflow::Graph::from_yaml(yaml).unwrap();
+    let runtime_dot = graph.to_dot_with_view(DotView::Diagnostics);
+    assert!(runtime_dot.contains(escaped_meta), "{runtime_dot}");
+    assert!(runtime_dot.contains(escaped_node), "{runtime_dot}");
+    assert!(runtime_dot.contains(escaped_port), "{runtime_dot}");
+    assert!(!runtime_dot.contains(&double_escaped_meta), "{runtime_dot}");
+    assert!(!runtime_dot.contains(&double_escaped_port), "{runtime_dot}");
+    assert!(!runtime_dot.contains("meta\"\\\nkey"), "{runtime_dot}");
+    render_svg(&runtime_dot).expect("Graphviz remains available");
 }

@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -153,20 +154,38 @@ inline LMFlowStatus RegisterType() {
  * 「一整块连续内存」处理 buffer 的代码(bulk memcpy、上传到设备、交给只认连续布局的库),
  * 都必须先问一句是否连续 —— 否则带行填充的 cv::Mat、numpy 切片视图会被**静默读错**。 */
 
-/// 元素总数(各维之积)。
-inline int64_t BufferElementCount(const LMFlowBuffer& buffer) {
+/// 校验 shape 并计算元素总数;非法 ndim、负维度或乘法溢出返回 false。
+inline bool BufferTryElementCount(const LMFlowBuffer& buffer, int64_t* out) {
+  if (out == nullptr || buffer.ndim <= 0 || buffer.ndim > LMFLOW_MAX_DIMS) return false;
   int64_t count = 1;
-  for (int i = 0; i < buffer.ndim; ++i) count *= buffer.shape[i];
-  return count;
+  for (int i = 0; i < buffer.ndim; ++i) {
+    const int64_t dim = buffer.shape[i];
+    if (dim < 0) return false;
+    if (dim != 0 && count > std::numeric_limits<int64_t>::max() / dim) return false;
+    count *= dim;
+  }
+  *out = count;
+  return true;
 }
 
-/// 行优先连续?最内维步长应 = 元素大小,再逐维外推。未知 dtype / 非法 ndim 一律返回 false。
+/// 元素总数(各维之积);非法布局返回 0,需要区分空缓冲时请用 BufferTryElementCount。
+inline int64_t BufferElementCount(const LMFlowBuffer& buffer) {
+  int64_t count = 0;
+  return BufferTryElementCount(buffer, &count) ? count : 0;
+}
+
+/// 行优先连续?最内维步长应 = 元素大小,再逐维外推。未知 dtype、非法 ndim、
+/// 负维度或步长乘法溢出一律返回 false。
 inline bool BufferIsContiguous(const LMFlowBuffer& buffer) {
   const size_t element = lmflow_dtype_size(buffer.dtype);
   if (element == 0 || buffer.ndim <= 0 || buffer.ndim > LMFLOW_MAX_DIMS) return false;
   int64_t expected = static_cast<int64_t>(element);
   for (int i = buffer.ndim - 1; i >= 0; --i) {
-    if (buffer.strides[i] != expected) return false;
+    if (buffer.shape[i] < 0 || buffer.strides[i] != expected) return false;
+    if (buffer.shape[i] != 0 &&
+        expected > std::numeric_limits<int64_t>::max() / buffer.shape[i]) {
+      return false;
+    }
     expected *= buffer.shape[i];
   }
   return true;

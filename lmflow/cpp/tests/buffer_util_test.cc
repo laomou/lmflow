@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <limits>
 
 #include "buffer_util.hpp"
 
@@ -119,6 +120,52 @@ void test_dtype_plumbing() {
   assert(storage == 0x7C00);
 }
 
+void test_buffer_layout_validation() {
+  uint8_t storage[6]{};
+  LMFlowBuffer buffer{};
+  buffer.data = storage;
+  buffer.device = LMFLOW_DEVICE_CPU;
+  buffer.ndim = 2;
+  buffer.dtype = LMFLOW_DTYPE_U8;
+  buffer.shape[0] = 2;
+  buffer.shape[1] = 3;
+  buffer.strides[0] = 3;
+  buffer.strides[1] = 1;
+
+  int64_t count = -1;
+  assert(lmflow_bufutil::elem_count(buffer, &count) && count == 6);
+  assert(lmflow_bufutil::is_contiguous(buffer));
+  assert(lmflow_bufutil::is_cpu_buffer_with_data(buffer));
+  assert(!lmflow_bufutil::elem_count(buffer, nullptr));
+
+  buffer.ndim = 0;
+  assert(!lmflow_bufutil::elem_count(buffer, &count));
+  assert(!lmflow_bufutil::is_contiguous(buffer));
+  buffer.ndim = LMFLOW_MAX_DIMS + 1;
+  assert(!lmflow_bufutil::elem_count(buffer, &count));
+  assert(!lmflow_bufutil::is_contiguous(buffer));
+
+  buffer.ndim = 2;
+  buffer.shape[0] = -1;
+  assert(!lmflow_bufutil::elem_count(buffer, &count));
+  assert(!lmflow_bufutil::is_contiguous(buffer));
+
+  buffer.shape[0] = std::numeric_limits<int64_t>::max();
+  buffer.shape[1] = 2;
+  buffer.strides[0] = 2;
+  assert(!lmflow_bufutil::elem_count(buffer, &count));
+  assert(!lmflow_bufutil::is_contiguous(buffer));
+
+  buffer.shape[0] = 2;
+  buffer.shape[1] = 3;
+  buffer.strides[0] = 3;
+  buffer.device = 1;
+  assert(!lmflow_bufutil::is_cpu_buffer_with_data(buffer));
+  buffer.device = LMFLOW_DEVICE_CPU;
+  buffer.data = nullptr;
+  assert(!lmflow_bufutil::is_cpu_buffer_with_data(buffer));
+}
+
 }  // namespace
 
 int main() {
@@ -128,6 +175,7 @@ int main() {
   test_ties_to_even();
   test_roundtrip_exhaustive();
   test_dtype_plumbing();
+  test_buffer_layout_validation();
   std::printf("buffer_util_test: all F16 conversion assertions passed\n");
   return 0;
 }

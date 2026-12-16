@@ -45,7 +45,7 @@ class AudioCaptureKernel : public lmflow::Kernel {
     lmflow::ffmpeg::AudioFrame frame;
     bool eof = false;
     std::string error;
-    if (!decoder_.NextFrame(&frame, &eof, &error))
+    if (!lmflow::ffmpeg::NextNonEmptyAudioFrame(&decoder_, &frame, &eof, &error))
       return cc.Fail(("AudioCapture: " + error).c_str());
     if (eof) {
       done_ = true;

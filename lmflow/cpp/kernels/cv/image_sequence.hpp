@@ -62,8 +62,8 @@ inline bool ParseSequencePattern(const std::string &pattern,
       width = width * 10 + digit;
       ++cursor;
     }
-    if (cursor == width_start || cursor >= pattern.size() ||
-        pattern[cursor] != 'd') {
+    if (cursor >= pattern.size() || pattern[cursor] != 'd' ||
+        (cursor == width_start && zero_pad)) {
       if (error)
         *error = "pattern placeholder must be an integer conversion such as %d or %06d";
       return false;
