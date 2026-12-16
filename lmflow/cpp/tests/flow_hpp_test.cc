@@ -101,6 +101,10 @@ extern "C" void lmflow_contract_set_error(LMFlowContract*, const char* msg) {
 
 extern "C" const char* lmflow_last_error() { return g_last_error; }
 
+extern "C" size_t lmflow_dtype_size(int32_t dtype) {
+  return dtype == LMFLOW_DTYPE_U8 ? 1 : 0;
+}
+
 extern "C" LMFlowPacket lmflow_packet_adopt_buffer(const LMFlowBuffer* buffer, int64_t timestamp,
                                                      LMFlowBufferReleaseFn release_fn,
                                                      void* user_data) {
