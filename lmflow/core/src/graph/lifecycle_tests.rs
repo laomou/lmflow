@@ -190,3 +190,159 @@ output_ports: [out]
     assert_eq!(g.start().unwrap_err().to_string(), error);
     assert_no_workers(&g);
 }
+
+#[derive(Default)]
+struct OpenInputFailingKernel;
+
+impl Kernel for OpenInputFailingKernel {
+    fn get_contract(c: &mut KernelContract) {
+        c.input_type(0, crate::packet::type_id::I64);
+        c.output_type(0, crate::packet::type_id::I64);
+    }
+
+    fn process(&mut self, c: &mut KernelCtx) -> crate::Result<()> {
+        Err(c.fail("boom with open graph input"))
+    }
+}
+
+#[test]
+fn wait_done_returns_kernel_error_when_graph_inputs_remain_open() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        register_kernel::<OpenInputFailingKernel>("OpenInputFailingKernel").unwrap();
+    });
+
+    for executor in ["ThreadPoolExecutor", "DelegatingExecutor"] {
+        let yaml = format!(
+            "executors:\n  - {{name: ex, type: {executor}}}\nnodes:\n  - {{name: fail, kernel: OpenInputFailingKernel, executor: ex, input_ports: [in], output_ports: [out]}}\ninput_ports: [in]\noutput_ports: [out]\n"
+        );
+        let g = Graph::from_yaml(&yaml).unwrap();
+        g.start().unwrap();
+        let input = g.input("in").unwrap();
+        input.send(Packet::from_i64(1).at(Timestamp(0))).unwrap();
+        // Deliberately leave graph input port open; wait_done must report the kernel error
+        // rather than Error::State("...graph input ports [in] still open...").
+        let error = g
+            .wait_done_timeout(Duration::from_secs(2))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("boom with open graph input"),
+            "executor={executor}: expected kernel error, got `{error}`"
+        );
+    }
+}
+
+static CANCEL_START_OPEN_DROPPED: AtomicUsize = AtomicUsize::new(0);
+static CANCEL_START_CLOSE_CALLED: AtomicUsize = AtomicUsize::new(0);
+static CANCEL_START_GATE: Mutex<(bool, bool)> = Mutex::new((false, false));
+static CANCEL_START_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+unsafe extern "C" fn drop_tracked_open_packet(ptr: *mut std::ffi::c_void) {
+    CANCEL_START_OPEN_DROPPED.fetch_add(1, Ordering::SeqCst);
+    drop(Box::from_raw(ptr as *mut i32));
+}
+
+#[derive(Default)]
+struct OpenEmitterKernel;
+
+impl Kernel for OpenEmitterKernel {
+    fn open(&mut self, c: &mut KernelCtx) -> crate::Result<()> {
+        let ptr = Box::into_raw(Box::new(99i32)) as *mut std::ffi::c_void;
+        let pkt = unsafe { Packet::from_foreign(ptr, 0, Some(drop_tracked_open_packet)) }
+            .at(Timestamp(0));
+        c.emit(0, pkt)?;
+        Ok(())
+    }
+
+    fn process(&mut self, c: &mut KernelCtx) -> crate::Result<()> {
+        c.forward(0, 0)
+    }
+
+    fn close(&mut self, _c: &mut KernelCtx) -> crate::Result<()> {
+        CANCEL_START_CLOSE_CALLED.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct BlockingSecondOpenKernel;
+
+impl Kernel for BlockingSecondOpenKernel {
+    fn open(&mut self, _c: &mut KernelCtx) -> crate::Result<()> {
+        let mut gate = CANCEL_START_GATE.lock().unwrap();
+        gate.0 = true;
+        CANCEL_START_CV.notify_all();
+        while !gate.1 {
+            gate = CANCEL_START_CV.wait(gate).unwrap();
+        }
+        Ok(())
+    }
+
+    fn process(&mut self, c: &mut KernelCtx) -> crate::Result<()> {
+        c.forward(0, 0)
+    }
+}
+
+#[test]
+fn cancelled_start_discards_open_staging_without_invoking_close() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        register_kernel::<OpenEmitterKernel>("OpenEmitterKernel").unwrap();
+        register_kernel::<BlockingSecondOpenKernel>("BlockingSecondOpenKernel").unwrap();
+    });
+    CANCEL_START_OPEN_DROPPED.store(0, Ordering::SeqCst);
+    CANCEL_START_CLOSE_CALLED.store(0, Ordering::SeqCst);
+    *CANCEL_START_GATE.lock().unwrap() = (false, false);
+
+    let g = std::sync::Arc::new(
+        Graph::from_yaml(
+            r#"executors:
+  - {name: cpu, type: ThreadPoolExecutor, num_threads: 1}
+nodes:
+  - {name: a, kernel: OpenEmitterKernel, executor: cpu, input_ports: [in], output_ports: [mid]}
+  - {name: b, kernel: BlockingSecondOpenKernel, executor: cpu, input_ports: [mid], output_ports: [out]}
+input_ports: [in]
+output_ports: [out]
+"#,
+        )
+        .unwrap(),
+    );
+
+    let starter = {
+        let g = g.clone();
+        std::thread::spawn(move || g.start())
+    };
+    {
+        let gate = CANCEL_START_GATE.lock().unwrap();
+        let (mut gate, _) = CANCEL_START_CV
+            .wait_timeout_while(gate, Duration::from_secs(2), |state| !state.0)
+            .unwrap();
+        assert!(gate.0, "second node Open did not start");
+        g.cancel();
+        gate.1 = true;
+        CANCEL_START_CV.notify_all();
+    }
+
+    let err = starter.join().unwrap().unwrap_err();
+    assert!(matches!(err, crate::Error::Cancelled), "got {err:?}");
+    assert_eq!(g.state(), State::Initialized);
+    assert_no_workers(&g);
+    assert_eq!(
+        CANCEL_START_OPEN_DROPPED.load(Ordering::SeqCst),
+        1,
+        "staged Open packet must be released immediately on cancelled start"
+    );
+    assert_eq!(
+        CANCEL_START_CLOSE_CALLED.load(Ordering::SeqCst),
+        0,
+        "cancelled start must not invoke Close before teardown"
+    );
+    drop(g);
+    assert_eq!(
+        CANCEL_START_CLOSE_CALLED.load(Ordering::SeqCst),
+        1,
+        "graph drop must still close already-opened nodes"
+    );
+}

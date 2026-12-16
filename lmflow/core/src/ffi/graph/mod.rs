@@ -285,12 +285,14 @@ pub(super) fn close_slot(g: *mut LMFlowGraph) -> Result<(), Error> {
         return Ok(());
     }
 
-    // Declare completion before the graph so it runs first during unwinding as well as
-    // normal return. The registry entry is removed only after the graph has been dropped.
+    // Declare completion before the moved `graph` binding so both normal return and
+    // unwinding finish dropping the graph before marking the slot closed and removing
+    // its registry entry.
     let _completion = CloseCompletion {
         slot: Arc::clone(&slot),
         handle_id: g as usize,
     };
+    let graph = graph;
     if let Some(graph) = graph.as_ref() {
         // Unblock waits and make a start that is currently inside Open observe
         // cancellation before it can publish Running. Shutdown itself happens only
@@ -332,4 +334,80 @@ pub(super) fn graph_of(g: *mut LMFlowGraph) -> Option<AdmittedGraph> {
         graph,
         _operation: operation,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel_api::{register_kernel, Kernel, KernelCtx};
+    use std::ffi::CString;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::{Arc, Once};
+
+    #[derive(Default)]
+    struct ObserverDropTestKernel;
+
+    impl Kernel for ObserverDropTestKernel {
+        fn process(&mut self, c: &mut KernelCtx) -> crate::Result<()> {
+            c.forward(0, 0)
+        }
+    }
+
+    #[test]
+    fn reentrant_close_from_rust_observer_drop_is_rejected_without_deadlock() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            register_kernel::<ObserverDropTestKernel>("ObserverDropTestKernel").unwrap();
+        });
+        let yaml = CString::new(
+            r#"executors:
+  - {name: cpu, type: ThreadPoolExecutor, num_threads: 1}
+nodes:
+  - {name: p, kernel: ObserverDropTestKernel, executor: cpu, input_ports: [in], output_ports: [out]}
+input_ports: [in]
+output_ports: [out]
+"#,
+        )
+        .unwrap();
+        let g = lmflow_graph_new();
+        assert!(!g.is_null());
+        assert_eq!(
+            unsafe { lmflow_graph_init_from_yaml(g, yaml.as_ptr()) },
+            crate::status::code::OK
+        );
+
+        let reentrant_status = Arc::new(AtomicI32::new(-1));
+        struct DropCloser {
+            handle: usize,
+            status: Arc<AtomicI32>,
+        }
+        impl Drop for DropCloser {
+            fn drop(&mut self) {
+                let st = unsafe { lmflow_internal_graph_close(self.handle as *mut LMFlowGraph) };
+                self.status.store(st, Ordering::SeqCst);
+            }
+        }
+
+        let guard = DropCloser {
+            handle: g as usize,
+            status: Arc::clone(&reentrant_status),
+        };
+        {
+            let admitted = graph_of(g).expect("graph must be admitted");
+            admitted
+                .observe("out", move |_pkt| {
+                    let _ = &guard;
+                })
+                .unwrap();
+        }
+
+        assert_eq!(
+            unsafe { lmflow_internal_graph_close(g) },
+            crate::status::code::OK
+        );
+        assert_eq!(
+            reentrant_status.load(Ordering::SeqCst),
+            Error::State(String::new()).code()
+        );
+    }
 }

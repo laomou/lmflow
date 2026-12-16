@@ -1097,7 +1097,7 @@ class Graph {
   void set_wakeup_callback(const py::object& callback) {
     auto call = acquire_call();
     if (callback.is_none()) {
-      std::shared_ptr<py::function> previous;
+      std::shared_ptr<py::object> previous;
       {
         std::lock_guard<std::mutex> lock(callbacks_mutex_);
         if (callbacks_closed_) throw std::runtime_error("graph is closed");
@@ -1117,8 +1117,11 @@ class Graph {
       return;
     }
 
-    auto next = std::make_shared<py::function>(py::reinterpret_borrow<py::function>(callback));
-    std::shared_ptr<py::function> previous;
+    if (!PyCallable_Check(callback.ptr())) {
+      throw py::type_error("wakeup callback must be callable or None");
+    }
+    auto next = std::make_shared<py::object>(callback);
+    std::shared_ptr<py::object> previous;
     {
       std::lock_guard<std::mutex> lock(callbacks_mutex_);
       if (callbacks_closed_) throw std::runtime_error("graph is closed");
@@ -1132,7 +1135,7 @@ class Graph {
     }
     if (status != LMFLOW_OK) {
       std::lock_guard<std::mutex> lock(callbacks_mutex_);
-      if (wakeup_callback_ == next) wakeup_callback_ = previous;
+      if (!callbacks_closed_ && wakeup_callback_ == next) wakeup_callback_ = previous;
     }
     check(status, "set_wakeup_callback");
   }
@@ -1200,6 +1203,9 @@ class Graph {
         if (closing_) {
           py::gil_scoped_release unlock;
           close_cv_.wait(lock, [this] { return closed_ || !closing_; });
+          // Release state_mutex_ before ~gil_scoped_release reacquires the GIL,
+          // otherwise a GIL-holding thread entering close()/state() deadlocks.
+          lock.unlock();
           continue;
         }
         closing_ = true;
@@ -1214,9 +1220,9 @@ class Graph {
       {
         py::gil_scoped_release unlock;
         if (graph) {
-          lmflow_graph_cancel(graph);
           // Keep g_ valid throughout native teardown: kernel Close/destroy callbacks
           // may reenter close(), and the graph-specific query must still identify them.
+          // close_slot cancels immediately after begin_close().
           status = lmflow_internal_graph_close(graph);
         }
       }
@@ -1246,7 +1252,7 @@ class Graph {
       close_cv_.notify_all();
 
       // Move the objects out under the registry lock, then drop them without that lock.
-      std::shared_ptr<py::function> wakeup;
+      std::shared_ptr<py::object> wakeup;
       std::list<std::shared_ptr<py::function>> observers;
       {
         std::lock_guard<std::mutex> lock(callbacks_mutex_);
@@ -1275,7 +1281,7 @@ class Graph {
     callback::run_void(
         "wakeup", "lmflow: wakeup callback raised an exception", [&] {
           auto* self = static_cast<Graph*>(user);
-          std::shared_ptr<py::function> slot;
+          std::shared_ptr<py::object> slot;
           {
             std::lock_guard<std::mutex> lock(self->callbacks_mutex_);
             slot = self->wakeup_callback_;
@@ -1293,7 +1299,7 @@ class Graph {
   mutable std::mutex callbacks_mutex_;
   bool callbacks_closed_ = false;
   std::list<std::shared_ptr<py::function>> observers_;
-  std::shared_ptr<py::function> wakeup_callback_;
+  std::shared_ptr<py::object> wakeup_callback_;
 };
 
 py::tuple Context::new_buffer(const std::vector<int64_t>& shape, const py::object& dtype) {

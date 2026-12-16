@@ -2070,7 +2070,7 @@ class AsyncGraphCloseTests(unittest.TestCase):
                     g.close()
             finally:
                 setup_release.set()
-                await asyncio.to_thread(starter.join, 3.0)
+                await _to_thread(starter.join, 3.0)
 
             self.assertFalse(starter.is_alive(), "driver setup did not leave")
             self.assertEqual(errors, [])
@@ -2399,6 +2399,199 @@ for _ in range(40):
             0,
             msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
         )
+
+    def test_set_wakeup_callback_rejects_non_callable(self):
+        called = []
+        with graph(one_node("TDouble")) as g:
+            g._g.set_wakeup_callback(lambda: called.append(True))
+            with self.assertRaises(TypeError):
+                g._g.set_wakeup_callback(123)
+            g.cancel()
+            self.assertEqual(called, [True])
+
+    def test_ensure_running_rejects_same_thread_reentrancy(self):
+        async def scenario():
+            g = lmflow.Graph()
+            driver = g._get_async_driver()
+            reentry_errors = []
+
+            class ReentrantSetupNative(self._FakeNative):
+                def set_wakeup_callback(self, callback) -> None:
+                    if callback is not None:
+                        try:
+                            driver.ensure_running()
+                        except RuntimeError as error:
+                            reentry_errors.append(str(error))
+                    super().set_wakeup_callback(callback)
+
+            native = ReentrantSetupNative()
+            native.reject_close = False
+            g._g = native
+            driver.ensure_running()
+            self.assertEqual(len(reentry_errors), 1)
+            self.assertIn("cannot be reentered on the same thread", reentry_errors[0])
+            g.close()
+
+        asyncio.run(scenario())
+
+    def test_concurrent_close_with_gil_holding_finalizer_does_not_deadlock(self):
+        script = r'''
+import threading
+import lmflow
+
+YAML = """
+executors:
+  - { name: cpu, type: ThreadPoolExecutor, num_threads: 1 }
+nodes:
+  - { name: n, kernel: PassThroughKernel, executor: cpu, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+"""
+
+class ReenteringObserver:
+    def __init__(self, graph):
+        self.graph = graph
+
+    def __call__(self, packet):
+        pass
+
+    def __del__(self):
+        # Runs while the winning closer holds the GIL right after close_cv_.notify_all().
+        # A concurrent closer waking from close_cv_.wait() must not hold state_mutex_
+        # while reacquiring the GIL, or this re-entry into state/close deadlocks.
+        try:
+            _ = self.graph.state
+        except RuntimeError:
+            pass
+        self.graph.close()
+
+for _ in range(30):
+    g = lmflow.Graph.from_yaml(YAML)
+    g.observe("out", ReenteringObserver(g))
+    g.start()
+    barrier = threading.Barrier(4)
+    errors = []
+
+    def close_worker():
+        barrier.wait()
+        try:
+            g.close()
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=close_worker, daemon=True) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=3.0)
+    assert all(not t.is_alive() for t in threads), "concurrent close deadlocked on GIL/state_mutex_"
+    assert not errors, errors
+'''
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+        )
+
+    def test_async_events_closes_cleanly_on_external_close(self):
+        async def scenario():
+            g = graph(
+                """
+executors:
+  - { name: host, type: DelegatingExecutor }
+nodes:
+  - { name: n, kernel: TDouble, executor: host, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+"""
+            )
+            events = g.events("out")
+            g.start()
+            g.input("in").send(5, ts=0)
+            g.close_all_inputs()
+            g.wait_done(timeout=3.0)
+            # Drain first packet, then close the graph externally before draining DoneEvent.
+            first = await asyncio.wait_for(events.__anext__(), timeout=1.0)
+            self.assertIsInstance(first, lmflow.PacketEvent)
+            self.assertEqual(first.packet.as_int(), 10)
+            g.close()
+            # Buffered bound and DoneEvent must still drain cleanly without raising "graph is closed".
+            bound = await asyncio.wait_for(events.__anext__(), timeout=1.0)
+            self.assertIsInstance(bound, lmflow.TimestampBoundEvent)
+            self.assertEqual(bound.timestamp, 1)
+            done = await asyncio.wait_for(events.__anext__(), timeout=1.0)
+            self.assertIsInstance(done, lmflow.DoneEvent)
+            self.assertTrue(events._done)
+
+            # Closing an unfinished graph while events is waiting surfaces cancellation
+            # and closes the local poller instead of raising "graph is closed" or leaking it.
+            g2 = graph(
+                """
+executors:
+  - { name: host, type: DelegatingExecutor }
+nodes:
+  - { name: n, kernel: TDouble, executor: host, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+"""
+            )
+            events2 = g2.events("out")
+            g2.close()
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                await asyncio.wait_for(events2.__anext__(), timeout=1.0)
+            self.assertTrue(events2._done)
+
+        asyncio.run(scenario())
+
+    def test_async_driver_construction_does_not_require_running_event_loop(self):
+        # Python 3.8/3.9 raises RuntimeError inside asyncio.Event() when no loop is set on the thread.
+        errors = []
+
+        def worker():
+            try:
+                g = lmflow.Graph()
+                driver = g._get_async_driver()
+                self.assertIsNone(driver._changed)
+                g.close()
+            except BaseException as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+
+    def test_close_blocks_lazy_async_driver_creation_while_closing(self):
+        entered_close = threading.Event()
+        allow_finish = threading.Event()
+        driver_errors = []
+
+        class BlockingCloseNative(self._FakeNative):
+            def close(self) -> None:
+                entered_close.set()
+                allow_finish.wait(timeout=2.0)
+
+        g = lmflow.Graph()
+        g._g = BlockingCloseNative()
+        closer = threading.Thread(target=g.close, daemon=True)
+        closer.start()
+        self.assertTrue(entered_close.wait(timeout=2.0))
+        try:
+            g._get_async_driver()
+        except RuntimeError as error:
+            driver_errors.append(str(error))
+        allow_finish.set()
+        closer.join(timeout=2.0)
+        self.assertFalse(closer.is_alive())
+        self.assertEqual(driver_errors, ["graph is closing"])
+        self.assertIsNone(g._async_driver)
 
 
 class GraphCloseConcurrencyTests(unittest.TestCase):

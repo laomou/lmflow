@@ -91,7 +91,7 @@ impl PollerInner {
                         self.begin_block(graph, queued);
                     }
                     if !self.active.load(Ordering::SeqCst)
-                        || !self.accepting_data.load(Ordering::SeqCst)
+                        || (!self.accepting_data.load(Ordering::SeqCst) && !is_done_event(&packet))
                         || graph.shared.is_cancelled()
                         || graph.shared.has_error()
                     {
@@ -372,7 +372,6 @@ impl OutputSubscription {
         if registry.closed {
             return Err(Error::Closed);
         }
-        self.refresh_timestamp_bound_subscriber(&registry);
         if poller.observe_timestamp_bounds {
             self.has_timestamp_bound_subscriber
                 .store(true, Ordering::Relaxed);
@@ -658,16 +657,23 @@ impl OutputSubscription {
             }
         };
 
-        if let Err(message) = self.advance_published_bound(&graph.edges[edge_id], Timestamp::done())
-        {
-            Self::record_bound_error(graph, message);
+        // Wake any producer blocked on PollerOverflow::Block immediately after sealing,
+        // before publishing Done or invoking host observers.
+        graph.notify_activity();
+        match self.advance_published_bound(&graph.edges[edge_id], Timestamp::done()) {
+            Ok(true) => {
+                self.push_bound(
+                    graph,
+                    edge_id,
+                    &snapshot,
+                    &Packet::empty().at(Timestamp::done()),
+                );
+            }
+            Ok(false) => {}
+            Err(message) => {
+                Self::record_bound_error(graph, message);
+            }
         }
-        self.push_bound(
-            graph,
-            edge_id,
-            &snapshot,
-            &Packet::empty().at(Timestamp::done()),
-        );
         for poller in &snapshot.pollers {
             poller.closed.store(true, Ordering::SeqCst);
         }
@@ -964,5 +970,95 @@ output_ports: [out]
         wait_until(|| poller.is_closed());
         closer.join().unwrap();
         assert!(poller.try_next_event().is_none());
+    }
+
+    #[test]
+    fn close_delivers_done_event_after_full_block_poller_drains() {
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let graph = graph();
+        let edge = graph.inner.output_by_name["out"];
+        let inner = Arc::new(PollerInner {
+            edge,
+            edge_name: "out".to_string(),
+            queue: Default::default(),
+            closed: AtomicBool::new(false),
+            accepting_data: AtomicBool::new(true),
+            capacity: Some(1),
+            overflow: PollerOverflow::Block,
+            block_timeout: Some(Duration::from_secs(5)),
+            dropped: AtomicU64::new(0),
+            block_backpressure: BackpressureStats::default(),
+            active: AtomicBool::new(true),
+            observe_timestamp_bounds: true,
+        });
+        graph.inner.edges[edge]
+            .subscription
+            .register_poller(inner.clone())
+            .unwrap();
+        assert!(inner.push(&graph.inner, Packet::from_i64(1).at(Timestamp(0))));
+
+        let closer = {
+            let graph = graph.inner.clone();
+            thread::spawn(move || graph.edges[edge].subscription.close(&graph, edge))
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !inner
+            .block_backpressure
+            .snapshot(graph.inner.epoch_us())
+            .blocked
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for close() Done push to block on full poller"
+            );
+            thread::yield_now();
+        }
+
+        let first = inner
+            .pop(&graph.inner)
+            .expect("expected buffered Packet(1)");
+        assert_eq!(first.as_i64(), Some(1));
+        closer.join().unwrap();
+        let done = inner
+            .pop(&graph.inner)
+            .expect("expected terminal Done packet");
+        assert!(done.is_empty());
+        assert_eq!(done.timestamp(), Timestamp::done());
+        assert!(inner.pop(&graph.inner).is_none());
+    }
+
+    #[test]
+    fn close_does_not_duplicate_done_event_after_explicit_done_bound() {
+        use std::sync::atomic::AtomicUsize;
+
+        let graph = graph();
+        let poller = graph.add_poller_with_timestamp_bounds("out").unwrap();
+        let observer_done = Arc::new(AtomicUsize::new(0));
+        let seen = observer_done.clone();
+        graph
+            .observe_with_timestamp_bounds("out", move |packet| {
+                if packet.timestamp() == Timestamp::done() {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .unwrap();
+
+        let edge = graph.inner.output_by_name["out"];
+        graph.inner.edges[edge]
+            .subscription
+            .publish_bound(&graph.inner, edge, Timestamp::done());
+        graph.inner.edges[edge]
+            .subscription
+            .close(&graph.inner, edge);
+
+        assert_eq!(observer_done.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            poller.next_event(),
+            Some(crate::OutputEvent::Done)
+        ));
+        assert!(poller.next_event().is_none());
     }
 }

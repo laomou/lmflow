@@ -256,7 +256,9 @@ class _AsyncGraphDriver:
         self._graph = graph
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wakeup: asyncio.Event | None = None
-        self._changed = asyncio.Event()
+        # Defer asyncio.Event construction until a running loop exists (Python 3.8/3.9
+        # calls get_event_loop() inside asyncio.Event.__init__).
+        self._changed: asyncio.Event | None = None
         self._generation = 0
         self._task: asyncio.Task[None] | None = None
         # This gate coordinates Python pump admission with close intent. It is not
@@ -265,12 +267,18 @@ class _AsyncGraphDriver:
         self._state = self._NEW
         self._state_before_close = self._NEW
         self._starting = False
+        self._starting_thread: int | None = None
+
+    def is_closing_or_closed(self) -> bool:
+        with self._condition:
+            return self._state in (self._CLOSING, self._CLOSED)
 
     def _publish(self) -> None:
         changed = self._changed
         self._generation += 1
-        self._changed = asyncio.Event()
-        changed.set()
+        self._changed = asyncio.Event() if self._loop is not None else None
+        if changed is not None:
+            changed.set()
 
     def _signal_loop(self) -> None:
         loop = self._loop
@@ -291,6 +299,10 @@ class _AsyncGraphDriver:
                 if self._state == self._CLOSED:
                     raise RuntimeError("graph is closed")
                 if self._starting:
+                    if self._starting_thread == threading.get_ident():
+                        raise RuntimeError(
+                            "async driver setup cannot be reentered on the same thread"
+                        )
                     self._condition.wait()
                     continue
                 if self._task is not None and not self._task.done():
@@ -314,6 +326,7 @@ class _AsyncGraphDriver:
                 previous_wakeup = self._wakeup
                 previous_changed = self._changed
                 self._starting = True
+                self._starting_thread = threading.get_ident()
                 self._state = self._RUNNING
                 self._loop = loop
                 self._wakeup = asyncio.Event()
@@ -357,14 +370,19 @@ class _AsyncGraphDriver:
                     self._changed = previous_changed
                 elif self._state == self._CLOSING:
                     # If close later rolls back, it must not resume a driver whose
-                    # setup failed. Preserve the pre-setup state for that rollback.
+                    # setup failed. Preserve the pre-setup state and loop handles.
                     self._state_before_close = previous_state
+                    self._loop = previous_loop
+                    self._wakeup = previous_wakeup
+                    self._changed = previous_changed
                 self._starting = False
+                self._starting_thread = None
                 self._condition.notify_all()
             raise
         else:
             with self._condition:
                 self._starting = False
+                self._starting_thread = None
                 self._condition.notify_all()
 
     def _pump_step(self) -> bool:
@@ -511,6 +529,9 @@ class _AsyncGraphDriver:
         self.ensure_running()
         while self._generation == generation:
             changed = self._changed
+            if changed is None:
+                changed = asyncio.Event()
+                self._changed = changed
             if self._generation != generation:
                 break
             await changed.wait()
@@ -571,12 +592,11 @@ class AsyncOutputEvents(AsyncIterator[OutputEvent]):
     async def __anext__(self) -> OutputEvent:
         if self._done:
             raise StopAsyncIteration
-        driver = self._graph._get_async_driver()
-        driver.ensure_running()
-        generation = driver.generation
         while True:
             if self._done:
                 raise StopAsyncIteration
+            driver = self._graph._async_driver
+            generation = driver.generation if driver is not None else -1
             try:
                 packet = self._poller.try_next()
             except BaseException:
@@ -593,15 +613,66 @@ class AsyncOutputEvents(AsyncIterator[OutputEvent]):
                         self._poller.try_next()
                     finally:
                         self._close_local()
-                    if self._graph.state == GraphState.TERMINATED:
-                        self._graph.wait_done()
+                    if not self._graph._is_closing_or_closed():
+                        try:
+                            if self._graph.state == GraphState.TERMINATED:
+                                self._graph.wait_done()
+                        except RuntimeError as error:
+                            if not (
+                                self._graph._is_closing_or_closed()
+                                and str(error) == "graph is closed"
+                            ):
+                                raise
                     return DoneEvent()
                 return TimestampBoundEvent(packet.timestamp)
-            if self._graph.state == GraphState.TERMINATED:
+            if self._graph._is_closing_or_closed():
                 self._close_local()
-                self._graph.wait_done()
+                raise asyncio.CancelledError()
+            try:
+                terminated = self._graph.state == GraphState.TERMINATED
+            except RuntimeError as error:
+                self._close_local()
+                if (
+                    self._graph._is_closing_or_closed()
+                    and str(error) == "graph is closed"
+                ):
+                    raise asyncio.CancelledError() from None
+                raise
+            if terminated:
+                self._close_local()
+                if not self._graph._is_closing_or_closed():
+                    try:
+                        self._graph.wait_done()
+                    except RuntimeError as error:
+                        if not (
+                            self._graph._is_closing_or_closed()
+                            and str(error) == "graph is closed"
+                        ):
+                            raise
                 raise StopAsyncIteration
-            generation = await driver.wait_for_change(generation)
+            if driver is None:
+                try:
+                    driver = self._graph._get_async_driver()
+                    driver.ensure_running()
+                except RuntimeError as error:
+                    if self._graph._is_closing_or_closed() and str(error) in (
+                        "graph is closed",
+                        "graph is closing",
+                    ):
+                        self._close_local()
+                        raise asyncio.CancelledError() from None
+                    raise
+                continue
+            try:
+                await driver.wait_for_change(generation)
+            except RuntimeError as error:
+                if self._graph._is_closing_or_closed() and str(error) in (
+                    "graph is closed",
+                    "graph is closing",
+                ):
+                    self._close_local()
+                    raise asyncio.CancelledError() from None
+                raise
 
 
 # ---------------------------------------------------------------- 算子
@@ -731,6 +802,8 @@ class Graph:
     def __init__(self) -> None:
         self._g = _native.Graph()
         self._closed = False
+        self._closing = False
+        self._driver_lock = threading.Lock()
         self._async_driver: _AsyncGraphDriver | None = None
         self._close_state = threading.local()
 
@@ -780,7 +853,13 @@ class Graph:
             self._g.close()
             return
 
-        driver = self._async_driver
+        with self._driver_lock:
+            if self._closed:
+                return
+            driver = self._async_driver
+            claimed_no_driver = driver is None and not self._closing
+            if claimed_no_driver:
+                self._closing = True
         prepared = driver.prepare_close() if driver is not None else False
         self._close_state.active = True
         try:
@@ -790,8 +869,14 @@ class Graph:
             except BaseException:
                 if prepared:
                     driver.rollback_close()
+                elif claimed_no_driver:
+                    with self._driver_lock:
+                        self._closing = False
                 raise
-            self._closed = True
+            with self._driver_lock:
+                self._closed = True
+                self._closing = False
+                driver = self._async_driver
             if driver is not None:
                 driver.finish_close()
         finally:
@@ -974,12 +1059,19 @@ class Graph:
         driver = self._get_async_driver()
 
         async def cancel_and_wait(reason: str) -> None:
-            # Graph.close() commits the wrapper state before cancelling the shared
-            # driver. Its waiters must preserve CancelledError instead of trying to
-            # cancel an already-freed native graph.
-            if self._closed:
+            # Graph.close() commits or begins closing the wrapper before cancelling the
+            # shared driver. Its waiters must preserve CancelledError/Timeout instead of
+            # failing with "graph is closed" / "graph is closing".
+            if self._is_closing_or_closed():
                 return
-            self.cancel()
+            try:
+                self.cancel()
+            except RuntimeError as error:
+                if self._is_closing_or_closed() and str(error) == "graph is closed":
+                    return
+                raise
+            if self._is_closing_or_closed():
+                return
             cleanup_coro = driver.wait_terminated()
             try:
                 cleanup = asyncio.create_task(cleanup_coro)
@@ -988,6 +1080,13 @@ class Graph:
                 return
             try:
                 await asyncio.wait_for(asyncio.shield(cleanup), timeout=cancel_grace)
+            except RuntimeError as error:
+                if self._is_closing_or_closed() and str(error) in (
+                    "graph is closed",
+                    "graph is closing",
+                ):
+                    return
+                raise
             except asyncio.TimeoutError:
                 warnings.warn(
                     f"run_async {reason} grace expired before the graph terminated; "
@@ -1017,9 +1116,14 @@ class Graph:
             # cancellation is delivered. The drive task can therefore finish
             # normally in this race; preserve the same CancelledError contract
             # instead of querying the already-freed native graph.
-            if self._closed:
+            if self._is_closing_or_closed():
                 raise asyncio.CancelledError()
-            self.wait_done()
+            try:
+                self.wait_done()
+            except RuntimeError as error:
+                if self._is_closing_or_closed() and str(error) == "graph is closed":
+                    raise asyncio.CancelledError() from None
+                raise
         except asyncio.TimeoutError as timed_out:
             await cancel_and_wait("timeout")
             raise Timeout(f"run_async timed out after {timeout} seconds") from timed_out
@@ -1033,10 +1137,21 @@ class Graph:
                     uncancel()
             raise cancelled
 
+    def _is_closing_or_closed(self) -> bool:
+        if self._closed or self._closing:
+            return True
+        driver = self._async_driver
+        return driver is not None and driver.is_closing_or_closed()
+
     def _get_async_driver(self) -> _AsyncGraphDriver:
-        if self._async_driver is None:
-            self._async_driver = _AsyncGraphDriver(self)
-        return self._async_driver
+        with self._driver_lock:
+            if self._closed:
+                raise RuntimeError("graph is closed")
+            if self._closing:
+                raise RuntimeError("graph is closing")
+            if self._async_driver is None:
+                self._async_driver = _AsyncGraphDriver(self)
+            return self._async_driver
 
     # ---- 内省 ----
 

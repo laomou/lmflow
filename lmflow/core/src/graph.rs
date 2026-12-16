@@ -213,9 +213,13 @@ impl GraphInner {
             .iter()
             .map(|edge| edge.subscription.take_observers())
             .collect();
-        // Dropping host closures can run arbitrary destructors. Never do it under an engine lock.
-        drop(observers);
-        drop(wakeup);
+        // Dropping host closures can run arbitrary destructors. Never do it under an engine
+        // lock, and keep this graph on the callback stack so a finalizer cannot deadlock on
+        // reentrant free while teardown is still in progress.
+        runtime::with_graph_callback(self.shared.graph_id(), || {
+            drop(observers);
+            drop(wakeup);
+        });
     }
 
     #[inline]
@@ -263,11 +267,19 @@ impl Drop for GraphOwner {
         // The owning Graph handle is responsible for shutdown. Internal snapshots do not
         // clone this owner, so their final drop cannot defer or duplicate shutdown.
         let inner = &self.inner;
+        let needs_shutdown = {
+            let state = inner.state.lock().expect("state lock poisoned");
+            if *state != State::Terminated {
+                inner.shared.cancel();
+                true
+            } else {
+                false
+            }
+        };
         // Retained Input/Poller handles can outlive this owner. Permanently close the host
         // callback gate before teardown so their late activity cannot reach freed user pointers.
         inner.quiesce_host_callbacks();
-        if *inner.state.lock().expect("state lock poisoned") != State::Terminated {
-            inner.shared.cancel();
+        if needs_shutdown {
             for node in &inner.nodes {
                 node.source_waiting.store(false, Ordering::SeqCst);
                 node.source_wait_reason.store(0, Ordering::Relaxed);
@@ -406,13 +418,14 @@ impl Graph {
     pub fn cancel(&self) {
         // Cancellation after normal completion must not rewrite the terminal result.
         // Serialize the decision with the scheduler's transition to Terminated.
-        {
+        let started = {
             let state = self.inner.state.lock().expect("state lock poisoned");
             if *state == State::Terminated {
                 return;
             }
             self.inner.shared.cancel();
-        }
+            *state != State::Initialized
+        };
         for node in &self.inner.nodes {
             node.source_waiting.store(false, Ordering::SeqCst);
             node.source_wait_reason.store(0, Ordering::Relaxed);
@@ -422,7 +435,12 @@ impl Graph {
         for executor in &self.inner.executors {
             executor.clear_delayed();
         }
-        self.inner.resume_blocked_flushes();
+        // Only resume blocked flushes once start() has published Running. If cancel()
+        // raced with an in-flight start() that is still Initialized, start() owns the
+        // BlockedFlush::Open reservations and will roll them back without invoking Close.
+        if started {
+            self.inner.resume_blocked_flushes();
+        }
         self.inner.finish_all_backpressure_blocks();
         self.inner.notify_activity();
         self.inner.request_wakeup();

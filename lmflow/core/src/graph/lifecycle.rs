@@ -388,6 +388,9 @@ impl GraphInner {
         // Free may cancel the graph while Open is blocked in a host callback. Do not
         // publish Running or reserve scheduler state after that shutdown request.
         if self.shared.is_cancelled() {
+            for node in &self.nodes {
+                unsafe { node.ctx_slot(0) }.discard_staging();
+            }
             abort_started();
             return Err(Error::Cancelled);
         }
@@ -426,9 +429,25 @@ impl GraphInner {
         };
         if cancelled {
             // Open reservations and close candidates were published before the final
-            // cancellation check. Retire them and join the workers so a cancelled start
-            // cannot leave BlockedFlush::Open state behind for teardown or a later reset.
-            self.resume_blocked_flushes();
+            // cancellation check, while state remained Initialized. Roll them back directly
+            // rather than calling resume_blocked_flushes() (which would invoke finish ->
+            // maybe_close -> KernelPhase::Close while start has not even published Running).
+            for &i in &open_outputs {
+                let node = &self.nodes[i];
+                unsafe { node.ctx_slot(0) }.discard_staging();
+                let mut sched = node.sched.lock().expect("scheduler lock poisoned");
+                if matches!(sched.blocked_flush, Some(BlockedFlush::Open)) {
+                    sched.blocked_flush = None;
+                    sched.in_flight -= 1;
+                    if !sched.free_slots.contains(&0) {
+                        sched.free_slots.push(0);
+                    }
+                    self.blocked_flush_nodes
+                        .lock()
+                        .expect("blocked flush lock poisoned")
+                        .remove(&i);
+                }
+            }
             for i in 0..self.nodes.len() {
                 self.clear_close_candidate(i);
             }
@@ -611,7 +630,10 @@ impl GraphInner {
                     .filter(|&&e| !self.edges[e].is_closed())
                     .map(|&e| self.edges[e].name.as_str())
                     .collect();
-                if !inputs_open.is_empty() && !self.shared.is_cancelled() {
+                if !inputs_open.is_empty()
+                    && !self.shared.is_cancelled()
+                    && !self.shared.has_error()
+                {
                     return Err(Error::State(format!(
                         "wait_done: graph input ports [{}] still open, the graph won't finish on its own -- \
                          call close_input/close_all_inputs first",
