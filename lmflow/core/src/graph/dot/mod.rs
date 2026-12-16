@@ -229,12 +229,7 @@ impl GraphInner {
             hotspots.dropped = hotspots
                 .dropped
                 .saturating_add(edge.dropped.load(Ordering::Relaxed));
-            for poller in edge
-                .pollers
-                .lock()
-                .expect("poller list lock poisoned")
-                .iter()
-            {
+            for poller in edge.subscription.pollers() {
                 if poller.block_backpressure.snapshot(now_us).blocked {
                     hotspots.blocked += 1;
                 }
@@ -845,13 +840,7 @@ impl GraphInner {
                 }
             }
             if diagnostics {
-                for (poller_index, poller) in e
-                    .pollers
-                    .lock()
-                    .expect("poller list lock poisoned")
-                    .iter()
-                    .enumerate()
-                {
+                for (poller_index, poller) in e.subscription.pollers().into_iter().enumerate() {
                     let stats = poller
                         .block_backpressure
                         .snapshot(snapshot_us.expect("statistics snapshot timestamp exists"));

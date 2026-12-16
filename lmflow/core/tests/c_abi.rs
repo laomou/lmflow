@@ -249,6 +249,315 @@ fn graph_free_waits_for_start_blocked_in_open_and_cancels_it() {
     unsafe { lmflow_poller_free(poller) };
 }
 
+#[test]
+fn graph_concurrent_free_callers_wait_for_same_teardown() {
+    register_test_kernels();
+    *CABI_CONCURRENT_FREE_BLOCK_STATE.lock().unwrap() = (false, false);
+
+    let graph = lmflow_graph_new();
+    let yaml = cs(
+        "executors:\n  - { name: manual, type: DelegatingExecutor }\nnodes:\n  - { name: n, kernel: CAbiConcurrentFreeBlockingPass, executor: manual, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
+    );
+    let input = unsafe {
+        assert!(!graph.is_null());
+        assert_eq!(lmflow_graph_init_from_yaml(graph, yaml.as_ptr()), 0);
+        assert_eq!(lmflow_graph_start(graph), 0);
+        let input = lmflow_graph_input(graph, c"in".as_ptr());
+        assert!(!input.is_null());
+        assert_eq!(lmflow_input_send(input, lmflow_packet_from_i64(1, 0)), 0);
+        input
+    };
+
+    let pump_handle = graph as usize;
+    let pumper = std::thread::spawn(move || {
+        unsafe { lmflow_graph_pump_step(pump_handle as *mut LMFlowGraph) };
+    });
+    {
+        let state = CABI_CONCURRENT_FREE_BLOCK_STATE.lock().unwrap();
+        let (state, _) = CABI_CONCURRENT_FREE_BLOCK_CHANGED
+            .wait_timeout_while(state, Duration::from_secs(2), |state| !state.0)
+            .unwrap();
+        assert!(state.0, "blocking kernel did not start");
+    }
+
+    let barrier = Arc::new(Barrier::new(3));
+    let free_handle = graph as usize;
+    let mut free_receivers = Vec::new();
+    for _ in 0..2 {
+        let worker_barrier = barrier.clone();
+        let (free_tx, free_rx) = mpsc::channel();
+        free_receivers.push(free_rx);
+        std::thread::spawn(move || {
+            worker_barrier.wait();
+            unsafe { lmflow_graph_free(free_handle as *mut LMFlowGraph) };
+            free_tx.send(()).unwrap();
+        });
+    }
+    barrier.wait();
+
+    for free_rx in &free_receivers {
+        assert!(
+            matches!(
+                free_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "a concurrent free returned before the admitted kernel finished"
+        );
+    }
+
+    {
+        let mut state = CABI_CONCURRENT_FREE_BLOCK_STATE.lock().unwrap();
+        state.1 = true;
+        CABI_CONCURRENT_FREE_BLOCK_CHANGED.notify_all();
+    }
+    pumper.join().expect("graph pumper panicked");
+    for (index, free_rx) in free_receivers.into_iter().enumerate() {
+        assert_eq!(
+            free_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(()),
+            "concurrent free caller {index} did not observe teardown completion"
+        );
+    }
+
+    unsafe {
+        assert_ne!(
+            lmflow_input_send(input, make_int_packet(2, 1)),
+            0,
+            "an input retained across concurrent free must reject sends after both calls return"
+        );
+        lmflow_input_free(input);
+    }
+}
+
+#[test]
+fn graph_reentrant_free_from_process_is_a_reported_noop() {
+    register_test_kernels();
+    CABI_REENTRANT_PROCESS_CALLED.store(false, Ordering::Release);
+    *CABI_REENTRANT_PROCESS_ERROR.lock().unwrap() = String::new();
+
+    let graph = lmflow_graph_new();
+    let yaml = cs(
+        "nodes:\n  - { name: n, kernel: CAbiReentrantFreePass, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
+    );
+    let input = unsafe {
+        assert!(!graph.is_null());
+        assert_eq!(lmflow_graph_init_from_yaml(graph, yaml.as_ptr()), 0);
+        CABI_REENTRANT_PROCESS_GRAPH.store(graph as usize, Ordering::Release);
+        assert_eq!(lmflow_graph_start(graph), 0);
+        let input = lmflow_graph_input(graph, c"in".as_ptr());
+        assert!(!input.is_null());
+        assert_eq!(lmflow_input_send(input, lmflow_packet_from_i64(7, 0)), 0);
+        assert_eq!(lmflow_graph_wait_until_idle(graph), 0, "{}", last_error());
+        input
+    };
+
+    assert!(CABI_REENTRANT_PROCESS_CALLED.load(Ordering::Acquire));
+    assert!(CABI_REENTRANT_PROCESS_ERROR
+        .lock()
+        .unwrap()
+        .contains("cannot free a graph from one of its own callbacks"));
+    unsafe {
+        lmflow_graph_close_all_inputs(graph);
+        assert_eq!(lmflow_graph_wait_done(graph), 0, "{}", last_error());
+        lmflow_input_free(input);
+        lmflow_graph_free(graph);
+    }
+    CABI_REENTRANT_PROCESS_GRAPH.store(0, Ordering::Release);
+}
+
+#[test]
+fn graph_reentrant_free_from_teardown_destroy_does_not_deadlock() {
+    register_test_kernels();
+    CABI_REENTRANT_DESTROY_CALLED.store(false, Ordering::Release);
+    *CABI_REENTRANT_DESTROY_ERROR.lock().unwrap() = String::new();
+
+    let graph = lmflow_graph_new();
+    let yaml = cs(
+        "nodes:\n  - { name: n, kernel: CAbiReentrantFreeDestroy, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
+    );
+    unsafe {
+        assert!(!graph.is_null());
+        assert_eq!(lmflow_graph_init_from_yaml(graph, yaml.as_ptr()), 0);
+        CABI_REENTRANT_DESTROY_GRAPH.store(graph as usize, Ordering::Release);
+        assert_eq!(lmflow_graph_start(graph), 0);
+    }
+
+    let (free_tx, free_rx) = mpsc::channel();
+    let free_handle = graph as usize;
+    let freer = std::thread::spawn(move || {
+        unsafe { lmflow_graph_free(free_handle as *mut LMFlowGraph) };
+        free_tx.send(()).unwrap();
+    });
+    assert_eq!(
+        free_rx.recv_timeout(Duration::from_secs(2)),
+        Ok(()),
+        "reentrant free from kernel destroy deadlocked external teardown"
+    );
+    freer.join().expect("graph freer panicked");
+    assert!(CABI_REENTRANT_DESTROY_CALLED.load(Ordering::Acquire));
+    assert!(CABI_REENTRANT_DESTROY_ERROR
+        .lock()
+        .unwrap()
+        .contains("cannot free a graph from one of its own callbacks"));
+    CABI_REENTRANT_DESTROY_GRAPH.store(0, Ordering::Release);
+}
+
+#[test]
+fn graph_reentrant_free_from_teardown_close_does_not_deadlock() {
+    register_test_kernels();
+    CABI_REENTRANT_CLOSE_CALLED.store(false, Ordering::Release);
+    *CABI_REENTRANT_CLOSE_ERROR.lock().unwrap() = String::new();
+
+    let graph = lmflow_graph_new();
+    let yaml = cs(
+        "nodes:\n  - { name: n, kernel: CAbiReentrantFreeClose, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
+    );
+    unsafe {
+        assert!(!graph.is_null());
+        assert_eq!(lmflow_graph_init_from_yaml(graph, yaml.as_ptr()), 0);
+        CABI_REENTRANT_CLOSE_GRAPH.store(graph as usize, Ordering::Release);
+        assert_eq!(lmflow_graph_start(graph), 0);
+    }
+
+    let (free_tx, free_rx) = mpsc::channel();
+    let free_handle = graph as usize;
+    let freer = std::thread::spawn(move || {
+        unsafe { lmflow_graph_free(free_handle as *mut LMFlowGraph) };
+        free_tx.send(()).unwrap();
+    });
+    assert_eq!(
+        free_rx.recv_timeout(Duration::from_secs(2)),
+        Ok(()),
+        "reentrant free from kernel Close deadlocked external teardown"
+    );
+    freer.join().expect("graph freer panicked");
+    assert!(CABI_REENTRANT_CLOSE_CALLED.load(Ordering::Acquire));
+    assert!(CABI_REENTRANT_CLOSE_ERROR
+        .lock()
+        .unwrap()
+        .contains("cannot free a graph from one of its own callbacks"));
+    CABI_REENTRANT_CLOSE_GRAPH.store(0, Ordering::Release);
+}
+
+#[test]
+fn graph_reentrant_free_from_observer_is_a_reported_noop() {
+    register_test_kernels();
+    static CALLED: AtomicBool = AtomicBool::new(false);
+    static ERROR: Mutex<String> = Mutex::new(String::new());
+    CALLED.store(false, Ordering::Release);
+    *ERROR.lock().unwrap() = String::new();
+
+    unsafe extern "C" fn on_packet(user: *mut c_void, _packet: LMFlowPacket) {
+        reentrant_free_capture(user as *mut LMFlowGraph, &CALLED, &ERROR);
+    }
+
+    let graph = lmflow_graph_new();
+    let yaml = cs(
+        "nodes:\n  - { name: n, kernel: CAbiI64Pass, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
+    );
+    let input = unsafe {
+        assert!(!graph.is_null());
+        assert_eq!(lmflow_graph_init_from_yaml(graph, yaml.as_ptr()), 0);
+        assert_eq!(
+            lmflow_graph_observe(graph, c"out".as_ptr(), Some(on_packet), graph.cast()),
+            0,
+            "{}",
+            last_error()
+        );
+        assert_eq!(lmflow_graph_start(graph), 0);
+        let input = lmflow_graph_input(graph, c"in".as_ptr());
+        assert!(!input.is_null());
+        assert_eq!(lmflow_input_send(input, lmflow_packet_from_i64(11, 0)), 0);
+        assert_eq!(lmflow_graph_wait_until_idle(graph), 0, "{}", last_error());
+        input
+    };
+
+    assert!(CALLED.load(Ordering::Acquire));
+    assert!(ERROR
+        .lock()
+        .unwrap()
+        .contains("cannot free a graph from one of its own callbacks"));
+    unsafe {
+        lmflow_graph_close_all_inputs(graph);
+        assert_eq!(lmflow_graph_wait_done(graph), 0, "{}", last_error());
+        lmflow_input_free(input);
+        lmflow_graph_free(graph);
+    }
+}
+
+#[test]
+fn graph_reentrant_free_from_wakeup_is_a_reported_noop() {
+    register_test_kernels();
+    static CALLED: AtomicBool = AtomicBool::new(false);
+    static ERROR: Mutex<String> = Mutex::new(String::new());
+    CALLED.store(false, Ordering::Release);
+    *ERROR.lock().unwrap() = String::new();
+
+    unsafe extern "C" fn on_wakeup(user: *mut c_void) {
+        reentrant_free_capture(user as *mut LMFlowGraph, &CALLED, &ERROR);
+    }
+
+    let graph = lmflow_graph_new();
+    let yaml = cs(
+        "nodes:\n  - { name: n, kernel: CAbiI64Pass, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
+    );
+    unsafe {
+        assert!(!graph.is_null());
+        assert_eq!(lmflow_graph_init_from_yaml(graph, yaml.as_ptr()), 0);
+        assert_eq!(
+            lmflow_graph_set_wakeup_callback(graph, Some(on_wakeup), graph.cast()),
+            0,
+            "{}",
+            last_error()
+        );
+        lmflow_graph_cancel(graph);
+    }
+
+    assert!(CALLED.load(Ordering::Acquire));
+    assert!(ERROR
+        .lock()
+        .unwrap()
+        .contains("cannot free a graph from one of its own callbacks"));
+    unsafe { lmflow_graph_free(graph) };
+}
+
+#[test]
+fn graph_reentrant_free_during_contract_build_is_a_reported_noop() {
+    register_test_kernels();
+    CABI_REENTRANT_CONTRACT_CALLED.store(false, Ordering::Release);
+    *CABI_REENTRANT_CONTRACT_ERROR.lock().unwrap() = String::new();
+
+    let graph = lmflow_graph_new();
+    let yaml = cs(
+        "nodes:\n  - { name: n, kernel: CAbiReentrantFreeContract, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
+    );
+    unsafe {
+        assert!(!graph.is_null());
+        CABI_REENTRANT_CONTRACT_GRAPH.store(graph as usize, Ordering::Release);
+        assert_eq!(
+            lmflow_graph_init_from_yaml(graph, yaml.as_ptr()),
+            0,
+            "{}",
+            last_error()
+        );
+        assert!(CABI_REENTRANT_CONTRACT_CALLED.load(Ordering::Acquire));
+        assert!(CABI_REENTRANT_CONTRACT_ERROR
+            .lock()
+            .unwrap()
+            .contains("cannot free a graph from one of its own callbacks"));
+        assert_eq!(lmflow_graph_start(graph), 0);
+        let input = lmflow_graph_input(graph, c"in".as_ptr());
+        assert!(!input.is_null());
+        assert_eq!(lmflow_input_send(input, lmflow_packet_from_i64(13, 0)), 0);
+        assert_eq!(lmflow_graph_wait_until_idle(graph), 0, "{}", last_error());
+        lmflow_graph_close_all_inputs(graph);
+        assert_eq!(lmflow_graph_wait_done(graph), 0, "{}", last_error());
+        lmflow_input_free(input);
+        lmflow_graph_free(graph);
+    }
+    CABI_REENTRANT_CONTRACT_GRAPH.store(0, Ordering::Release);
+}
+
 static CABI_OPEN_STATE: Mutex<(bool, bool)> = Mutex::new((false, false));
 static CABI_OPEN_CHANGED: Condvar = Condvar::new();
 
@@ -314,6 +623,147 @@ impl Kernel for CAbiBlockingPass {
     }
 }
 
+static CABI_CONCURRENT_FREE_BLOCK_STATE: Mutex<(bool, bool)> = Mutex::new((false, false));
+static CABI_CONCURRENT_FREE_BLOCK_CHANGED: Condvar = Condvar::new();
+
+#[derive(Default)]
+struct CAbiConcurrentFreeBlockingPass;
+
+impl Kernel for CAbiConcurrentFreeBlockingPass {
+    fn get_contract(contract: &mut KernelContract) {
+        contract.input_type(0, type_id::I64);
+        contract.output_type(0, type_id::I64);
+    }
+
+    fn process(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+        let mut state = CABI_CONCURRENT_FREE_BLOCK_STATE.lock().unwrap();
+        state.0 = true;
+        CABI_CONCURRENT_FREE_BLOCK_CHANGED.notify_all();
+        while !state.1 {
+            state = CABI_CONCURRENT_FREE_BLOCK_CHANGED.wait(state).unwrap();
+        }
+        drop(state);
+        context.forward(0, 0)
+    }
+}
+
+static CABI_REENTRANT_PROCESS_GRAPH: AtomicUsize = AtomicUsize::new(0);
+static CABI_REENTRANT_PROCESS_CALLED: AtomicBool = AtomicBool::new(false);
+static CABI_REENTRANT_PROCESS_ERROR: Mutex<String> = Mutex::new(String::new());
+
+#[derive(Default)]
+struct CAbiReentrantFreePass;
+
+impl Kernel for CAbiReentrantFreePass {
+    fn get_contract(contract: &mut KernelContract) {
+        contract.input_type(0, type_id::I64);
+        contract.output_type(0, type_id::I64);
+    }
+
+    fn process(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+        let graph = CABI_REENTRANT_PROCESS_GRAPH.load(Ordering::Acquire) as *mut LMFlowGraph;
+        assert!(!graph.is_null());
+        unsafe {
+            reentrant_free_capture(
+                graph,
+                &CABI_REENTRANT_PROCESS_CALLED,
+                &CABI_REENTRANT_PROCESS_ERROR,
+            )
+        };
+        context.forward(0, 0)
+    }
+}
+
+static CABI_REENTRANT_DESTROY_GRAPH: AtomicUsize = AtomicUsize::new(0);
+static CABI_REENTRANT_DESTROY_CALLED: AtomicBool = AtomicBool::new(false);
+static CABI_REENTRANT_DESTROY_ERROR: Mutex<String> = Mutex::new(String::new());
+
+#[derive(Default)]
+struct CAbiReentrantFreeDestroy;
+
+impl Kernel for CAbiReentrantFreeDestroy {
+    fn get_contract(contract: &mut KernelContract) {
+        contract.input_type(0, type_id::I64);
+        contract.output_type(0, type_id::I64);
+    }
+
+    fn process(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+        context.forward(0, 0)
+    }
+}
+
+impl Drop for CAbiReentrantFreeDestroy {
+    fn drop(&mut self) {
+        let graph = CABI_REENTRANT_DESTROY_GRAPH.load(Ordering::Acquire) as *mut LMFlowGraph;
+        assert!(!graph.is_null());
+        unsafe {
+            reentrant_free_capture(
+                graph,
+                &CABI_REENTRANT_DESTROY_CALLED,
+                &CABI_REENTRANT_DESTROY_ERROR,
+            )
+        };
+    }
+}
+
+static CABI_REENTRANT_CLOSE_GRAPH: AtomicUsize = AtomicUsize::new(0);
+static CABI_REENTRANT_CLOSE_CALLED: AtomicBool = AtomicBool::new(false);
+static CABI_REENTRANT_CLOSE_ERROR: Mutex<String> = Mutex::new(String::new());
+
+#[derive(Default)]
+struct CAbiReentrantFreeClose;
+
+impl Kernel for CAbiReentrantFreeClose {
+    fn get_contract(contract: &mut KernelContract) {
+        contract.input_type(0, type_id::I64);
+        contract.output_type(0, type_id::I64);
+    }
+
+    fn process(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+        context.forward(0, 0)
+    }
+
+    fn close(&mut self, _context: &mut KernelCtx) -> lmflow::Result<()> {
+        let graph = CABI_REENTRANT_CLOSE_GRAPH.load(Ordering::Acquire) as *mut LMFlowGraph;
+        assert!(!graph.is_null());
+        unsafe {
+            reentrant_free_capture(
+                graph,
+                &CABI_REENTRANT_CLOSE_CALLED,
+                &CABI_REENTRANT_CLOSE_ERROR,
+            )
+        };
+        Ok(())
+    }
+}
+
+static CABI_REENTRANT_CONTRACT_GRAPH: AtomicUsize = AtomicUsize::new(0);
+static CABI_REENTRANT_CONTRACT_CALLED: AtomicBool = AtomicBool::new(false);
+static CABI_REENTRANT_CONTRACT_ERROR: Mutex<String> = Mutex::new(String::new());
+
+#[derive(Default)]
+struct CAbiReentrantFreeContract;
+
+impl Kernel for CAbiReentrantFreeContract {
+    fn get_contract(contract: &mut KernelContract) {
+        let graph = CABI_REENTRANT_CONTRACT_GRAPH.load(Ordering::Acquire) as *mut LMFlowGraph;
+        assert!(!graph.is_null());
+        unsafe {
+            reentrant_free_capture(
+                graph,
+                &CABI_REENTRANT_CONTRACT_CALLED,
+                &CABI_REENTRANT_CONTRACT_ERROR,
+            )
+        };
+        contract.input_type(0, type_id::I64);
+        contract.output_type(0, type_id::I64);
+    }
+
+    fn process(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+        context.forward(0, 0)
+    }
+}
+
 #[derive(Default)]
 struct CAbiBufferPoolProbe;
 
@@ -373,6 +823,12 @@ fn register_test_kernels() {
         register_kernel::<CAbiBlockingOpen>("CAbiBlockingOpen").unwrap();
         register_kernel::<CAbiBlockingPass>("CAbiBlockingPass").unwrap();
         register_kernel::<CAbiBufferPoolProbe>("CAbiBufferPoolProbe").unwrap();
+        register_kernel::<CAbiConcurrentFreeBlockingPass>("CAbiConcurrentFreeBlockingPass")
+            .unwrap();
+        register_kernel::<CAbiReentrantFreePass>("CAbiReentrantFreePass").unwrap();
+        register_kernel::<CAbiReentrantFreeClose>("CAbiReentrantFreeClose").unwrap();
+        register_kernel::<CAbiReentrantFreeDestroy>("CAbiReentrantFreeDestroy").unwrap();
+        register_kernel::<CAbiReentrantFreeContract>("CAbiReentrantFreeContract").unwrap();
     });
 }
 
@@ -384,6 +840,18 @@ unsafe fn last_error() -> String {
     CStr::from_ptr(lmflow_last_error())
         .to_string_lossy()
         .into_owned()
+}
+
+unsafe fn reentrant_free_capture(
+    graph: *mut LMFlowGraph,
+    called: &AtomicBool,
+    error: &Mutex<String>,
+) {
+    unsafe {
+        lmflow_graph_free(graph);
+        called.store(true, Ordering::Release);
+        *error.lock().unwrap() = last_error();
+    }
 }
 
 #[test]

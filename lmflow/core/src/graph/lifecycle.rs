@@ -208,7 +208,7 @@ impl GraphInner {
         if e.closed.swap(true, Ordering::SeqCst) {
             return; // 已关
         }
-        self.publish_bound(edge, Timestamp::done());
+        e.subscription.close(self, edge);
         for &(node, port) in &e.consumers {
             self.nodes[node].input_closed[port].store(true, Ordering::SeqCst);
             // 关闭即「永远不会再有数据」,边界直接到 Done,让下游不必再等这一路
@@ -216,10 +216,6 @@ impl GraphInner {
             // 关流会改变就绪判定(空口不再阻塞对齐),必须重扫
             self.schedule_node(node);
             self.mark_close_candidate(node);
-        }
-        // 该边的 poller 在队列排空后即视为结束
-        for p in e.pollers.lock().expect("poller list lock poisoned").iter() {
-            p.closed.store(true, Ordering::SeqCst);
         }
         // Closing an idle input/output may enqueue no executor task. Wake both
         // blocking readers and event-loop hosts so closure can still be observed.
@@ -335,15 +331,18 @@ impl GraphInner {
 
         // 先把所有会用到的执行器拉起来。此时仍是 Initialized，也没有任务被提交；
         // 任一 worker 创建失败都可以完整回滚，不会留下 Open 产物或半启动的调度状态。
+        let abort_started = || {
+            for (id, executor) in self.executors.iter().enumerate() {
+                if self.nodes.iter().any(|node| node.executor == id) {
+                    executor.abort_start();
+                }
+            }
+        };
         let weak = Arc::downgrade(self);
         for (executor_id, executor) in self.executors.iter().enumerate() {
             if self.nodes.iter().any(|node| node.executor == executor_id) {
                 if let Err(error) = executor.start(weak.clone()) {
-                    for (id, executor) in self.executors.iter().enumerate() {
-                        if self.nodes.iter().any(|node| node.executor == id) {
-                            executor.abort_start();
-                        }
-                    }
+                    abort_started();
                     return Err(Error::State(error));
                 }
             }
@@ -375,11 +374,7 @@ impl GraphInner {
                     unsafe { node.ctx_slot(0) }.discard_staging();
                 }
                 self.shared.record_error(e.clone());
-                for (id, executor) in self.executors.iter().enumerate() {
-                    if self.nodes.iter().any(|node| node.executor == id) {
-                        executor.abort_start();
-                    }
-                }
+                abort_started();
                 return Err(e);
             }
             let ctx = unsafe { node.ctx_slot(0) };
@@ -393,6 +388,10 @@ impl GraphInner {
         // Free may cancel the graph while Open is blocked in a host callback. Do not
         // publish Running or reserve scheduler state after that shutdown request.
         if self.shared.is_cancelled() {
+            for node in &self.nodes {
+                unsafe { node.ctx_slot(0) }.discard_staging();
+            }
+            abort_started();
             return Err(Error::Cancelled);
         }
 
@@ -419,12 +418,41 @@ impl GraphInner {
         // Serialize the final cancellation check with Graph::cancel, which sets the
         // cancellation flag while holding the same state lock. Either start publishes
         // Running first and cancel follows, or start observes cancellation and abstains.
-        {
+        let cancelled = {
             let mut state = self.state.lock().expect("state lock poisoned");
             if self.shared.is_cancelled() {
-                return Err(Error::Cancelled);
+                true
+            } else {
+                *state = State::Running;
+                false
             }
-            *state = State::Running;
+        };
+        if cancelled {
+            // Open reservations and close candidates were published before the final
+            // cancellation check, while state remained Initialized. Roll them back directly
+            // rather than calling resume_blocked_flushes() (which would invoke finish ->
+            // maybe_close -> KernelPhase::Close while start has not even published Running).
+            for &i in &open_outputs {
+                let node = &self.nodes[i];
+                unsafe { node.ctx_slot(0) }.discard_staging();
+                let mut sched = node.sched.lock().expect("scheduler lock poisoned");
+                if matches!(sched.blocked_flush, Some(BlockedFlush::Open)) {
+                    sched.blocked_flush = None;
+                    sched.in_flight -= 1;
+                    if !sched.free_slots.contains(&0) {
+                        sched.free_slots.push(0);
+                    }
+                    self.blocked_flush_nodes
+                        .lock()
+                        .expect("blocked flush lock poisoned")
+                        .remove(&i);
+                }
+            }
+            for i in 0..self.nodes.len() {
+                self.clear_close_candidate(i);
+            }
+            abort_started();
+            return Err(Error::Cancelled);
         }
         self.run_started_us
             .store(self.epoch_us().saturating_add(1), Ordering::Relaxed);
@@ -483,21 +511,9 @@ impl GraphInner {
             e.dropped.store(0, Ordering::Relaxed);
             e.watermark_backpressure.reset();
             *e.last_sent.lock().expect("last_sent lock poisoned") = Timestamp::unset();
-            *e.last_published_bound
-                .lock()
-                .expect("published-bound lock poisoned") = Timestamp::unstarted();
-            // poller / observer 是宿主持有、engine 存 Arc —— **保留**列表,只复位内容,
-            // 让宿主复用同一个 Poller 句柄再取下一轮输出。
-            // Clearing a poller drops foreign payloads, whose destructors may
-            // reenter graph introspection and lock this list again. Clone the
-            // Arcs under the lock, then release it before running any destructor.
-            let pollers = e.pollers.lock().expect("poller list lock poisoned").clone();
-            for pl in pollers {
-                pl.clear(self);
-                pl.closed.store(false, Ordering::SeqCst);
-                pl.dropped.store(0, Ordering::Relaxed);
-                pl.block_backpressure.reset();
-            }
+            // Poller / observer handles are host-owned through engine Arcs. Reset
+            // keeps the registry so the same handles can observe the next run.
+            e.subscription.reset(self);
         }
 
         // 4. 逐 Node 复位。
@@ -614,7 +630,10 @@ impl GraphInner {
                     .filter(|&&e| !self.edges[e].is_closed())
                     .map(|&e| self.edges[e].name.as_str())
                     .collect();
-                if !inputs_open.is_empty() {
+                if !inputs_open.is_empty()
+                    && !self.shared.is_cancelled()
+                    && !self.shared.has_error()
+                {
                     return Err(Error::State(format!(
                         "wait_done: graph input ports [{}] still open, the graph won't finish on its own -- \
                          call close_input/close_all_inputs first",
@@ -754,6 +773,7 @@ impl Drop for GraphInner {
     /// 兜底关流:图被直接丢弃(没走 wait_done)时,已 open 的算子仍必须收到 Close,
     /// 否则算子里申请的资源(文件、连接、GPU 上下文)不会被释放。
     fn drop(&mut self) {
+        self.quiesce_host_callbacks();
         // 先关停线程池并 join:否则工作线程可能触碰正在析构的节点。
         self.shutdown_executors();
 

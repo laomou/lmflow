@@ -22,6 +22,25 @@ class TrampolineFaultKernel(lmflow.Kernel):
         pass
 
 
+@lmflow.kernel("TrampolineBrokenCreateKernel")
+class TrampolineBrokenCreateKernel(lmflow.Kernel):
+    def __init__(self):
+        raise ValueError("injected Python create exception")
+
+    def process(self, cc):
+        pass
+
+
+@lmflow.kernel("TrampolineBrokenContractKernel")
+class TrampolineBrokenContractKernel(lmflow.Kernel):
+    @staticmethod
+    def get_contract(contract):
+        raise ValueError("injected Python contract exception")
+
+    def process(self, cc):
+        pass
+
+
 @lmflow.kernel("TrampolineLogKernel")
 class TrampolineLogKernel(lmflow.Kernel):
     def process(self, cc):
@@ -97,6 +116,21 @@ class TestCallbackExceptionIsolation(unittest.TestCase):
                         runner.start()
                 self.assert_fault_consumed()
 
+    def test_python_create_failure_returns_null_instead_of_crossing_abi(self):
+        with mock.patch.object(sys, "unraisablehook") as unraisablehook:
+            with self.assertRaisesRegex(lmflow.KernelError, "instance is null"):
+                with lmflow.KernelRunner(
+                    "TrampolineBrokenCreateKernel", input_ports=1, output_ports=0
+                ) as runner:
+                    runner.start()
+            unraisablehook.assert_called()
+
+    def test_python_contract_failure_sets_engine_error(self):
+        with self.assertRaisesRegex(RuntimeError, "injected Python contract exception"):
+            lmflow.KernelRunner(
+                "TrampolineBrokenContractKernel", input_ports=1, output_ports=0
+            )
+
     def test_contract_failure_sets_engine_error(self):
         for kind, message in FAULTS:
             with self.subTest(kind=kind):
@@ -128,6 +162,20 @@ class TestCallbackExceptionIsolation(unittest.TestCase):
                 self.assertTrue(source.flags.writeable)
                 self.assert_fault_consumed()
 
+    def test_numpy_release_fault_waits_for_the_final_reference(self):
+        source = np.arange(8, dtype=np.float32)
+        first = lmflow.Packet.from_numpy(source)
+        second = lmflow.Packet.from_numpy(source)
+        _native._arm_callback_fault("numpy.release", "std")
+        del first
+        gc.collect()
+        self.assertTrue(_native._callback_fault_pending())
+        self.assertFalse(source.flags.writeable)
+        del second
+        gc.collect()
+        self.assertTrue(source.flags.writeable)
+        self.assert_fault_consumed()
+
     def test_observer_failure_is_dropped_and_graph_completes(self):
         for kind, _ in FAULTS:
             with self.subTest(kind=kind):
@@ -153,6 +201,31 @@ class TestCallbackExceptionIsolation(unittest.TestCase):
                     graph.close_all_inputs()
                     graph.wait_done(timeout=5)
                 self.assert_fault_consumed()
+
+    def test_python_observer_error_is_reported_as_unraisable(self):
+        def fail_observer(packet):
+            raise ValueError("injected Python observer exception")
+
+        with mock.patch.object(sys, "unraisablehook") as unraisablehook:
+            with forward_graph() as graph:
+                graph.observe("out", fail_observer)
+                graph.start()
+                graph.input("in").send(7, ts=0)
+                graph.close_all_inputs()
+                graph.wait_done(timeout=5)
+            unraisablehook.assert_called()
+
+    def test_python_wakeup_error_is_reported_as_unraisable(self):
+        def fail_wakeup():
+            raise ValueError("injected Python wakeup exception")
+
+        with mock.patch.object(sys, "unraisablehook") as unraisablehook:
+            with forward_graph() as graph:
+                graph._g.set_wakeup_callback(fail_wakeup)
+                graph.start()
+                graph.close_all_inputs()
+                graph.wait_done(timeout=5)
+            unraisablehook.assert_called()
 
     def test_log_failure_is_dropped_and_process_succeeds(self):
         for kind, _ in FAULTS:

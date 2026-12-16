@@ -230,13 +230,9 @@ pub struct Edge {
     pub(super) last_sent: Mutex<Timestamp>,
     ingress: Mutex<IngressState>,
     ingress_changed: Condvar,
-    /// 最近一次发布给输出订阅者的时间戳边界。边界事件只允许单调推进，
-    /// 重复/回退值不再次通知。
-    pub(super) last_published_bound: Mutex<Timestamp>,
-    /// 快路标记：默认没有边界订阅时，逐包派发不触碰新增的锁。
-    pub(super) has_timestamp_bound_subscriber: AtomicBool,
-    pub(super) pollers: Mutex<Vec<Arc<PollerInner>>>,
-    pub(super) observers: Mutex<Vec<Observer>>,
+    /// Host output subscriptions, terminal delivery, timestamp bounds, and
+    /// subscriber backpressure are one module-owned contract.
+    pub(super) subscription: OutputSubscription,
 }
 
 impl Edge {
@@ -253,10 +249,7 @@ impl Edge {
             last_sent: Mutex::new(Timestamp::unset()),
             ingress: Mutex::new(IngressState::default()),
             ingress_changed: Condvar::new(),
-            last_published_bound: Mutex::new(Timestamp::unstarted()),
-            has_timestamp_bound_subscriber: AtomicBool::new(false),
-            pollers: Mutex::new(Vec::new()),
-            observers: Mutex::new(Vec::new()),
+            subscription: OutputSubscription::new(),
         }
     }
     pub(super) fn is_ingress_owner(&self) -> bool {
@@ -322,21 +315,6 @@ impl Edge {
     }
 }
 
-/// 推模式订阅者。C 宿主给函数指针,Rust 宿主给闭包 —— 后者才是 Rust 侧的自然写法。
-#[derive(Clone)]
-pub(super) enum Observer {
-    C {
-        cb: unsafe extern "C" fn(*mut c_void, crate::ffi::LMFlowPacket),
-        user: *mut c_void,
-        observe_timestamp_bounds: bool,
-    },
-    Rust {
-        callback: Arc<dyn Fn(&Packet) + Send + Sync>,
-        observe_timestamp_bounds: bool,
-    },
-}
-// 安全性:user 是宿主的不透明指针,引擎只原样回传。
-unsafe impl Send for Observer {}
 // ---------------------------------------------------------------- 节点
 
 /// 节点调度状态。支持 `max_in_flight` 个并行 in-flight 调用。

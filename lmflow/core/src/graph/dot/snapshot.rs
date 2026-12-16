@@ -180,10 +180,9 @@ impl GraphInner {
                 dropped: edge.dropped.load(Ordering::Relaxed),
             });
             pollers.push(
-                edge.pollers
-                    .lock()
-                    .expect("poller list lock poisoned")
-                    .iter()
+                edge.subscription
+                    .pollers()
+                    .into_iter()
                     .map(|poller| {
                         let pressure = poller.block_backpressure.snapshot(now_us);
                         DotPressureCounters {

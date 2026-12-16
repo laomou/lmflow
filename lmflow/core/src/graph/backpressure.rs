@@ -618,7 +618,10 @@ impl GraphInner {
     ) -> bool {
         if !packets.is_empty() {
             #[cfg(debug_assertions)]
-            if let Err(message) = Self::check_output_monotonic(&self.edges[edge], packets) {
+            if let Err(message) = self.edges[edge]
+                .subscription
+                .check_output_monotonic(&self.edges[edge], packets)
+            {
                 self.shared.record_error(Error::Kernel(format!(
                     "node `{}`: {}",
                     self.nodes[n].name, message

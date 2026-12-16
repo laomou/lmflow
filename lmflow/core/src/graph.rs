@@ -36,14 +36,15 @@ mod lifecycle_tests;
 mod node;
 mod poller;
 mod scheduler;
+mod subscription;
 
 use backpressure::*;
 use node::*;
 pub use node::{DotView, State};
-use poller::PollerInner;
 pub use poller::{
     OutputEvent, Poller, PollerBackpressureStatsSnapshot, PollerOptions, PollerOverflow,
 };
+use subscription::{Observer, OutputSubscription};
 
 pub type NodeId = usize;
 pub type EdgeId = usize;
@@ -67,6 +68,62 @@ struct Activity {
 }
 
 type WakeupCallback = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct HostCallbackState {
+    active: usize,
+    disabled: bool,
+}
+
+#[derive(Default)]
+struct HostCallbacks {
+    state: Mutex<HostCallbackState>,
+    idle: Condvar,
+}
+
+struct HostCallbackGuard<'a>(&'a HostCallbacks);
+
+impl Drop for HostCallbackGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active -= 1;
+        if state.active == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+impl HostCallbacks {
+    fn enter(&self) -> Option<HostCallbackGuard<'_>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.disabled {
+            return None;
+        }
+        state.active += 1;
+        Some(HostCallbackGuard(self))
+    }
+
+    fn disable(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.disabled = true;
+        while state.active != 0 {
+            state = self
+                .idle
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
 
 pub struct GraphInner {
     pub shared: Arc<GraphShared>,
@@ -94,6 +151,9 @@ pub struct GraphInner {
     close_ready_count: AtomicUsize,
     /// 有任何进展时唤醒阻塞中的宿主线程(取到输出、节点关闭、出错、任务入队)
     activity: (Mutex<Activity>, Condvar),
+    /// Host callbacks are admitted independently from kernel callbacks. Teardown closes this
+    /// gate and waits for every admitted observer/wakeup callback before dropping host objects.
+    host_callbacks: HostCallbacks,
     /// 事件循环唤醒回调。只负责通知宿主“该进引擎推进了”，不得承载实际工作。
     wakeup_callback: Mutex<Option<WakeupCallback>>,
     /// 合并重复通知：宿主调用 `pump_step` 确认一次唤醒后重新武装。
@@ -141,6 +201,27 @@ impl GraphInner {
         })
     }
 
+    fn quiesce_host_callbacks(&self) {
+        self.host_callbacks.disable();
+        let wakeup = self
+            .wakeup_callback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let observers: Vec<Vec<Observer>> = self
+            .edges
+            .iter()
+            .map(|edge| edge.subscription.take_observers())
+            .collect();
+        // Dropping host closures can run arbitrary destructors. Never do it under an engine
+        // lock, and keep this graph on the callback stack so a finalizer cannot deadlock on
+        // reentrant free while teardown is still in progress.
+        runtime::with_graph_callback(self.shared.graph_id(), || {
+            drop(observers);
+            drop(wakeup);
+        });
+    }
+
     #[inline]
     fn basic_stats(&self) -> bool {
         self.stats_level != StatsLevel::Off
@@ -186,8 +267,19 @@ impl Drop for GraphOwner {
         // The owning Graph handle is responsible for shutdown. Internal snapshots do not
         // clone this owner, so their final drop cannot defer or duplicate shutdown.
         let inner = &self.inner;
-        if *inner.state.lock().expect("state lock poisoned") != State::Terminated {
-            inner.shared.cancel();
+        let needs_shutdown = {
+            let state = inner.state.lock().expect("state lock poisoned");
+            if *state != State::Terminated {
+                inner.shared.cancel();
+                true
+            } else {
+                false
+            }
+        };
+        // Retained Input/Poller handles can outlive this owner. Permanently close the host
+        // callback gate before teardown so their late activity cannot reach freed user pointers.
+        inner.quiesce_host_callbacks();
+        if needs_shutdown {
             for node in &inner.nodes {
                 node.source_waiting.store(false, Ordering::SeqCst);
                 node.source_wait_reason.store(0, Ordering::Relaxed);
@@ -226,7 +318,14 @@ impl Graph {
     }
 
     pub fn from_config(cfg: GraphConfig) -> Result<Self> {
-        let inner = Arc::new(GraphInner::build(cfg)?);
+        Self::from_config_with_graph_id(cfg, runtime::allocate_graph_id())
+    }
+
+    pub(crate) fn from_config_with_graph_id(
+        cfg: GraphConfig,
+        graph_id: runtime::GraphId,
+    ) -> Result<Self> {
+        let inner = Arc::new(GraphInner::build_with_graph_id(cfg, graph_id)?);
         let owner = Arc::new(GraphOwner {
             inner: inner.clone(),
         });
@@ -319,13 +418,14 @@ impl Graph {
     pub fn cancel(&self) {
         // Cancellation after normal completion must not rewrite the terminal result.
         // Serialize the decision with the scheduler's transition to Terminated.
-        {
+        let started = {
             let state = self.inner.state.lock().expect("state lock poisoned");
             if *state == State::Terminated {
                 return;
             }
             self.inner.shared.cancel();
-        }
+            *state != State::Initialized
+        };
         for node in &self.inner.nodes {
             node.source_waiting.store(false, Ordering::SeqCst);
             node.source_wait_reason.store(0, Ordering::Relaxed);
@@ -335,7 +435,12 @@ impl Graph {
         for executor in &self.inner.executors {
             executor.clear_delayed();
         }
-        self.inner.resume_blocked_flushes();
+        // Only resume blocked flushes once start() has published Running. If cancel()
+        // raced with an in-flight start() that is still Initialized, start() owns the
+        // BlockedFlush::Open reservations and will roll them back without invoking Close.
+        if started {
+            self.inner.resume_blocked_flushes();
+        }
         self.inner.finish_all_backpressure_blocks();
         self.inner.notify_activity();
         self.inner.request_wakeup();

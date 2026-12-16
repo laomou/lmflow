@@ -1,269 +1,19 @@
-//! 拉模式输出 Poller：有界队列、溢出策略、宿主等待与背压统计。
+//! Pull-mode output adapter: blocking waits and typed events over `OutputSubscription`.
 //!
-//! Poller 会在图的派发线程上接收输出，因此其 `Block` 策略与图调度存在直接交互；
-//! 相关实现集中在这里，`mod.rs` 只保留边派发和生命周期核心。
+//! Queueing, overflow policy, timestamp bounds, and terminal admission live in
+//! `subscription.rs`; this file contains only the host-facing `Poller` handle.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use crate::packet::Packet;
-use crate::runtime;
 use crate::status::{Error, Result};
 use crate::timestamp::Timestamp;
 
-use super::{BackpressureStats, EdgeId, Graph, GraphInner, State};
+use super::subscription::PollerInner;
+use super::{BackpressureStats, Graph, GraphInner, State};
 
-pub(super) struct PollerInner {
-    pub(super) edge: EdgeId,
-    pub(super) edge_name: String,
-    pub(super) queue: Mutex<VecDeque<Packet>>,
-    pub(super) closed: AtomicBool,
-    pub(super) capacity: Option<usize>,
-    pub(super) overflow: PollerOverflow,
-    /// `Block` 等宿主腾位的上界；`None` = 无上界。
-    pub(super) block_timeout: Option<std::time::Duration>,
-    pub(super) dropped: AtomicU64,
-    pub(super) block_backpressure: BackpressureStats,
-    pub(super) active: AtomicBool,
-    pub(super) observe_timestamp_bounds: bool,
-}
-
-impl PollerInner {
-    pub(super) fn push(&self, graph: &GraphInner, packet: Packet) -> bool {
-        let mut deadline: Option<std::time::Instant> = None;
-        let mut blocked = false;
-        loop {
-            if !self.active.load(Ordering::SeqCst) {
-                if blocked {
-                    self.finish_block(graph, false);
-                }
-                return false;
-            }
-            let before = graph.activity_gen();
-            let mut queue = self.queue.lock().expect("poller lock poisoned");
-            if !self.active.load(Ordering::SeqCst) {
-                drop(queue);
-                if blocked {
-                    self.finish_block(graph, false);
-                }
-                return false;
-            }
-            let full = self
-                .capacity
-                .is_some_and(|capacity| queue.len() >= capacity);
-            if !full {
-                graph.shared.on_enqueue(packet.byte_size());
-                queue.push_back(packet);
-                drop(queue);
-                if blocked {
-                    self.finish_block(graph, true);
-                }
-                return true;
-            }
-            match self.overflow {
-                PollerOverflow::Block => {
-                    let queued = queue.len();
-                    drop(queue);
-                    if !blocked {
-                        blocked = true;
-                        self.begin_block(graph, queued);
-                    }
-                    if !self.active.load(Ordering::SeqCst)
-                        || graph.shared.is_cancelled()
-                        || graph.shared.has_error()
-                    {
-                        self.finish_block(graph, false);
-                        return false;
-                    }
-                    if let Some(limit) = self.block_timeout {
-                        if deadline.is_none() {
-                            deadline = Some(std::time::Instant::now() + limit);
-                        }
-                        if let Some(at) = deadline {
-                            if std::time::Instant::now() >= at {
-                                self.finish_block(graph, false);
-                                graph.shared.record_error(Error::Kernel(format!(
-                                    "poller on output port `{}`: blocked for {:?} waiting for the \
-                                     host to free a slot (capacity {}, queued {}). `PollerOverflow::Block` \
-                                     requires a host that drains the poller *concurrently*; a host \
-                                     that sends/waits first and drains afterwards will deadlock, \
-                                     because the producer parks inside dispatch and never reaches \
-                                     `poller.next()`. Use `Latest`/`DropOldest`/`DropNewest`, raise \
-                                     the capacity, drain from another thread, or set \
-                                     `PollerOptions::with_block_timeout(None)` if you are certain a \
-                                     concurrent drainer exists.",
-                                    self.edge_name,
-                                    limit,
-                                    self.capacity.unwrap_or(0),
-                                    queued,
-                                )));
-                                return false;
-                            }
-                        }
-                    }
-                    graph.wait_activity_since(before, std::time::Duration::from_millis(100));
-                }
-                PollerOverflow::DropOldest => {
-                    let evicted = queue.pop_front();
-                    let dropped = if let Some(old) = &evicted {
-                        graph.shared.on_dequeue(old.byte_size());
-                        1
-                    } else {
-                        0
-                    };
-                    graph.shared.on_enqueue(packet.byte_size());
-                    queue.push_back(packet);
-                    let queued = queue.len();
-                    drop(queue);
-                    // Payload destructors may reenter the engine (for example,
-                    // Python releases the GIL-dependent ndarray reference here).
-                    // Never run them while holding the poller queue lock.
-                    drop(evicted);
-                    if dropped != 0 {
-                        let total = self.record_dropped(dropped);
-                        self.log_dropped(total, queued);
-                    }
-                    return true;
-                }
-                PollerOverflow::DropNewest => {
-                    let queued = queue.len();
-                    drop(queue);
-                    let total = self.record_dropped(1);
-                    self.log_dropped(total, queued);
-                    return false;
-                }
-                PollerOverflow::Latest => {
-                    let dropped = queue.len() as u64;
-                    let mut evicted = Vec::with_capacity(queue.len());
-                    while let Some(old) = queue.pop_front() {
-                        graph.shared.on_dequeue(old.byte_size());
-                        evicted.push(old);
-                    }
-                    graph.shared.on_enqueue(packet.byte_size());
-                    queue.push_back(packet);
-                    let queued = queue.len();
-                    drop(queue);
-                    drop(evicted);
-                    if dropped != 0 {
-                        let total = self.record_dropped(dropped);
-                        self.log_dropped(total, queued);
-                    }
-                    return true;
-                }
-            }
-        }
-    }
-
-    fn pop(&self, graph: &GraphInner) -> Option<Packet> {
-        let packet = self.queue.lock().expect("poller lock poisoned").pop_front();
-        if let Some(packet) = &packet {
-            graph.shared.on_dequeue(packet.byte_size());
-            graph.notify_activity();
-        }
-        packet
-    }
-
-    fn is_empty(&self) -> bool {
-        self.queue.lock().expect("poller lock poisoned").is_empty()
-    }
-
-    pub(super) fn clear(&self, graph: &GraphInner) {
-        let mut queue = self.queue.lock().expect("poller lock poisoned");
-        let discarded = std::mem::take(&mut *queue);
-        for packet in &discarded {
-            graph.shared.on_dequeue(packet.byte_size());
-        }
-        drop(queue);
-        // A foreign payload destructor can call back into the graph or poller.
-        // Release the queue lock before dropping the discarded packets.
-        drop(discarded);
-        graph.notify_activity();
-    }
-
-    fn begin_block(&self, graph: &GraphInner, queued: usize) {
-        let Some(event) = self.block_backpressure.enter(graph.epoch_us()) else {
-            return;
-        };
-        if event.is_power_of_two() {
-            runtime::log_warn(&format!(
-                "poller backpressure #{event}: output `{}` blocked (policy=Block, capacity={}, \
-                 queued={queued}, timeout={}); waiting for the host to drain concurrently",
-                self.edge_name,
-                self.capacity.unwrap_or(0),
-                self.block_timeout.map_or_else(
-                    || "none".to_string(),
-                    |timeout| format!("{}ms", timeout.as_millis())
-                ),
-            ));
-        }
-    }
-
-    fn finish_block(&self, graph: &GraphInner, log_recovery: bool) {
-        let Some((event, elapsed)) = self.block_backpressure.leave(graph.epoch_us()) else {
-            return;
-        };
-        if log_recovery && event.is_power_of_two() {
-            runtime::log_info(&format!(
-                "poller backpressure #{event} cleared: output `{}` resumed after {elapsed}us",
-                self.edge_name,
-            ));
-        }
-    }
-
-    fn record_dropped(&self, count: u64) -> u64 {
-        let before = self.dropped.fetch_add(count, Ordering::Relaxed);
-        before + count
-    }
-
-    fn log_dropped(&self, total: u64, queued: usize) {
-        if total == 1 || total.is_power_of_two() {
-            runtime::log_warn(&format!(
-                "poller overflow: output `{}` policy={:?} capacity={} queued={queued} \
-                 dropped_total={total}",
-                self.edge_name,
-                self.overflow,
-                self.capacity.unwrap_or(0),
-            ));
-        }
-    }
-}
-
-/// A bounded poller's behavior when its queue reaches capacity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PollerOverflow {
-    Block,
-    DropOldest,
-    DropNewest,
-    Latest,
-}
-
-/// Options for [`Graph::add_poller_with_options`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PollerOptions {
-    pub capacity: usize,
-    pub overflow: PollerOverflow,
-    /// `Block` 溢出策略下，等宿主腾出一个槽位的上界。`None` 表示无上界，
-    /// 仅适用于宿主确定会在另一个线程持续排水的场景。
-    pub block_timeout: Option<std::time::Duration>,
-}
-
-impl PollerOptions {
-    /// `Block` 默认带 5 秒上界；有损策略下该字段无意义。
-    pub fn new(capacity: usize, overflow: PollerOverflow) -> Self {
-        Self {
-            capacity,
-            overflow,
-            block_timeout: Some(std::time::Duration::from_secs(5)),
-        }
-    }
-
-    /// 覆盖 `Block` 的等待上界。
-    pub fn with_block_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
-        self.block_timeout = timeout;
-        self
-    }
-}
+pub use super::subscription::{PollerOptions, PollerOverflow};
 
 /// 拉模式输出句柄。
 pub struct Poller {
@@ -323,27 +73,20 @@ impl Graph {
         let inner = Arc::new(PollerInner {
             edge,
             edge_name: port.to_string(),
-            queue: Mutex::new(VecDeque::new()),
-            closed: AtomicBool::new(false),
+            queue: Default::default(),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            accepting_data: std::sync::atomic::AtomicBool::new(true),
             capacity: options.map(|options| options.capacity),
             overflow: options.map_or(PollerOverflow::Block, |options| options.overflow),
             block_timeout: options.and_then(|options| options.block_timeout),
-            dropped: AtomicU64::new(0),
+            dropped: std::sync::atomic::AtomicU64::new(0),
             block_backpressure: BackpressureStats::default(),
-            active: AtomicBool::new(true),
+            active: std::sync::atomic::AtomicBool::new(true),
             observe_timestamp_bounds,
         });
-        let mut pollers = self.inner.edges[edge]
-            .pollers
-            .lock()
-            .expect("poller list lock poisoned");
-        if observe_timestamp_bounds {
-            self.inner.edges[edge]
-                .has_timestamp_bound_subscriber
-                .store(true, Ordering::Relaxed);
-        }
-        pollers.push(inner.clone());
-        drop(pollers);
+        self.inner.edges[edge]
+            .subscription
+            .register_poller(inner.clone())?;
         Ok(Poller {
             graph: self.inner.clone(),
             inner,
@@ -505,27 +248,9 @@ impl Poller {
 impl Drop for Poller {
     fn drop(&mut self) {
         self.inner.active.store(false, Ordering::SeqCst);
-        let edge = &self.graph.edges[self.inner.edge];
-        let mut pollers = edge.pollers.lock().expect("poller list lock poisoned");
-        pollers.retain(|poller| !Arc::ptr_eq(poller, &self.inner));
-        if self.inner.observe_timestamp_bounds {
-            let observers = edge.observers.lock().expect("observer list lock poisoned");
-            let has_timestamp_bound_subscriber =
-                pollers.iter().any(|poller| poller.observe_timestamp_bounds)
-                    || observers.iter().any(|observer| match observer {
-                        super::Observer::C {
-                            observe_timestamp_bounds,
-                            ..
-                        }
-                        | super::Observer::Rust {
-                            observe_timestamp_bounds,
-                            ..
-                        } => *observe_timestamp_bounds,
-                    });
-            edge.has_timestamp_bound_subscriber
-                .store(has_timestamp_bound_subscriber, Ordering::Relaxed);
-        }
-        drop(pollers);
+        self.graph.edges[self.inner.edge]
+            .subscription
+            .unregister_poller(&self.inner);
         self.inner.clear(&self.graph);
         self.graph.notify_activity();
     }
@@ -558,78 +283,4 @@ pub struct PollerBackpressureStatsSnapshot {
     pub blocked_for_us: u64,
     pub block_events: u64,
     pub total_blocked_us: u64,
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Once;
-
-    use super::*;
-    use crate::{register_kernel, Kernel, KernelContract, KernelCtx};
-
-    #[derive(Default)]
-    struct TimestampFlagPassThrough;
-
-    impl Kernel for TimestampFlagPassThrough {
-        fn get_contract(contract: &mut KernelContract) {
-            contract.input_any(0);
-            contract.output_any(0);
-        }
-
-        fn process(&mut self, context: &mut KernelCtx) -> Result<()> {
-            context.forward(0, 0)
-        }
-    }
-
-    fn graph() -> Graph {
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            register_kernel::<TimestampFlagPassThrough>("TimestampFlagPassThrough").unwrap();
-        });
-        Graph::from_yaml(
-            "nodes:\n  - { name: k, kernel: TimestampFlagPassThrough, input_ports: [in], output_ports: [out] }\n\
-             input_ports: [in]\noutput_ports: [out]\n",
-        )
-        .unwrap()
-    }
-
-    fn has_timestamp_bound_subscriber(graph: &Graph) -> bool {
-        let edge = graph.inner.output_by_name["out"];
-        graph.inner.edges[edge]
-            .has_timestamp_bound_subscriber
-            .load(Ordering::Relaxed)
-    }
-
-    #[test]
-    fn timestamp_bound_flag_tracks_last_poller() {
-        let graph = graph();
-        assert!(!has_timestamp_bound_subscriber(&graph));
-
-        let ordinary = graph.add_poller("out").unwrap();
-        assert!(!has_timestamp_bound_subscriber(&graph));
-
-        let timestamp = graph.add_poller_with_timestamp_bounds("out").unwrap();
-        assert!(has_timestamp_bound_subscriber(&graph));
-        drop(ordinary);
-        assert!(has_timestamp_bound_subscriber(&graph));
-        drop(timestamp);
-        assert!(!has_timestamp_bound_subscriber(&graph));
-    }
-
-    #[test]
-    fn timestamp_bound_flag_preserves_other_pollers_and_observers() {
-        let graph = graph();
-        let first = graph.add_poller_with_timestamp_bounds("out").unwrap();
-        let second = graph.add_poller_with_timestamp_bounds("out").unwrap();
-        drop(first);
-        assert!(has_timestamp_bound_subscriber(&graph));
-        drop(second);
-        assert!(!has_timestamp_bound_subscriber(&graph));
-
-        graph.observe_with_timestamp_bounds("out", |_| {}).unwrap();
-        assert!(has_timestamp_bound_subscriber(&graph));
-        let timestamp = graph.add_poller_with_timestamp_bounds("out").unwrap();
-        drop(timestamp);
-        assert!(has_timestamp_bound_subscriber(&graph));
-    }
 }

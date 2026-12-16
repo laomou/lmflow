@@ -760,6 +760,16 @@ B 规则:**每个输入口都有 ≥1 包** → 取各口队首组成一次 `Pro
 清空均同步扣减全局 packet/byte 计数。已注册 type descriptor 的自定义 Foreign payload
 按固定对象 `size` 计量;这是浅尺寸,不包含 `std::vector` 等对象内部堆分配。
 
+**输出订阅只有一个实现模块。** 每条边持有一个 `OutputSubscription`
+(`src/graph/subscription.rs`),统一拥有 Poller 队列、Observer 回调、时间戳边界历史、背压
+计数与终止/复位状态。`Poller` (`src/graph/poller.rs`) 只是阻塞读取和类型化事件适配层;
+调度器、生命周期、诊断图与 C/Python 宿主都经过同一个订阅接口,不再分别解释订阅状态。
+注册表只在快照时持锁,阻塞 push 与宿主回调均在锁外执行。关闭边时,队列锁内先封住数据
+追加,再发布唯一的 `Done`,最后发布 closed 状态;已缓冲数据仍先于 EOF 提供。`reset` 保留
+Poller/Observer 句柄与注册关系,只清空队列、计数、边界历史和终止状态。模块级回归覆盖
+注册/注销、关闭后拒绝新订阅、缓冲数据排空、复位复用、回调内注册,以及 Block 生产者
+在关闭意图下解除阻塞。
+
 **丢弃/清空时的 payload 析构必须在队列锁外执行。** `fixed_size` 驱逐、Poller
 overflow/reset 清空、以及 reset 清理输入队列,都先在队列锁内移除 Packet 并更新计数,
 释放锁后再 drop 被移除的 Packet。Foreign payload 的释放回调可能获取 GIL 或回调引擎,
@@ -784,7 +794,7 @@ Rust 闭包若 unwind,引擎记录 `LMFLOW_ERR_KERNEL` 并停止后续通知;该
 既有语义忽略。没有边界订阅者时,debug 构建同样记录边界历史,release 构建保持无订阅零额外锁的快路径。
 校验失败不会在 worker 中 panic,而是记录 `LMFLOW_ERR_KERNEL`、丢弃违规输出并唤醒等待方;随后
 `flush_staging` 正常释放容量预留、invocation slot/seq 与全局 `in_flight`,因此 `wait_done` 返回错误而不是
-永久阻塞,终止后允许 `reset`。`reset` 清空这两份历史。回归见 `src/graph/scheduler.rs` 的 debug-only
+永久阻塞,终止后允许 `reset`。`reset` 清空这两份历史。回归见 `src/graph/subscription.rs` 的 debug-only
 单元测试及 `tests/output_timestamps.rs` 的端到端用例。
 
 **为什么内部边不能直接阻塞 worker** —— 否则「扇出后再汇合」的合法 DAG 会死锁:
@@ -1319,6 +1329,14 @@ with lmflow.Graph.from_yaml(CONFIG) as graph:        # with 是硬要求,见 8.3
   否则工作线程拿不到 GIL → 直接死锁。pybind11 用 `py::call_guard<py::gil_scoped_release>()`。
 - 引擎线程由 Rust 创建、Python 并不认识:每次 `gil_scoped_acquire` 会建立 thread state,
   线程退出时须清理,否则泄漏。
+
+**原生回调执行边界只有一个实现模块。** `python/src/python_callback.{h,cc}` 统一拥有
+GIL 获取、Python/C++/非标准异常的隔离与上报、解释器停机检查,以及回归测试用的 fault
+injection。`bindings.cc` 里的 kernel、observer、wakeup、log、NumPy release trampoline
+只保留各接口自己的 callable 快照/保活与策略选择:kernel 状态回调转
+`LMFLOW_ERR_KERNEL` 并写 context,contract 回调写 `LMFlowContract`,宿主 void 回调通过
+`discard_as_unraisable` 上报。销毁与 NumPy release 的资源清理先于注入异常,确保故障
+不会泄漏实例或破坏 ndarray writeable 状态;多引用 NumPy owner 只在最终释放时消费 fault。
 
 ### 8.3 解释器生命周期(崩溃来源)
 

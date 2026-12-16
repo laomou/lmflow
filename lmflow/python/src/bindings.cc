@@ -1,8 +1,9 @@
 /*
  * bindings.cc —— lmflow 的 Python 扩展模块(pybind11)。
  *
- * 只依赖 include/flow.h 这一层 C ABI,和 C++ 算子走同一条路 ——
- * 引擎对「算子是什么语言写的」一无所知。
+ * 公开调用走 include/flow.h 这一层 C ABI,和 C++ 算子走同一条路 ——
+ * 引擎对「算子是什么语言写的」一无所知。绑定另用两个仓内私有符号获取图身份与
+ * 关闭状态;它们不进入稳定 flow.h / C ABI v4。
  *
  * 三件必须处理对的事:
  *
@@ -30,10 +31,9 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
-#include <exception>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -44,6 +44,12 @@
 
 #include "lmflow/flow.h"
 #include "kernel_plugin.h"
+#include "python_callback.h"
+
+// In-repository binding interface. These symbols are intentionally absent from the
+// stable public flow.h / C ABI v4; only this bundled adapter may call them.
+extern "C" LMFlowStatus lmflow_internal_graph_close(LMFlowGraph* graph);
+extern "C" int lmflow_internal_is_graph_callback(LMFlowGraph* graph);
 
 namespace py = pybind11;
 
@@ -95,84 +101,6 @@ void check(LMFlowStatus st, const char* what) {
     default:
       throw std::runtime_error(msg);
   }
-}
-
-// C ABI callbacks must never let an exception escape. Keep the reporting path noexcept too:
-// pybind11's string overload of discard_as_unraisable() can itself allocate a Python object.
-// Callbacks use an optional GIL guard so acquisition stays inside try while the GIL remains
-// held through catch: Python error-reporting APIs are not safe after unwinding releases it.
-void discard_python_callback_exception(py::error_already_set& error, const char* context) noexcept {
-  try {
-    error.discard_as_unraisable(context);
-  } catch (const std::exception& reporting_error) {
-    std::fprintf(stderr, "lmflow: failed to report %s: %s\n", context, reporting_error.what());
-    PyErr_Clear();
-  } catch (...) {
-    std::fprintf(stderr, "lmflow: failed to report %s\n", context);
-    PyErr_Clear();
-  }
-}
-
-void restore_and_clear_python_error(py::error_already_set& error) noexcept {
-  try {
-    error.restore();
-  } catch (...) {
-    PyErr_Clear();
-    return;
-  }
-  PyErr_Clear();
-}
-
-void report_callback_exception(const char* callback, const char* message) noexcept {
-  std::fprintf(stderr, "lmflow: %s callback: %s\n", callback, message);
-}
-
-// Private fault-injection hook used by the Python ABI-boundary tests. It is always built so
-// CI's normal wheel exercises the same trampolines as development builds. The atomic is only
-// a fast path; the one-shot target and kind are protected by the mutex.
-std::atomic<bool> g_callback_fault_armed{false};
-std::mutex g_callback_fault_mutex;
-std::string g_callback_fault_callback;
-std::string g_callback_fault_kind;
-
-bool valid_callback_fault_stage(const std::string& stage) {
-  return stage == "create" || stage == "destroy" || stage == "contract" || stage == "open" ||
-         stage == "process" || stage == "close" || stage == "numpy.release" ||
-         stage == "observer" || stage == "wakeup" || stage == "log";
-}
-
-void arm_callback_fault(const std::string& callback, const std::string& kind) {
-  if (!valid_callback_fault_stage(callback)) throw py::value_error("unknown callback fault stage");
-  if (kind != "std" && kind != "nonstandard") throw py::value_error("unknown callback fault kind");
-  std::lock_guard<std::mutex> lock(g_callback_fault_mutex);
-  g_callback_fault_callback = callback;
-  g_callback_fault_kind = kind;
-  g_callback_fault_armed.store(true, std::memory_order_release);
-}
-
-void clear_callback_fault() {
-  std::lock_guard<std::mutex> lock(g_callback_fault_mutex);
-  g_callback_fault_armed.store(false, std::memory_order_release);
-  g_callback_fault_callback.clear();
-  g_callback_fault_kind.clear();
-}
-
-bool callback_fault_pending() { return g_callback_fault_armed.load(std::memory_order_acquire); }
-
-void inject_callback_fault(const char* callback) {
-  if (!g_callback_fault_armed.load(std::memory_order_acquire)) return;
-  std::string kind;
-  {
-    std::lock_guard<std::mutex> lock(g_callback_fault_mutex);
-    if (!g_callback_fault_armed.load(std::memory_order_relaxed) || callback != g_callback_fault_callback) {
-      return;
-    }
-    kind = g_callback_fault_kind;
-    g_callback_fault_callback.clear();
-    g_callback_fault_armed.store(false, std::memory_order_release);
-  }
-  if (kind == "std") throw std::runtime_error("injected C++ callback exception");
-  throw 318;  // A non-std::exception value exercises the final catch (...) handlers.
 }
 
 int dtype_from_numpy(const py::dtype& dt) {
@@ -256,32 +184,27 @@ std::unordered_map<PyObject*, NumpyBufferOwner*>& numpy_buffer_owners() {
 }
 
 void release_numpy_buffer(void* user_data) noexcept {
-  std::optional<py::gil_scoped_acquire> gil;
-  try {
-    auto* raw_owner = static_cast<NumpyBufferOwner*>(user_data);
-    if (!raw_owner) return;
-    gil.emplace();
-    if (--raw_owner->references != 0) return;
-    // Own the final release before doing anything that can fail. Both the registry entry and
-    // the Python array reference must be gone even when a non-standard exception is thrown.
-    std::unique_ptr<NumpyBufferOwner> owner(raw_owner);
-    numpy_buffer_owners().erase(owner->array.ptr());
-    if (owner->restore_writable) {
-      try {
-        owner->array.attr("setflags")(py::arg("write") = true);
-      } catch (py::error_already_set& error) {
-        discard_python_callback_exception(error,
-            "lmflow: failed to restore adopted numpy array writability");
-      }
-    }
-    inject_callback_fault("numpy.release");
-  } catch (py::error_already_set& error) {
-    discard_python_callback_exception(error, "lmflow: numpy buffer release callback raised an exception");
-  } catch (const std::exception& error) {
-    report_callback_exception("numpy.release", error.what());
-  } catch (...) {
-    report_callback_exception("numpy.release", "threw a non-standard exception");
-  }
+  auto* raw_owner = static_cast<NumpyBufferOwner*>(user_data);
+  if (!raw_owner) return;
+  lmflow_python::callback::run_void_manual(
+      "numpy.release", "lmflow: numpy buffer release callback raised an exception",
+      [&] {
+        if (--raw_owner->references != 0) return;
+        // Own the final release before doing anything that can fail. Both the registry entry and
+        // the Python array reference must be gone even when a non-standard exception is thrown.
+        std::unique_ptr<NumpyBufferOwner> owner(raw_owner);
+        numpy_buffer_owners().erase(owner->array.ptr());
+        if (owner->restore_writable) {
+          try {
+            lmflow_python::callback::invoke(owner->array.attr("setflags"),
+                                                    py::arg("write") = true);
+          } catch (py::error_already_set& error) {
+            lmflow_python::callback::detail::discard_python_callback_exception(
+                error, "lmflow: failed to restore adopted numpy array writability");
+          }
+        }
+        lmflow_python::callback::detail::inject_callback_fault("numpy.release");
+      });
 }
 
 }  // namespace
@@ -729,22 +652,6 @@ class Context {
 
 namespace {
 
-// Graph.close() waits for active native calls to return.  A Python kernel callback runs
-// inside one of those calls, so closing from the callback would wait for itself.  Keep
-// this thread-local rather than graph-specific because the C ABI callback context does
-// not expose graph identity.
-thread_local unsigned python_kernel_callback_depth = 0;
-
-class PythonKernelCallbackScope {
- public:
-  PythonKernelCallbackScope() { ++python_kernel_callback_depth; }
-  ~PythonKernelCallbackScope() { --python_kernel_callback_depth; }
-  PythonKernelCallbackScope(const PythonKernelCallbackScope&) = delete;
-  PythonKernelCallbackScope& operator=(const PythonKernelCallbackScope&) = delete;
-};
-
-bool in_python_kernel_callback() { return python_kernel_callback_depth != 0; }
-
 struct PyKernelReg {
   py::object cls;
   std::string name;
@@ -758,37 +665,23 @@ std::vector<PyKernelReg*>& py_registry() {
 }
 
 void* py_create(void* factory) noexcept {
-  std::optional<py::gil_scoped_acquire> gil;
-  try {
-    gil.emplace();
-    inject_callback_fault("create");
-    auto* reg = static_cast<PyKernelReg*>(factory);
-    return new py::object(reg->cls());
-  } catch (py::error_already_set& error) {
-    discard_python_callback_exception(error, "lmflow: Python kernel construction failed");
-  } catch (const std::exception& error) {
-    report_callback_exception("create", error.what());
-  } catch (...) {
-    report_callback_exception("create", "threw a non-standard exception");
-  }
-  return nullptr;
+  return callback::run_value(
+      "create", "lmflow: Python kernel construction failed",
+      [&]() -> void* {
+        auto* reg = static_cast<PyKernelReg*>(factory);
+        return new py::object(callback::invoke(reg->cls));
+      },
+      static_cast<void*>(nullptr));
 }
 
 void py_destroy(void* self) noexcept {
-  std::optional<py::gil_scoped_acquire> gil;
-  try {
-    if (!self) return;
-    gil.emplace();
-    std::unique_ptr<py::object> object(static_cast<py::object*>(self));
-    inject_callback_fault("destroy");
-    object.reset();
-  } catch (py::error_already_set& error) {
-    discard_python_callback_exception(error, "lmflow: Python kernel destruction raised an exception");
-  } catch (const std::exception& error) {
-    report_callback_exception("destroy", error.what());
-  } catch (...) {
-    report_callback_exception("destroy", "threw a non-standard exception");
-  }
+  if (!self) return;
+  callback::run_void_after(
+      "destroy", "lmflow: Python kernel destruction raised an exception",
+      [&] {
+        std::unique_ptr<py::object> object(static_cast<py::object*>(self));
+        object.reset();
+      });
 }
 
 /// 调 Python 算子的某个方法。异常一律转错误码,绝不穿越 extern "C"。
@@ -797,74 +690,36 @@ LMFlowStatus py_invoke(void* self, LMFlowContext* ctx, const char* method) {
     if (ctx) lmflow_ctx_set_error(ctx, "Python kernel instance is null");
     return LMFLOW_ERR_KERNEL;
   }
-  std::optional<py::gil_scoped_acquire> gil;
-  try {
-    // 引擎线程回调进 Python:必须先拿 GIL。连获取 GIL 也必须在 try 内。
-    gil.emplace();
-    inject_callback_fault(method);
+  return callback::run_status(method, ctx, [&]() -> LMFlowStatus {
     auto* obj = static_cast<py::object*>(self);
     if (!py::hasattr(*obj, method)) return LMFLOW_OK;  // open/close 可选
     Context pc(ctx);
-    PythonKernelCallbackScope callback_scope;
-    obj->attr(method)(py::cast(pc, py::return_value_policy::move));
+    callback::invoke(obj->attr(method),
+                             py::cast(pc, py::return_value_policy::move));
     return LMFLOW_OK;
-  } catch (py::error_already_set& error) {
-    if (ctx) lmflow_ctx_set_error(ctx, error.what());
-    restore_and_clear_python_error(error);
-    return LMFLOW_ERR_KERNEL;
-  } catch (const std::exception& error) {
-    if (ctx) lmflow_ctx_set_error(ctx, error.what());
-    return LMFLOW_ERR_KERNEL;
-  } catch (...) {
-    if (ctx) lmflow_ctx_set_error(ctx, "Python kernel callback threw a non-standard exception");
-    return LMFLOW_ERR_KERNEL;
-  }
+  });
 }
 
 LMFlowStatus py_open(void* self, LMFlowContext* c) noexcept {
-  try {
-    return py_invoke(self, c, "open");
-  } catch (...) {
-    if (c) lmflow_ctx_set_error(c, "Python open callback threw a non-standard exception");
-    return LMFLOW_ERR_KERNEL;
-  }
+  return py_invoke(self, c, "open");
 }
 
 LMFlowStatus py_process(void* self, LMFlowContext* c) noexcept {
-  try {
-    return py_invoke(self, c, "process");
-  } catch (...) {
-    if (c) lmflow_ctx_set_error(c, "Python process callback threw a non-standard exception");
-    return LMFLOW_ERR_KERNEL;
-  }
+  return py_invoke(self, c, "process");
 }
 
 LMFlowStatus py_close(void* self, LMFlowContext* c) noexcept {
-  try {
-    return py_invoke(self, c, "close");
-  } catch (...) {
-    if (c) lmflow_ctx_set_error(c, "Python close callback threw a non-standard exception");
-    return LMFLOW_ERR_KERNEL;
-  }
+  return py_invoke(self, c, "close");
 }
 
 void py_get_contract(void* factory, LMFlowContract* out) noexcept {
-  std::optional<py::gil_scoped_acquire> gil;
-  try {
-    gil.emplace();
-    inject_callback_fault("contract");
+  callback::run_contract("contract", out, [&] {
     auto* reg = static_cast<PyKernelReg*>(factory);
     if (!py::hasattr(reg->cls, "get_contract")) return;
     Contract pc(out);
-    reg->cls.attr("get_contract")(py::cast(pc, py::return_value_policy::move));
-  } catch (py::error_already_set& e) {
-    lmflow_contract_set_error(out, e.what());
-    restore_and_clear_python_error(e);
-  } catch (const std::exception& e) {
-    lmflow_contract_set_error(out, e.what());
-  } catch (...) {
-    lmflow_contract_set_error(out, "Python GetContract threw a non-standard exception");
-  }
+    callback::invoke(reg->cls.attr("get_contract"),
+                             py::cast(pc, py::return_value_policy::move));
+  });
 }
 
 const LMFlowKernelVTable kPyVTable = {&py_create, &py_get_contract, &py_open,
@@ -1053,24 +908,18 @@ class Graph {
  public:
   class Call {
    public:
-    explicit Call(const Graph& owner) : owner_(&owner) {
-      std::lock_guard<std::mutex> lock(owner.calls_mutex_);
-      if (owner.closing_ || !owner.g_) {
-        owner_ = nullptr;
+    explicit Call(const Graph& owner) {
+      std::lock_guard<std::mutex> lock(owner.state_mutex_);
+      if (owner.closing_ || owner.closed_ || !owner.g_) {
         throw std::runtime_error("graph is closed");
       }
       handle_ = owner.g_;
-      ++owner.active_calls_;
     }
     Call(const Call&) = delete;
     Call& operator=(const Call&) = delete;
-    ~Call() {
-      if (owner_) owner_->release_call();
-    }
     LMFlowGraph* get() const { return handle_; }
 
    private:
-    const Graph* owner_;
     LMFlowGraph* handle_ = nullptr;
   };
 
@@ -1098,11 +947,21 @@ class Graph {
 
   void init_from_yaml(const std::string& yaml) {
     auto call = acquire_call();
-    check(lmflow_graph_init_from_yaml(call.get(), yaml.c_str()), "init_from_yaml");
+    LMFlowStatus status;
+    {
+      py::gil_scoped_release unlock;
+      status = lmflow_graph_init_from_yaml(call.get(), yaml.c_str());
+    }
+    check(status, "init_from_yaml");
   }
   void init_from_yaml_file(const std::string& path) {
     auto call = acquire_call();
-    check(lmflow_graph_init_from_yaml_file(call.get(), path.c_str()), "init_from_yaml_file");
+    LMFlowStatus status;
+    {
+      py::gil_scoped_release unlock;
+      status = lmflow_graph_init_from_yaml_file(call.get(), path.c_str());
+    }
+    check(status, "init_from_yaml_file");
   }
 
   void set_side_packet(const std::string& name, const py::object& value) {
@@ -1121,12 +980,24 @@ class Graph {
   void observe(const std::string& port, const py::function& fn,
                bool observe_timestamp_bounds) {
     auto call = acquire_call();
-    // 回调对象需活到图销毁
-    observers_.push_back(fn);
-    auto* slot = &observers_.back();
-    check(lmflow_graph_observe_ex(call.get(), port.c_str(), observe_timestamp_bounds,
-                                 &observer_trampoline, slot),
-          "observe");
+    std::shared_ptr<py::function> slot;
+    {
+      std::lock_guard<std::mutex> lock(callbacks_mutex_);
+      if (callbacks_closed_) throw std::runtime_error("graph is closed");
+      // The native lifecycle keeps registered callbacks alive through quiescence.
+      // A shared owner also covers a registration losing a race with close: the
+      // native call rejects the stale handle without dereferencing the user pointer.
+      slot = std::make_shared<py::function>(fn);
+      observers_.push_back(slot);
+    }
+    const LMFlowStatus status = lmflow_graph_observe_ex(
+        call.get(), port.c_str(), observe_timestamp_bounds, &observer_trampoline,
+        slot.get());
+    if (status != LMFLOW_OK) {
+      std::lock_guard<std::mutex> lock(callbacks_mutex_);
+      observers_.remove(slot);
+    }
+    check(status, "observe");
   }
 
   void start() {
@@ -1226,20 +1097,45 @@ class Graph {
   void set_wakeup_callback(const py::object& callback) {
     auto call = acquire_call();
     if (callback.is_none()) {
+      std::shared_ptr<py::object> previous;
+      {
+        std::lock_guard<std::mutex> lock(callbacks_mutex_);
+        if (callbacks_closed_) throw std::runtime_error("graph is closed");
+        previous = wakeup_callback_;
+      }
       LMFlowStatus status;
       {
         py::gil_scoped_release unlock;
         status = lmflow_graph_set_wakeup_callback(call.get(), nullptr, nullptr);
       }
       check(status, "set_wakeup_callback");
-      wakeup_callback_.reset();
+      {
+        std::lock_guard<std::mutex> lock(callbacks_mutex_);
+        // Do not erase a newer callback installed while the GIL was released.
+        if (wakeup_callback_ == previous) wakeup_callback_.reset();
+      }
       return;
     }
-    wakeup_callback_ = py::reinterpret_borrow<py::function>(callback);
+
+    if (!PyCallable_Check(callback.ptr())) {
+      throw py::type_error("wakeup callback must be callable or None");
+    }
+    auto next = std::make_shared<py::object>(callback);
+    std::shared_ptr<py::object> previous;
+    {
+      std::lock_guard<std::mutex> lock(callbacks_mutex_);
+      if (callbacks_closed_) throw std::runtime_error("graph is closed");
+      previous = wakeup_callback_;
+      wakeup_callback_ = next;
+    }
     LMFlowStatus status;
     {
       py::gil_scoped_release unlock;
       status = lmflow_graph_set_wakeup_callback(call.get(), &wakeup_trampoline, this);
+    }
+    if (status != LMFLOW_OK) {
+      std::lock_guard<std::mutex> lock(callbacks_mutex_);
+      if (!callbacks_closed_ && wakeup_callback_ == next) wakeup_callback_ = previous;
     }
     check(status, "set_wakeup_callback");
   }
@@ -1276,98 +1172,134 @@ class Graph {
   /// 宿主侧分配引擎缓冲:返回 (packet, 可写 numpy 视图)。
   py::tuple new_buffer(const std::vector<int64_t>& shape, const py::object& dtype);
 
-  /// Close is a barrier: reject new calls, cancel first to unblock active waiters, then wait
-  /// for every borrowed native handle to return before clearing callbacks and freeing the slot.
+  /// Expose the private callback-scope query to the Python close adapter so it can
+  /// reject reentrant close before waiting for another closer or taking the pump gate.
+  bool in_callback() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    LMFlowGraph* graph = g_;
+    return graph && lmflow_internal_is_graph_callback(graph);
+  }
+
+  /// Close is a barrier owned by Rust: reject new calls, cancel to unblock admitted
+  /// operations, and wait for native callback quiescence. This adapter only serializes
+  /// concurrent close callers and keeps Python callback objects alive until that barrier.
   void close() {
-    if (in_python_kernel_callback()) {
-      throw std::runtime_error(
-          "Graph.close() cannot be called from a Python kernel callback "
-          "(open/process/close): close waits for the callback itself to return. "
-          "Close the graph from outside the callback after it returns.");
-    }
-    LMFlowGraph* graph = nullptr;
-    {
-      std::unique_lock<std::mutex> lock(calls_mutex_);
-      if (closed_) return;
-      if (closing_) {
-        py::gil_scoped_release unlock;
-        calls_cv_.wait(lock, [this] { return closed_; });
-        return;
+    for (;;) {
+      LMFlowGraph* graph = nullptr;
+      {
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        if (closed_) return;
+        graph = g_;
+        // Rust owns the authoritative callback stack, including create/get_contract,
+        // destroy, observer, wakeup, and nested cross-graph callbacks. Query before
+        // waiting: a same-graph callback close would otherwise wait for itself.
+        if (graph && lmflow_internal_is_graph_callback(graph)) {
+          throw std::runtime_error(
+              "Graph.close() cannot be called from a Python kernel callback "
+              "(open/process/close/create/get_contract/destroy, observer, or wakeup): "
+              "close waits for the callback itself to return. "
+              "Close the graph from outside the callback after it returns.");
+        }
+        if (closing_) {
+          py::gil_scoped_release unlock;
+          close_cv_.wait(lock, [this] { return closed_ || !closing_; });
+          // Release state_mutex_ before ~gil_scoped_release reacquires the GIL,
+          // otherwise a GIL-holding thread entering close()/state() deadlocks.
+          lock.unlock();
+          continue;
+        }
+        closing_ = true;
       }
-      closing_ = true;
-      graph = g_;
-      lock.unlock();
+
+      {
+        std::lock_guard<std::mutex> lock(callbacks_mutex_);
+        callbacks_closed_ = true;
+      }
+
+      LMFlowStatus status = LMFLOW_OK;
       {
         py::gil_scoped_release unlock;
-        if (graph) lmflow_graph_cancel(graph);
-        lock.lock();
-        calls_cv_.wait(lock, [this] { return active_calls_ == 0; });
-        graph = g_;
-        g_ = nullptr;
-        lock.unlock();
         if (graph) {
-          lmflow_graph_set_wakeup_callback(graph, nullptr, nullptr);
-          lmflow_graph_free(graph);
+          // Keep g_ valid throughout native teardown: kernel Close/destroy callbacks
+          // may reenter close(), and the graph-specific query must still identify them.
+          // close_slot cancels immediately after begin_close().
+          status = lmflow_internal_graph_close(graph);
         }
       }
+      if (status != LMFLOW_OK) {
+        {
+          std::lock_guard<std::mutex> lock(callbacks_mutex_);
+          callbacks_closed_ = false;
+        }
+        {
+          std::lock_guard<std::mutex> lock(state_mutex_);
+          closing_ = false;
+        }
+        close_cv_.notify_all();
+        check(status, "Graph.close");
+      }
+
+      // Native teardown has quiesced and removed every host callback before returning.
+      // Publish the closed state before dropping Python objects: a callable's finalizer
+      // is Python code and may reenter close(), at which point the native handle must
+      // already be invalidated rather than looked up as a dangling callback context.
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        g_ = nullptr;
+        closed_ = true;
+        closing_ = false;
+      }
+      close_cv_.notify_all();
+
+      // Move the objects out under the registry lock, then drop them without that lock.
+      std::shared_ptr<py::object> wakeup;
+      std::list<std::shared_ptr<py::function>> observers;
+      {
+        std::lock_guard<std::mutex> lock(callbacks_mutex_);
+        wakeup.swap(wakeup_callback_);
+        observers.swap(observers_);
+      }
+      wakeup.reset();
+      observers.clear();
+      return;
     }
-    wakeup_callback_.reset();
-    observers_.clear();
-    {
-      std::lock_guard<std::mutex> lock(calls_mutex_);
-      closed_ = true;
-    }
-    calls_cv_.notify_all();
   }
 
  private:
-  void release_call() const {
-    std::lock_guard<std::mutex> lock(calls_mutex_);
-    if (--active_calls_ == 0) calls_cv_.notify_all();
-  }
 
   static void observer_trampoline(void* user, LMFlowPacket pkt) noexcept {
-    std::optional<py::gil_scoped_acquire> gil;
-    try {
-      gil.emplace();
-      inject_callback_fault("observer");
-      auto* fn = static_cast<py::function*>(user);
-      auto* p = new Packet(pkt, /*owned=*/false);
-      (*fn)(py::cast(p, py::return_value_policy::take_ownership));
-    } catch (py::error_already_set& error) {
-      discard_python_callback_exception(error, "lmflow: observer callback raised an exception");
-    } catch (const std::exception& error) {
-      report_callback_exception("observer", error.what());
-    } catch (...) {
-      report_callback_exception("observer", "threw a non-standard exception");
-    }
+    callback::run_void(
+        "observer", "lmflow: observer callback raised an exception", [&] {
+          auto* fn = static_cast<py::function*>(user);
+          auto* p = new Packet(pkt, /*owned=*/false);
+          callback::invoke(*fn,
+                                   py::cast(p, py::return_value_policy::take_ownership));
+        });
   }
 
   static void wakeup_trampoline(void* user) noexcept {
-    std::optional<py::gil_scoped_acquire> gil;
-    try {
-      gil.emplace();
-      inject_callback_fault("wakeup");
-      auto* self = static_cast<Graph*>(user);
-      if (!self->wakeup_callback_) return;
-      (*self->wakeup_callback_)();
-    } catch (py::error_already_set& error) {
-      discard_python_callback_exception(error, "lmflow: wakeup callback raised an exception");
-    } catch (const std::exception& error) {
-      report_callback_exception("wakeup", error.what());
-    } catch (...) {
-      report_callback_exception("wakeup", "threw a non-standard exception");
-    }
+    callback::run_void(
+        "wakeup", "lmflow: wakeup callback raised an exception", [&] {
+          auto* self = static_cast<Graph*>(user);
+          std::shared_ptr<py::object> slot;
+          {
+            std::lock_guard<std::mutex> lock(self->callbacks_mutex_);
+            slot = self->wakeup_callback_;
+          }
+          if (!slot) return;
+          callback::invoke(*slot);
+        });
   }
 
   LMFlowGraph* g_ = nullptr;
-  mutable std::mutex calls_mutex_;
-  mutable std::condition_variable calls_cv_;
-  mutable std::size_t active_calls_ = 0;
+  mutable std::mutex state_mutex_;
+  mutable std::condition_variable close_cv_;
   bool closing_ = false;
   bool closed_ = false;
-  std::list<py::function> observers_;
-  std::optional<py::function> wakeup_callback_;
+  mutable std::mutex callbacks_mutex_;
+  bool callbacks_closed_ = false;
+  std::list<std::shared_ptr<py::function>> observers_;
+  std::shared_ptr<py::object> wakeup_callback_;
 };
 
 py::tuple Context::new_buffer(const std::vector<int64_t>& shape, const py::object& dtype) {
@@ -1409,25 +1341,19 @@ py::object* g_log_cb = nullptr;
 std::atomic<bool> g_log_callback_disabled{false};
 
 void log_trampoline(void* /*user*/, LMFlowLogLevel level, const char* msg) noexcept {
-  std::optional<py::gil_scoped_acquire> gil;
-  try {
-    if (g_log_callback_disabled.load(std::memory_order_acquire) || !Py_IsInitialized()) return;
-    gil.emplace();
-    if (g_log_callback_disabled.load(std::memory_order_acquire) || !Py_IsInitialized() ||
-        !g_log_cb) {
-      return;
-    }
-    // Keep the callable alive even if it clears or replaces itself reentrantly.
-    py::object callback = *g_log_cb;
-    inject_callback_fault("log");
-    callback(static_cast<int>(level), std::string(msg ? msg : ""));
-  } catch (py::error_already_set& error) {
-    discard_python_callback_exception(error, "lmflow: log callback raised an exception");
-  } catch (const std::exception& exception) {
-    report_callback_exception("log", exception.what());
-  } catch (...) {
-    report_callback_exception("log", "threw a non-standard exception");
-  }
+  callback::run_void(
+      "log", "lmflow: log callback raised an exception",
+      [] {
+        return !g_log_callback_disabled.load(std::memory_order_acquire) &&
+               Py_IsInitialized();
+      },
+      [&] {
+        if (!g_log_cb) return;
+        // Keep the callable alive even if it clears or replaces itself reentrantly.
+        py::object slot = *g_log_cb;
+        callback::invoke(slot, static_cast<int>(level),
+                                 std::string(msg ? msg : ""));
+      });
 }
 
 void set_python_log_callback(const py::object& cb) {
@@ -1517,9 +1443,10 @@ PYBIND11_MODULE(_lmflow, m) {
   m.def("register_kernel", &register_python_kernel, py::arg("name"), py::arg("cls"),
         "Register a Python class as a kernel");
   // Test-only hooks: inject C++ / non-std exceptions at real Python->C ABI boundaries.
-  m.def("_arm_callback_fault", &arm_callback_fault, py::arg("callback"), py::arg("kind"));
-  m.def("_clear_callback_fault", &clear_callback_fault);
-  m.def("_callback_fault_pending", &callback_fault_pending);
+  m.def("_arm_callback_fault", &callback::arm_callback_fault, py::arg("callback"),
+        py::arg("kind"));
+  m.def("_clear_callback_fault", &callback::clear_callback_fault);
+  m.def("_callback_fault_pending", &callback::callback_fault_pending);
   m.def(
       "set_log_callback",
       &set_python_log_callback,
@@ -1738,6 +1665,7 @@ PYBIND11_MODULE(_lmflow, m) {
       .def("last_error", &Graph::last_error)
       .def("dropped_count", &Graph::dropped_count)
       .def("counter_value", &Graph::counter_value)
+      .def("_in_callback", &Graph::in_callback)
       .def("close", &Graph::close,
            "Stop the graph and release resources. Raises RuntimeError when called from a "
            "Python kernel callback, because close must wait for that callback to return.");

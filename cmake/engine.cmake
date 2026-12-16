@@ -137,6 +137,12 @@ function(_lmflow_add_windows_exports target)
       list(APPEND _lmflow_exports "${_symbol}")
     endif()
   endforeach()
+  if(LMFLOW_BUILD_PYTHON)
+    # In-repo Python binding symbols, intentionally absent from public flow.h / C ABI v4.
+    list(APPEND _lmflow_exports
+      lmflow_internal_graph_close
+      lmflow_internal_is_graph_callback)
+  endif()
   list(REMOVE_DUPLICATES _lmflow_exports)
   list(SORT _lmflow_exports)
 
