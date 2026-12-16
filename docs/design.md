@@ -1330,6 +1330,14 @@ with lmflow.Graph.from_yaml(CONFIG) as graph:        # with 是硬要求,见 8.3
 - 引擎线程由 Rust 创建、Python 并不认识:每次 `gil_scoped_acquire` 会建立 thread state,
   线程退出时须清理,否则泄漏。
 
+**原生回调执行边界只有一个实现模块。** `python/src/python_callback.{h,cc}` 统一拥有
+GIL 获取、Python/C++/非标准异常的隔离与上报、解释器停机检查,以及回归测试用的 fault
+injection。`bindings.cc` 里的 kernel、observer、wakeup、log、NumPy release trampoline
+只保留各接口自己的 callable 快照/保活与策略选择:kernel 状态回调转
+`LMFLOW_ERR_KERNEL` 并写 context,contract 回调写 `LMFlowContract`,宿主 void 回调通过
+`discard_as_unraisable` 上报。销毁与 NumPy release 的资源清理先于注入异常,确保故障
+不会泄漏实例或破坏 ndarray writeable 状态;多引用 NumPy owner 只在最终释放时消费 fault。
+
 ### 8.3 解释器生命周期(崩溃来源)
 
 图必须在**解释器开始销毁之前**停掉,否则工作线程可能回调进正在析构的解释器 → 崩溃。
