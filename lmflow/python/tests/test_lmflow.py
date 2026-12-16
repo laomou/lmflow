@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import struct
 import subprocess
 import sys
 import threading
@@ -25,15 +26,28 @@ import numpy as np
 
 import lmflow
 
-# Python 3.8(本包支持的最低版本)没有 asyncio.to_thread(3.9 才加)。
-# 测试用它把阻塞的 Event.wait 挪出事件循环,这里按需退回 run_in_executor。
+# Python 3.8(本包支持的最低版本)没有 asyncio.to_thread / math.nextafter(均在 3.9 加入)。
+# 这里按需提供等价退回实现,保证测试套件在 3.8 上可直接运行。
 if sys.version_info >= (3, 9):
     _to_thread = asyncio.to_thread
+    _nextafter = math.nextafter
 else:
 
     async def _to_thread(func, /, *args):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, func, *args)
+
+    def _nextafter(x: float, y: float) -> float:
+        if math.isnan(x) or math.isnan(y):
+            return float("nan")
+        if x == y:
+            return y
+        if x == 0.0:
+            return math.copysign(struct.unpack(">d", struct.pack(">Q", 1))[0], y)
+        bits = struct.unpack(">Q", struct.pack(">d", abs(x)))[0]
+        step = 1 if (y > x) == (x > 0.0) else -1
+        result = struct.unpack(">d", struct.pack(">Q", bits + step))[0]
+        return math.copysign(result, x)
 
 
 # ---------------------------------------------------------------- 测试用算子
@@ -1106,9 +1120,9 @@ nodes:
             (float("nan"), False),
             (float("inf"), False),
             (boundary, False),
-            (math.nextafter(boundary, math.inf), False),
+            (_nextafter(boundary, math.inf), False),
             (0.0, True),
-            (math.nextafter(boundary, 0.0), True),
+            (_nextafter(boundary, 0.0), True),
         ]
         value = 0.0
         outcomes = []

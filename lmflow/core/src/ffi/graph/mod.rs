@@ -290,7 +290,7 @@ pub(super) fn close_slot(g: *mut LMFlowGraph) -> Result<(), Error> {
     // its registry entry.
     let _completion = CloseCompletion {
         slot: Arc::clone(&slot),
-        handle_id: g as usize,
+        handle_id: g.addr(),
     };
     let graph = graph;
     if let Some(graph) = graph.as_ref() {
@@ -314,7 +314,7 @@ fn slot(g: *mut LMFlowGraph) -> Option<Arc<GraphSlot>> {
     graph_slots()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&(g as usize))
+        .get(&g.addr())
         .cloned()
 }
 
@@ -383,13 +383,17 @@ output_ports: [out]
         }
         impl Drop for DropCloser {
             fn drop(&mut self) {
-                let st = unsafe { lmflow_internal_graph_close(self.handle as *mut LMFlowGraph) };
+                let st = unsafe {
+                    lmflow_internal_graph_close(std::ptr::without_provenance_mut::<LMFlowGraph>(
+                        self.handle,
+                    ))
+                };
                 self.status.store(st, Ordering::SeqCst);
             }
         }
 
         let guard = DropCloser {
-            handle: g as usize,
+            handle: g.addr(),
             status: Arc::clone(&reentrant_status),
         };
         {
