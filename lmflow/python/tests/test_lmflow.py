@@ -158,6 +158,19 @@ class KernelRunnerTests(unittest.TestCase):
         self.assertIsNone(runner.try_next())
         runner.close()
 
+    def test_error_paths_and_reentrant_python_threads_keep_gil_sound(self):
+        @lmflow.kernel("TRunnerFail")
+        class TRunnerFail(lmflow.Kernel):
+            def process(self, cc):
+                raise RuntimeError("runner kernel failure")
+
+        with lmflow.KernelRunner("TRunnerFail") as runner:
+            with self.assertRaises(ValueError):
+                runner.add_input(99, 1, ts=0)
+            runner.add_input(0, 1, ts=0)
+            with self.assertRaises(lmflow.KernelError):
+                runner.process(0)
+
 
 class PacketMetadataTests(unittest.TestCase):
     def test_metadata_management(self):
@@ -2758,6 +2771,24 @@ class GraphCloseConcurrencyTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("Graph.set_wakeup_callback() cannot be called", errors[0])
         self.assertFalse(g._closed)
+        g.close()
+
+    def test_replaced_wakeup_callback_finalizer_can_reenter_set_wakeup_callback(self):
+        reentered = []
+        g = graph(one_node("TDouble"))
+
+        class ReentrantWakeup:
+            def __call__(self):
+                pass
+
+            def __del__(self):
+                # Dropping the replaced callback must happen after wakeup_update_mutex_ is unlocked.
+                g._g.set_wakeup_callback(None)
+                reentered.append(True)
+
+        g._g.set_wakeup_callback(ReentrantWakeup())
+        g._g.set_wakeup_callback(lambda: None)
+        self.assertEqual(reentered, [True])
         g.close()
 
     def test_nested_callback_still_rejects_closing_an_ancestor_graph(self):

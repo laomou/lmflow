@@ -102,7 +102,23 @@ extern "C" void lmflow_contract_set_error(LMFlowContract*, const char* msg) {
 extern "C" const char* lmflow_last_error() { return g_last_error; }
 
 extern "C" size_t lmflow_dtype_size(int32_t dtype) {
-  return dtype == LMFLOW_DTYPE_U8 ? 1 : 0;
+  switch (dtype) {
+    case LMFLOW_DTYPE_U8:
+    case LMFLOW_DTYPE_I8:
+      return 1;
+    case LMFLOW_DTYPE_U16:
+    case LMFLOW_DTYPE_I16:
+    case LMFLOW_DTYPE_F16:
+      return 2;
+    case LMFLOW_DTYPE_I32:
+    case LMFLOW_DTYPE_F32:
+      return 4;
+    case LMFLOW_DTYPE_I64:
+    case LMFLOW_DTYPE_F64:
+      return 8;
+    default:
+      return 0;
+  }
 }
 
 extern "C" LMFlowPacket lmflow_packet_adopt_buffer(const LMFlowBuffer* buffer, int64_t timestamp,

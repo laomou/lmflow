@@ -272,7 +272,7 @@ pub enum PollerOverflow {
     Latest,
 }
 
-/// Options for [`Graph::add_poller_with_options`].
+/// Options for [`Graph::add_poller_with_options`](crate::Graph::add_poller_with_options).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PollerOptions {
     pub capacity: usize,

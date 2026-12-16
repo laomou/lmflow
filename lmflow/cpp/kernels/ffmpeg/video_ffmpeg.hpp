@@ -521,12 +521,14 @@ class VideoEncoder {
       if (packet_pts_us != AV_NOPTS_VALUE)
         packet_pts_us = av_rescale_q(packet_pts_us, codec->time_base,
                                     AVRational{1, 1000000});
-      packet->duration =
+      const int64_t duration_us =
           packet_pts_us == AV_NOPTS_VALUE
               ? nominal_duration_us
               : VideoPacketDurationUs(frames_, timestamp_origin_us,
                                       nominal_duration_us, packet_pts_us);
       av_packet_rescale_ts(packet.get(), codec->time_base, stream->time_base);
+      packet->duration =
+          av_rescale_q(duration_us, AVRational{1, 1000000}, stream->time_base);
       packet->stream_index = stream->index;
       result = av_interleaved_write_frame(format, packet.get());
       if (result < 0) {
