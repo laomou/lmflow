@@ -2,6 +2,7 @@
 #ifndef LMFLOW_CPP_KERNELS_FFMPEG_VIDEO_FFMPEG_HPP_
 #define LMFLOW_CPP_KERNELS_FFMPEG_VIDEO_FFMPEG_HPP_
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -27,6 +28,42 @@ inline int64_t NominalVideoFrameDurationUs(int fps_num, int fps_den) {
   return std::max<int64_t>(
       1, av_rescale_q(1, AVRational{fps_den, fps_num},
                       AVRational{1, 1000000}));
+}
+
+// Decoder timestamps are allowed to be absent on the first frame (common for
+// live devices). Start that timeline at zero instead of LMFLOW_TS_UNSET, then
+// advance by the nominal frame duration until a real timestamp appears.
+struct VideoTimestampTracker {
+  int64_t fallback_us = 0;
+
+  int64_t Next(int64_t timestamp, const AVRational& time_base, int fps_num,
+               int fps_den) {
+    const int64_t timestamp_us = TimestampUs(timestamp, time_base, fallback_us);
+    fallback_us = NextFallbackTimestampUs(
+        timestamp_us, NominalVideoFrameDurationUs(fps_num, fps_den));
+    return timestamp_us;
+  }
+};
+
+// Encoders may emit a packet for an older input frame after a lookahead delay.
+// Recover that frame's duration from its own PTS instead of using the duration
+// of the frame most recently submitted to the codec.
+inline int64_t VideoPacketDurationUs(const std::vector<VideoFrame>& frames,
+                                     int64_t timestamp_origin_us,
+                                     int64_t nominal_duration_us,
+                                     int64_t packet_pts_us) {
+  if (frames.empty()) return 0;
+  const auto after = std::upper_bound(
+      frames.begin(), frames.end(), packet_pts_us,
+      [timestamp_origin_us](int64_t pts, const VideoFrame& frame) {
+        return pts < frame.timestamp_us - timestamp_origin_us;
+      });
+  const size_t index = after == frames.begin()
+                           ? 0
+                           : static_cast<size_t>(after - frames.begin() - 1);
+  if (index + 1 < frames.size())
+    return frames[index + 1].timestamp_us - frames[index].timestamp_us;
+  return nominal_duration_us;
 }
 
 inline bool ExtractVideoPacket(const lmflow::Packet& packet, VideoFrame* frame,
@@ -229,6 +266,7 @@ class VideoDecoder {
       fps_den_ = 1;
     }
     stream_time_base_ = stream->time_base;
+    timestamp_tracker_ = VideoTimestampTracker{};
     return true;
   }
 
@@ -269,10 +307,8 @@ class VideoDecoder {
     output->height = height_;
     output->fps_num = fps_num_;
     output->fps_den = fps_den_;
-    output->timestamp_us = TimestampUs(frame->best_effort_timestamp,
-                                       stream_time_base_, fallback_us_);
-    const int64_t duration_us = NominalVideoFrameDurationUs(fps_num_, fps_den_);
-    fallback_us_ = NextFallbackTimestampUs(output->timestamp_us, duration_us);
+    output->timestamp_us = timestamp_tracker_.Next(
+        frame->best_effort_timestamp, stream_time_base_, fps_num_, fps_den_);
     return true;
   }
 
@@ -286,7 +322,7 @@ class VideoDecoder {
   int fps_num_ = 30;
   int fps_den_ = 1;
   int input_format_ = -1;
-  int64_t fallback_us_ = std::numeric_limits<int64_t>::min();
+  VideoTimestampTracker timestamp_tracker_;
   AVRational stream_time_base_{1, 1000000};
   bool eof_ = false;
 };
@@ -444,12 +480,14 @@ class VideoEncoder {
       // full int64 microsecond gap.
       frame->duration = static_cast<int>(
           std::min<int64_t>(duration_us, std::numeric_limits<int>::max()));
-      if (!SendFrame(frame.get(), context.get(), format, stream, duration_us,
-                     error)) {
+      if (!SendFrame(frame.get(), context.get(), format, stream,
+                     timestamp_origin_us, nominal_duration_us, error)) {
         return false;
       }
     }
-    if (!SendFrame(nullptr, context.get(), format, stream, 0, error)) return false;
+    if (!SendFrame(nullptr, context.get(), format, stream, timestamp_origin_us,
+                   nominal_duration_us, error))
+      return false;
     result = av_write_trailer(format);
     if (result < 0) {
       if (error) *error = "av_write_trailer failed: " + AvError(result);
@@ -460,7 +498,8 @@ class VideoEncoder {
 
  private:
   bool SendFrame(AVFrame* frame, AVCodecContext* codec, AVFormatContext* format,
-                 AVStream* stream, int64_t duration_us, std::string* error) {
+                 AVStream* stream, int64_t timestamp_origin_us,
+                 int64_t nominal_duration_us, std::string* error) {
     int result = avcodec_send_frame(codec, frame);
     if (result < 0) {
       if (error) *error = "avcodec_send_frame failed: " + AvError(result);
@@ -478,8 +517,18 @@ class VideoEncoder {
         if (error) *error = "avcodec_receive_packet failed: " + AvError(result);
         return false;
       }
-      if (duration_us > 0) packet->duration = duration_us;
+      int64_t packet_pts_us = packet->pts;
+      if (packet_pts_us != AV_NOPTS_VALUE)
+        packet_pts_us = av_rescale_q(packet_pts_us, codec->time_base,
+                                    AVRational{1, 1000000});
+      const int64_t duration_us =
+          packet_pts_us == AV_NOPTS_VALUE
+              ? nominal_duration_us
+              : VideoPacketDurationUs(frames_, timestamp_origin_us,
+                                      nominal_duration_us, packet_pts_us);
       av_packet_rescale_ts(packet.get(), codec->time_base, stream->time_base);
+      packet->duration =
+          av_rescale_q(duration_us, AVRational{1, 1000000}, stream->time_base);
       packet->stream_index = stream->index;
       result = av_interleaved_write_frame(format, packet.get());
       if (result < 0) {

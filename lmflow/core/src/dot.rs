@@ -106,10 +106,10 @@ pub(crate) fn render_plan(plan: &crate::config::GraphPlan) -> String {
                     .enumerate()
                     .map(|(index, rule)| {
                         if rule.default {
-                            format!("\\n{}: default → {}", index + 1, rule.to)
+                            format!("\n{}: default → {}", index + 1, rule.to)
                         } else {
                             format!(
-                                "\\n{}: {} → {}",
+                                "\n{}: {} → {}",
                                 index + 1,
                                 rule.when.as_ref().map_or_else(
                                     || "condition".to_string(),
@@ -122,7 +122,7 @@ pub(crate) fn render_plan(plan: &crate::config::GraphPlan) -> String {
                     .collect::<String>()
             });
             let label = format!(
-                "{}\\n{}{}\\nexecutor: {}\\npolicy: {}\\nmax_in_flight: {}\\nrate: {} Hz\\ninputs: {}\\noutputs: {}",
+                "{}\n{}{}\nexecutor: {}\npolicy: {}\nmax_in_flight: {}\nrate: {} Hz\ninputs: {}\noutputs: {}",
                 node.name,
                 kind,
                 route_lines,

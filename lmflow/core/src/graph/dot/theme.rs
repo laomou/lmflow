@@ -82,7 +82,7 @@ impl DotAnalysis {
         } else {
             self.top_ports.join(", ")
         };
-        format!("top nodes {nodes}\\ntop ports {ports}")
+        format!("top nodes {nodes}\ntop ports {ports}")
     }
 }
 
@@ -142,7 +142,12 @@ pub(super) fn executor_queue_nodes_label(nodes: &[String]) -> String {
     if nodes.is_empty() {
         String::new()
     } else {
-        format!("\\nqueue: {}", nodes.join(", "))
+        let escaped = nodes
+            .iter()
+            .map(|node| crate::dot::escape(node))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("\\nqueue: {escaped}")
     }
 }
 
@@ -215,4 +220,28 @@ pub(super) fn heat_color(v: f64, max: f64) -> String {
         lerp(0xE1, 0x8A),
         lerp(0xA1, 0x7D)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot_analysis_summary_uses_raw_newline_for_outer_escaping() {
+        let analysis = DotAnalysis {
+            top_nodes: vec!["#1 a\"\\\nb".into()],
+            top_ports: vec!["#1 p".into()],
+            ..DotAnalysis::default()
+        };
+        let escaped = crate::dot::escape(&analysis.summary());
+        assert!(escaped.contains("\\ntop ports #1 p"), "{escaped}");
+        assert!(!escaped.contains("\\\\ntop ports"), "{escaped}");
+        assert!(escaped.contains("a\\\"\\\\\\nb"), "{escaped}");
+    }
+
+    #[test]
+    fn executor_queue_nodes_label_escapes_node_names() {
+        let label = executor_queue_nodes_label(&["node\"\\\n1".into()]);
+        assert_eq!(label, "\\nqueue: node\\\"\\\\\\n1");
+    }
 }

@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
+import struct
 import subprocess
 import sys
 import threading
@@ -24,15 +26,28 @@ import numpy as np
 
 import lmflow
 
-# Python 3.8(本包支持的最低版本)没有 asyncio.to_thread(3.9 才加)。
-# 测试用它把阻塞的 Event.wait 挪出事件循环,这里按需退回 run_in_executor。
+# Python 3.8(本包支持的最低版本)没有 asyncio.to_thread / math.nextafter(均在 3.9 加入)。
+# 这里按需提供等价退回实现,保证测试套件在 3.8 上可直接运行。
 if sys.version_info >= (3, 9):
     _to_thread = asyncio.to_thread
+    _nextafter = math.nextafter
 else:
 
     async def _to_thread(func, /, *args):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, func, *args)
+
+    def _nextafter(x: float, y: float) -> float:
+        if math.isnan(x) or math.isnan(y):
+            return float("nan")
+        if x == y:
+            return y
+        if x == 0.0:
+            return math.copysign(struct.unpack(">d", struct.pack(">Q", 1))[0], y)
+        bits = struct.unpack(">Q", struct.pack(">d", abs(x)))[0]
+        step = 1 if (y > x) == (x > 0.0) else -1
+        result = struct.unpack(">d", struct.pack(">Q", bits + step))[0]
+        return math.copysign(result, x)
 
 
 # ---------------------------------------------------------------- 测试用算子
@@ -156,6 +171,19 @@ class KernelRunnerTests(unittest.TestCase):
         self.assertEqual(packet.timestamp, 11)
         self.assertIsNone(runner.try_next())
         runner.close()
+
+    def test_error_paths_and_reentrant_python_threads_keep_gil_sound(self):
+        @lmflow.kernel("TRunnerFail")
+        class TRunnerFail(lmflow.Kernel):
+            def process(self, cc):
+                raise RuntimeError("runner kernel failure")
+
+        with lmflow.KernelRunner("TRunnerFail") as runner:
+            with self.assertRaises(ValueError):
+                runner.add_input(99, 1, ts=0)
+            runner.add_input(0, 1, ts=0)
+            with self.assertRaises(lmflow.KernelError):
+                runner.process(0)
 
 
 class PacketMetadataTests(unittest.TestCase):
@@ -1084,6 +1112,51 @@ nodes:
             # wait_done 成功已证明 source_yield 后发生了第二次调度；这里只守住
             # 20 ms yield 没退化成立即忙重试，并给 Windows 计时量化留余量。
             self.assertGreaterEqual(time.monotonic() - started, 0.01)
+
+    def test_source_yield_rejects_unrepresentable_millisecond_delays(self):
+        boundary = math.ldexp(1.0, 64) / 1000.0
+        cases = [
+            (-1.0, False),
+            (float("nan"), False),
+            (float("inf"), False),
+            (boundary, False),
+            (_nextafter(boundary, math.inf), False),
+            (0.0, True),
+            (_nextafter(boundary, 0.0), True),
+        ]
+        value = 0.0
+        outcomes = []
+
+        @lmflow.kernel("TSourceYieldBoundaryProbe")
+        class Probe(lmflow.Kernel):
+            def process(self, cc):
+                try:
+                    cc.source_yield(value)
+                except ValueError as error:
+                    outcomes.append(str(error))
+                else:
+                    outcomes.append(None)
+                # source_done overrides even the largest valid cooperative delay.
+                cc.source_done()
+
+        for value, valid in cases:
+            with self.subTest(value=value, valid=valid):
+                outcomes.clear()
+                with graph(
+                    """
+                    executors:
+                      - { name: solo, type: ThreadPoolExecutor, num_threads: 1 }
+                    nodes:
+                      - { name: src, kernel: TSourceYieldBoundaryProbe, executor: solo, input_ports: [], output_ports: [] }
+                    """
+                ) as g:
+                    g.start()
+                    g.wait_done(timeout=1.0)
+                self.assertEqual(len(outcomes), 1)
+                if valid:
+                    self.assertIsNone(outcomes[0])
+                else:
+                    self.assertIn("representable", outcomes[0])
 
     def test_subgraph_expands_and_runs(self):
         # 子图是纯 YAML / 建图期展开,绑定无需改:一个 PassPair 实例展开成两级直通。
@@ -2693,6 +2766,43 @@ class GraphCloseConcurrencyTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("Graph.close() cannot be called", errors[0])
         self.assertFalse(g._closed)
+        g.close()
+
+    def test_wakeup_callback_cannot_replace_itself(self):
+        errors = []
+        g = graph(one_node("TDouble"))
+
+        def wakeup():
+            try:
+                g._g.set_wakeup_callback(None)
+            except RuntimeError as error:
+                errors.append(str(error))
+            else:
+                errors.append("set_wakeup_callback unexpectedly succeeded")
+
+        g._g.set_wakeup_callback(wakeup)
+        g.cancel()  # cancellation requests a wakeup synchronously on this thread
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Graph.set_wakeup_callback() cannot be called", errors[0])
+        self.assertFalse(g._closed)
+        g.close()
+
+    def test_replaced_wakeup_callback_finalizer_can_reenter_set_wakeup_callback(self):
+        reentered = []
+        g = graph(one_node("TDouble"))
+
+        class ReentrantWakeup:
+            def __call__(self):
+                pass
+
+            def __del__(self):
+                # Dropping the replaced callback must happen after wakeup_update_mutex_ is unlocked.
+                g._g.set_wakeup_callback(None)
+                reentered.append(True)
+
+        g._g.set_wakeup_callback(ReentrantWakeup())
+        g._g.set_wakeup_callback(lambda: None)
+        self.assertEqual(reentered, [True])
         g.close()
 
     def test_nested_callback_still_rejects_closing_an_ancestor_graph(self):

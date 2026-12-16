@@ -10,6 +10,8 @@
 
 #include "plugin.h"
 
+#include <cstddef>
+
 #ifndef LMFLOW_KERNEL_PLUGIN
 #define LMFLOW_KERNEL_PLUGIN 1
 #endif
@@ -20,7 +22,10 @@ namespace lmflow {
 inline LMFlowStatus RegisterKernelPlugin(const LMFlowKernelPluginApi* api) {
   if (!api) return LMFLOW_ERR_INVALID_ARG;
   if (api->struct_size < sizeof(LMFlowKernelPluginApi)) {
-    if (api->set_error) api->set_error("LMFlow kernel plugin API struct is too small");
+    constexpr size_t set_error_end =
+        offsetof(LMFlowKernelPluginApi, set_error) + sizeof(LMFlowKernelPluginApi::set_error);
+    if (api->struct_size >= set_error_end && api->set_error)
+      api->set_error("LMFlow kernel plugin API struct is too small");
     return LMFLOW_ERR_ABI;
   }
   if (api->abi_version != LMFLOW_KERNEL_PLUGIN_ABI_VERSION) {

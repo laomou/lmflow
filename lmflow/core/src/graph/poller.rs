@@ -137,7 +137,7 @@ impl Poller {
     /// 带超时：`Ok(Some)` 取到，`Ok(None)` 正常结束，`Err(Timeout)` 超时。
     /// 已发布的包排空后，取消或失败返回相应错误。
     pub fn next_timeout(&self, timeout: std::time::Duration) -> Result<Option<Packet>> {
-        self.next_deadline(Some(std::time::Instant::now() + timeout))
+        self.next_deadline(super::deadline_after(timeout))
     }
 
     fn next_deadline(&self, deadline: Option<std::time::Instant>) -> Result<Option<Packet>> {

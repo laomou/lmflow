@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -99,6 +100,26 @@ extern "C" void lmflow_contract_set_error(LMFlowContract*, const char* msg) {
 }
 
 extern "C" const char* lmflow_last_error() { return g_last_error; }
+
+extern "C" size_t lmflow_dtype_size(int32_t dtype) {
+  switch (dtype) {
+    case LMFLOW_DTYPE_U8:
+    case LMFLOW_DTYPE_I8:
+      return 1;
+    case LMFLOW_DTYPE_U16:
+    case LMFLOW_DTYPE_I16:
+    case LMFLOW_DTYPE_F16:
+      return 2;
+    case LMFLOW_DTYPE_I32:
+    case LMFLOW_DTYPE_F32:
+      return 4;
+    case LMFLOW_DTYPE_I64:
+    case LMFLOW_DTYPE_F64:
+      return 8;
+    default:
+      return 0;
+  }
+}
 
 extern "C" LMFlowPacket lmflow_packet_adopt_buffer(const LMFlowBuffer* buffer, int64_t timestamp,
                                                      LMFlowBufferReleaseFn release_fn,
@@ -233,6 +254,45 @@ void test_type_id() {
   assert(lmflow::TypeId<double>() == 12638183902020757363ULL);
 #endif
 }
+void test_buffer_layout_helpers() {
+  uint8_t storage[6]{};
+  LMFlowBuffer buffer{};
+  buffer.data = storage;
+  buffer.device = LMFLOW_DEVICE_CPU;
+  buffer.ndim = 2;
+  buffer.dtype = LMFLOW_DTYPE_U8;
+  buffer.shape[0] = 2;
+  buffer.shape[1] = 3;
+  buffer.strides[0] = 3;
+  buffer.strides[1] = 1;
+
+  int64_t count = -1;
+  assert(lmflow::BufferTryElementCount(buffer, &count) && count == 6);
+  assert(lmflow::BufferElementCount(buffer) == 6);
+  assert(lmflow::BufferIsContiguous(buffer));
+  assert(!lmflow::BufferTryElementCount(buffer, nullptr));
+
+  buffer.ndim = 0;
+  assert(!lmflow::BufferTryElementCount(buffer, &count));
+  assert(lmflow::BufferElementCount(buffer) == 0);
+  assert(!lmflow::BufferIsContiguous(buffer));
+  buffer.ndim = LMFLOW_MAX_DIMS + 1;
+  assert(!lmflow::BufferTryElementCount(buffer, &count));
+  assert(!lmflow::BufferIsContiguous(buffer));
+
+  buffer.ndim = 2;
+  buffer.shape[0] = -1;
+  assert(!lmflow::BufferTryElementCount(buffer, &count));
+  assert(!lmflow::BufferIsContiguous(buffer));
+
+  buffer.shape[0] = std::numeric_limits<int64_t>::max();
+  buffer.shape[1] = 2;
+  buffer.strides[0] = 2;
+  assert(!lmflow::BufferTryElementCount(buffer, &count));
+  assert(lmflow::BufferElementCount(buffer) == 0);
+  assert(!lmflow::BufferIsContiguous(buffer));
+}
+
 }  // namespace
 
 int main() {
@@ -278,6 +338,7 @@ int main() {
   }
 
   test_type_id();
+  test_buffer_layout_helpers();
   test_adopt_buffer_raii();
 
   std::printf("all flow.hpp unit tests passed\n");

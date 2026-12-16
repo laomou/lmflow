@@ -240,6 +240,44 @@ class Context {
                : 0;
   }
 
+  /// 一块 host-visible 显存的持久映射。
+  ///
+  /// Vulkan 不允许同一 VkDeviceMemory 被并发 map/unmap;扇出又会让多个零拷贝下载视图
+  /// 同时指向同一块显存。因此映射随显存所有权存活,只在 vkFreeMemory / 设备销毁前解除,
+  /// 而不是随某一次 CopyMapped 或某一个输出包退出。mutex 只串行化缓存维护与临时 CPU 拷贝,
+  /// 不覆盖已经交给下游的只读视图(其同步仍由生产者时间线和 READONLY 契约负责)。
+  struct MappedMemory {
+    std::mutex mutex;
+    void* data = nullptr;
+  };
+
+  /// 取得(必要时创建)整块显存的持久映射。返回项由 Context 持有,调用方使用时须锁其 mutex。
+  std::shared_ptr<MappedMemory> MapMemory(VkDeviceMemory memory) {
+    std::lock_guard<std::mutex> guard(mapping_mutex_);
+    const auto found = mapped_memory_.find(memory);
+    if (found != mapped_memory_.end()) return found->second;
+
+    auto mapped = std::make_shared<MappedMemory>();
+    Check(vkMapMemory(device_, memory, 0, VK_WHOLE_SIZE, 0, &mapped->data), "vkMapMemory");
+    try {
+      mapped_memory_.emplace(memory, mapped);
+    } catch (...) {
+      vkUnmapMemory(device_, memory);
+      throw;
+    }
+    return mapped;
+  }
+
+  /// 解除并忘记一块显存的映射;必须在 vkFreeMemory 之前调用。重复调用是 no-op。
+  void UnmapMemory(VkDeviceMemory memory) {
+    std::lock_guard<std::mutex> guard(mapping_mutex_);
+    const auto found = mapped_memory_.find(memory);
+    if (found == mapped_memory_.end()) return;
+    std::lock_guard<std::mutex> mapped_guard(found->second->mutex);
+    vkUnmapMemory(device_, memory);
+    mapped_memory_.erase(found);
+  }
+
   /// 一块可复用的 buffer(staging 或计算 buffer)。
   ///
   /// `capacity` 是创建时 `VkBufferCreateInfo::size` 的值 —— **不是** `requirements.size`。
@@ -378,6 +416,7 @@ class Context {
   }
 
   void DestroySlot(const BufferSlot& slot) {
+    if (slot.memory) UnmapMemory(slot.memory);
     if (slot.buffer) vkDestroyBuffer(device_, slot.buffer, nullptr);
     if (slot.memory) vkFreeMemory(device_, slot.memory, nullptr);
   }
@@ -677,6 +716,9 @@ class Context {
       for (const BufferSlot& slot : image_pool_.slots) DestroySlot(slot);
       image_pool_.slots.clear();
       image_pool_.bytes = 0;
+      // 正常路径上映射已随对应显存释放;这里兜底清理构造失败或宿主泄漏留下的映射,
+      // 保证 vkDestroyDevice 之前没有仍处于 mapped 状态的 VkDeviceMemory。
+      while (!mapped_memory_.empty()) UnmapMemory(mapped_memory_.begin()->first);
       for (auto& entry : programs_) {
         vkDestroyPipeline(device_, entry.second.pipeline, nullptr);
         vkDestroyPipelineLayout(device_, entry.second.pipeline_layout, nullptr);
@@ -924,6 +966,10 @@ class Context {
   }
   std::mutex submit_mutex_;
   std::mutex cache_mutex_;
+  /// 受 mapping_mutex_ 保护;与 submit_mutex_ 的锁序固定为 mapping_mutex_ -> mapped.mutex,
+  /// 反向路径不存在,因此 DestroySlot 在 submit_mutex_ 内解除映射不会形成环。
+  std::mutex mapping_mutex_;
+  std::unordered_map<VkDeviceMemory, std::shared_ptr<MappedMemory>> mapped_memory_;
   std::unordered_map<std::string, Program> programs_;
 };
 
@@ -1246,9 +1292,9 @@ namespace detail {
 /// 的对齐约束。
 inline void CopyMapped(const std::shared_ptr<Context>& context, VkDeviceMemory memory,
                        void* host, size_t bytes, bool to_device, bool coherent) {
-  void* mapped = nullptr;
-  Check(vkMapMemory(context->device(), memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
-  auto unmap = MakeScopeGuard([&] { vkUnmapMemory(context->device(), memory); });
+  std::shared_ptr<Context::MappedMemory> mapping = context->MapMemory(memory);
+  std::lock_guard<std::mutex> guard(mapping->mutex);
+  void* mapped = mapping->data;
   VkMappedMemoryRange range{};
   range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
   range.memory = memory;
@@ -1276,21 +1322,15 @@ namespace detail {
 /// 零拷贝下载交给引擎的释放状态。
 ///
 /// 输出包**可能比产生它的 Image 活得久**(扇出、下游缓存),所以这里必须连**持有 Image 的
-/// 那个输入包**一起留住:它析构才会走 Image::Reset 去按时间线退还显存。unmap 必须先于
-/// 那次析构发生,故两件事在同一个回调里按序做。
+/// 那个输入包**一起留住:它析构才会走 Image::Reset 去按时间线退还显存。映射由 Context 按
+/// VkDeviceMemory 持久管理,释放任一视图都不能 unmap,否则会截断其它仍存活的扇出视图。
 struct MappedHandoff {
-  std::shared_ptr<Context> context;
-  VkDeviceMemory memory = VK_NULL_HANDLE;
   Packet owner;
 };
 
 /// 引擎在最后一个包引用消失时调用一次;可能落在任意工作线程上。
 inline void ReleaseMappedHandoff(void* user_data) {
-  auto* state = static_cast<MappedHandoff*>(user_data);
-  if (state->context && state->memory != VK_NULL_HANDLE) {
-    vkUnmapMemory(state->context->device(), state->memory);
-  }
-  delete state;  // owner 在此析构 —— 显存随之进入延迟回收表
+  delete static_cast<MappedHandoff*>(user_data);  // owner 在此析构 —— 显存随之进入延迟回收表
 }
 
 }  // namespace detail
@@ -1300,6 +1340,13 @@ inline void ReleaseMappedHandoff(void* user_data) {
 /// 统一内存(ARM / 软件实现)直接映射拷贝,**不经 staging**;独显则走 staging buffer
 /// 加一次队列拷贝。两种情况都是 CPU→GPU 边界,阻塞在此是预期的。
 inline Image Upload(const std::shared_ptr<Context>& context, const LMFlowBuffer& buffer) {
+  if (!context) throw std::invalid_argument("flow/vk: Upload needs a Vulkan context");
+  if (buffer.device != LMFLOW_DEVICE_CPU) {
+    throw std::invalid_argument("flow/vk: Upload needs CPU memory");
+  }
+  if (buffer.data == nullptr) {
+    throw std::invalid_argument("flow/vk: Upload needs a non-null host pointer");
+  }
   if (buffer.ndim <= 0 || buffer.ndim > kMaxNdim) {
     throw std::invalid_argument("flow/vk: Upload supports buffers with ndim within [1, 4]");
   }
@@ -1397,6 +1444,9 @@ inline Image Upload(const std::shared_ptr<Context>& context, const LMFlowBuffer&
 /// 这是整条链上唯一需要主机等待的地方 —— 先等生产者的时间线值,再读回。两条路:host-visible
 /// 显存直接映射读回;device-only 显存(经典独显)经一个 host-visible staging buffer 回读。
 inline Packet Download(const Image& image) {
+  if (!image.valid() || !image.context()) {
+    throw std::invalid_argument("flow/vk: Download needs a valid vk::Image");
+  }
   const std::shared_ptr<Context>& context = image.context();
 
   int64_t shape[kMaxNdim] = {0, 0, 0, 0};
@@ -1521,14 +1571,14 @@ inline Packet DownloadMapped(Packet image_packet) {
   // 交出去之前必须等生产者写完 —— 之后读的是下游 CPU 算子,引擎不会替我们同步。
   context->WaitTimeline(image->ready());
 
-  // 整块映射,便于下面用 offset=0 + VK_WHOLE_SIZE 做缓存维护(无需管 nonCoherentAtomSize)。
-  void* mapped = nullptr;
-  Check(vkMapMemory(context->device(), memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
-  auto unmap = detail::MakeScopeGuard([&] { vkUnmapMemory(context->device(), memory); });
+  // 整块持久映射,便于下面用 offset=0 + VK_WHOLE_SIZE 做缓存维护(无需管 nonCoherentAtomSize)。
+  // 不随本视图释放:同一显存可能还有其它扇出视图或 CopyMapped 调用正在使用。
+  std::shared_ptr<Context::MappedMemory> mapping = context->MapMemory(memory);
   if (!coherent) {
     // 非 coherent 内存(Mali 唯一的缓存类型)必须先 invalidate,否则主机读到的是陈旧
     // 缓存行。这里只需做一次:GPU 已经写完(上面等过时间线),而交出的视图是 READONLY,
     // 此后不会再有设备侧写入。
+    std::lock_guard<std::mutex> guard(mapping->mutex);
     VkMappedMemoryRange range{};
     range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
     range.memory = memory;
@@ -1539,7 +1589,7 @@ inline Packet DownloadMapped(Packet image_packet) {
   }
 
   LMFlowBuffer view{};
-  view.data = mapped;
+  view.data = mapping->data;
   view.ndim = ndim;
   view.dtype = dtype;
   int64_t stride = static_cast<int64_t>(DtypeSize(dtype));
@@ -1550,18 +1600,14 @@ inline Packet DownloadMapped(Packet image_packet) {
   }
   view.flags = LMFLOW_BUF_FLAG_READONLY;
 
-  auto* state = new detail::MappedHandoff{context, memory, std::move(image_packet)};
-  auto cleanup = detail::MakeScopeGuard([&] {
-    vkUnmapMemory(context->device(), memory);
-    delete state;
-  });
-  unmap.Release();  // cleanup 现在负责 unmap + 删除未交接的 state
+  auto* state = new detail::MappedHandoff{std::move(image_packet)};
+  auto cleanup = detail::MakeScopeGuard([&] { delete state; });
   Packet adopted = Packet::AdoptBuffer(view, detail::ReleaseMappedHandoff, state);
   if (adopted.IsEmpty()) {
     // 契约:失败时 release_fn 不会被调用,所有权仍归我们,自己收拾干净。
     throw std::runtime_error("flow/vk: lmflow_packet_adopt_buffer rejected the mapped view");
   }
-  cleanup.Release();  // 成功后由 ReleaseMappedHandoff 负责 unmap
+  cleanup.Release();  // 成功后由 ReleaseMappedHandoff 负责删除 state
   return adopted;
 }
 
@@ -1675,6 +1721,9 @@ inline DispatchPlan PlanDispatch(const DispatchSpec& spec, uint64_t output_eleme
 inline Image Enqueue(const Image& input, const DispatchSpec& spec, const uint32_t* spirv,
                      size_t spirv_words, const std::string& entry, const void* push_constants,
                      uint32_t push_constant_bytes) {
+  if (!input.valid() || !input.context()) {
+    throw std::invalid_argument("flow/vk: Enqueue needs a valid vk::Image input");
+  }
   const std::shared_ptr<Context>& context = input.context();
   int64_t shape[kMaxNdim] = {0, 0, 0, 0};
   const int out_ndim = spec.ndim != 0 ? spec.ndim : input.ndim();

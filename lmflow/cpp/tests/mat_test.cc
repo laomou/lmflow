@@ -8,6 +8,11 @@
 
 namespace {
 
+int g_tracked_destructions = 0;
+struct TrackedPacketValue {
+  ~TrackedPacketValue() { ++g_tracked_destructions; }
+};
+
 void require(bool condition, const char *message) {
   if (!condition)
     throw std::runtime_error(message);
@@ -107,6 +112,19 @@ int main() {
           (void)invalid;
         },
         "Mat must reject non-BUFFER packets");
+
+    // A failed conversion consumes the local packet just like the engine-owned case.
+    // Its foreign payload must be released exactly once rather than leaked.
+    auto local = lmflow::Packet::Make<TrackedPacketValue>({});
+    g_tracked_destructions = 0;
+    require_invalid(
+        [&] {
+          auto invalid = lmflow::Mat::FromPacket(std::move(local));
+          (void)invalid;
+        },
+        "Mat must reject local custom-type packets without leaking them");
+    require(g_tracked_destructions == 1,
+            "rejected local packet payload must be destroyed exactly once");
 
     LMFlowPacket rejected = lmflow_packet_from_i64(1, 0);
     void *rejected_owner = rejected.owner;

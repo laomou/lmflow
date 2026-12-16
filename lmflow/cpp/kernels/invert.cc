@@ -4,6 +4,8 @@
 
 #include "kernel_api.hpp"
 
+#include "buffer_util.hpp"
+
 namespace {
 class InvertKernel : public lmflow::Kernel {
  public:
@@ -16,7 +18,9 @@ class InvertKernel : public lmflow::Kernel {
     lmflow::Packet p = cc.TakeInput(0);
     LMFlowBuffer src{};
     if (!p.AsBuffer(&src)) return LMFLOW_ERR_INVALID_ARG;
-    if (src.dtype != LMFLOW_DTYPE_U8 || src.ndim < 2) return LMFLOW_ERR_INVALID_ARG;
+    if (!lmflow_bufutil::is_cpu_buffer_with_data(src)) return LMFLOW_ERR_INVALID_ARG;
+    if (src.dtype != LMFLOW_DTYPE_U8 || src.ndim < 2 || src.ndim > LMFLOW_MAX_DIMS)
+      return LMFLOW_ERR_INVALID_ARG;
 
     // MakeMutableBuffer preserves external strides for an exclusive writable
     // adoption.  A contiguous-only loop would then read/write the wrong
@@ -34,11 +38,13 @@ class InvertKernel : public lmflow::Kernel {
       if (LMFlowStatus st = p.MakeMutableBuffer(&buf)) return st;
     }
     if (!lmflow::BufferIsContiguous(buf)) return LMFLOW_ERR_INVALID_ARG;
+    if (!lmflow_bufutil::is_cpu_buffer_with_data(buf)) return LMFLOW_ERR_INVALID_ARG;
 
-    size_t count = 1;
-    for (int i = 0; i < buf.ndim; ++i) count *= static_cast<size_t>(buf.shape[i]);
+    int64_t count = 0;
+    if (!lmflow_bufutil::elem_count(buf, &count)) return LMFLOW_ERR_INVALID_ARG;
     auto* bytes = static_cast<uint8_t*>(buf.data);
-    for (size_t i = 0; i < count; ++i) bytes[i] = static_cast<uint8_t>(255 - bytes[i]);
+    for (int64_t i = 0; i < count; ++i)
+      bytes[static_cast<size_t>(i)] = static_cast<uint8_t>(255 - bytes[static_cast<size_t>(i)]);
     cc.Emit(0, std::move(p));
     return lmflow::Status::Ok();
   }

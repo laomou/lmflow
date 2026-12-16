@@ -24,6 +24,30 @@ struct AudioFrame {
   int64_t timestamp_us = 0;
 };
 
+// Resamplers can return empty, non-EOF frames while priming.  Source kernels
+// must keep reading until they get samples or a real terminal state.
+template <typename Decoder>
+bool NextNonEmptyAudioFrame(Decoder* decoder, AudioFrame* output, bool* eof,
+                            std::string* error) {
+  for (;;) {
+    AudioFrame frame;
+    bool frame_eof = false;
+    std::string frame_error;
+    if (!decoder->NextFrame(&frame, &frame_eof, &frame_error)) {
+      if (error) *error = std::move(frame_error);
+      return false;
+    }
+    if (frame_eof) {
+      if (eof) *eof = true;
+      return true;
+    }
+    if (frame.samples.empty()) continue;
+    *output = std::move(frame);
+    if (eof) *eof = false;
+    return true;
+  }
+}
+
 inline bool ExtractAudioPacket(const lmflow::Packet& packet, AudioFrame* frame,
                                std::string* error) {
   LMFlowBuffer buffer{};
@@ -143,8 +167,20 @@ inline bool WriteAudioSample(uint8_t* destination, AVSampleFormat format,
     case AV_SAMPLE_FMT_S64P: {
       const long double scale = std::ldexp(1.0L, 63);
       const long double value = static_cast<long double>(sample) * scale;
-      *reinterpret_cast<int64_t*>(destination) = static_cast<int64_t>(
-          ClipAndRoundAudioSample(value, -scale, scale - 1.0L));
+      constexpr int64_t kMinimum = std::numeric_limits<int64_t>::min();
+      constexpr int64_t kMaximum = std::numeric_limits<int64_t>::max();
+      if (std::isnan(value)) {
+        *reinterpret_cast<int64_t*>(destination) = 0;
+      } else if (value <= static_cast<long double>(kMinimum)) {
+        *reinterpret_cast<int64_t*>(destination) = kMinimum;
+      } else if (value >= static_cast<long double>(kMaximum)) {
+        // Do not cast the rounded 2^63 boundary: it is outside int64_t when
+        // long double has the same precision as double.
+        *reinterpret_cast<int64_t*>(destination) = kMaximum;
+      } else {
+        *reinterpret_cast<int64_t*>(destination) =
+            static_cast<int64_t>(std::round(value));
+      }
       return true;
     }
     case AV_SAMPLE_FMT_FLT:
@@ -248,8 +284,12 @@ class AudioDecoder {
       if (result == 0) return ConvertFrame(frame.get(), output, error);
       if (result == AVERROR_EOF) {
         if (!resampler_flushed_) {
-          if (DrainResampler(output, error)) return true;
-          if (error && !error->empty()) return false;
+          const DrainResult drained = DrainResampler(output, error);
+          if (drained == DrainResult::kFrame) {
+            *eof = false;
+            return true;
+          }
+          if (drained == DrainResult::kError) return false;
         }
         eof_ = true;
         *eof = true;
@@ -569,19 +609,19 @@ class AudioDecoder {
     return PopPendingFrame(output);
   }
 
-  bool DrainResampler(AudioFrame* output, std::string* error) {
-    if (!resampler_ || resampler_flushed_) {
-      resampler_flushed_ = true;
-      return false;
-    }
+  enum class DrainResult { kFrame, kEof, kError };
+
+  DrainResult DrainResampler(AudioFrame* output, std::string* error) {
+    if (!resampler_ || resampler_flushed_) return DrainResult::kEof;
     AudioFrame frame;
-    if (!ConvertResampler(nullptr, 0, true, &frame, error)) return false;
+    if (!ConvertResampler(nullptr, 0, true, &frame, error))
+      return DrainResult::kError;
     if (frame.samples.empty()) {
       resampler_flushed_ = true;
-      return false;
+      return DrainResult::kEof;
     }
     *output = std::move(frame);
-    return true;
+    return DrainResult::kFrame;
   }
 
   std::unique_ptr<MemoryInput> memory_;
@@ -608,6 +648,8 @@ class AudioDecoder {
 };
 
 struct AudioDecoderTestAccess {
+  using DrainResult = AudioDecoder::DrainResult;
+
   static bool TimestampsClose(int64_t left, int64_t right) {
     return AudioDecoder::TimestampsClose(left, right);
   }
@@ -637,7 +679,18 @@ struct AudioDecoderTestAccess {
 
   static bool Drain(AudioDecoder* decoder, AudioFrame* output,
                     std::string* error) {
+    return decoder->DrainResampler(output, error) ==
+           AudioDecoder::DrainResult::kFrame;
+  }
+
+  static AudioDecoder::DrainResult DrainStatus(AudioDecoder* decoder,
+                                              AudioFrame* output,
+                                              std::string* error) {
     return decoder->DrainResampler(output, error);
+  }
+
+  static void SetResamplerForTest(AudioDecoder* decoder, SwrContext* resampler) {
+    decoder->resampler_.reset(resampler);
   }
 
   static SwrContext* Resampler(const AudioDecoder* decoder) {

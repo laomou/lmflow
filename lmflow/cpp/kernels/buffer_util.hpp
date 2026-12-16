@@ -105,22 +105,37 @@ inline uint16_t f64_to_half(double d) {
   return static_cast<uint16_t>(sign | h_man);
 }
 
-inline int64_t elem_count(const LMFlowBuffer& b) {
+inline bool elem_count(const LMFlowBuffer& b, int64_t* out) {
+  if (out == nullptr || b.ndim <= 0 || b.ndim > LMFLOW_MAX_DIMS) return false;
   int64_t n = 1;
-  for (int i = 0; i < b.ndim; ++i) n *= b.shape[i];
-  return n;
+  for (int i = 0; i < b.ndim; ++i) {
+    const int64_t dim = b.shape[i];
+    if (dim < 0) return false;
+    if (dim != 0 && n > std::numeric_limits<int64_t>::max() / dim) return false;
+    n *= dim;
+  }
+  *out = n;
+  return true;
 }
 
 // 行优先连续?strides 按**字节**,最内维步长应 = 元素大小,逐维外推。
 inline bool is_contiguous(const LMFlowBuffer& b) {
-  size_t es = lmflow_dtype_size(b.dtype);
-  if (es == 0 || b.ndim <= 0) return false;
+  const size_t es = lmflow_dtype_size(b.dtype);
+  if (es == 0 || b.ndim <= 0 || b.ndim > LMFLOW_MAX_DIMS) return false;
   int64_t expect = static_cast<int64_t>(es);
   for (int i = b.ndim - 1; i >= 0; --i) {
-    if (b.strides[i] != expect) return false;
+    if (b.shape[i] < 0 || b.strides[i] != expect) return false;
+    if (b.shape[i] != 0 &&
+        expect > std::numeric_limits<int64_t>::max() / b.shape[i]) {
+      return false;
+    }
     expect *= b.shape[i];
   }
   return true;
+}
+
+inline bool is_cpu_buffer_with_data(const LMFlowBuffer& b) {
+  return b.device == LMFLOW_DEVICE_CPU && b.data != nullptr;
 }
 
 // 本工具支持的数值 dtype。

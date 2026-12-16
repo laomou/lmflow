@@ -209,6 +209,50 @@ output_ports: [out]
 }
 
 #[test]
+fn graph_plan_rejects_unsupported_source_scheduling_from_parsed_config() {
+    let config = GraphConfig::parse(
+        r#"
+nodes:
+  - { name: source, kernel: Source, output_ports: [out], rate: 30, max_in_flight: 2 }
+output_ports: [out]
+"#,
+    )
+    .unwrap();
+    let error = GraphPlan::build(config).unwrap_err().to_string();
+    assert!(
+        error.contains("rate cannot be combined with max_in_flight > 1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn graph_plan_sync_set_partitions_only_forward_inputs() {
+    let config = GraphConfig::parse(
+        r#"
+nodes:
+  - name: feedback
+    kernel: NotLinkedYet
+    input_ports: [in, feedback]
+    output_ports: [out, feedback]
+    back_edges: [feedback]
+    input_policy: { type: sync_set, sets: [[in]] }
+input_ports: [in]
+output_ports: [out]
+"#,
+    )
+    .unwrap();
+    let plan = GraphPlan::build(config).unwrap();
+    let feedback = plan
+        .edges
+        .iter()
+        .find(|edge| edge.name == "feedback")
+        .unwrap();
+    assert_eq!(feedback.producer, Some(0));
+    assert_eq!(feedback.consumers, vec![0]);
+    assert!(!feedback.graph_output);
+}
+
+#[test]
 fn graph_plan_dot_uses_runtime_topology_theme() {
     let config = GraphConfig::from_yaml(
         r#"

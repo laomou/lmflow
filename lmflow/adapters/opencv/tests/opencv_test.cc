@@ -326,6 +326,36 @@ int main() {
     CHECK(empty.empty() && empty.rows == 0 && empty.cols == 4);
   }
 
+  // 18) 可变视图与分配接口必须拒绝空输出指针
+  {
+    cv::Mat source(2, 2, CV_8UC1);
+    lmflow::Packet packet = lmflow::PacketFromMat(source);
+    CHECK(lmflow::CvMutable(packet, nullptr) == LMFLOW_ERR_INVALID_ARG);
+    CHECK(RejectsWith(
+        [&] { (void)lmflow::NewMatPacket(2, 2, 1, LMFLOW_DTYPE_U8, nullptr); },
+        "must not be null"));
+  }
+
+  // 19) PacketFromMat 只接受二维图像,不能把 N 维 Mat 的 rows/cols(-1)当 shape
+  {
+    const int sizes[3] = {2, 3, 4};
+    const cv::Mat volume(3, sizes, CV_8UC1);
+    CHECK(RejectsWith([&] { (void)lmflow::PacketFromMat(volume); }, "2-D"));
+  }
+
+  // 20) 引擎分配失败必须在包装 cv::Mat 前报告,不能暴露未初始化 out
+  {
+    cv::Mat out;
+    bool rejected = false;
+    try {
+      (void)lmflow::NewMatPacket(1, 1, 1, 999, &out);
+    } catch (const std::runtime_error& error) {
+      rejected = std::string(error.what()).find("NewMatPacket failed") !=
+                 std::string::npos;
+    }
+    CHECK(rejected);
+  }
+
   std::printf("all lmflow OpenCV adapter tests passed\n");
   return EXIT_SUCCESS;
 }

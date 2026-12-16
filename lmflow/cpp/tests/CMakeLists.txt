@@ -6,6 +6,13 @@ add_executable(flow_hpp_test flow_hpp_test.cc)
 target_include_directories(flow_hpp_test PRIVATE "${LMFLOW_SRC}/include")
 add_test(NAME flow_hpp_test COMMAND flow_hpp_test)
 
+# Registration must not read optional callbacks beyond an older host's struct_size.
+add_executable(plugin_api_test plugin_api_test.cc)
+target_include_directories(plugin_api_test PRIVATE "${LMFLOW_SRC}/include")
+target_link_libraries(plugin_api_test PRIVATE lmflow::kernels)
+add_dependencies(plugin_api_test flow_engine)
+add_test(NAME plugin_api_test COMMAND plugin_api_test)
+
 # buffer_util.hpp 的 F16 软件转换测试:同样纯头、不链引擎(只用 inline 函数)。
 # 期望值是硬编码的 IEEE 754 位模式,不依赖 `_Float16` —— 故在 MSVC / arm64 上同样有效。
 add_executable(buffer_util_test buffer_util_test.cc)

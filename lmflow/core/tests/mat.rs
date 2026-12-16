@@ -217,6 +217,27 @@ fn strided_buffer_conversion_materializes_a_contiguous_copy() {
 }
 
 #[test]
+fn singleton_axis_stride_does_not_need_dtype_alignment() {
+    let mut buffer = BufferData::new(&[2, 1], lmflow::packet::dtype::U16).unwrap();
+    buffer.strides[1] = 1;
+    buffer.bytes.copy_from_slice(&[7, 0, 9, 0]);
+
+    let mat = Mat::from_buffer(buffer).unwrap();
+    assert_eq!(mat.shape(), &[2, 1]);
+    assert_eq!(mat.strides(), &[2, 1]);
+    assert!(mat.is_contiguous());
+    assert_eq!(mat.as_slice::<u16>().unwrap(), &[7, 9]);
+
+    let packet = mat.into_packet();
+    let restored = Mat::from_packet(&packet).unwrap();
+    assert_eq!(restored.as_slice::<u16>().unwrap(), &[7, 9]);
+
+    let mut misaligned_active_axis = BufferData::new(&[2, 2], lmflow::packet::dtype::U16).unwrap();
+    misaligned_active_axis.strides[0] = 3;
+    assert!(Mat::from_buffer(misaligned_active_axis).is_err());
+}
+
+#[test]
 fn invalid_shapes_dtypes_lengths_and_packets_are_rejected() {
     assert!(Mat::zeros(&[2], lmflow::packet::dtype::U8).is_err());
     assert!(Mat::zeros(&[2, 3], 99).is_err());

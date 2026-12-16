@@ -214,6 +214,7 @@ fn inline(
                     node_who(n, prefix)
                 )));
             }
+            reject_instance_node_fields(n, &node_path)?;
             let sg = subgraphs.get(&n.r#type).ok_or_else(|| {
                 Error::InvalidArg(format!(
                     "{node_path}.type (node `{}`): unknown subgraph `{}`{}",
@@ -316,6 +317,55 @@ fn remap_input_named_fields(
         .collect();
 }
 
+/// Reject node-level controls that only have meaning on an individual kernel node.
+/// Subgraph instances are expanded away, so silently dropping these fields would make a
+/// configuration look effective while changing neither scheduling nor runtime behaviour.
+fn reject_instance_node_fields(node: &NodeConfig, node_path: &str) -> Result<()> {
+    let mut fields = Vec::new();
+    if !node.executor.is_empty() {
+        fields.push("executor");
+    }
+    if node.max_in_flight != 0 {
+        fields.push("max_in_flight");
+    }
+    if !node.options.is_null() {
+        fields.push("options");
+    }
+    if node.input_policy.r#type != "sync"
+        || node.input_policy.capacity != 0
+        || !node.input_policy.sets.is_empty()
+    {
+        fields.push("input_policy");
+    }
+    if node.input_queues.packets != 0 || !node.input_queues.ports.is_empty() {
+        fields.push("input_queues");
+    }
+    if !node.back_edges.is_empty() {
+        fields.push("back_edges");
+    }
+    if !node.on_error.is_empty() {
+        fields.push("on_error");
+    }
+    if node.rate != 0.0 {
+        fields.push("rate");
+    }
+    if node
+        .route
+        .as_ref()
+        .is_some_and(|route| !route.is_implicit_default())
+    {
+        fields.push("route");
+    }
+    if fields.is_empty() {
+        return Ok(());
+    }
+    Err(Error::InvalidArg(format!(
+        "{node_path}: subgraph instance `{}` cannot set node-level field(s) {}; configure the inner nodes instead",
+        node_label(node),
+        fields.join(", ")
+    )))
+}
+
 /// 把边界口声明与实例节点已重映射的外部口声明按位置绑定:边界 name → 外部 name。
 fn bind_boundary(
     map: &mut BTreeMap<String, String>,
@@ -329,6 +379,11 @@ fn bind_boundary(
         if !seen.insert(bn.clone()) {
             return Err(Error::InvalidArg(format!(
                 "duplicate boundary port name `{bn}`"
+            )));
+        }
+        if map.contains_key(&bn) {
+            return Err(Error::InvalidArg(format!(
+                "subgraph boundary port name `{bn}` is declared as both an input and an output"
             )));
         }
         map.insert(bn, en);
@@ -524,6 +579,78 @@ output_ports: ["b"]
         );
         let err = expand(cfg).unwrap_err();
         assert!(format!("{err:?}").contains("recursive"));
+    }
+
+    #[test]
+    fn cross_boundary_port_name_collision_is_rejected() {
+        let error = GraphConfig::from_yaml(
+            r#"
+subgraphs:
+  Pass:
+    input_ports: [x]
+    output_ports: [x]
+    nodes:
+      - { name: inner, kernel: PassThrough, input_ports: [x], output_ports: [x] }
+nodes:
+  - { name: inst, type: Pass, input_ports: [a], output_ports: [b] }
+input_ports: [a]
+output_ports: [b]
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("boundary port name `x`"), "{error}");
+        assert!(error.contains("both an input and an output"), "{error}");
+    }
+
+    #[test]
+    fn subgraph_instance_node_fields_are_rejected() {
+        let mut node = instance("inst", "Pass", &["a"], &["b"]);
+        node.executor = "pool".into();
+        node.max_in_flight = 2;
+        node.options = serde_yaml::Value::String("ignored".into());
+        node.input_policy = crate::config::InputPolicyConfig {
+            r#type: "sync_set".into(),
+            sets: vec![vec!["a".into()]],
+            ..Default::default()
+        };
+        node.input_queues.packets = 4;
+        node.back_edges = vec!["a".into()];
+        node.on_error = "skip".into();
+        node.rate = 30.0;
+        node.route = Some(crate::config::RouteConfig {
+            mode: crate::config::RouteMode::First,
+            unmatched: "error".into(),
+            routes: Vec::new(),
+        });
+        let mut cfg = GraphConfig {
+            nodes: vec![node],
+            input_ports: vec!["a".into()],
+            output_ports: vec!["b".into()],
+            ..Default::default()
+        };
+        cfg.subgraphs.insert(
+            "Pass".into(),
+            sg(
+                &["x"],
+                &["y"],
+                vec![kernel_node("inner", "Pass", &["x"], &["y"])],
+            ),
+        );
+        let error = expand(cfg).unwrap_err().to_string();
+        for field in [
+            "executor",
+            "max_in_flight",
+            "options",
+            "input_policy",
+            "input_queues",
+            "back_edges",
+            "on_error",
+            "rate",
+            "route",
+        ] {
+            assert!(error.contains(field), "missing {field} in: {error}");
+        }
     }
 
     #[test]

@@ -591,6 +591,13 @@ class Image {
 /// 阻塞式写:主机指针的生命周期只在本次调用内有保证(输入包随即可能被释放),
 /// 非阻塞写会读到已释放的内存。这里正是 §CPU→GPU 边界,阻塞是预期的。
 inline Image Upload(const std::shared_ptr<Context>& context, const LMFlowBuffer& buffer) {
+  if (!context) throw std::invalid_argument("flow/ocl: Upload needs an OpenCL context");
+  if (buffer.device != LMFLOW_DEVICE_CPU) {
+    throw std::invalid_argument("flow/ocl: Upload needs CPU memory");
+  }
+  if (buffer.data == nullptr) {
+    throw std::invalid_argument("flow/ocl: Upload needs a non-null host pointer");
+  }
   if (buffer.ndim <= 0 || buffer.ndim > kMaxNdim) {
     throw std::invalid_argument("flow/ocl: Upload supports buffers with ndim within [1, 4]");
   }
@@ -610,6 +617,9 @@ inline Image Upload(const std::shared_ptr<Context>& context, const LMFlowBuffer&
 ///
 /// 阻塞式读,并把生产者的同步点放进 wait list —— 这是整条链上唯一需要主机等待的地方。
 inline Packet Download(const Image& image) {
+  if (!image.valid() || !image.context()) {
+    throw std::invalid_argument("flow/ocl: Download needs a valid ocl::Image");
+  }
   int64_t shape[kMaxNdim] = {0, 0, 0, 0};
   for (int i = 0; i < image.ndim(); ++i) shape[i] = image.shape(i);
   // 免初始化分配:回读会把整块写满 —— 输出包按同一 ndim/shape/dtype 分配,其字节数就等于
@@ -772,6 +782,9 @@ struct DispatchSpec {
 template <typename SetArgs>
 inline Image Enqueue(const Image& input, const DispatchSpec& spec, const std::string& source,
                      const std::string& entry, SetArgs&& set_args) {
+  if (!input.valid() || !input.context()) {
+    throw std::invalid_argument("flow/ocl: Enqueue needs a valid ocl::Image input");
+  }
   if (spec.work_dim < 0 || spec.work_dim > 3) {
     throw std::invalid_argument("flow/ocl: DispatchSpec.work_dim must be within [0, 3]");
   }

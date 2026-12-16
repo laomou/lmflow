@@ -72,6 +72,18 @@ fn idle_input_times_out_then_accepts_later_data() {
 }
 
 #[test]
+fn maximum_duration_timeouts_do_not_panic() {
+    let graph = graph(false);
+    let poller = graph.add_poller("out").unwrap();
+    graph.start().unwrap();
+    graph.close_all_inputs();
+    graph.wait_done_timeout(Duration::MAX).unwrap();
+    graph.wait_until_idle_timeout(Duration::MAX).unwrap();
+    assert!(poller.is_closed());
+    assert!(poller.next_timeout(Duration::MAX).unwrap().is_none());
+}
+
+#[test]
 fn cancelled_closed_poller_drains_output_then_reports_cancellation() {
     for delegated in [false, true] {
         for buffered in [false, true] {

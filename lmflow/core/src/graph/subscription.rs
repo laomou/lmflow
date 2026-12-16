@@ -100,7 +100,7 @@ impl PollerInner {
                     }
                     if let Some(limit) = self.block_timeout {
                         if deadline.is_none() {
-                            deadline = Some(Instant::now() + limit);
+                            deadline = super::deadline_after(limit);
                         }
                         if let Some(at) = deadline {
                             if Instant::now() >= at {
@@ -272,7 +272,7 @@ pub enum PollerOverflow {
     Latest,
 }
 
-/// Options for [`Graph::add_poller_with_options`].
+/// Options for [`Graph::add_poller_with_options`](crate::Graph::add_poller_with_options).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PollerOptions {
     pub capacity: usize,
@@ -937,7 +937,8 @@ output_ports: [out]
         let poller = graph
             .add_poller_with_options(
                 "out",
-                PollerOptions::new(1, PollerOverflow::Block).with_block_timeout(None),
+                PollerOptions::new(1, PollerOverflow::Block)
+                    .with_block_timeout(Some(Duration::MAX)),
             )
             .unwrap();
         let edge = graph.inner.output_by_name["out"];

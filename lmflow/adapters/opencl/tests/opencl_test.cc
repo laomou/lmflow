@@ -93,6 +93,16 @@ std::string GraphYaml(const char* nodes) {
          nodes + "input_ports: [in]\noutput_ports: [out]\n";
 }
 
+template <typename F>
+bool RejectsInvalidArgument(F fn) {
+  try {
+    fn();
+  } catch (const std::invalid_argument&) {
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 // 注册宏会把类型名拼进标识符,故带 `::` 的限定名必须先起别名。
@@ -238,7 +248,35 @@ int main() {
     CHECK(reason.find("Buffer") != std::string::npos);
   }
 
-  // 4) kernel 缓存:同源同入口重复取,拿到的是同一个 cl_kernel(图重建才不会重编)。
+  // 4) 传输边界在触碰 OpenCL 资源之前拒绝空上下文、非 CPU 指针和无效 Image。
+  {
+    float value = 1.0f;
+    LMFlowBuffer buffer{};
+    buffer.data = &value;
+    buffer.ndim = 1;
+    buffer.dtype = LMFLOW_DTYPE_F32;
+    buffer.shape[0] = 1;
+    buffer.strides[0] = sizeof(float);
+    buffer.device = LMFLOW_DEVICE_CPU;
+    CHECK(RejectsInvalidArgument([&] { (void)lmflow::ocl::Upload(nullptr, buffer); }));
+
+    const std::shared_ptr<lmflow::ocl::Context>& context = lmflow::ocl::Context::Shared();
+    buffer.device = 1;
+    CHECK(RejectsInvalidArgument([&] { (void)lmflow::ocl::Upload(context, buffer); }));
+    buffer.device = LMFLOW_DEVICE_CPU;
+    buffer.data = nullptr;
+    CHECK(RejectsInvalidArgument([&] { (void)lmflow::ocl::Upload(context, buffer); }));
+
+    lmflow::ocl::Image invalid;
+    CHECK(RejectsInvalidArgument([&] { (void)lmflow::ocl::Download(invalid); }));
+    lmflow::ocl::DispatchSpec spec;
+    CHECK(RejectsInvalidArgument([&] {
+      (void)lmflow::ocl::Enqueue(invalid, spec, kScaleSource, "scale",
+                                 [](cl_kernel) {});
+    }));
+  }
+
+  // 5) kernel 缓存:同源同入口重复取,拿到的是同一个 cl_kernel(图重建才不会重编)。
   {
     const std::shared_ptr<lmflow::ocl::Context>& context = lmflow::ocl::Context::Shared();
     cl_kernel first = context->KernelFor(kScaleSource, "scale");

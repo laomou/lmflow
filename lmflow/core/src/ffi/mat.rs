@@ -46,16 +46,16 @@ pub unsafe extern "C" fn lmflow_mat_from_packet(pkt: *mut LMFlowPacket) -> *mut 
             return std::ptr::null_mut();
         }
 
-        // Reconstruct the caller's Arc, then validate through a clone. On failure the original
-        // ownership is restored; on success the Mat keeps the clone and the caller's reference
-        // is released.
-        let arc = Arc::from_raw(source.owner as *const PacketBody);
-        let timestamp = Timestamp(source.timestamp);
+        // Clear *pkt before reclaiming the caller's Arc so an unexpected unwind cannot leave a
+        // dangling owner pointer behind. Restore ownership on validation error; on success the Mat
+        // keeps the clone and the caller's reference is released.
+        let taken = std::mem::take(source);
+        let arc = Arc::from_raw(taken.owner as *const PacketBody);
+        let timestamp = Timestamp(taken.timestamp);
         let packet = Packet::from_arc(arc.clone(), timestamp);
         match Mat::from_packet_owned(packet) {
             Ok(mat) => {
                 drop(arc);
-                *source = LMFlowPacket::default();
                 Box::into_raw(Box::new(mat)) as *mut LMFlowMat
             }
             Err(error) => {

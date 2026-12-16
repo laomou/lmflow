@@ -135,6 +135,7 @@ inline const cv::Mat CvView(const Packet& pkt) {
 /// 取得**可写** cv::Mat(CoW):独占零拷贝,被共享才复制。
 /// pkt 须为调用方所拥有 —— 典型来自 Context::TakeInput。成功返回 LMFLOW_OK。
 inline LMFlowStatus CvMutable(Packet& pkt, cv::Mat* out) {
+  if (out == nullptr) return LMFLOW_ERR_INVALID_ARG;
   LMFlowBuffer b{};
   LMFlowStatus st = pkt.MakeMutableBuffer(&b);
   if (st != LMFLOW_OK) return st;
@@ -144,15 +145,26 @@ inline LMFlowStatus CvMutable(Packet& pkt, cv::Mat* out) {
 
 /// 让**引擎**分配缓冲,返回 (Packet, 可写 cv::Mat)。产出新图像的推荐路径。
 inline Packet NewMatPacket(int rows, int cols, int channels, int32_t dtype, cv::Mat* out) {
+  if (out == nullptr) {
+    throw std::invalid_argument("flow: NewMatPacket output Mat pointer must not be null");
+  }
   const int64_t shape[3] = {rows, cols, channels};
   LMFlowBuffer b{};
   Packet p = Packet::Adopt(lmflow_packet_new_buffer(3, shape, dtype, LMFLOW_TS_UNSET, &b));
+  if (p.IsEmpty()) {
+    const char* detail = lmflow_last_error();
+    throw std::runtime_error(std::string("flow: NewMatPacket failed") +
+                             (detail && *detail ? ": " + std::string(detail) : ""));
+  }
   *out = CvWrap(b);
   return p;
 }
 
 /// 便捷:把已有 cv::Mat **拷贝**进新包(src 之后可立即释放)。
 inline Packet PacketFromMat(const cv::Mat& m) {
+  if (m.dims != 2) {
+    throw std::invalid_argument("flow: PacketFromMat only supports 2-D cv::Mat images");
+  }
   LMFlowBuffer src{};
   src.data = const_cast<void*>(static_cast<const void*>(m.data));
   src.ndim = 3;

@@ -91,6 +91,9 @@ class ImageSequenceReadKernel : public lmflow::Kernel {
       return lmflow::Status::Ok();
     }
     if (next_index_ > std::numeric_limits<int64_t>::max() - step_) {
+      if (count_ > 0)
+        return cc.Fail("ImageSequenceRead: sequence index overflow before "
+                       "requested count");
       done_ = true;
       cc.SourceDone();
       return lmflow::Status::Ok();

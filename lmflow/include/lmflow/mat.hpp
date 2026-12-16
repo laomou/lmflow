@@ -166,8 +166,12 @@ public:
     LMFlowPacket raw = packet.release();
     LMFlowMat *handle = lmflow_mat_from_packet(&raw);
     if (!handle) {
-      Packet restored = Packet::Adopt(raw);
-      (void)restored;
+      if (!raw.owner && raw.payload && raw.drop_fn) {
+        raw.drop_fn(raw.payload);
+      } else {
+        Packet restored = Packet::Adopt(raw);
+        (void)restored;
+      }
       mat_detail::ThrowLastError("failed to convert BUFFER packet to Mat");
     }
     return Mat(handle);

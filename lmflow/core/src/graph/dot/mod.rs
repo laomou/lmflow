@@ -352,8 +352,8 @@ impl GraphInner {
             } else {
                 String::new()
             };
-            out.push_str(&format!(
-                "  graph [labelloc=t, label=\"state {:?} · stats {} · {} · {} · queued {}/{} packets\\n{}\\n{}{}\"];\n",
+            let graph_label = format!(
+                "state {:?} · stats {} · {} · {} · queued {}/{} packets\n{}\n{}{}",
                 self.state(),
                 self.stats_level.as_str(),
                 snapshot,
@@ -368,8 +368,12 @@ impl GraphInner {
                 if e2e_label.is_empty() {
                     String::new()
                 } else {
-                    format!("\\n{e2e_label}")
+                    format!("\n{e2e_label}")
                 },
+            );
+            out.push_str(&format!(
+                "  graph [labelloc=t, label=\"{}\"];\n",
+                escape_dot(&graph_label)
             ));
         }
 
@@ -430,11 +434,11 @@ impl GraphInner {
             let mut extra = if capacities.is_empty() || with_stats {
                 String::new()
             } else {
-                format!("\\ncap {}", capacities.join(", "))
+                format!("\ncap {}", capacities.join(", "))
             };
             if let Some(route) = n.kernel.route_stats() {
                 extra.push_str(&format!(
-                    "\\nroute {} · default {} · unmatched {} · drop {} · err {} · missing {} · evalerr {}",
+                    "\nroute {} · default {} · unmatched {} · drop {} · err {} · missing {} · evalerr {}",
                     route.config.mode.as_str(),
                     route.default_emitted,
                     route.unmatched,
@@ -450,7 +454,7 @@ impl GraphInner {
                         .as_ref()
                         .map_or_else(|| "default".to_string(), |predicate| predicate.summary());
                     extra.push_str(&format!(
-                        "\\nrule {} [{}] → {}: match {} / emit {}",
+                        "\nrule {} [{}] → {}: match {} / emit {}",
                         index + 1,
                         condition,
                         truncate_label(&rule.to, PORT_LABEL_CHARS),
@@ -504,7 +508,7 @@ impl GraphInner {
                     .expect("statistics analysis exists")
                     .node_ranks[i]
                 {
-                    extra.push_str(&format!("\\nHOT #{rank}"));
+                    extra.push_str(&format!("\nHOT #{rank}"));
                 }
                 if analysis
                     .as_ref()
@@ -521,7 +525,7 @@ impl GraphInner {
                     || block_events > 0
                     || blocked_ports > 0
                     || errs > 0;
-                extra.push_str(&format!("\\n{}", node_state.label()));
+                extra.push_str(&format!("\n{}", node_state.label()));
                 if node_state == NodeRunState::WaitingSource {
                     let reason = match n.source_wait_reason.load(Ordering::Relaxed) {
                         1 => "rate",
@@ -540,7 +544,7 @@ impl GraphInner {
                             .max(0) as u64
                     };
                     extra.push_str(&format!(
-                        " · {} remaining · {}\\nyield {}×",
+                        " · {} remaining · {}\nyield {}×",
                         duration_us(remaining),
                         reason,
                         n.source_yield_count.load(Ordering::Relaxed),
@@ -555,7 +559,7 @@ impl GraphInner {
                         " · timing n/a".to_string()
                     };
                     extra.push_str(&format!(
-                        " · {} pkts (+{} · {}){}\\nin {} (+{}) / out {} (+{})",
+                        " · {} pkts (+{} · {}){}\nin {} (+{}) / out {} (+{})",
                         processed,
                         delta.processed,
                         rate_per_second(
@@ -589,7 +593,7 @@ impl GraphInner {
                         latency_percentile_us(histogram, 99),
                     ) {
                         extra.push_str(&format!(
-                            "\\nlat p50 {} · p95 {} · p99 {}",
+                            "\nlat p50 {} · p95 {} · p99 {}",
                             duration_us(p50),
                             duration_us(p95),
                             duration_us(p99),
@@ -599,7 +603,7 @@ impl GraphInner {
                     let cow_bytes = st.cow_bytes.load(Ordering::Relaxed);
                     if cow_copies > 0 {
                         extra.push_str(&format!(
-                            "\\nCoW {}× / {} (+{}× / {})",
+                            "\nCoW {}× / {} (+{}× / {})",
                             cow_copies,
                             byte_size(cow_bytes),
                             delta.cow_copies,
@@ -614,7 +618,7 @@ impl GraphInner {
                 }
                 if queued_bytes > 0 || block_events > 0 || blocked_ports > 0 {
                     extra.push_str(&format!(
-                        "\\nqueue {}B · bp {}× / {}",
+                        "\nqueue {}B · bp {}× / {}",
                         queued_bytes,
                         block_events,
                         duration_us(total_blocked_us)
@@ -628,7 +632,7 @@ impl GraphInner {
                 }
                 if diagnostics && !n.input_queues.is_empty() {
                     let waiting_ports = self.dot_waiting_ports(i);
-                    extra.push_str("\\nports:");
+                    extra.push_str("\nports:");
                     for port in 0..n.input_queues.len() {
                         let queue = self
                             .input_queue_stats_at(
@@ -656,8 +660,8 @@ impl GraphInner {
                             .get(&(i, port))
                             .map_or_else(String::new, |rank| format!(" HOT #{rank}"));
                         extra.push_str(&format!(
-                            "\\n  {} {}/{} r{}{}{}",
-                            escape_dot(&truncate_label(&queue.port_name, PORT_LABEL_CHARS)),
+                            "\n  {} {}/{} r{}{}{}",
+                            truncate_label(&queue.port_name, PORT_LABEL_CHARS),
                             queue.queued_packets,
                             capacity,
                             queue.reserved_packets,
@@ -699,7 +703,7 @@ impl GraphInner {
                 escape_dot(&kernel_label),
                 kernel_language,
                 escape_dot(&exec),
-                extra,
+                escape_dot(&extra),
                 fill,
                 state_color,
                 state_penwidth,

@@ -203,6 +203,20 @@ pub unsafe extern "C" fn lmflow_graph_pump_steps(g: *mut LMFlowGraph, max_steps:
     })
 }
 
+#[derive(Clone, Copy)]
+struct SendUserData(*mut c_void);
+
+impl SendUserData {
+    fn as_ptr(self) -> *mut c_void {
+        self.0
+    }
+}
+
+// Safety: C callers of `lmflow_graph_set_wakeup_callback` guarantee `user` remains valid
+// and safe to pass across threads while the callback is registered.
+unsafe impl Send for SendUserData {}
+unsafe impl Sync for SendUserData {}
+
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_graph_set_wakeup_callback(
     g: *mut LMFlowGraph,
@@ -212,8 +226,8 @@ pub unsafe extern "C" fn lmflow_graph_set_wakeup_callback(
     guard(|| {
         with_graph(g, |graph| {
             if let Some(callback) = cb {
-                let user = user as usize;
-                graph.set_wakeup_callback(move || unsafe { callback(user as *mut c_void) });
+                let user = SendUserData(user);
+                graph.set_wakeup_callback(move || unsafe { callback(user.as_ptr()) });
             } else {
                 graph.clear_wakeup_callback();
             }

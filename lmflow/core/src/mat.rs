@@ -466,7 +466,7 @@ fn validate_layout(
                 "Mat stride[{axis}] must be positive for non-singleton axes, got {stride}"
             )));
         }
-        if !(stride as u128).is_multiple_of(alignment as u128) {
+        if dim > 1 && !(stride as u128).is_multiple_of(alignment as u128) {
             return Err(Error::InvalidArg(format!(
                 "Mat stride[{axis}] {stride} is not aligned for dtype {dtype}"
             )));

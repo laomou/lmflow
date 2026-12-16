@@ -1,6 +1,8 @@
 // filter.cc —— 条件过滤:>= threshold 才转发;丢弃时必须推进时间戳边界,否则下游会一直等。
 #include "kernel_api.hpp"
 
+#include "integer_util.hpp"
+
 namespace {
 class FilterKernel : public lmflow::Kernel {
  public:
@@ -19,7 +21,11 @@ class FilterKernel : public lmflow::Kernel {
       cc.Forward(0, 0);
     } else {
       // 丢弃该包。必须告知下游「此刻之前不会再有数据」,否则下游会一直等。
-      cc.SetNextTimestampBound(0, cc.InputTimestamp() + 1);
+      int64_t next_bound = 0;
+      LMFLOW_RET_CHECK_MSG(cc,
+                           lmflow_numeric::checked_add_i64(cc.InputTimestamp(), 1, next_bound),
+                           "timestamp bound overflow");
+      cc.SetNextTimestampBound(0, next_bound);
     }
     return lmflow::Status::Ok();
   }

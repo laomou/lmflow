@@ -445,6 +445,83 @@ int main() {
     CHECK(image.byte_size() == static_cast<size_t>(kCount) * sizeof(float));
   }
 
+  // 6) 传输边界在触碰 Vulkan 资源之前拒绝空上下文、非 CPU 指针和无效 Image。
+  {
+    float value = 1.0f;
+    LMFlowBuffer buffer{};
+    buffer.data = &value;
+    buffer.ndim = 1;
+    buffer.dtype = LMFLOW_DTYPE_F32;
+    buffer.shape[0] = 1;
+    buffer.strides[0] = sizeof(float);
+    buffer.device = LMFLOW_DEVICE_CPU;
+    CHECK(RejectsInvalidArgument([&] { (void)lmflow::vk::Upload(nullptr, buffer); }));
+
+    const std::shared_ptr<lmflow::vk::Context>& context = lmflow::vk::Context::Shared();
+    buffer.device = 1;
+    CHECK(RejectsInvalidArgument([&] { (void)lmflow::vk::Upload(context, buffer); }));
+    buffer.device = LMFLOW_DEVICE_CPU;
+    buffer.data = nullptr;
+    CHECK(RejectsInvalidArgument([&] { (void)lmflow::vk::Upload(context, buffer); }));
+
+    lmflow::vk::Image invalid;
+    CHECK(RejectsInvalidArgument([&] { (void)lmflow::vk::Download(invalid); }));
+    lmflow::vk::DispatchSpec spec;
+    CHECK(RejectsInvalidArgument([&] {
+      (void)lmflow::vk::Enqueue(invalid, spec, kScaleSpv,
+                                sizeof kScaleSpv / sizeof kScaleSpv[0], "main", nullptr, 0);
+    }));
+  }
+
+  // 7) 同一 Image 的两个零拷贝扇出视图共享持久映射;释放其中一个不能 unmap 另一个,
+  //    普通 Download 也能在视图存活时安全地映射同一块显存。只有引擎持有的包才能 Clone
+  //    成多个共享同一 payload 的所有者,所以 Image 从图输出取得。
+  {
+    lmflow::Graph graph = lmflow::Graph::from_yaml(
+        GraphYaml("  - { name: up, kernel: VkUpload, executor: gpu, "
+                  "input_ports: [in], output_ports: [out] }\n")
+            .c_str());
+    CHECK(graph.valid());
+    lmflow::Poller poller = graph.add_poller("out");
+    lmflow::Input input = graph.input("in");
+    CHECK(graph.start().ok());
+    CHECK(input.send(HostPacket(&host)).ok());
+    std::optional<lmflow::Packet> output = poller.next();
+    CHECK(output.has_value());
+    lmflow::Packet image_packet = std::move(*output);
+    const lmflow::vk::Image* image = image_packet.TryGet<lmflow::vk::Image>();
+    CHECK(image != nullptr);
+
+    if (lmflow::vk::CanDownloadMapped(*image)) {
+      lmflow::Packet first = lmflow::vk::DownloadMapped(image_packet.Clone());
+      lmflow::Packet second = lmflow::vk::DownloadMapped(image_packet.Clone());
+      LMFlowBuffer first_view{};
+      LMFlowBuffer second_view{};
+      CHECK(first.AsBuffer(&first_view));
+      CHECK(second.AsBuffer(&second_view));
+      CHECK(first_view.data == second_view.data);
+      CHECK((first_view.flags & LMFLOW_BUF_FLAG_READONLY) != 0);
+      const auto check_values = [](const LMFlowBuffer& view) {
+        const float* values = static_cast<const float*>(view.data);
+        for (int64_t i = 0; i < kCount; ++i) {
+          if (values[i] != static_cast<float>(i)) return false;
+        }
+        return true;
+      };
+      CHECK(check_values(first_view));
+      CHECK(check_values(second_view));
+
+      lmflow::Packet copied = lmflow::vk::Download(*image);
+      LMFlowBuffer copied_view{};
+      CHECK(copied.AsBuffer(&copied_view));
+      CHECK(check_values(copied_view));
+
+      first = lmflow::Packet{};
+      CHECK(check_values(second_view));  // 另一个所有者释放后,本视图仍有效
+    }
+    graph.close_all_inputs();
+  }
+
   std::fprintf(stderr, "lmflow_vulkan_test: all checks passed\n");
   return EXIT_SUCCESS;
 }
