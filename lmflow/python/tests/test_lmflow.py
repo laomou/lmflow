@@ -290,6 +290,94 @@ class TCloseFromCallback(lmflow.Kernel):
             self._attempt_graph_close()
 
 
+LIFECYCLE_CALLBACK_GRAPH = None
+LIFECYCLE_CALLBACK_PHASE = None
+LIFECYCLE_CALLBACK_ERRORS = []
+LIFECYCLE_CALLBACK_CALLED = threading.Event()
+
+
+def _attempt_lifecycle_callback_close():
+    LIFECYCLE_CALLBACK_CALLED.set()
+    try:
+        LIFECYCLE_CALLBACK_GRAPH.close()
+    except RuntimeError as error:
+        LIFECYCLE_CALLBACK_ERRORS.append(str(error))
+    except BaseException as error:  # preserve unexpected failures for the assertion below
+        LIFECYCLE_CALLBACK_ERRORS.append(repr(error))
+    else:
+        LIFECYCLE_CALLBACK_ERRORS.append("close unexpectedly succeeded")
+
+
+@lmflow.kernel("TLifecycleCloseProbe")
+class TLifecycleCloseProbe(lmflow.Kernel):
+    def __init__(self):
+        if LIFECYCLE_CALLBACK_PHASE == "create":
+            _attempt_lifecycle_callback_close()
+
+    @staticmethod
+    def get_contract(c):
+        if LIFECYCLE_CALLBACK_PHASE == "get_contract":
+            _attempt_lifecycle_callback_close()
+        c.input_set_any(0)
+        c.output_set_any(0)
+
+    def __del__(self):
+        if LIFECYCLE_CALLBACK_PHASE == "destroy":
+            _attempt_lifecycle_callback_close()
+
+    def process(self, cc):
+        cc.forward(0, 0)
+
+
+OTHER_GRAPH_CLOSE_TARGET = None
+OTHER_GRAPH_CLOSE_ERRORS = []
+OTHER_GRAPH_CLOSE_CALLED = threading.Event()
+
+
+@lmflow.kernel("TCloseOtherGraph")
+class TCloseOtherGraph(lmflow.Kernel):
+    def process(self, cc):
+        OTHER_GRAPH_CLOSE_CALLED.set()
+        try:
+            OTHER_GRAPH_CLOSE_TARGET.close()
+        except BaseException as error:
+            OTHER_GRAPH_CLOSE_ERRORS.append(repr(error))
+        else:
+            OTHER_GRAPH_CLOSE_ERRORS.append(None)
+        cc.forward(0, 0)
+
+
+NESTED_GRAPH = None
+NESTED_ANCESTOR_GRAPH = None
+NESTED_CALLBACK_ERRORS = []
+NESTED_CALLBACK_CALLED = threading.Event()
+
+
+@lmflow.kernel("TCloseAncestorGraph")
+class TCloseAncestorGraph(lmflow.Kernel):
+    def process(self, cc):
+        NESTED_CALLBACK_CALLED.set()
+        try:
+            NESTED_ANCESTOR_GRAPH.close()
+        except RuntimeError as error:
+            NESTED_CALLBACK_ERRORS.append(str(error))
+        except BaseException as error:
+            NESTED_CALLBACK_ERRORS.append(repr(error))
+        else:
+            NESTED_CALLBACK_ERRORS.append("close unexpectedly succeeded")
+        cc.forward(0, 0)
+
+
+@lmflow.kernel("TRunNestedGraph")
+class TRunNestedGraph(lmflow.Kernel):
+    def process(self, cc):
+        NESTED_GRAPH.start()
+        NESTED_GRAPH.input("in").send(5, ts=0)
+        NESTED_GRAPH.close_all_inputs()
+        NESTED_GRAPH.wait_done(timeout=3.0)
+        cc.forward(0, 0)
+
+
 @lmflow.kernel("TCancelSlow")
 class TCancelSlow(lmflow.Kernel):
     def process(self, cc):
@@ -349,6 +437,75 @@ output_ports: [out]
     assert g._closed is False, "rejected callback close marked the wrapper closed"
     g.close()
     assert g._closed is True
+
+
+def _lifecycle_callback_close_probe(phase: str) -> None:
+    """Exercise build/destroy callbacks in a subprocess so regressions cannot hang the suite."""
+    global LIFECYCLE_CALLBACK_GRAPH, LIFECYCLE_CALLBACK_PHASE, LIFECYCLE_CALLBACK_ERRORS
+    LIFECYCLE_CALLBACK_PHASE = phase
+    LIFECYCLE_CALLBACK_ERRORS = []
+    LIFECYCLE_CALLBACK_CALLED.clear()
+    g = lmflow.Graph()
+    LIFECYCLE_CALLBACK_GRAPH = g
+    if phase != "destroy":
+        g._g.init_from_yaml(one_node("TLifecycleCloseProbe"))
+        assert LIFECYCLE_CALLBACK_CALLED.is_set(), f"{phase} callback did not run"
+        assert len(LIFECYCLE_CALLBACK_ERRORS) == 1, LIFECYCLE_CALLBACK_ERRORS
+        assert "Graph.close() cannot be called" in LIFECYCLE_CALLBACK_ERRORS[0], (
+            LIFECYCLE_CALLBACK_ERRORS
+        )
+        assert g._closed is False, "rejected callback close marked the wrapper closed"
+        out = g.add_poller("out")
+        g.start()
+        g.input("in").send(3, ts=0)
+        g.close_all_inputs()
+        g.wait_done(timeout=3.0)
+        assert out.next(timeout=1.0).as_int() == 3
+        g.close()
+        assert g._closed is True
+        return
+
+    LIFECYCLE_CALLBACK_PHASE = None
+    g._g.init_from_yaml(one_node("TLifecycleCloseProbe"))
+    LIFECYCLE_CALLBACK_PHASE = "destroy"
+    g.close()
+    assert LIFECYCLE_CALLBACK_CALLED.is_set(), "destroy callback did not run"
+    assert len(LIFECYCLE_CALLBACK_ERRORS) == 1, LIFECYCLE_CALLBACK_ERRORS
+    assert "Graph.close() cannot be called" in LIFECYCLE_CALLBACK_ERRORS[0], (
+        LIFECYCLE_CALLBACK_ERRORS
+    )
+    assert g._closed is True
+
+
+def _nested_callback_close_probe() -> None:
+    """A nested graph callback must still recognize the outer graph on the TLS stack."""
+    global NESTED_GRAPH, NESTED_ANCESTOR_GRAPH, NESTED_CALLBACK_ERRORS
+    NESTED_CALLBACK_ERRORS = []
+    NESTED_CALLBACK_CALLED.clear()
+    delegated = """
+executors:
+  - { name: host, type: DelegatingExecutor }
+nodes:
+  - { name: n, kernel: %s, executor: host, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+"""
+    NESTED_GRAPH = graph(delegated % "TCloseAncestorGraph")
+    NESTED_ANCESTOR_GRAPH = graph(delegated % "TRunNestedGraph")
+    NESTED_ANCESTOR_GRAPH.start()
+    NESTED_ANCESTOR_GRAPH.input("in").send(1, ts=0)
+    NESTED_ANCESTOR_GRAPH.pump_steps(16)
+    NESTED_ANCESTOR_GRAPH.close_all_inputs()
+    NESTED_ANCESTOR_GRAPH.wait_done(timeout=3.0)
+
+    assert NESTED_CALLBACK_CALLED.is_set(), "nested callback did not run"
+    assert len(NESTED_CALLBACK_ERRORS) == 1, NESTED_CALLBACK_ERRORS
+    assert "Graph.close() cannot be called" in NESTED_CALLBACK_ERRORS[0], (
+        NESTED_CALLBACK_ERRORS
+    )
+    assert NESTED_ANCESTOR_GRAPH._closed is False
+    NESTED_GRAPH.close()
+    NESTED_ANCESTOR_GRAPH.close()
 
 
 # ---------------------------------------------------------------- 基本
@@ -1796,6 +1953,454 @@ output_ports: [out]
             self.assertEqual([p.as_int() for p in out], [100, 201], "ts0 selects a, ts1 selects b")
 
 
+class AsyncGraphCloseTests(unittest.TestCase):
+    class _FakeNative:
+        def __init__(self) -> None:
+            self.state = lmflow.GraphState.RUNNING
+            self.wakeup = None
+            self.close_attempts = 0
+            self.reject_close = True
+            self.fail_setup = False
+            self.pump_calls = 0
+
+        def _in_callback(self) -> bool:
+            return False
+
+        def set_wakeup_callback(self, callback) -> None:
+            if callback is not None and self.fail_setup:
+                self.fail_setup = False
+                raise RuntimeError("wakeup setup failed")
+            self.wakeup = callback
+
+        def pump_step(self) -> bool:
+            self.pump_calls += 1
+            return False
+
+        def close(self) -> None:
+            self.close_attempts += 1
+            if self.reject_close:
+                self.reject_close = False
+                raise RuntimeError("native close rejected")
+            self.state = lmflow.GraphState.TERMINATED
+
+    def test_async_driver_rolls_back_rejected_native_close_and_resumes(self):
+        async def scenario():
+            g = lmflow.Graph()
+            native = self._FakeNative()
+            g._g = native
+            driver = g._get_async_driver()
+            waiter = asyncio.create_task(driver.wait_terminated())
+            await asyncio.sleep(0)
+            self.assertFalse(waiter.done())
+
+            with self.assertRaisesRegex(RuntimeError, "native close rejected"):
+                g.close()
+            self.assertFalse(g._closed)
+            self.assertEqual(driver._state, driver._RUNNING)
+            self.assertFalse(waiter.done())
+
+            native.state = lmflow.GraphState.TERMINATED
+            self.assertIsNotNone(native.wakeup)
+            native.wakeup()
+            await asyncio.wait_for(waiter, timeout=1.0)
+
+            g.close()
+            self.assertTrue(g._closed)
+            self.assertEqual(native.close_attempts, 2)
+
+        asyncio.run(scenario())
+
+    def test_async_driver_setup_failure_restores_pre_setup_state(self):
+        async def scenario():
+            g = lmflow.Graph()
+            native = self._FakeNative()
+            native.fail_setup = True
+            g._g = native
+            driver = g._get_async_driver()
+
+            with self.assertRaisesRegex(RuntimeError, "wakeup setup failed"):
+                driver.ensure_running()
+            self.assertEqual(driver._state, driver._NEW)
+            self.assertIsNone(driver._task)
+            self.assertFalse(driver._starting)
+
+            waiter = asyncio.create_task(driver.wait_terminated())
+            await asyncio.sleep(0)
+            native.state = lmflow.GraphState.TERMINATED
+            native.wakeup()
+            await asyncio.wait_for(waiter, timeout=1.0)
+            native.reject_close = False
+            g.close()
+
+        asyncio.run(scenario())
+
+    def test_close_rollback_during_setup_allows_driver_to_resume(self):
+        setup_entered = threading.Event()
+        setup_release = threading.Event()
+
+        class BlockingSetupNative(self._FakeNative):
+            def set_wakeup_callback(self, callback) -> None:
+                if callback is not None:
+                    setup_entered.set()
+                    if not setup_release.wait(timeout=2.0):
+                        raise RuntimeError("test setup release timed out")
+                super().set_wakeup_callback(callback)
+
+        async def scenario():
+            g = lmflow.Graph()
+            native = BlockingSetupNative()
+            g._g = native
+            driver = g._get_async_driver()
+            errors = []
+
+            def start_driver() -> None:
+                async def run() -> None:
+                    driver.ensure_running()
+
+                try:
+                    asyncio.run(run())
+                except BaseException as error:
+                    errors.append(error)
+
+            starter = threading.Thread(target=start_driver, daemon=True)
+            starter.start()
+            try:
+                self.assertTrue(setup_entered.wait(timeout=1.0))
+                with self.assertRaisesRegex(RuntimeError, "native close rejected"):
+                    g.close()
+            finally:
+                setup_release.set()
+                await asyncio.to_thread(starter.join, 3.0)
+
+            self.assertFalse(starter.is_alive(), "driver setup did not leave")
+            self.assertEqual(errors, [])
+            self.assertEqual(driver._state, driver._RUNNING)
+            self.assertIsNotNone(driver._task)
+            self.assertFalse(driver._starting)
+
+            native.reject_close = False
+            g.close()
+            self.assertEqual(driver._state, driver._CLOSED)
+
+        asyncio.run(scenario())
+
+    def test_close_intent_blocks_new_pumps_until_native_close_returns(self):
+        close_entered = threading.Event()
+        close_release = threading.Event()
+
+        class BlockingCloseNative(self._FakeNative):
+            def __init__(self) -> None:
+                super().__init__()
+                self.reject_close = False
+
+            def close(self) -> None:
+                close_entered.set()
+                if not close_release.wait(timeout=2.0):
+                    raise RuntimeError("test close release timed out")
+                super().close()
+
+        async def scenario():
+            g = lmflow.Graph()
+            native = BlockingCloseNative()
+            g._g = native
+            driver = g._get_async_driver()
+            driver.ensure_running()
+            await asyncio.sleep(0)
+            pumps_before_close = native.pump_calls
+            errors = []
+
+            def close_graph() -> None:
+                try:
+                    g.close()
+                except BaseException as error:
+                    errors.append(error)
+
+            closer = threading.Thread(target=close_graph, daemon=True)
+            closer.start()
+            try:
+                self.assertTrue(close_entered.wait(timeout=1.0))
+                self.assertFalse(driver._pump_step())
+                self.assertEqual(native.pump_calls, pumps_before_close)
+                self.assertFalse(g._closed)
+            finally:
+                close_release.set()
+                closer.join(timeout=3.0)
+            self.assertFalse(closer.is_alive(), "close deadlocked")
+            self.assertEqual(errors, [])
+            self.assertTrue(g._closed)
+            self.assertFalse(driver._pump_step())
+            await asyncio.sleep(0)
+
+        asyncio.run(scenario())
+
+    def test_pump_rejected_after_close_intent_is_a_clean_stop(self):
+        g = lmflow.Graph()
+        native = self._FakeNative()
+        g._g = native
+        driver = g._get_async_driver()
+        driver._state = driver._RUNNING
+
+        def close_race_pump() -> bool:
+            driver.prepare_close()
+            raise RuntimeError("graph is closed")
+
+        native.pump_step = close_race_pump
+        self.assertFalse(driver._pump_step())
+        driver.finish_close()
+        g._closed = True
+
+    def test_state_rejected_after_close_intent_is_a_clean_stop(self):
+        g = lmflow.Graph()
+        native = self._FakeNative()
+        g._g = native
+        driver = g._get_async_driver()
+        driver._state = driver._RUNNING
+
+        class ClosingStateNative:
+            @property
+            def state(self):
+                driver.prepare_close()
+                raise RuntimeError("graph is closed")
+
+        closing_native = ClosingStateNative()
+        g._g = closing_native
+        self.assertFalse(driver._terminated())
+        driver.finish_close()
+        g._closed = True
+
+    def test_close_intent_does_not_wait_for_an_admitted_python_pump(self):
+        pump_entered = threading.Event()
+        pump_release = threading.Event()
+        close_entered = threading.Event()
+        close_release = threading.Event()
+
+        class BlockingNative(self._FakeNative):
+            def __init__(self) -> None:
+                super().__init__()
+                self.reject_close = False
+
+            def pump_step(self) -> bool:
+                self.pump_calls += 1
+                pump_entered.set()
+                if not pump_release.wait(timeout=2.0):
+                    raise RuntimeError("test pump release timed out")
+                return False
+
+            def close(self) -> None:
+                close_entered.set()
+                if not close_release.wait(timeout=2.0):
+                    raise RuntimeError("test close release timed out")
+                super().close()
+
+        g = lmflow.Graph()
+        native = BlockingNative()
+        g._g = native
+        driver = g._get_async_driver()
+        driver._state = driver._RUNNING
+        errors = []
+
+        def pump() -> None:
+            try:
+                driver._pump_step()
+            except BaseException as error:
+                errors.append(error)
+
+        def close_graph() -> None:
+            try:
+                g.close()
+            except BaseException as error:
+                errors.append(error)
+
+        pumper = threading.Thread(target=pump, daemon=True)
+        closer = threading.Thread(target=close_graph, daemon=True)
+        pumper.start()
+        try:
+            self.assertTrue(pump_entered.wait(timeout=1.0))
+            closer.start()
+            self.assertTrue(close_entered.wait(timeout=1.0), "close intent waited for the Python pump")
+            self.assertFalse(g._closed)
+        finally:
+            pump_release.set()
+            close_release.set()
+            pumper.join(timeout=3.0)
+            closer.join(timeout=3.0)
+        self.assertFalse(pumper.is_alive(), "pump did not leave")
+        self.assertFalse(closer.is_alive(), "close did not leave")
+        self.assertEqual(errors, [])
+        self.assertTrue(g._closed)
+
+    def test_callback_finalizer_can_reenter_close_with_async_driver(self):
+        finalized = threading.Event()
+
+        class FinalizingObserver:
+            def __init__(self, graph) -> None:
+                self.graph = graph
+
+            def __call__(self, packet) -> None:
+                pass
+
+            def __del__(self) -> None:
+                finalized.set()
+                self.graph.close()
+
+        async def scenario():
+            g = graph(one_node("TDouble"))
+            callback = FinalizingObserver(g)
+            g.observe("out", callback)
+            del callback
+            run = asyncio.create_task(g.run_async())
+            await asyncio.sleep(0)
+
+            g.close()
+            self.assertTrue(finalized.wait(timeout=1.0), "observer finalizer did not run during close")
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(run, timeout=1.0)
+            self.assertTrue(g._closed)
+
+        asyncio.run(scenario())
+
+    def test_close_keeps_observer_alive_until_callback_returns(self):
+        entered = threading.Event()
+        release = threading.Event()
+        finalized = threading.Event()
+        callback_errors = []
+
+        class BlockingObserver:
+            def __call__(self, packet) -> None:
+                entered.set()
+                if not release.wait(timeout=2.0):
+                    callback_errors.append("observer release timed out")
+
+            def __del__(self) -> None:
+                finalized.set()
+
+        g = graph(
+            """
+executors:
+  - { name: cpu, type: ThreadPoolExecutor, num_threads: 1 }
+nodes:
+  - { name: n, kernel: TDouble, executor: cpu, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+"""
+        )
+        callback = BlockingObserver()
+        g.observe("out", callback)
+        del callback
+        g.start()
+        g.input("in").send(1, ts=0)
+        self.assertTrue(entered.wait(timeout=1.0))
+
+        close_errors = []
+
+        def close_graph() -> None:
+            try:
+                g.close()
+            except BaseException as error:
+                close_errors.append(error)
+
+        closer = threading.Thread(target=close_graph, daemon=True)
+        closer.start()
+        try:
+            time.sleep(0.05)
+            self.assertTrue(closer.is_alive(), "close returned while observer callback was active")
+            self.assertFalse(finalized.is_set(), "observer was dropped before its callback returned")
+        finally:
+            release.set()
+            closer.join(timeout=3.0)
+        self.assertFalse(closer.is_alive(), "close deadlocked behind observer")
+        self.assertEqual(callback_errors, [])
+        self.assertEqual(close_errors, [])
+        self.assertTrue(finalized.wait(timeout=1.0))
+
+    def test_run_async_waiter_preserves_cancelled_error_after_close(self):
+        async def scenario():
+            with graph(
+                """
+executors:
+  - { name: host, type: DelegatingExecutor }
+nodes:
+  - { name: n, kernel: TDouble, executor: host, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+"""
+            ) as g:
+                run = asyncio.create_task(g.run_async())
+                await asyncio.sleep(0)
+                g.close()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(run, timeout=1.0)
+
+        asyncio.run(scenario())
+
+    def test_callback_registration_can_race_close_without_deadlock(self):
+        script = r'''
+import threading
+import lmflow
+
+YAML = """
+nodes:
+  - { name: n, kernel: PassThroughKernel, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+"""
+
+for _ in range(40):
+    g = lmflow.Graph.from_yaml(YAML)
+    barrier = threading.Barrier(3)
+    errors = []
+
+    def register_observer():
+        barrier.wait()
+        try:
+            g.observe("out", lambda packet: None)
+        except RuntimeError:
+            pass
+        except BaseException as error:
+            errors.append(error)
+
+    def register_wakeup():
+        barrier.wait()
+        try:
+            g._g.set_wakeup_callback(lambda: None)
+        except RuntimeError:
+            pass
+        except BaseException as error:
+            errors.append(error)
+
+    def close_graph():
+        barrier.wait()
+        try:
+            g.close()
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [
+        threading.Thread(target=register_observer, daemon=True),
+        threading.Thread(target=register_wakeup, daemon=True),
+        threading.Thread(target=close_graph, daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=2.0)
+    assert all(not thread.is_alive() for thread in threads), "callback registration/close deadlocked"
+    assert not errors, errors
+    g.close()
+'''
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+        )
+
+
 class GraphCloseConcurrencyTests(unittest.TestCase):
     def _assert_callback_close_rejected(self, executor: str) -> None:
         tests_dir = os.path.dirname(os.path.abspath(__file__))
@@ -1824,6 +2429,99 @@ class GraphCloseConcurrencyTests(unittest.TestCase):
 
     def test_delegating_executor_rejects_graph_close_from_kernel_callbacks(self):
         self._assert_callback_close_rejected("DelegatingExecutor")
+
+    def _assert_probe(self, function: str, *args: object) -> None:
+        tests_dir = os.path.dirname(os.path.abspath(__file__))
+        script = (
+            "import sys\n"
+            f"sys.path.insert(0, {tests_dir!r})\n"
+            "import test_lmflow\n"
+            f"test_lmflow.{function}({', '.join(repr(arg) for arg in args)})\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+        )
+
+    def test_build_and_destroy_callbacks_reject_same_graph_close(self):
+        for phase in ("create", "get_contract", "destroy"):
+            with self.subTest(phase=phase):
+                self._assert_probe("_lifecycle_callback_close_probe", phase)
+
+    def test_observer_rejection_keeps_callback_registered(self):
+        seen = []
+        errors = []
+        g = graph(one_node("TDouble"))
+
+        def observe(packet):
+            seen.append(packet.as_int())
+            if len(seen) == 1:
+                try:
+                    g.close()
+                except RuntimeError as error:
+                    errors.append(str(error))
+                else:
+                    errors.append("close unexpectedly succeeded")
+
+        g.observe("out", observe)
+        g.start()
+        g.input("in").send(2, ts=0)
+        g.input("in").send(4, ts=1)
+        g.close_all_inputs()
+        g.wait_done(timeout=5.0)
+
+        self.assertEqual(seen, [4, 8])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Graph.close() cannot be called", errors[0])
+        self.assertFalse(g._closed)
+        g.close()
+
+    def test_wakeup_rejection_keeps_graph_open(self):
+        errors = []
+        g = graph(one_node("TDouble"))
+
+        def wakeup():
+            try:
+                g.close()
+            except RuntimeError as error:
+                errors.append(str(error))
+            else:
+                errors.append("close unexpectedly succeeded")
+
+        g._g.set_wakeup_callback(wakeup)
+        g.cancel()  # cancellation requests a wakeup synchronously on this thread
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Graph.close() cannot be called", errors[0])
+        self.assertFalse(g._closed)
+        g.close()
+
+    def test_nested_callback_still_rejects_closing_an_ancestor_graph(self):
+        self._assert_probe("_nested_callback_close_probe")
+
+    def test_callback_can_close_a_different_graph(self):
+        global OTHER_GRAPH_CLOSE_TARGET, OTHER_GRAPH_CLOSE_ERRORS
+        OTHER_GRAPH_CLOSE_TARGET = graph(one_node("TDouble"))
+        OTHER_GRAPH_CLOSE_ERRORS = []
+        OTHER_GRAPH_CLOSE_CALLED.clear()
+        g = graph(one_node("TCloseOtherGraph"))
+        g.start()
+        g.input("in").send(1, ts=0)
+        g.close_all_inputs()
+        g.wait_done(timeout=5.0)
+
+        self.assertTrue(OTHER_GRAPH_CLOSE_CALLED.is_set())
+        self.assertEqual(OTHER_GRAPH_CLOSE_ERRORS, [None])
+        self.assertTrue(OTHER_GRAPH_CLOSE_TARGET._closed)
+        self.assertFalse(g._closed)
+        g.close()
+        OTHER_GRAPH_CLOSE_TARGET.close()
 
     def test_close_after_normal_completion_preserves_poller_eof(self):
         g = graph(one_node("TDouble"))

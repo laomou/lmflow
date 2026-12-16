@@ -21,13 +21,35 @@ pub extern "C" fn lmflow_graph_new() -> *mut LMFlowGraph {
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_graph_free(g: *mut LMFlowGraph) {
     guard_val((), || {
-        if g.is_null() {
-            return;
+        if let Err(error) = close_slot(g) {
+            let message = error.to_string();
+            last_error::set(&message);
+            runtime::log(runtime::LOG_ERROR, &message);
         }
-        // Remove the registry entry. Any operation that already acquired the slot Arc
-        // can finish safely; new operations using this handle are rejected.
-        free_slot(g);
     });
+}
+
+/// In-repo binding interface, deliberately absent from the stable public `flow.h`.
+/// Returns a status so the C++ adapter can distinguish a completed free from a
+/// same-graph callback rejection and avoid destroying callback objects prematurely.
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_internal_graph_close(g: *mut LMFlowGraph) -> i32 {
+    guard(|| match close_slot(g) {
+        Ok(()) => code::OK,
+        Err(error) => fail(error),
+    })
+}
+
+/// In-repo binding interface, deliberately absent from the stable public `flow.h`.
+/// Returns 1 when `g` is the current graph or one of its callback ancestors.
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_internal_is_graph_callback(g: *mut LMFlowGraph) -> i32 {
+    guard_val(0, || {
+        let Some(slot) = slot(g) else {
+            return 0;
+        };
+        i32::from(runtime::is_graph_callback(slot.graph_id()))
+    })
 }
 
 #[no_mangle]
@@ -39,23 +61,23 @@ pub unsafe extern "C" fn lmflow_graph_init_from_yaml(
         let Some(slot) = slot(g) else {
             return fail(Error::InvalidArg("graph handle is null".into()));
         };
-        let Ok(mut graph) = slot.graph.lock() else {
-            return fail(Error::State("graph slot lock poisoned".into()));
+        let _operation = match slot.begin_init() {
+            Ok(operation) => operation,
+            Err(e) => return fail(e),
         };
-        let Some(_operation) = slot.begin_operation() else {
-            return fail(Error::State("graph is being freed".into()));
-        };
-        if graph.is_some() {
-            return fail(Error::State("graph already initialized".into()));
-        }
         let Some(text) = cstr(yaml) else {
             return fail(Error::InvalidArg("yaml is empty or not UTF-8".into()));
         };
-        match Graph::from_yaml(text) {
-            Ok(gr) => {
-                *graph = Some(gr);
-                code::OK
-            }
+        let cfg = match crate::config::GraphConfig::from_yaml(text) {
+            Ok(cfg) => cfg,
+            Err(e) => return fail(e),
+        };
+        let graph_id = slot.graph_id();
+        match runtime::with_graph_callback(graph_id, || {
+            Graph::from_config_with_graph_id(cfg, graph_id)
+                .and_then(|graph| slot.install_graph(graph))
+        }) {
+            Ok(()) => code::OK,
             Err(e) => fail(e),
         }
     })
@@ -70,23 +92,23 @@ pub unsafe extern "C" fn lmflow_graph_init_from_yaml_file(
         let Some(slot) = slot(g) else {
             return fail(Error::InvalidArg("graph handle is null".into()));
         };
-        let Ok(mut graph) = slot.graph.lock() else {
-            return fail(Error::State("graph slot lock poisoned".into()));
+        let _operation = match slot.begin_init() {
+            Ok(operation) => operation,
+            Err(e) => return fail(e),
         };
-        let Some(_operation) = slot.begin_operation() else {
-            return fail(Error::State("graph is being freed".into()));
-        };
-        if graph.is_some() {
-            return fail(Error::State("graph already initialized".into()));
-        }
         let Some(p) = cstr(path) else {
             return fail(Error::InvalidArg("path is null".into()));
         };
-        match Graph::from_yaml_file(p) {
-            Ok(gr) => {
-                *graph = Some(gr);
-                code::OK
-            }
+        let cfg = match crate::config::GraphConfig::from_yaml_file(p) {
+            Ok(cfg) => cfg,
+            Err(e) => return fail(e),
+        };
+        let graph_id = slot.graph_id();
+        match runtime::with_graph_callback(graph_id, || {
+            Graph::from_config_with_graph_id(cfg, graph_id)
+                .and_then(|graph| slot.install_graph(graph))
+        }) {
+            Ok(()) => code::OK,
             Err(e) => fail(e),
         }
     })

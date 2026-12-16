@@ -17,7 +17,6 @@ impl GraphInner {
                 user,
                 observe_timestamp_bounds,
             },
-            observe_timestamp_bounds,
         )
     }
 
@@ -35,16 +34,13 @@ impl GraphInner {
                 callback,
                 observe_timestamp_bounds,
             },
-            observe_timestamp_bounds,
         )
     }
 
-    fn register_observer(
-        &self,
-        port: &str,
-        observer: Observer,
-        observe_timestamp_bounds: bool,
-    ) -> Result<()> {
+    fn register_observer(&self, port: &str, observer: Observer) -> Result<()> {
+        let Some(_admission) = self.host_callbacks.enter() else {
+            return Err(Error::Closed);
+        };
         let _registration = self.try_registration("observe")?;
         if self.state() != State::Initialized {
             return Err(Error::State(
@@ -55,18 +51,7 @@ impl GraphInner {
             .output_by_name
             .get(port)
             .ok_or_else(|| Error::NotFound(format!("graph output port `{port}` does not exist")))?;
-        let mut observers = self.edges[edge]
-            .observers
-            .lock()
-            .expect("observer list lock poisoned");
-        if observe_timestamp_bounds {
-            self.edges[edge]
-                .has_timestamp_bound_subscriber
-                .store(true, Ordering::Relaxed);
-        }
-        observers.push(observer);
-        drop(observers);
-        Ok(())
+        self.edges[edge].subscription.register_observer(observer)
     }
 
     pub fn nodes_len(&self) -> usize {

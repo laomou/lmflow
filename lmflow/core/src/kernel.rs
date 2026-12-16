@@ -8,6 +8,7 @@ use std::sync::{LazyLock, Mutex};
 use crate::block::BlockRuntime;
 use crate::config::{parse_port_spec, RouteConfig, RouteMode};
 use crate::context::Context;
+use crate::runtime;
 use crate::status::{Error, Result};
 
 /// 算子的函数指针表(布局与 `include/flow.h` 的 `LMFlowKernelVTable` 一致)。
@@ -131,6 +132,7 @@ pub struct KernelInstance {
     vtable: KernelVTable,
     kernel_name: String,
     language: KernelLanguage,
+    graph_id: Option<runtime::GraphId>,
     internal: Option<InternalRuntime>,
 }
 
@@ -176,6 +178,13 @@ unsafe impl Sync for KernelInstance {}
 
 impl KernelInstance {
     pub fn create(kernel_name: &str) -> Result<Self> {
+        Self::create_with_graph_id(kernel_name, None)
+    }
+
+    pub(crate) fn create_with_graph_id(
+        kernel_name: &str,
+        graph_id: Option<runtime::GraphId>,
+    ) -> Result<Self> {
         let reg = lookup(kernel_name).ok_or_else(|| not_registered(kernel_name))?;
         let self_ptr = match reg.vtable.create {
             // 安全性:create 由算子侧提供,契约是返回可传给其它回调的实例指针。
@@ -187,6 +196,7 @@ impl KernelInstance {
             vtable: reg.vtable,
             kernel_name: kernel_name.to_string(),
             language: reg.language,
+            graph_id,
             internal: None,
         })
     }
@@ -213,6 +223,7 @@ impl KernelInstance {
             },
             kernel_name: "__lmflow.route".into(),
             language: KernelLanguage::Rust,
+            graph_id: None,
             internal: Some(InternalRuntime::Route(RouteRuntime {
                 config,
                 rules,
@@ -239,6 +250,7 @@ impl KernelInstance {
             },
             kernel_name: "__lmflow.block".into(),
             language: KernelLanguage::Rust,
+            graph_id: None,
             internal: Some(InternalRuntime::Block(runtime)),
         }
     }
@@ -480,7 +492,12 @@ impl Drop for KernelInstance {
     fn drop(&mut self) {
         if let Some(f) = self.vtable.destroy {
             if !self.self_ptr.is_null() {
-                unsafe { f(self.self_ptr) };
+                let destroy = || unsafe { f(self.self_ptr) };
+                if let Some(graph_id) = self.graph_id {
+                    runtime::with_graph_callback(graph_id, destroy);
+                } else {
+                    destroy();
+                }
             }
         }
         self.self_ptr = std::ptr::null_mut();

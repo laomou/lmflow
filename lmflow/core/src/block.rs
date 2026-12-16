@@ -82,8 +82,9 @@ impl BlockRuntime {
                     contract.input_types[0],
                 )?;
             }
-            let kernel = KernelInstance::create(&node.kernel)
-                .map_err(|error| error.context(format!("{stage_origin}.kernel")))?;
+            let kernel =
+                KernelInstance::create_with_graph_id(&node.kernel, Some(shared.graph_id()))
+                    .map_err(|error| error.context(format!("{stage_origin}.kernel")))?;
             let stage_name = if node.name.is_empty() {
                 format!("{outer_name}/block[{index}]")
             } else {

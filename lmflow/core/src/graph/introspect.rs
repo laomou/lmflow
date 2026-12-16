@@ -181,7 +181,7 @@ impl GraphInner {
                     watermark.total_blocked_us,
                 ));
             }
-            for poller in e.pollers.lock().expect("poller list lock poisoned").iter() {
+            for poller in e.subscription.pollers() {
                 let block = poller.block_backpressure.snapshot(self.epoch_us());
                 let queued = poller.queue.lock().expect("poller lock poisoned").len();
                 s.push_str(&format!(

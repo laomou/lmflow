@@ -207,6 +207,53 @@ pub mod last_error {
 
 // ---------------------------------------------------------------- 图级共享状态
 
+/// Process-wide identity for one built graph. It is deliberately independent from the
+/// opaque C handle: callbacks need to answer "am I executing for this graph?" without
+/// exposing another stable ABI token.
+pub(crate) type GraphId = u64;
+
+static NEXT_GRAPH_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// A stack rather than a single slot: a callback may synchronously run another graph,
+    /// whose callback may in turn close either graph. Every ancestor must remain visible.
+    static CALLBACK_GRAPH_IDS: RefCell<Vec<GraphId>> = const { RefCell::new(Vec::new()) };
+}
+
+struct CallbackGraphGuard;
+
+impl Drop for CallbackGraphGuard {
+    fn drop(&mut self) {
+        CALLBACK_GRAPH_IDS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// Allocate an identity before a C slot starts building, so create/get_contract callbacks
+/// can already reject a reentrant close of the graph being constructed.
+pub(crate) fn allocate_graph_id() -> GraphId {
+    NEXT_GRAPH_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Run a host callback with its graph identity installed for reentrant C ABI calls.
+/// The previous stack is restored even when the callback unwinds.
+pub(crate) fn with_graph_callback<T>(graph_id: GraphId, callback: impl FnOnce() -> T) -> T {
+    CALLBACK_GRAPH_IDS.with(|stack| stack.borrow_mut().push(graph_id));
+    let _guard = CallbackGraphGuard;
+    callback()
+}
+
+#[cfg(test)]
+pub(crate) fn current_graph_id() -> Option<GraphId> {
+    CALLBACK_GRAPH_IDS.with(|stack| stack.borrow().last().copied())
+}
+
+/// True when `graph_id` is anywhere on the current callback stack, not only at its top.
+pub(crate) fn is_graph_callback(graph_id: GraphId) -> bool {
+    CALLBACK_GRAPH_IDS.with(|stack| stack.borrow().contains(&graph_id))
+}
+
 /// 关闭原因,与 `LMFlowCloseReason` 一致。
 pub const CLOSE_NORMAL: i32 = 0;
 pub const CLOSE_ERROR: i32 = 1;
@@ -215,6 +262,7 @@ pub const CLOSE_CANCELLED: i32 = 2;
 pub struct GraphShared {
     pub config: GraphConfig,
     pub(crate) buffer_pool: std::sync::Arc<BufferPool>,
+    graph_id: GraphId,
     /// 首个错误(后续错误只记日志,不覆盖首因)
     error: Mutex<Option<Error>>,
     error_c: CStrArena,
@@ -233,7 +281,12 @@ pub struct GraphShared {
 
 impl GraphShared {
     pub fn new(config: GraphConfig) -> Self {
+        Self::new_with_id(config, allocate_graph_id())
+    }
+
+    pub(crate) fn new_with_id(config: GraphConfig, graph_id: GraphId) -> Self {
         Self {
+            graph_id,
             buffer_pool: std::sync::Arc::new(BufferPool::new(config.buffer_pool_max_bytes)),
             trace: (config.trace_capacity > 0)
                 .then(|| crate::trace::TraceRing::new(config.trace_capacity)),
@@ -247,6 +300,12 @@ impl GraphShared {
             counters: Mutex::new(BTreeMap::new()),
             strings: CStrArena::default(),
         }
+    }
+
+    /// Stable identity of the built graph, shared by every snapshot and context.
+    #[inline]
+    pub(crate) fn graph_id(&self) -> GraphId {
+        self.graph_id
     }
 
     // ---- 错误 ----
@@ -432,6 +491,30 @@ mod tests {
 
     fn shared() -> GraphShared {
         GraphShared::new(GraphConfig::from_yaml("nodes: []").unwrap())
+    }
+
+    #[test]
+    fn callback_graph_scope_keeps_the_whole_stack() {
+        let outer = allocate_graph_id();
+        let inner = allocate_graph_id();
+        assert_eq!(current_graph_id(), None);
+        assert!(!is_graph_callback(outer));
+
+        with_graph_callback(outer, || {
+            assert_eq!(current_graph_id(), Some(outer));
+            assert!(is_graph_callback(outer));
+            with_graph_callback(inner, || {
+                assert_eq!(current_graph_id(), Some(inner));
+                assert!(is_graph_callback(outer));
+                assert!(is_graph_callback(inner));
+            });
+            assert_eq!(current_graph_id(), Some(outer));
+            assert!(!is_graph_callback(inner));
+        });
+
+        assert_eq!(current_graph_id(), None);
+        assert!(!is_graph_callback(outer));
+        assert!(!is_graph_callback(inner));
     }
 
     #[test]

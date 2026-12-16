@@ -90,6 +90,7 @@ from __future__ import annotations
 import os
 import sys
 import asyncio
+import threading
 import warnings
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Iterator, Sequence
@@ -246,6 +247,11 @@ class DoneEvent(OutputEvent):
 class _AsyncGraphDriver:
     """Own the graph-global native wakeup slot and broadcast progress to async waiters."""
 
+    _NEW = "new"
+    _RUNNING = "running"
+    _CLOSING = "closing"
+    _CLOSED = "closed"
+
     def __init__(self, graph: Graph) -> None:
         self._graph = graph
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -253,6 +259,12 @@ class _AsyncGraphDriver:
         self._changed = asyncio.Event()
         self._generation = 0
         self._task: asyncio.Task[None] | None = None
+        # This gate coordinates Python pump admission with close intent. It is not
+        # a second native admission/drain barrier: Rust still owns operation lifetime.
+        self._condition = threading.Condition(threading.RLock())
+        self._state = self._NEW
+        self._state_before_close = self._NEW
+        self._starting = False
 
     def _publish(self) -> None:
         changed = self._changed
@@ -260,38 +272,133 @@ class _AsyncGraphDriver:
         self._changed = asyncio.Event()
         changed.set()
 
+    def _signal_loop(self) -> None:
+        loop = self._loop
+        wakeup = self._wakeup
+        if loop is None or wakeup is None:
+            return
+        try:
+            loop.call_soon_threadsafe(wakeup.set)
+        except RuntimeError:
+            pass
+
     def ensure_running(self) -> None:
         loop = asyncio.get_running_loop()
-        if self._task is not None and not self._task.done():
-            if self._loop is not loop:
-                raise RuntimeError("a graph cannot be driven by two asyncio event loops")
-            return
+        while True:
+            with self._condition:
+                if self._state == self._CLOSING:
+                    raise RuntimeError("graph is closing")
+                if self._state == self._CLOSED:
+                    raise RuntimeError("graph is closed")
+                if self._starting:
+                    self._condition.wait()
+                    continue
+                if self._task is not None and not self._task.done():
+                    if self._loop is not loop:
+                        raise RuntimeError("a graph cannot be driven by two asyncio event loops")
+                    return
 
-        state = self._graph.state
-        if state not in (
-            GraphState.INITIALIZED,
-            GraphState.RUNNING,
-            GraphState.DRAINING,
-            GraphState.TERMINATED,
-        ):
-            raise RuntimeError(
-                "async graph APIs require an initialized, running, draining, or terminated graph"
-            )
+                state = self._graph.state
+                if state not in (
+                    GraphState.INITIALIZED,
+                    GraphState.RUNNING,
+                    GraphState.DRAINING,
+                    GraphState.TERMINATED,
+                ):
+                    raise RuntimeError(
+                        "async graph APIs require an initialized, running, draining, or terminated graph"
+                    )
 
-        self._loop = loop
-        self._wakeup = asyncio.Event()
-        self._changed = asyncio.Event()
+                previous_state = self._state
+                previous_loop = self._loop
+                previous_wakeup = self._wakeup
+                previous_changed = self._changed
+                self._starting = True
+                self._state = self._RUNNING
+                self._loop = loop
+                self._wakeup = asyncio.Event()
+                self._changed = asyncio.Event()
+                break
 
         def notify_loop() -> None:
+            self._signal_loop()
+
+        try:
+            # Native calls may invoke Python callbacks. Never hold the Python pump
+            # gate across them: close intent must be able to cancel and drain in Rust.
+            self._graph._g.set_wakeup_callback(notify_loop)
+            if state == GraphState.INITIALIZED:
+                self._graph.start()
+            with self._condition:
+                if self._state == self._CLOSING:
+                    raise RuntimeError("graph is closing")
+                if self._state == self._CLOSED:
+                    raise RuntimeError("graph is closed")
+                if self._state != self._RUNNING:
+                    raise RuntimeError("async driver setup was interrupted by close")
+                self._task = asyncio.create_task(self._drive())
+        except BaseException:
+            # Setup can fail in a kernel open callback or while installing the
+            # native wakeup slot. Do not leave a half-started driver marked RUNNING.
             try:
-                loop.call_soon_threadsafe(self._wakeup.set)
+                self._graph._g.set_wakeup_callback(None)
             except RuntimeError:
                 pass
+            with self._condition:
+                if self._state == self._RUNNING:
+                    self._state = previous_state
+                    self._loop = previous_loop
+                    self._wakeup = previous_wakeup
+                    self._changed = previous_changed
+                elif self._state == previous_state:
+                    # Close already rolled back while native setup was in flight.
+                    self._loop = previous_loop
+                    self._wakeup = previous_wakeup
+                    self._changed = previous_changed
+                elif self._state == self._CLOSING:
+                    # If close later rolls back, it must not resume a driver whose
+                    # setup failed. Preserve the pre-setup state for that rollback.
+                    self._state_before_close = previous_state
+                self._starting = False
+                self._condition.notify_all()
+            raise
+        else:
+            with self._condition:
+                self._starting = False
+                self._condition.notify_all()
 
-        self._graph._g.set_wakeup_callback(notify_loop)
-        if state == GraphState.INITIALIZED:
-            self._graph.start()
-        self._task = asyncio.create_task(self._drive())
+    def _pump_step(self) -> bool:
+        with self._condition:
+            if self._state != self._RUNNING:
+                return False
+        # The gate only decides whether a new pump may start. Rust admission and
+        # close own the lifetime of this call, so do not hold a Python drain barrier.
+        try:
+            return self._graph.pump_step()
+        except RuntimeError as error:
+            # Close can win after the RUNNING check but before the native call
+            # acquires its handle. That rejection is normal shutdown, not a driver
+            # failure; any other error must still reach async waiters.
+            with self._condition:
+                closing = self._state != self._RUNNING
+            if closing and str(error) == "graph is closed":
+                return False
+            raise
+
+    def _terminated(self) -> bool:
+        with self._condition:
+            if self._state != self._RUNNING:
+                return False
+        try:
+            return self._graph.state == GraphState.TERMINATED
+        except RuntimeError as error:
+            # As with pump_step, close can win after the state check. Let the
+            # drive loop observe CLOSING/CLOSED and wake its waiters cleanly.
+            with self._condition:
+                closing = self._state != self._RUNNING
+            if closing and str(error) == "graph is closed":
+                return False
+            raise
 
     async def _drive(self) -> None:
         wakeup = self._wakeup
@@ -300,13 +407,23 @@ class _AsyncGraphDriver:
         try:
             while True:
                 wakeup.clear()
+                with self._condition:
+                    state = self._state
+                if state == self._CLOSED:
+                    raise asyncio.CancelledError()
+                if state == self._CLOSING:
+                    # Close may be running on another thread. Do not block the event
+                    # loop on a threading condition; rollback/commit signals this event.
+                    await wakeup.wait()
+                    continue
+
                 # Bound each turn by work count and elapsed time. Individual synchronous
                 # kernel callbacks cannot be preempted, but a backlog must not monopolize
                 # the loop and starve timers, consumers, or cancellation.
                 deadline = loop.time() + 0.005
                 exhausted = False
                 for _ in range(64):
-                    if not self._graph.pump_step():
+                    if not self._pump_step():
                         break
                     if loop.time() >= deadline:
                         exhausted = True
@@ -314,7 +431,13 @@ class _AsyncGraphDriver:
                 else:
                     exhausted = True
                 self._publish()
-                if self._graph.state == GraphState.TERMINATED:
+                with self._condition:
+                    state = self._state
+                if state == self._CLOSED:
+                    raise asyncio.CancelledError()
+                if state == self._CLOSING:
+                    continue
+                if self._terminated():
                     return
                 if exhausted:
                     # Keep driving: the native wakeup slot remains latched until a pump
@@ -331,8 +454,39 @@ class _AsyncGraphDriver:
             except RuntimeError:
                 pass
 
-    def close(self) -> None:
-        task = self._task
+    def prepare_close(self) -> bool:
+        """Stop new pumps and claim the single close intent.
+
+        Returns False when the driver is already closed. Concurrent closers wait
+        for the owner to commit or roll back, then report the resulting state.
+        """
+        with self._condition:
+            while self._state == self._CLOSING:
+                self._condition.wait()
+            if self._state == self._CLOSED:
+                return False
+            self._state_before_close = self._state
+            self._state = self._CLOSING
+            self._condition.notify_all()
+        self._signal_loop()
+        return True
+
+    def rollback_close(self) -> None:
+        """Resume pumping after native close rejected the close intent."""
+        with self._condition:
+            if self._state != self._CLOSING:
+                return
+            self._state = self._state_before_close
+            self._condition.notify_all()
+        self._signal_loop()
+
+    def finish_close(self) -> None:
+        """Commit close after native teardown and stop the shared driver task."""
+        with self._condition:
+            self._state = self._CLOSED
+            task = self._task
+            self._condition.notify_all()
+        self._signal_loop()
         if task is not None and not task.done():
             loop = self._loop
             if loop is not None and loop.is_running():
@@ -342,10 +496,6 @@ class _AsyncGraphDriver:
                     pass
             else:
                 task.cancel()
-        try:
-            self._graph._g.set_wakeup_callback(None)
-        except RuntimeError:
-            pass
 
     def wake_waiters(self) -> None:
         """Wake local async subscribers without cancelling the shared driver."""
@@ -582,6 +732,7 @@ class Graph:
         self._g = _native.Graph()
         self._closed = False
         self._async_driver: _AsyncGraphDriver | None = None
+        self._close_state = threading.local()
 
     # ---- 构造 ----
 
@@ -610,16 +761,41 @@ class Graph:
     def close(self) -> None:
         """Stop the graph and release resources. Cancels unfinished work; idempotent.
 
-        Calling this from a Python kernel ``open`` / ``process`` / ``close`` callback
-        raises ``RuntimeError`` and leaves the graph open, because native close must wait
-        for that callback to return. Close the graph from outside the callback instead.
+        Calling this from one of this graph's Python kernel lifecycle callbacks
+        (``create`` / ``get_contract`` / ``destroy`` / ``open`` / ``process`` / ``close``),
+        observers, or wakeup callbacks raises ``RuntimeError`` and leaves the graph open,
+        because native close must wait for the callback itself to return. Close the graph
+        from outside the callback after it returns.
         """
-        if not self._closed:
-            # Keep the wrapper open if native close rejects callback-context shutdown.
+        if self._closed:
+            return
+        # Reject same-graph callback close before waiting for another closer or
+        # acquiring the driver gate: native close must wait for this callback to return.
+        if self._g._in_callback():
+            self._g.close()  # raises the canonical RuntimeError
+        if getattr(self._close_state, "active", False):
+            # Native close drops callback objects after teardown. A callable finalizer
+            # can reenter this wrapper on the same thread; the C++ adapter has already
+            # published its closed state by then, so this is a safe idempotent no-op.
             self._g.close()
+            return
+
+        driver = self._async_driver
+        prepared = driver.prepare_close() if driver is not None else False
+        self._close_state.active = True
+        try:
+            try:
+                # Keep the wrapper and driver open if native close rejects the intent.
+                self._g.close()
+            except BaseException:
+                if prepared:
+                    driver.rollback_close()
+                raise
             self._closed = True
-            if self._async_driver is not None:
-                self._async_driver.close()
+            if driver is not None:
+                driver.finish_close()
+        finally:
+            self._close_state.active = False
 
     def __del__(self) -> None:  # pragma: no cover - 兜底,时机不保证
         try:
@@ -671,8 +847,8 @@ class Graph:
 
         The callback runs on **the thread that dispatched the packet**, with no buffering in
         between, so a slow callback holds up that worker; and the packet is borrowed, becoming
-        invalid the moment the callback returns (deep-copy anything you keep). Do not call graph
-        lifecycle methods from inside it.
+        invalid the moment the callback returns (deep-copy anything you keep). Do not call this
+        graph's lifecycle methods from inside it; same-graph ``close()`` raises ``RuntimeError``.
 
         Several pollers and observers may share one port — each gets its own reference to the same
         packet, with no payload copy. Prefer :meth:`add_poller` unless the callback is trivial:
@@ -798,6 +974,11 @@ class Graph:
         driver = self._get_async_driver()
 
         async def cancel_and_wait(reason: str) -> None:
+            # Graph.close() commits the wrapper state before cancelling the shared
+            # driver. Its waiters must preserve CancelledError instead of trying to
+            # cancel an already-freed native graph.
+            if self._closed:
+                return
             self.cancel()
             cleanup_coro = driver.wait_terminated()
             try:
@@ -832,6 +1013,12 @@ class Graph:
                 await driver.wait_terminated()
             else:
                 await asyncio.wait_for(driver.wait_terminated(), timeout=timeout)
+            # Close commits the driver as CLOSED before the scheduled task
+            # cancellation is delivered. The drive task can therefore finish
+            # normally in this race; preserve the same CancelledError contract
+            # instead of querying the already-freed native graph.
+            if self._closed:
+                raise asyncio.CancelledError()
             self.wait_done()
         except asyncio.TimeoutError as timed_out:
             await cancel_and_wait("timeout")

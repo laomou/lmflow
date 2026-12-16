@@ -31,7 +31,10 @@ use super::{
 // ---------------------------------------------------------------- 构建与校验
 
 impl GraphInner {
-    pub(super) fn build(cfg: GraphConfig) -> Result<Self> {
+    pub(super) fn build_with_graph_id(
+        cfg: GraphConfig,
+        graph_id: runtime::GraphId,
+    ) -> Result<Self> {
         let plan = GraphPlan::build(cfg)?;
         let diagnostics = plan.diagnostics();
         let cfg = plan.config;
@@ -95,7 +98,7 @@ impl GraphInner {
         // 所有节点的端口表此时都已确定,先一次性询问契约,才能沿每条边同时看到
         // producer.output_type 与 consumer.input_type。能静态证明不兼容的连接在建图期
         // 直接拒绝;任一侧为 ANY/NONE(0)则保留运行期逐包检查。
-        let shared = Arc::new(GraphShared::new(cfg.clone()));
+        let shared = Arc::new(GraphShared::new_with_id(cfg.clone(), graph_id));
         let mut contracts = Vec::with_capacity(cfg.nodes.len());
         let mut kernels = Vec::with_capacity(cfg.nodes.len());
         for (idx, n) in cfg.nodes.iter().enumerate() {
@@ -131,7 +134,7 @@ impl GraphInner {
                             .expect("validated route node has route configuration"),
                     )
                 } else {
-                    KernelInstance::create(&n.kernel)
+                    KernelInstance::create_with_graph_id(&n.kernel, Some(graph_id))
                         .map_err(|error| error.context(format!("{node_path}.kernel")))?
                 };
                 (contract, kernel)
@@ -300,6 +303,7 @@ impl GraphInner {
             closing_cursor: AtomicUsize::new(0),
             close_ready_count: AtomicUsize::new(0),
             activity: (Mutex::new(Activity::default()), Condvar::new()),
+            host_callbacks: super::HostCallbacks::default(),
             wakeup_callback: Mutex::new(None),
             wakeup_pending: AtomicBool::new(false),
             wakeup_generation: AtomicU64::new(0),
