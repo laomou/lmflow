@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "lmflow"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "lmflow-cli"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "ctrlc",
  "libloading",
