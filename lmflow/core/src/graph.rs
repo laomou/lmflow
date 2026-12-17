@@ -25,7 +25,6 @@ use crate::runtime::{self, GraphShared};
 use crate::status::{Error, Result};
 use crate::timestamp::Timestamp;
 
-mod api;
 mod backpressure;
 mod build;
 mod dot;
@@ -46,8 +45,8 @@ pub use poller::{
 };
 use subscription::{Observer, OutputSubscription};
 
-pub type NodeId = usize;
-pub type EdgeId = usize;
+pub(crate) type NodeId = usize;
+pub(crate) type EdgeId = usize;
 
 /// Convert a relative timeout into an optional absolute deadline.
 ///
@@ -133,7 +132,126 @@ impl HostCallbacks {
     }
 }
 
-pub struct GraphInner {
+/// Host callback admission gate plus edge-triggered event-loop wakeup coalescing.
+///
+/// Teardown disables admission and waits for every active observer/wakeup callback
+/// before returning host closures to be dropped outside engine locks.
+#[derive(Default)]
+struct HostSignal {
+    callbacks: HostCallbacks,
+    /// 事件循环唤醒回调。只负责通知宿主“该进引擎推进了”，不得承载实际工作。
+    wakeup_callback: Mutex<Option<WakeupCallback>>,
+    /// 合并重复通知：宿主调用 `pump_step` 确认一次唤醒后重新武装。
+    wakeup_pending: AtomicBool,
+    /// 每次唤醒请求递增，避免活动恰好发生在 `pump_step(false)` 重新武装窗口时丢通知。
+    wakeup_generation: AtomicU64,
+}
+
+impl HostSignal {
+    fn enter(&self) -> Option<HostCallbackGuard<'_>> {
+        self.callbacks.enter()
+    }
+
+    fn disable_and_take_wakeup(&self) -> Option<WakeupCallback> {
+        self.callbacks.disable();
+        self.wakeup_callback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    fn request_wakeup(&self, graph_id: runtime::GraphId) {
+        self.wakeup_generation.fetch_add(1, Ordering::AcqRel);
+        if self
+            .wakeup_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Some(_admission) = self.callbacks.enter() else {
+            self.wakeup_pending.store(false, Ordering::Release);
+            return;
+        };
+        let callback_guard = self
+            .wakeup_callback
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(callback) = callback_guard.as_ref() else {
+            self.wakeup_pending.store(false, Ordering::Release);
+            return;
+        };
+        // 持锁调用是刻意的：clear_wakeup_callback 必须等已进入的回调返回，C/Python
+        // 宿主随后才能安全释放 user 指针。回调契约禁止重入 graph API，只允许投递事件。
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            runtime::with_graph_callback(graph_id, || callback())
+        }))
+        .is_err();
+        if panicked {
+            self.wakeup_pending.store(false, Ordering::Release);
+        }
+        // Host log callbacks must never run under an engine-internal lock. In particular, a log
+        // callback may wait for another thread that is clearing or replacing this callback.
+        drop(callback_guard);
+        if panicked {
+            runtime::log_warn("graph wakeup callback panicked; wakeup re-armed");
+        }
+    }
+
+    fn set_wakeup(
+        &self,
+        callback: Option<WakeupCallback>,
+        should_notify: bool,
+        graph_id: runtime::GraphId,
+    ) {
+        let replaced = if callback.is_some() {
+            let Some(_admission) = self.callbacks.enter() else {
+                return;
+            };
+            std::mem::replace(
+                &mut *self
+                    .wakeup_callback
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+                callback,
+            )
+        } else {
+            self.wakeup_callback
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+        };
+        drop(replaced);
+        self.wakeup_pending.store(false, Ordering::Release);
+        if should_notify {
+            self.request_wakeup(graph_id);
+        }
+    }
+
+    fn pump_with_wakeup(
+        &self,
+        graph_id: runtime::GraphId,
+        step: impl FnOnce() -> bool,
+        has_pending: impl FnOnce() -> bool,
+    ) -> bool {
+        let generation = self.wakeup_generation.load(Ordering::Acquire);
+        let progressed = step();
+        if !progressed {
+            self.wakeup_pending.store(false, Ordering::Release);
+            if self.wakeup_generation.load(Ordering::Acquire) != generation || has_pending() {
+                self.request_wakeup(graph_id);
+            }
+        }
+        progressed
+    }
+
+    fn reset_wakeup_state(&self) {
+        self.wakeup_pending.store(false, Ordering::Release);
+        self.wakeup_generation.store(0, Ordering::Release);
+    }
+}
+
+pub(crate) struct GraphInner {
     pub shared: Arc<GraphShared>,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
@@ -159,15 +277,8 @@ pub struct GraphInner {
     close_ready_count: AtomicUsize,
     /// 有任何进展时唤醒阻塞中的宿主线程(取到输出、节点关闭、出错、任务入队)
     activity: (Mutex<Activity>, Condvar),
-    /// Host callbacks are admitted independently from kernel callbacks. Teardown closes this
-    /// gate and waits for every admitted observer/wakeup callback before dropping host objects.
-    host_callbacks: HostCallbacks,
-    /// 事件循环唤醒回调。只负责通知宿主“该进引擎推进了”，不得承载实际工作。
-    wakeup_callback: Mutex<Option<WakeupCallback>>,
-    /// 合并重复通知：宿主调用 `pump_step` 确认一次唤醒后重新武装。
-    wakeup_pending: AtomicBool,
-    /// 每次唤醒请求递增，避免活动恰好发生在 `pump_step(false)` 重新武装窗口时丢通知。
-    wakeup_generation: AtomicU64,
+    /// Host callback admission and event-loop wakeup coalescing.
+    host_signal: HostSignal,
     /// 暂停调度(调试/限速)。已在执行的算子不受影响。
     paused: AtomicBool,
     /// 因下游无损输入队列已满而保留 staging 的节点。下游每次出队后重试这些刷新。
@@ -210,12 +321,7 @@ impl GraphInner {
     }
 
     fn quiesce_host_callbacks(&self) {
-        self.host_callbacks.disable();
-        let wakeup = self
-            .wakeup_callback
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        let wakeup = self.host_signal.disable_and_take_wakeup();
         let observers: Vec<Vec<Observer>> = self
             .edges
             .iter()
@@ -228,6 +334,21 @@ impl GraphInner {
             drop(observers);
             drop(wakeup);
         });
+    }
+
+    fn cancel_active_work(&self, resume_flushes: bool) {
+        for node in &self.nodes {
+            node.source.cancel();
+        }
+        for executor in &self.executors {
+            executor.clear_delayed();
+        }
+        if resume_flushes {
+            self.resume_blocked_flushes();
+        }
+        self.finish_all_backpressure_blocks();
+        self.notify_activity();
+        self.request_wakeup();
     }
 
     #[inline]
@@ -251,6 +372,62 @@ impl GraphInner {
         }
         self.e2e_stats
             .record(self.epoch_us().saturating_sub(ingress).max(0) as u64);
+    }
+
+    fn register_observer(&self, port: &str, observer: Observer) -> Result<()> {
+        let Some(_admission) = self.host_signal.enter() else {
+            return Err(Error::Closed);
+        };
+        let _registration = self.try_registration("observe")?;
+        if self.state() != State::Initialized {
+            return Err(Error::State(
+                "observe must be called before start, otherwise already-produced packets are missed".into(),
+            ));
+        }
+        let edge = *self
+            .output_by_name
+            .get(port)
+            .ok_or_else(|| Error::NotFound(format!("graph output port `{port}` does not exist")))?;
+        self.edges[edge].subscription.register_observer(observer)
+    }
+
+    pub(super) fn pump_step_with_wakeup(&self) -> bool {
+        self.host_signal.pump_with_wakeup(
+            self.shared.graph_id(),
+            || self.pump_step(),
+            || self.delegated_tasks_pending(),
+        )
+    }
+
+    pub(super) fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    /// 恢复调度,并重扫一遍就绪节点 —— 暂停期间到达的包否则会一直躺着。
+    pub(super) fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        for node in 0..self.nodes.len() {
+            self.schedule_node(node);
+        }
+        self.notify_activity();
+    }
+
+    pub(super) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn executor_names(&self) -> Vec<&str> {
+        self.executors
+            .iter()
+            .map(|executor| executor.name())
+            .collect()
+    }
+
+    /// 关停所有线程池并 join。委托执行器是 no-op。**必须在动节点之前做**。
+    pub(super) fn shutdown_executors(&self) {
+        for executor in &self.executors {
+            executor.shutdown();
+        }
     }
 }
 
@@ -288,22 +465,10 @@ impl Drop for GraphOwner {
         // callback gate before teardown so their late activity cannot reach freed user pointers.
         inner.quiesce_host_callbacks();
         if needs_shutdown {
-            for node in &inner.nodes {
-                node.source_waiting.store(false, Ordering::SeqCst);
-                node.source_wait_reason.store(0, Ordering::Relaxed);
-                node.source_wake_deadline_us.store(0, Ordering::Relaxed);
-                node.source_wake_generation.fetch_add(1, Ordering::SeqCst);
-            }
-            for executor in &inner.executors {
-                executor.clear_delayed();
-            }
-            inner.resume_blocked_flushes();
-            inner.finish_all_backpressure_blocks();
-            inner.notify_activity();
-            inner.request_wakeup();
+            inner.cancel_active_work(true);
             let _ = inner.wait_done(None);
         }
-        inner.shutdown_executors_pub();
+        inner.shutdown_executors();
     }
 }
 
@@ -345,10 +510,6 @@ impl Graph {
 
     pub fn state(&self) -> State {
         *self.inner.state.lock().expect("state lock poisoned")
-    }
-
-    pub fn inner(&self) -> &Arc<GraphInner> {
-        &self.inner
     }
 
     /// Create an internal handle snapshot that keeps the engine alive without taking
@@ -434,24 +595,10 @@ impl Graph {
             self.inner.shared.cancel();
             *state != State::Initialized
         };
-        for node in &self.inner.nodes {
-            node.source_waiting.store(false, Ordering::SeqCst);
-            node.source_wait_reason.store(0, Ordering::Relaxed);
-            node.source_wake_deadline_us.store(0, Ordering::Relaxed);
-            node.source_wake_generation.fetch_add(1, Ordering::SeqCst);
-        }
-        for executor in &self.inner.executors {
-            executor.clear_delayed();
-        }
         // Only resume blocked flushes once start() has published Running. If cancel()
         // raced with an in-flight start() that is still Initialized, start() owns the
         // BlockedFlush::Open reservations and will roll them back without invoking Close.
-        if started {
-            self.inner.resume_blocked_flushes();
-        }
-        self.inner.finish_all_backpressure_blocks();
-        self.inner.notify_activity();
-        self.inner.request_wakeup();
+        self.inner.cancel_active_work(started);
     }
 
     /// Wait for completion, checking the timeout between delegated callbacks.
@@ -486,7 +633,7 @@ impl Graph {
 
     /// 是否空闲:委托队列为空且所有执行器无在飞任务。
     pub fn is_idle(&self) -> bool {
-        self.inner.is_idle_pub()
+        self.inner.is_idle()
     }
 
     /// 在当前宿主线程上执行至多一个委托宿主回调，或推进一次关流。
@@ -494,7 +641,7 @@ impl Graph {
     /// 委托回调包括一个 Process 或一次 Close 尝试，两者共用图级串行令牌。
     /// 事件循环型宿主可反复调用它主动推进 DelegatingExecutor，而不必进入阻塞接口。
     pub fn pump_step(&self) -> bool {
-        self.inner.pump_step_pub()
+        self.inner.pump_step_with_wakeup()
     }
 
     /// 在当前宿主线程最多推进 `max_steps` 个委托宿主回调或关流步骤。
@@ -554,8 +701,13 @@ impl Graph {
     where
         F: Fn(&Packet) + Send + Sync + 'static,
     {
-        self.inner
-            .add_observer_fn(port, Arc::new(f), observe_timestamp_bounds)
+        self.inner.register_observer(
+            port,
+            Observer::Rust {
+                callback: Arc::new(f),
+                observe_timestamp_bounds,
+            },
+        )
     }
 
     // C callbacks keep their borrowed-packet convention without wrapping a raw
@@ -567,8 +719,14 @@ impl Graph {
         user: *mut c_void,
         observe_timestamp_bounds: bool,
     ) -> Result<()> {
-        self.inner
-            .add_observer(port, cb, user, observe_timestamp_bounds)
+        self.inner.register_observer(
+            port,
+            Observer::C {
+                cb,
+                user,
+                observe_timestamp_bounds,
+            },
+        )
     }
 
     /// 算子自报计数器的当前值(按图隔离)。
@@ -587,11 +745,53 @@ impl Graph {
         self.inner.shared.clone()
     }
 
+    pub fn last_error(&self) -> Option<String> {
+        self.inner
+            .shared
+            .first_error()
+            .map(|error| error.to_string())
+    }
+
+    pub fn total_queued(&self) -> usize {
+        self.inner.shared.total_queued()
+    }
+
+    pub fn total_queued_bytes(&self) -> u64 {
+        self.inner.shared.total_queued_bytes()
+    }
+
     pub fn node_count(&self) -> usize {
         self.inner.nodes.len()
     }
     pub fn node_name(&self, i: usize) -> Option<&str> {
         self.inner.nodes.get(i).map(|n| n.name.as_str())
+    }
+    pub fn node_input_port_count(&self, node: usize) -> usize {
+        self.inner
+            .nodes
+            .get(node)
+            .map_or(0, |value| value.in_ports.len())
+    }
+    pub fn node_input_port_name(&self, node: usize, port: usize) -> Option<&str> {
+        self.inner.nodes.get(node)?.in_ports.name(port)
+    }
+    pub fn input_port_count(&self) -> usize {
+        self.inner.graph_inputs.len()
+    }
+    pub fn output_port_count(&self) -> usize {
+        self.inner.graph_outputs.len()
+    }
+    pub fn input_port_name(&self, index: usize) -> Option<&str> {
+        self.inner
+            .graph_inputs
+            .get(index)
+            .map(|&edge| self.inner.edges[edge].name.as_str())
+    }
+    pub fn output_port_name(&self, index: usize) -> Option<&str> {
+        self.inner
+            .graph_outputs
+            .get(index)
+            .map(|&edge| self.inner.edges[edge].name.as_str())
     }
     pub fn input_port_names(&self) -> Vec<&str> {
         self.inner
@@ -650,7 +850,7 @@ impl Graph {
 
     /// 导出当前 trace 环内容为 Chrome Trace Event Format 的 JSON(chrome://tracing /
     /// perfetto 可直接打开)。需在建图时设 `trace_capacity > 0`;未开启时返回合法的空
-    /// trace。见 [`GraphInner::to_chrome_trace`]。
+    /// trace。
     pub fn to_chrome_trace(&self) -> String {
         self.inner.to_chrome_trace()
     }

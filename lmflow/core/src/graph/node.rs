@@ -368,16 +368,439 @@ pub(super) struct NodeSched {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
 pub(super) enum SourceWaitReason {
-    Rate,
-    Yield,
-    RateAndYield,
+    None = 0,
+    Rate = 1,
+    Yield = 2,
+    RateAndYield = 3,
+}
+
+impl SourceWaitReason {
+    fn from_raw(raw: usize) -> Self {
+        match raw {
+            1 => Self::Rate,
+            2 => Self::Yield,
+            3 => Self::RateAndYield,
+            _ => Self::None,
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Rate => "rate",
+            Self::Yield => "source_yield",
+            Self::RateAndYield => "rate + source_yield",
+            Self::None => "scheduled wake",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SourceReschedule {
     pub(super) delay: std::time::Duration,
     pub(super) reason: SourceWaitReason,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SourceWaitSnapshot {
+    pub(super) reason_label: &'static str,
+    pub(super) remaining_us: u64,
+    pub(super) yield_count: u64,
+}
+
+/// Source-node pacing, cooperative yield, and wake-generation state.
+pub(super) struct SourcePacer {
+    /// 源节点定速:相邻两次 `process` 的最小间隔。`None` = 不限速(见 `NodeConfig::rate`)。
+    min_period: Option<std::time::Duration>,
+    /// 上次 `process` 的开始时刻,配合 `min_period` 节流。仅源节点用到 ——
+    /// 源本就串行自续产(一个包跑完才排下一个),故一把 Mutex 足够、无竞争压力。
+    last_fire: Mutex<Option<Instant>>,
+    /// 源节点(0 输入口)自报「已产完」。置位后 readiness 不再放行、节点可关流终止。
+    done: AtomicBool,
+    /// Source 正在协作式等待下一次唤醒；等待期间不可再次认领。
+    waiting: AtomicBool,
+    /// 当前 Source 等待原因(`SourceWaitReason` 编码)。
+    wait_reason: AtomicUsize,
+    /// 当前计划唤醒时刻(相对 graph epoch 的微秒 + 1)；0=尚未排入延迟队列。
+    wake_deadline_us: AtomicI64,
+    /// 内核主动调用 source_yield 的累计次数。
+    yield_count: AtomicU64,
+    /// Source 唤醒代次。reset/取消后旧延迟任务会因代次不匹配而失效。
+    wake_generation: AtomicU64,
+}
+
+impl SourcePacer {
+    pub(super) fn new(min_period: Option<std::time::Duration>) -> Self {
+        Self {
+            min_period,
+            last_fire: Mutex::new(None),
+            done: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
+            wait_reason: AtomicUsize::new(SourceWaitReason::None as usize),
+            wake_deadline_us: AtomicI64::new(0),
+            yield_count: AtomicU64::new(0),
+            wake_generation: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn is_waiting(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn can_run(&self) -> bool {
+        !self.is_done() && !self.is_waiting()
+    }
+
+    pub(super) fn record_fire(&self) {
+        if self.min_period.is_some() {
+            *self.last_fire.lock().expect("last_fire lock poisoned") = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn clear_wait(&self) {
+        self.waiting.store(false, Ordering::SeqCst);
+        self.wait_reason
+            .store(SourceWaitReason::None as usize, Ordering::Relaxed);
+        self.wake_deadline_us.store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn mark_done(&self) {
+        self.done.store(true, Ordering::SeqCst);
+        self.clear_wait();
+    }
+
+    pub(super) fn plan_reschedule(
+        &self,
+        source_yield: Option<std::time::Duration>,
+    ) -> Option<SourceReschedule> {
+        let rate_delay = self.min_period.and_then(|period| {
+            let last = self.last_fire.lock().expect("last_fire lock poisoned");
+            last.and_then(|started| period.checked_sub(started.elapsed()))
+        });
+        let reschedule = match (source_yield, rate_delay) {
+            (Some(yield_delay), Some(rate_delay)) => Some(SourceReschedule {
+                delay: yield_delay.max(rate_delay),
+                reason: SourceWaitReason::RateAndYield,
+            }),
+            (Some(delay), None) => Some(SourceReschedule {
+                delay,
+                reason: SourceWaitReason::Yield,
+            }),
+            (None, Some(delay)) => Some(SourceReschedule {
+                delay,
+                reason: SourceWaitReason::Rate,
+            }),
+            (None, None) => None,
+        };
+        if let Some(reschedule) = reschedule {
+            self.waiting.store(true, Ordering::SeqCst);
+            self.wait_reason
+                .store(reschedule.reason as usize, Ordering::Relaxed);
+        }
+        reschedule
+    }
+
+    pub(super) fn record_yield(&self) {
+        self.yield_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn arm_wake(&self, epoch_us: i64, delay: std::time::Duration) -> u64 {
+        let generation = self.wake_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.wake_deadline_us.store(
+            epoch_us
+                .saturating_add(delay.as_micros().min(i64::MAX as u128) as i64)
+                .saturating_add(1),
+            Ordering::Relaxed,
+        );
+        generation
+    }
+
+    pub(super) fn try_wake(&self, generation: u64) -> bool {
+        if self.wake_generation.load(Ordering::SeqCst) != generation {
+            return false;
+        }
+        self.clear_wait();
+        true
+    }
+
+    pub(super) fn cancel(&self) {
+        self.clear_wait();
+        self.wake_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn reset(&self) {
+        self.done.store(false, Ordering::SeqCst);
+        self.clear_wait();
+        self.yield_count.store(0, Ordering::Relaxed);
+        self.wake_generation.fetch_add(1, Ordering::SeqCst);
+        *self.last_fire.lock().expect("last_fire lock poisoned") = None;
+    }
+
+    pub(super) fn wait_snapshot(&self, now_us: i64) -> SourceWaitSnapshot {
+        let reason = SourceWaitReason::from_raw(self.wait_reason.load(Ordering::Relaxed));
+        let deadline = self.wake_deadline_us.load(Ordering::Relaxed);
+        let remaining_us = if deadline == 0 {
+            0
+        } else {
+            deadline.saturating_sub(now_us).max(0) as u64
+        };
+        SourceWaitSnapshot {
+            reason_label: reason.label(),
+            remaining_us,
+            yield_count: self.yield_count.load(Ordering::Relaxed),
+        }
+    }
+}
+
+pub(super) enum ReserveOutcome {
+    Reserved,
+    Full { queued: usize, reserved: usize },
+}
+
+/// Single consumer input port: queue, byte/reservation accounting, backpressure stats,
+/// closure latch, and timestamp bound kept together for locality and invariant safety.
+pub(super) struct InputPort {
+    pub(super) edge: EdgeId,
+    /// 正向输入口的无损包数容量。`None` = 不限。
+    pub(super) capacity: Option<usize>,
+    /// 是否为 back-edge(反馈寄存器):true 的口不参与就绪 / 终止 / 对齐,
+    /// 入队走 cap-1 drop-old(只留最新反馈)。
+    pub(super) is_back_edge: bool,
+    pub(super) queue: Mutex<VecDeque<Packet>>,
+    /// 已由上游刷新预留、尚未真正入队的槽数。与 queue len 合计做并发容量判定。
+    pub(super) reserved: AtomicUsize,
+    /// 当前输入队列内 payload 的浅字节数。
+    pub(super) bytes: AtomicU64,
+    /// 本输入口的背压与高水位统计。
+    pub(super) stats: InputQueueStats,
+    pub(super) closed: AtomicBool,
+    /// 本输入口的**时间戳边界**:保证「不会再有时间戳 < bound 的包到来」。
+    pub(super) bound: Mutex<Timestamp>,
+}
+
+impl InputPort {
+    pub(super) fn new(edge: EdgeId, capacity: Option<usize>, is_back_edge: bool) -> Self {
+        Self {
+            edge,
+            capacity,
+            is_back_edge,
+            queue: Mutex::new(VecDeque::new()),
+            reserved: AtomicUsize::new(0),
+            bytes: AtomicU64::new(0),
+            stats: InputQueueStats::default(),
+            closed: AtomicBool::new(false),
+            bound: Mutex::new(Timestamp::pre_stream()),
+        }
+    }
+
+    pub(super) fn queue_len(&self) -> usize {
+        self.queue.lock().expect("queue lock poisoned").len()
+    }
+
+    pub(super) fn queued_bytes(&self, ordering: Ordering) -> u64 {
+        self.bytes.load(ordering)
+    }
+
+    pub(super) fn reserved(&self) -> usize {
+        self.reserved.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn is_closed(&self, ordering: Ordering) -> bool {
+        self.closed.load(ordering)
+    }
+
+    pub(super) fn mark_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.advance_bound(Timestamp::done());
+    }
+
+    pub(super) fn bound(&self) -> Timestamp {
+        *self.bound.lock().expect("bound lock poisoned")
+    }
+
+    pub(super) fn advance_bound(&self, to: Timestamp) {
+        let mut b = self.bound.lock().expect("bound lock poisoned");
+        if to > *b {
+            *b = to;
+        }
+    }
+
+    pub(super) fn front_ts(&self) -> Option<Timestamp> {
+        self.queue
+            .lock()
+            .expect("queue lock poisoned")
+            .front()
+            .map(|p| p.timestamp())
+    }
+
+    pub(super) fn peek_timestamps(&self, max: usize) -> Vec<Timestamp> {
+        let q = self.queue.lock().expect("queue lock poisoned");
+        q.iter().take(max).map(|pk| pk.timestamp()).collect()
+    }
+
+    fn record_dequeued(&self, packet: &Packet, shared: &GraphShared, stats: Option<&NodeStats>) {
+        let bytes = packet.byte_size();
+        self.bytes.fetch_sub(bytes, Ordering::SeqCst);
+        shared.on_dequeue(bytes);
+        if let Some(stats) = stats {
+            stats.packets_in.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Pop the front packet (for back-edge registers) and return `(packet, remaining_len)`
+    /// under a single queue lock acquisition (ADR #36).
+    pub(super) fn pop_front(
+        &self,
+        shared: &GraphShared,
+        stats: Option<&NodeStats>,
+    ) -> (Option<Packet>, usize) {
+        let (popped, remaining) = {
+            let mut q = self.queue.lock().expect("queue lock poisoned");
+            let p = q.pop_front();
+            (p, q.len())
+        };
+        if let Some(ref p) = popped {
+            self.record_dequeued(p, shared, stats);
+        }
+        (popped, remaining)
+    }
+
+    /// Pop the front packet only if its timestamp equals `ts`, returning `(packet, remaining_len)`
+    /// under a single queue lock acquisition (ADR #36).
+    pub(super) fn pop_if_timestamp(
+        &self,
+        ts: Timestamp,
+        shared: &GraphShared,
+        stats: Option<&NodeStats>,
+    ) -> (Option<Packet>, usize) {
+        let (popped, remaining) = {
+            let mut q = self.queue.lock().expect("queue lock poisoned");
+            let hit = q.front().map(|p| p.timestamp()) == Some(ts);
+            let p = if hit { q.pop_front() } else { None };
+            (p, q.len())
+        };
+        if let Some(ref p) = popped {
+            self.record_dequeued(p, shared, stats);
+        }
+        (popped, remaining)
+    }
+
+    /// Pop up to `count` packets into `out` under a single queue lock acquisition, returning
+    /// the remaining queue length.
+    pub(super) fn pop_batch(
+        &self,
+        count: usize,
+        shared: &GraphShared,
+        stats: Option<&NodeStats>,
+        out: &mut Vec<Packet>,
+    ) -> usize {
+        let mut q = self.queue.lock().expect("queue lock poisoned");
+        for _ in 0..count {
+            let Some(p) = q.pop_front() else { break };
+            self.record_dequeued(&p, shared, stats);
+            out.push(p);
+        }
+        q.len()
+    }
+
+    /// Enqueue `packets` (evicting oldest if `lossy_cap` is `Some`). Returns `None` when
+    /// cancellation/error is already set under the queue lock; otherwise returns
+    /// `Some((depth, dropped, evicted))` so the caller can drop `evicted` after releasing
+    /// any outer scheduler lock (R1).
+    pub(super) fn enqueue(
+        &self,
+        packets: &[Packet],
+        lossy_cap: Option<usize>,
+        shared: &GraphShared,
+        node_stats: Option<&NodeStats>,
+    ) -> Option<(usize, u64, Vec<Packet>)> {
+        let mut dropped = 0u64;
+        let mut evicted = Vec::new();
+        let mut q = self.queue.lock().expect("queue lock poisoned");
+        // An accepted send or producer flush may still be dispatching when
+        // cancellation/error closes a consumer. Check under the queue lock
+        // so it cannot refill an input after forced-close cleanup drains it.
+        if shared.is_cancelled() || shared.has_error() {
+            return None;
+        }
+        for pkt in packets {
+            // fixed_size / feedback: 满则丢最旧的。有意的有损策略，不阻塞上游。
+            if let Some(cap) = lossy_cap {
+                while q.len() >= cap {
+                    if let Some(old) = q.pop_front() {
+                        self.bytes.fetch_sub(old.byte_size(), Ordering::SeqCst);
+                        shared.on_dequeue(old.byte_size());
+                        evicted.push(old);
+                        dropped += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            shared.on_enqueue(pkt.byte_size());
+            self.bytes.fetch_add(pkt.byte_size(), Ordering::SeqCst);
+            q.push_back(pkt.clone());
+        }
+        let depth = q.len();
+        let queued_bytes = self.bytes.load(Ordering::SeqCst);
+        self.stats.peak_packets.fetch_max(depth, Ordering::Relaxed);
+        self.stats
+            .peak_bytes
+            .fetch_max(queued_bytes, Ordering::Relaxed);
+        if let Some(stats) = node_stats {
+            stats.peak_queue_depth.fetch_max(depth, Ordering::Relaxed);
+        }
+        Some((depth, dropped, evicted))
+    }
+
+    /// Atomically check capacity + reserve `incoming` slots under the queue lock.
+    pub(super) fn try_reserve(&self, capacity: usize, incoming: usize) -> ReserveOutcome {
+        // queue len 与 reservation 必须在同一把 queue 锁下观察/更新。
+        // 否则可能读到旧 len，恰逢另一刷新已入队并释放 reservation，
+        // 两个刷新都以为有空位而共同越过容量。
+        let queue = self.queue.lock().expect("queue lock poisoned");
+        let queued = queue.len();
+        let reserved = self.reserved.load(Ordering::SeqCst);
+        if queued + reserved + incoming > capacity {
+            return ReserveOutcome::Full { queued, reserved };
+        }
+        self.reserved.fetch_add(incoming, Ordering::SeqCst);
+        ReserveOutcome::Reserved
+    }
+
+    pub(super) fn release_reservation(&self, packets: usize) {
+        self.reserved.fetch_sub(packets, Ordering::SeqCst);
+    }
+
+    /// Drain all queued packets and drop them outside the queue lock (R1).
+    pub(super) fn drain_all(&self, shared: &GraphShared) {
+        let discarded = {
+            let mut queue = self.queue.lock().expect("queue lock poisoned");
+            let discarded = std::mem::take(&mut *queue);
+            self.bytes.store(0, Ordering::SeqCst);
+            for packet in &discarded {
+                shared.on_dequeue(packet.byte_size());
+            }
+            discarded
+        };
+        // Payload destructors may call host code; never run them under a queue lock.
+        drop(discarded);
+    }
+
+    pub(super) fn reset(&self, shared: &GraphShared) {
+        self.drain_all(shared);
+        self.reserved.store(0, Ordering::SeqCst);
+        self.stats.reset();
+        self.closed.store(false, Ordering::SeqCst);
+        // input_bounds 必须回 pre_stream()(不是上一轮 close 推到的 done())——
+        // 否则 readiness/对齐会认为每个空口「已到流尾」,语义崩坏。
+        *self.bound.lock().expect("bound lock poisoned") = Timestamp::pre_stream();
+    }
 }
 impl NodeSched {
     pub(super) fn new(max_in_flight: usize) -> Self {
@@ -493,13 +916,11 @@ impl OnError {
     }
 }
 
-pub struct Node {
-    pub name: String,
-    pub kernel_name: String,
-    pub inputs: Vec<EdgeId>,
-    pub outputs: Vec<EdgeId>,
-    pub in_ports: Arc<PortTable>,
-    /// `None` = 宿主主线程(默认执行器,ADR #16);`Some(i)` = executors[i] 线程池
+pub(super) struct Node {
+    pub(super) name: String,
+    pub(super) kernel_name: String,
+    pub(super) outputs: Vec<EdgeId>,
+    pub(super) in_ports: Arc<PortTable>,
     /// 本节点所属执行器在 `GraphInner::executors` 中的下标。
     pub(super) executor: usize,
     pub(super) policy: InputPolicy,
@@ -519,43 +940,12 @@ pub struct Node {
     pub(super) close_ready: AtomicBool,
     /// 全原子,无锁 —— 见 [`NodeStats`]
     pub(super) stats: NodeStats,
-    /// 每个输入口一条独立队列(见模块头注释)
-    pub(super) input_queues: Vec<Mutex<VecDeque<Packet>>>,
-    /// 每个正向输入口的无损包数容量。`None` = 不限。
-    pub(super) input_queue_capacity: Vec<Option<usize>>,
-    /// 已由上游刷新预留、尚未真正入队的槽数。与 queue len 合计做并发容量判定。
-    pub(super) input_queue_reserved: Vec<AtomicUsize>,
-    /// 当前各输入队列内 payload 的浅字节数。
-    pub(super) input_queue_bytes: Vec<AtomicU64>,
-    /// 每个输入口的背压与高水位统计。
-    pub(super) input_queue_stats: Vec<InputQueueStats>,
-    pub(super) input_closed: Vec<AtomicBool>,
+    /// 每个输入口的队列、容量、背压统计、关流标志与时间戳边界。
+    pub(super) input_ports: Vec<InputPort>,
     /// 算子失败时的处理策略(见 [`OnError`])。建图期定下,之后不变。
     pub(super) on_error: OnError,
-    /// 源节点定速:相邻两次 `process` 的最小间隔。`None` = 不限速(见 `NodeConfig::rate`)。
-    pub(super) min_period: Option<std::time::Duration>,
-    /// 上次 `process` 的开始时刻,配合 `min_period` 节流。仅源节点用到 ——
-    /// 源本就串行自续产(一个包跑完才排下一个),故一把 Mutex 足够、无竞争压力。
-    pub(super) last_fire: Mutex<Option<Instant>>,
-    /// 每个输入口是否为 back-edge(反馈寄存器):true 的口不参与就绪 / 终止 / 对齐,
-    /// 入队走 cap-1 drop-old(只留最新反馈)。长度恒 = 输入口数(无 back-edge 则全 false)。
-    pub(super) input_is_back_edge: Vec<bool>,
-    /// 源节点(0 输入口)自报「已产完」。置位后 readiness 不再放行、节点可关流终止。
-    pub(super) source_done: AtomicBool,
-    /// Source 正在协作式等待下一次唤醒；等待期间不可再次认领。
-    pub(super) source_waiting: AtomicBool,
-    /// 当前 Source 等待原因。0=无，1=rate，2=source_yield，3=两者共同约束。
-    pub(super) source_wait_reason: AtomicUsize,
-    /// 当前计划唤醒时刻(相对 graph epoch 的微秒 + 1)；0=尚未排入延迟队列。
-    pub(super) source_wake_deadline_us: AtomicI64,
-    /// 内核主动调用 source_yield 的累计次数。
-    pub(super) source_yield_count: AtomicU64,
-    /// Source 唤醒代次。reset/取消后旧延迟任务会因代次不匹配而失效。
-    pub(super) source_wake_generation: AtomicU64,
-    /// 每个输入口的**时间戳边界**:保证「不会再有时间戳 < bound 的包到来」。
-    /// 这是多输入口对齐的依据 —— 只有确知某口不会再来更早的包,
-    /// 才能安全地在当前最小时间戳上组一次 Process。
-    pub(super) input_bounds: Vec<Mutex<Timestamp>>,
+    /// 源节点的定速、yield 与延迟唤醒状态。
+    pub(super) source: SourcePacer,
 }
 
 // 安全性:Node 内每个 UnsafeCell<Context> 槽只在被「认领」(从 free_slots 取出而未归还)
@@ -574,40 +964,30 @@ impl Node {
     }
 
     pub(super) fn queue_len(&self, port: usize) -> usize {
-        self.input_queues[port]
-            .lock()
-            .expect("queue lock poisoned")
-            .len()
+        self.input_ports[port].queue_len()
     }
     pub(super) fn bound(&self, port: usize) -> Timestamp {
-        *self.input_bounds[port].lock().expect("bound lock poisoned")
+        self.input_ports[port].bound()
     }
 
     /// 把某口的时间戳边界向前推进(只增不减)。
     pub(super) fn advance_bound(&self, port: usize, to: Timestamp) {
-        let mut b = self.input_bounds[port].lock().expect("bound lock poisoned");
-        if to > *b {
-            *b = to;
-        }
+        self.input_ports[port].advance_bound(to);
     }
 
     pub(super) fn front_ts(&self, port: usize) -> Option<Timestamp> {
-        self.input_queues[port]
-            .lock()
-            .expect("queue lock poisoned")
-            .front()
-            .map(|p| p.timestamp())
+        self.input_ports[port].front_ts()
     }
 
     /// 源节点:没有输入口,由内核自行产出(见 docs/design.md §7.4)。
     pub(super) fn is_source(&self) -> bool {
-        self.input_queues.is_empty()
+        self.input_ports.is_empty()
     }
 
     /// 正向(非 back-edge)输入口下标。back-edge 是反馈寄存器,不参与就绪 / 终止 / 对齐判定 ——
     /// **核心不变式:back-edge 口永不触发 readiness**,故反馈包不会自激无限重跑。
     pub(super) fn forward_ports(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.input_queues.len()).filter(move |&i| !self.input_is_back_edge[i])
+        (0..self.input_ports.len()).filter(move |&i| !self.input_ports[i].is_back_edge)
     }
 
     /// 就绪判定。返回本次的**触发计划**(处理时间戳 + 参与的输入口);`None` 表示还不能跑。
@@ -620,12 +1000,9 @@ impl Node {
     ///
     /// 这条判据是多输入口正确性的核心:没有它,Zip 之类算子会把不同时刻的数据配到一起。
     pub(super) fn readiness(&self) -> Option<Ready> {
-        let n = self.input_queues.len();
-        if n == 0 {
+        if self.input_ports.is_empty() {
             // 源节点:无输入口。未自报完成即「可产出」;ts 占位(try_claim 用 seq 覆盖成单调时间戳)。
-            return (!self.source_done.load(Ordering::SeqCst)
-                && !self.source_waiting.load(Ordering::SeqCst))
-            .then_some(Ready {
+            return self.source.can_run().then_some(Ready {
                 ts: Timestamp::unset(),
                 ports: None,
                 batch: None,
@@ -698,10 +1075,7 @@ impl Node {
 
         let ts_prefix: Vec<Vec<Timestamp>> = ports
             .iter()
-            .map(|&p| {
-                let q = self.input_queues[p].lock().expect("queue lock poisoned");
-                q.iter().take(size).map(|pk| pk.timestamp()).collect()
-            })
+            .map(|&p| self.input_ports[p].peek_timestamps(size))
             .collect();
 
         let mut take = vec![0usize; ports.len()];
@@ -739,7 +1113,7 @@ impl Node {
         if rounds < size
             && !ports
                 .iter()
-                .all(|&p| self.input_closed[p].load(Ordering::SeqCst))
+                .all(|&p| self.input_ports[p].is_closed(Ordering::SeqCst))
         {
             return None; // 还会有数据 → 继续攒,别过早切批
         }
@@ -777,12 +1151,12 @@ impl Node {
     pub(super) fn all_inputs_closed_and_drained(&self) -> bool {
         if self.is_source() {
             // 源节点没有输入口;只有内核自报完成才算「排空」(否则 (0..0).all() 空真会开图即关)。
-            return self.source_done.load(Ordering::SeqCst);
+            return self.source.is_done();
         }
         // 只看正向口:back-edge 口是反馈寄存器,不参与终止判定 —— 否则 A→B→A 里两节点
         // 互等对方关闭,谁也关不了(终止死锁)。节点靠正向输入排空即可关闭,级联绕环拆解。
         self.forward_ports()
-            .all(|i| self.input_closed[i].load(Ordering::SeqCst) && self.queue_len(i) == 0)
+            .all(|i| self.input_ports[i].is_closed(Ordering::SeqCst) && self.queue_len(i) == 0)
     }
 }
 

@@ -6,33 +6,15 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::config::StatsLevel;
-use crate::graph::{GraphInner, NodeId};
 
 use super::platform::{pin_current_thread_to, set_current_thread_rt_priority};
 use super::stats::{ExecutorStats, ExecutorStatsSnapshot};
-
-#[cfg(test)]
-thread_local! {
-    static SPAWN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static FAIL_SPAWN_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn reset_spawn_failure_for_test() {
-    SPAWN_ATTEMPTS.with(|attempts| attempts.set(0));
-    FAIL_SPAWN_AT.with(|fail_at| fail_at.set(None));
-}
-
-#[cfg(test)]
-pub(crate) fn fail_spawn_at_for_test(index: usize) {
-    SPAWN_ATTEMPTS.with(|attempts| attempts.set(0));
-    FAIL_SPAWN_AT.with(|fail_at| fail_at.set(Some(index)));
-}
+use super::{ExecutorTarget, TaskId};
 
 #[derive(Clone, Copy)]
 enum Task {
-    Run(NodeId),
-    WakeSource(NodeId, u64),
+    Run(TaskId),
+    WakeSource(TaskId, u64),
 }
 
 struct QueuedTask {
@@ -105,7 +87,7 @@ impl Shared {
     }
 }
 
-pub struct ThreadPool {
+pub(crate) struct ThreadPool {
     name: String,
     num_threads: usize,
     affinity: Vec<usize>,
@@ -115,11 +97,7 @@ pub struct ThreadPool {
 }
 
 impl ThreadPool {
-    pub fn new(name: &str, num_threads: usize, affinity: Vec<usize>, priority: i32) -> Self {
-        Self::new_with_stats(name, num_threads, affinity, priority, StatsLevel::Full)
-    }
-
-    pub(crate) fn new_with_stats(
+    pub(crate) fn new(
         name: &str,
         num_threads: usize,
         affinity: Vec<usize>,
@@ -141,26 +119,32 @@ impl ThreadPool {
         }
     }
 
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
-    pub fn num_threads(&self) -> usize {
+    pub(crate) fn num_threads(&self) -> usize {
         self.num_threads
     }
 
-    pub fn affinity(&self) -> &[usize] {
+    pub(crate) fn affinity(&self) -> &[usize] {
         &self.affinity
     }
 
-    pub fn priority(&self) -> i32 {
+    pub(crate) fn priority(&self) -> i32 {
         self.priority
     }
 
-    /// 拉起工作线程。必须在 `Arc<GraphInner>` 已存在之后调用。
-    ///
-    /// 任一线程创建失败都会停止并回收本次已经创建的线程，允许调用方回滚后重试。
-    pub fn start(&self, graph: Weak<GraphInner>) -> io::Result<()> {
+    /// 拉起工作线程。任一线程创建失败都会停止并回收本次已经创建的线程，允许调用方回滚后重试。
+    pub(crate) fn start_with_spawner<T, S>(
+        &self,
+        target: Weak<T>,
+        spawner: &mut S,
+    ) -> io::Result<()>
+    where
+        T: ExecutorTarget,
+        S: FnMut(String, Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>,
+    {
         let mut handles = self
             .threads
             .lock()
@@ -172,23 +156,8 @@ impl ThreadPool {
             return Err(io::Error::other("thread pool has been shut down"));
         }
         for index in 0..self.num_threads {
-            #[cfg(test)]
-            {
-                let attempt = SPAWN_ATTEMPTS.with(|attempts| {
-                    attempts.set(attempts.get() + 1);
-                    attempts.get()
-                });
-                if FAIL_SPAWN_AT.with(|fail_at| fail_at.get()) == Some(attempt) {
-                    let error = io::Error::other(format!(
-                        "failed to spawn worker {index} for executor {}: injected spawn failure",
-                        self.name
-                    ));
-                    self.abort_start_locked(&mut handles);
-                    return Err(error);
-                }
-            }
             let shared = self.shared.clone();
-            let graph = graph.clone();
+            let target = target.clone();
             let thread_name = format!("{}-{index}", self.name);
             let cpu = if self.affinity.is_empty() {
                 None
@@ -196,31 +165,29 @@ impl ThreadPool {
                 Some(self.affinity[index % self.affinity.len()])
             };
             let priority = self.priority;
-            let handle =
-                match std::thread::Builder::new()
-                    .name(thread_name.clone())
-                    .spawn(move || {
-                        if let Some(cpu) = cpu {
-                            pin_current_thread_to(cpu);
-                        }
-                        if priority > 0 {
-                            set_current_thread_rt_priority(priority);
-                        }
-                        worker(shared, graph);
-                    }) {
-                    Ok(handle) => handle,
-                    Err(error) => {
-                        let error = io::Error::new(
-                            error.kind(),
-                            format!(
-                                "failed to spawn worker {index} for executor {}: {error}",
-                                self.name
-                            ),
-                        );
-                        self.abort_start_locked(&mut handles);
-                        return Err(error);
-                    }
-                };
+            let entry: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+                if let Some(cpu) = cpu {
+                    pin_current_thread_to(cpu);
+                }
+                if priority > 0 {
+                    set_current_thread_rt_priority(priority);
+                }
+                worker(shared, target);
+            });
+            let handle = match spawner(thread_name, entry) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let error = io::Error::new(
+                        error.kind(),
+                        format!(
+                            "failed to spawn worker {index} for executor {}: {error}",
+                            self.name
+                        ),
+                    );
+                    self.abort_start_locked(&mut handles);
+                    return Err(error);
+                }
+            };
             handles.push(handle);
         }
         Ok(())
@@ -272,7 +239,7 @@ impl ThreadPool {
     }
 
     /// 投递一个就绪节点。关停后返回 `false`。
-    pub fn submit(&self, node: NodeId) -> bool {
+    pub(crate) fn submit(&self, node: TaskId) -> bool {
         let mut queue = self
             .shared
             .queue
@@ -291,7 +258,12 @@ impl ThreadPool {
         true
     }
 
-    pub fn submit_source_wake(&self, node: NodeId, generation: u64, delay: Duration) -> bool {
+    pub(crate) fn submit_source_wake(
+        &self,
+        node: TaskId,
+        generation: u64,
+        delay: Duration,
+    ) -> bool {
         let mut queue = self
             .shared
             .queue
@@ -335,11 +307,11 @@ impl ThreadPool {
         true
     }
 
-    pub fn pending(&self) -> usize {
+    pub(crate) fn pending(&self) -> usize {
         self.shared.stats.queued()
     }
 
-    pub fn clear_delayed(&self) {
+    pub(crate) fn clear_delayed(&self) {
         let mut queue = self
             .shared
             .queue
@@ -368,7 +340,7 @@ impl ThreadPool {
         !queue.ready.is_empty() || !queue.delayed.is_empty() || self.shared.stats.has_running()
     }
 
-    pub(crate) fn queued_nodes(&self) -> Vec<NodeId> {
+    pub(crate) fn queued_nodes(&self) -> Vec<TaskId> {
         self.shared
             .queue
             .lock()
@@ -382,12 +354,12 @@ impl ThreadPool {
             .collect()
     }
 
-    pub fn reset_stats(&self) {
+    pub(crate) fn reset_stats(&self) {
         self.shared.stats.reset();
     }
 
     /// 关停并 join。幂等。
-    pub fn shutdown(&self) {
+    pub(crate) fn shutdown(&self) {
         let mut handles = self
             .threads
             .lock()
@@ -402,43 +374,65 @@ impl Drop for ThreadPool {
     }
 }
 
-fn worker(shared: Arc<Shared>, graph: Weak<GraphInner>) {
+fn worker<T: ExecutorTarget>(shared: Arc<Shared>, target: Weak<T>) {
     while let Some(task) = shared.take() {
-        let Some(graph) = graph.upgrade() else {
+        let Some(target) = target.upgrade() else {
             break;
         };
         let started = shared.stats.full().then(Instant::now);
         match task.task {
-            Task::Run(node) => graph.run_node_on_worker(node),
-            Task::WakeSource(node, generation) => graph.wake_source_on_worker(node, generation),
+            Task::Run(node) => target.run_task(node),
+            Task::WakeSource(node, generation) => target.wake_source(node, generation),
         }
         shared
             .stats
             .completed(started.map(|started| started.elapsed()));
-        graph.executor_task_completed();
+        target.task_completed();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct RecordingTarget {
+        ran: Mutex<Vec<TaskId>>,
+        woke: Mutex<Vec<(TaskId, u64)>>,
+        completed: AtomicUsize,
+    }
+
+    impl ExecutorTarget for RecordingTarget {
+        fn run_task(&self, task_id: TaskId) {
+            self.ran.lock().unwrap().push(task_id);
+        }
+
+        fn wake_source(&self, task_id: TaskId, generation: u64) {
+            self.woke.lock().unwrap().push((task_id, generation));
+        }
+
+        fn task_completed(&self) {
+            self.completed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn zero_threads_becomes_one() {
-        let pool = ThreadPool::new("test", 0, vec![], 0);
+        let pool = ThreadPool::new("test", 0, vec![], 0, StatsLevel::Full);
         assert_eq!(pool.num_threads(), 1);
     }
 
     #[test]
     fn submit_before_start_is_queued() {
-        let pool = ThreadPool::new("test", 2, vec![], 0);
+        let pool = ThreadPool::new("test", 2, vec![], 0, StatsLevel::Full);
         assert!(pool.submit(1));
         assert_eq!(pool.pending(), 1);
     }
 
     #[test]
     fn delayed_tasks_are_counted_until_cleared() {
-        let pool = ThreadPool::new("test", 1, vec![], 0);
+        let pool = ThreadPool::new("test", 1, vec![], 0, StatsLevel::Full);
         assert!(pool.submit_source_wake(7, 1, Duration::from_secs(60)));
 
         let stats = pool.stats();
@@ -453,7 +447,7 @@ mod tests {
 
     #[test]
     fn clearing_delayed_tasks_keeps_ready_task_accounting() {
-        let pool = ThreadPool::new("test", 1, vec![], 0);
+        let pool = ThreadPool::new("test", 1, vec![], 0, StatsLevel::Full);
         assert!(pool.submit(1));
         assert!(pool.submit_source_wake(7, 1, Duration::from_secs(60)));
 
@@ -461,6 +455,37 @@ mod tests {
 
         assert_eq!(pool.pending(), 1);
         assert_eq!(pool.stats().queued, 1);
+    }
+
+    #[test]
+    fn executes_tasks_and_rolls_back_partial_spawn_without_graph() {
+        let target = Arc::new(RecordingTarget::default());
+        let pool = ThreadPool::new("unit", 2, vec![], 0, StatsLevel::Full);
+        let mut attempts = 0usize;
+        let err = pool
+            .start_with_spawner(Arc::downgrade(&target), &mut |name, entry| {
+                attempts += 1;
+                if attempts == 2 {
+                    return Err(io::Error::other("synthetic spawn failure"));
+                }
+                std::thread::Builder::new().name(name).spawn(entry)
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("synthetic spawn failure"));
+        assert_eq!(pool.worker_count(), 0);
+
+        pool.start_with_spawner(Arc::downgrade(&target), &mut |name, entry| {
+            std::thread::Builder::new().name(name).spawn(entry)
+        })
+        .unwrap();
+        assert_eq!(pool.worker_count(), 2);
+        assert!(pool.submit(3));
+        assert!(pool.submit_source_wake(9, 4, Duration::ZERO));
+        pool.shutdown();
+
+        assert_eq!(*target.ran.lock().unwrap(), vec![3]);
+        assert_eq!(*target.woke.lock().unwrap(), vec![(9, 4)]);
+        assert_eq!(target.completed.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -490,14 +515,14 @@ mod tests {
 
     #[test]
     fn submit_after_shutdown_is_rejected() {
-        let pool = ThreadPool::new("test", 1, vec![], 0);
+        let pool = ThreadPool::new("test", 1, vec![], 0, StatsLevel::Full);
         pool.shutdown();
         assert!(!pool.submit(1));
     }
 
     #[test]
     fn shutdown_is_idempotent_and_joins() {
-        let pool = ThreadPool::new("test", 3, vec![], 0);
+        let pool = ThreadPool::new("test", 3, vec![], 0, StatsLevel::Full);
         pool.shutdown();
         pool.shutdown();
     }

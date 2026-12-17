@@ -10,7 +10,7 @@
 //! 独占且可写时原地返回，READONLY 或共享时按描述符复制成引擎缓冲。
 //! 普通 `Foreign` 只有 `drop_fn`、无从复制;`Native` 是类型擦除的 `Box<dyn Any>`,同理。
 
-use std::alloc::{alloc, dealloc, Layout};
+use std::alloc::Layout;
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -20,6 +20,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
+use crate::buffer_pool::{self, BufferAllocation, BufferPool};
 use crate::metadata::{Metadata, MetadataValue};
 use crate::status::{Error, Result};
 use crate::timestamp::Timestamp;
@@ -281,24 +282,43 @@ pub fn type_name(id: u64) -> String {
 ///
 /// 固定至少 8 字节对齐,覆盖当前所有内建 dtype 的自然对齐要求。不能使用
 /// `Vec<u8>`:它只承诺 1 字节对齐,会让 C++ 算子对 `f64` 等类型解引用时产生 UB。
-#[derive(Debug)]
 pub struct AlignedBytes {
     ptr: *mut u8,
     len: usize,
+    pool: Option<Arc<BufferPool>>,
+}
+
+impl std::fmt::Debug for AlignedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlignedBytes")
+            .field("ptr", &self.ptr)
+            .field("len", &self.len)
+            .finish()
+    }
 }
 
 impl AlignedBytes {
-    const ALIGNMENT: usize = 8;
+    pub(crate) const ALIGNMENT: usize = 8;
+
+    pub(crate) fn layout_for(len: usize) -> Option<Layout> {
+        Layout::from_size_align(len.max(1), Self::ALIGNMENT).ok()
+    }
+
+    fn alloc_uninit(len: usize) -> Option<Self> {
+        let layout = Self::layout_for(len)?;
+        let (allocation, pool) = buffer_pool::allocate(layout)?;
+        Some(Self {
+            ptr: allocation.data,
+            len,
+            pool,
+        })
+    }
 
     /// 分配 `len` 字节并将其清零;长度为零时仍返回非空、对齐的指针。
     pub fn new(len: usize) -> Option<Self> {
-        let layout = Layout::from_size_align(len.max(1), Self::ALIGNMENT).ok()?;
-        let ptr = unsafe { alloc(layout) };
-        if ptr.is_null() {
-            return None;
-        }
-        unsafe { ptr.write_bytes(0, len) };
-        Some(Self { ptr, len })
+        let bytes = Self::alloc_uninit(len)?;
+        unsafe { bytes.ptr.write_bytes(0, len) };
+        Some(bytes)
     }
 
     pub fn as_ptr(&self) -> *const u8 {
@@ -349,18 +369,27 @@ impl AsMut<[u8]> for AlignedBytes {
 
 impl Clone for AlignedBytes {
     fn clone(&self) -> Self {
-        let mut cloned = Self::new(self.len).expect("aligned buffer allocation failed");
-        cloned.copy_from_slice(self);
+        let cloned = Self::alloc_uninit(self.len).expect("aligned buffer allocation failed");
+        if self.len > 0 {
+            // SAFETY: both allocations hold `self.len` non-overlapping bytes, and
+            // copying every byte initializes `cloned` completely before returning.
+            unsafe { std::ptr::copy_nonoverlapping(self.ptr, cloned.ptr, self.len) };
+        }
         cloned
     }
 }
 
 impl Drop for AlignedBytes {
     fn drop(&mut self) {
-        // SAFETY: `ptr` 只由 `new` 用同一 `ALIGNMENT` 分配,且尚未释放。
-        let layout = Layout::from_size_align(self.len.max(1), Self::ALIGNMENT)
-            .expect("aligned buffer layout");
-        unsafe { dealloc(self.ptr, layout) };
+        // SAFETY: `ptr` 只由 `alloc_uninit` 用同一 `ALIGNMENT` 分配,且尚未释放。
+        let layout = Self::layout_for(self.len).expect("aligned buffer layout");
+        buffer_pool::deallocate(
+            BufferAllocation {
+                data: self.ptr,
+                layout,
+            },
+            self.pool.take(),
+        );
     }
 }
 
@@ -441,6 +470,213 @@ impl BufferData {
     }
 }
 
+pub(crate) struct ValidatedStridedLayout<'a> {
+    pub dims: &'a [i64],
+    pub strides: &'a [i64],
+    pub element_count: usize,
+    pub byte_size: u64,
+}
+
+/// 校验任意 N 维带步长内存布局(含负步长与广播步长)的地址边界与元素计数。
+pub(crate) fn validate_strided_layout<'a>(
+    dims: &'a [i64],
+    strides: &'a [i64],
+    dtype: i32,
+    data: *const c_void,
+) -> Result<ValidatedStridedLayout<'a>> {
+    if dims.is_empty() || dims.len() > MAX_DIMS || dims.len() != strides.len() {
+        return Err(Error::InvalidArg(format!(
+            "buffer ndim must be in 1..={MAX_DIMS}, got {}",
+            dims.len()
+        )));
+    }
+    let element_size = dtype_size(dtype);
+    if element_size == 0 {
+        return Err(Error::InvalidArg(format!(
+            "buffer dtype {dtype} is unknown"
+        )));
+    }
+
+    let mut element_count = 1usize;
+    let mut min_offset = 0i128;
+    let mut max_offset = 0i128;
+    for (axis, (&dim, &stride)) in dims.iter().zip(strides).enumerate() {
+        if dim < 0 {
+            return Err(Error::InvalidArg(format!(
+                "buffer shape[{axis}] must not be negative, got {dim}"
+            )));
+        }
+        let dim = usize::try_from(dim)
+            .map_err(|_| Error::InvalidArg(format!("buffer shape[{axis}] is too large")))?;
+        element_count = element_count
+            .checked_mul(dim)
+            .ok_or_else(|| Error::InvalidArg("buffer element count overflow".into()))?;
+        let extent = (dim.saturating_sub(1) as i128)
+            .checked_mul(i128::from(stride))
+            .ok_or_else(|| Error::InvalidArg("buffer stride extent overflow".into()))?;
+        if extent < 0 {
+            min_offset = min_offset
+                .checked_add(extent)
+                .ok_or_else(|| Error::InvalidArg("buffer minimum offset overflow".into()))?;
+        } else {
+            max_offset = max_offset
+                .checked_add(extent)
+                .ok_or_else(|| Error::InvalidArg("buffer maximum offset overflow".into()))?;
+        }
+    }
+    let last_byte = max_offset
+        .checked_add(element_size.saturating_sub(1) as i128)
+        .ok_or_else(|| Error::InvalidArg("buffer byte extent overflow".into()))?;
+    if min_offset < isize::MIN as i128 || last_byte > isize::MAX as i128 {
+        return Err(Error::InvalidArg(format!(
+            "buffer address range [{min_offset}, {last_byte}] exceeds platform pointer offsets"
+        )));
+    }
+    if element_count > 0 && data.is_null() {
+        return Err(Error::InvalidArg(
+            "buffer data must be non-null for a non-empty shape".into(),
+        ));
+    }
+    if element_count > 0 {
+        let base = data as usize as i128;
+        let first_address = base
+            .checked_add(min_offset)
+            .ok_or_else(|| Error::InvalidArg("buffer start address overflow".into()))?;
+        let last_address = base
+            .checked_add(last_byte)
+            .ok_or_else(|| Error::InvalidArg("buffer end address overflow".into()))?;
+        if first_address < 0 || last_address > usize::MAX as i128 {
+            return Err(Error::InvalidArg(format!(
+                "buffer address range [{first_address}, {last_address}] is outside the platform address space"
+            )));
+        }
+    }
+    let byte_size = element_count
+        .checked_mul(element_size)
+        .ok_or_else(|| Error::InvalidArg("buffer logical byte count overflow".into()))?
+        .try_into()
+        .map_err(|_| Error::InvalidArg("buffer logical byte count exceeds u64".into()))?;
+
+    Ok(ValidatedStridedLayout {
+        dims,
+        strides,
+        element_count,
+        byte_size,
+    })
+}
+
+/// 判断给定 N 维布局是否紧密行优先连续(忽略长度为 1 的维度的 stride)。
+pub(crate) fn is_contiguous_layout(dims: &[i64], strides: &[i64], dtype: i32) -> Result<bool> {
+    let (_, expected, _) = BufferData::checked_layout(dims, dtype)?;
+    if dims.len() != strides.len() {
+        return Err(Error::InvalidArg(
+            "buffer dims and strides length mismatch".into(),
+        ));
+    }
+    if dims.contains(&0) {
+        return Ok(true);
+    }
+    for axis in 0..dims.len() {
+        if dims[axis] > 1 && strides[axis] != expected[axis] {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// 将任意合法带步长布局(支持负步长、转置、切片)复制为连续行优先 `BufferData`。
+///
+/// # Safety
+/// 调用方须保证 `data` 在 `dims` / `strides` / `dtype` 描述的所有字节偏移处可读。
+pub(crate) unsafe fn copy_strided_to_owned(
+    data: *const u8,
+    dims: &[i64],
+    strides: &[i64],
+    dtype: i32,
+    element_count: usize,
+) -> Result<BufferData> {
+    let (shape, dst_strides, total) = BufferData::checked_layout(dims, dtype)?;
+    if element_count == 0 {
+        let bytes = AlignedBytes::new(total)
+            .ok_or_else(|| Error::InvalidArg(format!("cannot allocate {total} buffer bytes")))?;
+        return Ok(BufferData {
+            bytes,
+            shape,
+            strides: dst_strides,
+            ndim: dims.len() as i32,
+            dtype,
+        });
+    }
+    let mut bytes = AlignedBytes::alloc_uninit(total)
+        .ok_or_else(|| Error::InvalidArg(format!("cannot allocate {total} buffer bytes")))?;
+    let dst_base = bytes.as_mut_ptr();
+    let esz = dtype_size(dtype);
+    let ndim = dims.len();
+
+    if is_contiguous_layout(dims, strides, dtype)? {
+        // 整块紧密连续:一次 memcpy 搬完,避免 HWC 图像退化为数百万次小拷贝。
+        std::ptr::copy_nonoverlapping(data, dst_base, total);
+    } else {
+        let last = dims[ndim - 1];
+        let last_stride = strides[ndim - 1];
+        let row_bytes = (last as usize)
+            .checked_mul(esz)
+            .ok_or_else(|| Error::InvalidArg("buffer row byte count overflow".into()))?;
+        let n_rows = element_count / (last as usize);
+        let mut idx = vec![0i64; ndim - 1];
+        for r in 0..n_rows {
+            let mut source_offset = 0i128;
+            for (d, &ix) in idx.iter().enumerate() {
+                source_offset = i128::from(ix)
+                    .checked_mul(i128::from(strides[d]))
+                    .and_then(|term| source_offset.checked_add(term))
+                    .ok_or_else(|| Error::InvalidArg("buffer element offset overflow".into()))?;
+            }
+            let dofs = r * row_bytes;
+            if last_stride == esz as i64 {
+                let source_offset = isize::try_from(source_offset)
+                    .map_err(|_| Error::InvalidArg("buffer element offset overflow".into()))?;
+                std::ptr::copy_nonoverlapping(
+                    data.offset(source_offset),
+                    dst_base.add(dofs),
+                    row_bytes,
+                );
+            } else {
+                for k in 0..last {
+                    let element_offset = i128::from(k)
+                        .checked_mul(i128::from(last_stride))
+                        .and_then(|term| source_offset.checked_add(term))
+                        .ok_or_else(|| {
+                            Error::InvalidArg("buffer element offset overflow".into())
+                        })?;
+                    let element_offset = isize::try_from(element_offset)
+                        .map_err(|_| Error::InvalidArg("buffer element offset overflow".into()))?;
+                    std::ptr::copy_nonoverlapping(
+                        data.offset(element_offset),
+                        dst_base.add(dofs + (k as usize) * esz),
+                        esz,
+                    );
+                }
+            }
+            for d in (0..ndim - 1).rev() {
+                idx[d] += 1;
+                if idx[d] < dims[d] {
+                    break;
+                }
+                idx[d] = 0;
+            }
+        }
+    }
+
+    Ok(BufferData {
+        bytes,
+        shape,
+        strides: dst_strides,
+        ndim: ndim as i32,
+        dtype,
+    })
+}
+
 pub(crate) type BufferReleaseFn = unsafe extern "C" fn(*mut c_void);
 
 /// 外部所有权的 CPU buffer。描述符由引擎按值保存，最后一个 Packet 引用释放时回调宿主。
@@ -472,40 +708,17 @@ impl ExternalBuffer {
 
     fn copy_to_owned(&self) -> Result<BufferData> {
         let dims = &self.shape[..self.ndim as usize];
-        let mut owned = BufferData::new(dims, self.dtype)?;
-        if self.element_count == 0 {
-            return Ok(owned);
+        let strides = &self.strides[..self.ndim as usize];
+        // SAFETY: `ExternalBuffer` was validated on adoption and remains readable until drop.
+        unsafe {
+            copy_strided_to_owned(
+                self.data as *const u8,
+                dims,
+                strides,
+                self.dtype,
+                self.element_count,
+            )
         }
-
-        let element_size = dtype_size(self.dtype);
-        let ndim = dims.len();
-        let mut index = vec![0i64; ndim];
-        for element in 0..self.element_count {
-            let offset = index
-                .iter()
-                .zip(self.strides)
-                .take(ndim)
-                .try_fold(0i128, |offset, (&coordinate, stride)| {
-                    i128::from(coordinate)
-                        .checked_mul(i128::from(stride))
-                        .and_then(|term| offset.checked_add(term))
-                })
-                .ok_or_else(|| Error::InvalidArg("buffer element offset overflow".into()))?;
-            let offset = isize::try_from(offset)
-                .map_err(|_| Error::InvalidArg("buffer element offset overflow".into()))?;
-            let source = unsafe { (self.data as *const u8).offset(offset) };
-            let destination = unsafe { owned.bytes.as_mut_ptr().add(element * element_size) };
-            unsafe { std::ptr::copy_nonoverlapping(source, destination, element_size) };
-
-            for axis in (0..ndim).rev() {
-                index[axis] += 1;
-                if index[axis] < dims[axis] {
-                    break;
-                }
-                index[axis] = 0;
-            }
-        }
-        Ok(owned)
     }
 }
 

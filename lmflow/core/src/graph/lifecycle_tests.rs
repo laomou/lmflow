@@ -3,7 +3,6 @@ use std::sync::{Mutex, Once};
 use std::time::Duration;
 
 use super::State;
-use crate::executor::{fail_spawn_at_for_test, reset_spawn_failure_for_test};
 use crate::kernel_api::{register_kernel, Kernel, KernelContract, KernelCtx};
 use crate::{Graph, Packet, Timestamp};
 
@@ -61,12 +60,23 @@ fn reset_counters() {
 
 fn assert_no_workers(g: &Graph) {
     assert!(
-        g.inner()
+        g.inner
             .executors
             .iter()
             .all(|executor| executor.worker_count() == 0),
         "all thread pools must have been stopped and joined"
     );
+}
+
+fn start_failing_spawn_at(g: &Graph, fail_at: usize) -> crate::Result<()> {
+    let mut attempts = 0usize;
+    g.inner.start_with_spawner(move |name, entry| {
+        attempts += 1;
+        if attempts == fail_at {
+            return Err(std::io::Error::other("injected spawn failure"));
+        }
+        std::thread::Builder::new().name(name).spawn(entry)
+    })
 }
 
 fn assert_source_output(poller: &crate::Poller) {
@@ -91,8 +101,7 @@ fn first_worker_spawn_failure_rolls_back_and_allows_retry() {
     let g = graph(single_pool_yaml());
     let out = g.add_poller("out").unwrap();
 
-    fail_spawn_at_for_test(1);
-    let error = g.start().unwrap_err().to_string();
+    let error = start_failing_spawn_at(&g, 1).unwrap_err().to_string();
     assert!(error.contains("failed to start executor cpu"), "{error}");
     assert!(error.contains("injected spawn failure"), "{error}");
     assert_eq!(g.state(), State::Initialized);
@@ -100,7 +109,6 @@ fn first_worker_spawn_failure_rolls_back_and_allows_retry() {
     assert_eq!(PROCESS_CALLS.load(Ordering::SeqCst), 0);
     assert_no_workers(&g);
 
-    reset_spawn_failure_for_test();
     g.start().unwrap();
     g.wait_done_timeout(Duration::from_secs(2)).unwrap();
     assert_source_output(&out);
@@ -115,8 +123,7 @@ fn later_worker_spawn_failure_joins_partial_pool_and_allows_retry() {
     let g = graph(single_pool_yaml());
     let out = g.add_poller("out").unwrap();
 
-    fail_spawn_at_for_test(2);
-    let error = g.start().unwrap_err().to_string();
+    let error = start_failing_spawn_at(&g, 2).unwrap_err().to_string();
     assert!(error.contains("failed to start executor cpu"), "{error}");
     assert!(error.contains("injected spawn failure"), "{error}");
     assert_eq!(g.state(), State::Initialized);
@@ -124,7 +131,6 @@ fn later_worker_spawn_failure_joins_partial_pool_and_allows_retry() {
     assert_eq!(PROCESS_CALLS.load(Ordering::SeqCst), 0);
     assert_no_workers(&g);
 
-    reset_spawn_failure_for_test();
     g.start().unwrap();
     g.wait_done_timeout(Duration::from_secs(2)).unwrap();
     assert_source_output(&out);
@@ -150,8 +156,7 @@ output_ports: [out_a, out_b]
     let out_a = g.add_poller("out_a").unwrap();
     let out_b = g.add_poller("out_b").unwrap();
 
-    fail_spawn_at_for_test(3);
-    let error = g.start().unwrap_err().to_string();
+    let error = start_failing_spawn_at(&g, 3).unwrap_err().to_string();
     assert!(error.contains("failed to start executor second"), "{error}");
     assert!(error.contains("injected spawn failure"), "{error}");
     assert_eq!(g.state(), State::Initialized);
@@ -159,7 +164,6 @@ output_ports: [out_a, out_b]
     assert_eq!(PROCESS_CALLS.load(Ordering::SeqCst), 0);
     assert_no_workers(&g);
 
-    reset_spawn_failure_for_test();
     g.start().unwrap();
     g.wait_done_timeout(Duration::from_secs(2)).unwrap();
     assert_source_output(&out_a);

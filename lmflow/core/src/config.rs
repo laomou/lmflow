@@ -369,11 +369,7 @@ impl GraphConfig {
         Ok(())
     }
 
-    pub fn effective_stats_level(&self) -> StatsLevel {
-        if self.watchdog_ms > 0 || self.trace_capacity > 0 {
-            // watchdog 与 trace 都依赖每次回调的计时,故都强制提升为 full。
-            return StatsLevel::Full;
-        }
+    pub(crate) fn configured_stats_level(&self) -> StatsLevel {
         self.stats.unwrap_or_else(|| {
             self.stats_timing.map_or(StatsLevel::Basic, |enabled| {
                 if enabled {
@@ -383,6 +379,26 @@ impl GraphConfig {
                 }
             })
         })
+    }
+
+    pub(crate) fn stats_override_reason(&self) -> Option<&'static str> {
+        if self.configured_stats_level() == StatsLevel::Full {
+            return None;
+        }
+        match (self.watchdog_ms > 0, self.trace_capacity > 0) {
+            (true, true) => Some("watchdog_ms > 0 and trace_capacity > 0"),
+            (true, false) => Some("watchdog_ms > 0"),
+            (false, true) => Some("trace_capacity > 0"),
+            (false, false) => None,
+        }
+    }
+
+    pub fn effective_stats_level(&self) -> StatsLevel {
+        if self.watchdog_ms > 0 || self.trace_capacity > 0 {
+            // watchdog 与 trace 都依赖每次回调的计时,故都强制提升为 full。
+            return StatsLevel::Full;
+        }
+        self.configured_stats_level()
     }
 
     /// 只做 serde 解析:不校验、不展开、不解析 include。管线内部用。

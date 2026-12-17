@@ -7,21 +7,31 @@
 //! 两者对调度器是同一个东西([`Executor`]),`GraphInner::dispatch_task` 不为谁分叉。
 //! 具体实现分别位于 `executor/thread_pool.rs` 与 `executor/delegating.rs`。
 
+use std::io;
 use std::sync::Weak;
+use std::thread::JoinHandle;
 use std::time::Duration;
-
-use crate::graph::{GraphInner, NodeId};
 
 mod delegating;
 mod platform;
 mod stats;
 mod thread_pool;
 
-pub use delegating::DelegatingExecutor;
+pub(crate) use delegating::DelegatingExecutor;
 pub(crate) use stats::ExecutorStatsSnapshot;
-pub use thread_pool::ThreadPool;
-#[cfg(test)]
-pub(crate) use thread_pool::{fail_spawn_at_for_test, reset_spawn_failure_for_test};
+pub(crate) use thread_pool::ThreadPool;
+
+pub(crate) type TaskId = usize;
+
+/// Crate-private seam between worker threads and the graph scheduler.
+///
+/// Keeps `executor` independent of `graph` so worker scheduling and rollback can be
+/// tested directly without constructing a `GraphInner`.
+pub(crate) trait ExecutorTarget: Send + Sync + 'static {
+    fn run_task(&self, task_id: TaskId);
+    fn wake_source(&self, task_id: TaskId, generation: u64);
+    fn task_completed(&self);
+}
 
 /// 引擎隐式默认执行器的名字。
 ///
@@ -38,7 +48,7 @@ pub const DEFAULT_EXECUTOR_NAME: &str = "default";
 /// 用 `enum` 而不是 `Box<dyn Executor>`:`dispatch_task` 在热路径上
 /// (`schedule_node` 的 `while try_claim` 每轮都调一次),静态分发省掉虚表;
 /// 而且「关停 + join 必须发生在动节点之前」这条约定要看得清具体类型。
-pub enum Executor {
+pub(crate) enum Executor {
     /// 拥有自己工作线程的线程池(YAML `type: "ThreadPoolExecutor"`)。
     Pool(ThreadPool),
     /// 不拥有线程,交还宿主线程(YAML `type: "DelegatingExecutor"`)。
@@ -46,7 +56,7 @@ pub enum Executor {
 }
 
 impl Executor {
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Self::Pool(pool) => pool.name(),
             Self::Delegating(delegating) => delegating.name(),
@@ -54,12 +64,12 @@ impl Executor {
     }
 
     /// 是否把任务交还宿主线程(而不是自有工作线程)。
-    pub fn is_delegating(&self) -> bool {
+    pub(crate) fn is_delegating(&self) -> bool {
         matches!(self, Self::Delegating(_))
     }
 
     /// **自有**工作线程数。委托执行器返回 0 —— 它一个线程都不拥有。
-    pub fn num_threads(&self) -> usize {
+    pub(crate) fn num_threads(&self) -> usize {
         match self {
             Self::Pool(pool) => pool.num_threads(),
             Self::Delegating(_) => 0,
@@ -67,7 +77,7 @@ impl Executor {
     }
 
     /// CPU 亲和力核列表(空 = 不绑)。仅用于内省 / 可视化。
-    pub fn affinity(&self) -> &[usize] {
+    pub(crate) fn affinity(&self) -> &[usize] {
         match self {
             Self::Pool(pool) => pool.affinity(),
             Self::Delegating(_) => &[],
@@ -75,7 +85,7 @@ impl Executor {
     }
 
     /// 实时优先级(0 = 普通分时)。仅用于内省 / 可视化。
-    pub fn priority(&self) -> i32 {
+    pub(crate) fn priority(&self) -> i32 {
         match self {
             Self::Pool(pool) => pool.priority(),
             Self::Delegating(_) => 0,
@@ -83,9 +93,17 @@ impl Executor {
     }
 
     /// 拉起工作线程。委托执行器是 no-op:宿主线程早就在跑,不由引擎创建。
-    pub fn start(&self, graph: Weak<GraphInner>) -> Result<(), String> {
+    pub(crate) fn start_with_spawner<T, S>(
+        &self,
+        target: Weak<T>,
+        spawner: &mut S,
+    ) -> Result<(), String>
+    where
+        T: ExecutorTarget,
+        S: FnMut(String, Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>,
+    {
         if let Self::Pool(pool) = self {
-            pool.start(graph)
+            pool.start_with_spawner(target, spawner)
                 .map_err(|error| format!("failed to start executor {}: {error}", self.name()))?;
         }
         Ok(())
@@ -107,21 +125,26 @@ impl Executor {
     }
 
     /// 投递一个就绪节点。返回 `false` 表示没收下,调用方须善后(撤销已取得的令牌)。
-    pub fn submit(&self, node: NodeId) -> bool {
+    pub(crate) fn submit(&self, node: TaskId) -> bool {
         match self {
             Self::Pool(pool) => pool.submit(node),
             Self::Delegating(delegating) => delegating.submit(node),
         }
     }
 
-    pub fn submit_source_wake(&self, node: NodeId, generation: u64, delay: Duration) -> bool {
+    pub(crate) fn submit_source_wake(
+        &self,
+        node: TaskId,
+        generation: u64,
+        delay: Duration,
+    ) -> bool {
         match self {
             Self::Pool(pool) => pool.submit_source_wake(node, generation, delay),
             Self::Delegating(_) => false,
         }
     }
 
-    pub fn pending(&self) -> usize {
+    pub(crate) fn pending(&self) -> usize {
         match self {
             Self::Pool(pool) => pool.pending(),
             Self::Delegating(delegating) => delegating.pending(),
@@ -129,21 +152,21 @@ impl Executor {
     }
 
     /// 关停并 join。幂等。委托执行器是 no-op(无线程可 join)。
-    pub fn shutdown(&self) {
+    pub(crate) fn shutdown(&self) {
         if let Self::Pool(pool) = self {
             pool.shutdown();
         }
     }
 
     /// 弹一个**待宿主执行**的任务;线程池恒返回 `None`(它的任务由自己的 worker 取)。
-    pub fn take_delegated(&self) -> Option<NodeId> {
+    pub(crate) fn take_delegated(&self) -> Option<TaskId> {
         match self {
             Self::Pool(_) => None,
             Self::Delegating(delegating) => delegating.take(),
         }
     }
 
-    pub fn complete_delegated(&self, execution: Option<Duration>) {
+    pub(crate) fn complete_delegated(&self, execution: Option<Duration>) {
         if let Self::Delegating(delegating) = self {
             delegating.complete(execution);
         }
@@ -163,21 +186,14 @@ impl Executor {
         }
     }
 
-    pub(crate) fn queued_nodes(&self) -> Vec<NodeId> {
+    pub(crate) fn queued_nodes(&self) -> Vec<TaskId> {
         match self {
             Self::Pool(pool) => pool.queued_nodes(),
             Self::Delegating(delegating) => delegating.queued_nodes(),
         }
     }
 
-    /// 清空待宿主执行的队列(`reset` 用);线程池是 no-op。
-    pub fn clear_delegated(&self) {
-        if let Self::Delegating(delegating) = self {
-            delegating.clear();
-        }
-    }
-
-    pub fn reset_run_state(&self) {
+    pub(crate) fn reset_run_state(&self) {
         match self {
             Self::Pool(pool) => {
                 pool.clear_delayed();
@@ -190,7 +206,7 @@ impl Executor {
         }
     }
 
-    pub fn clear_delayed(&self) {
+    pub(crate) fn clear_delayed(&self) {
         if let Self::Pool(pool) = self {
             pool.clear_delayed();
         }
@@ -203,7 +219,10 @@ mod tests {
 
     #[test]
     fn delegating_submit_survives_shutdown() {
-        let executor = Executor::Delegating(DelegatingExecutor::new("host"));
+        let executor = Executor::Delegating(DelegatingExecutor::new(
+            "host",
+            crate::config::StatsLevel::Full,
+        ));
         executor.shutdown();
         assert!(
             executor.submit(1),
@@ -213,8 +232,17 @@ mod tests {
 
     #[test]
     fn executor_kinds_report_their_shape() {
-        let pool = Executor::Pool(ThreadPool::new("cpu", 4, vec![2, 3], 10));
-        let host = Executor::Delegating(DelegatingExecutor::new(DEFAULT_EXECUTOR_NAME));
+        let pool = Executor::Pool(ThreadPool::new(
+            "cpu",
+            4,
+            vec![2, 3],
+            10,
+            crate::config::StatsLevel::Full,
+        ));
+        let host = Executor::Delegating(DelegatingExecutor::new(
+            DEFAULT_EXECUTOR_NAME,
+            crate::config::StatsLevel::Full,
+        ));
 
         assert!(!pool.is_delegating());
         assert_eq!(pool.name(), "cpu");

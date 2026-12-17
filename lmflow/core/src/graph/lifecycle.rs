@@ -61,12 +61,12 @@ impl GraphInner {
         // avoid taking the scheduler lock on the normal per-packet hot path.
         if !force {
             if node.is_source() {
-                if !node.source_done.load(Ordering::SeqCst) {
+                if !node.source.is_done() {
                     return;
                 }
             } else if node
                 .forward_ports()
-                .any(|port| !node.input_closed[port].load(Ordering::SeqCst))
+                .any(|port| !node.input_ports[port].is_closed(Ordering::SeqCst))
             {
                 return;
             }
@@ -139,12 +139,8 @@ impl GraphInner {
                 Ok(true) => {}
                 Ok(false) => {
                     let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-                    sched.blocked_flush = Some(BlockedFlush::Close);
                     sched.flushing = false;
-                    self.blocked_flush_nodes
-                        .lock()
-                        .expect("blocked flush lock poisoned")
-                        .insert(n);
+                    self.set_blocked_flush(n, &mut sched, BlockedFlush::Close);
                     return CloseAdvance::Blocked;
                 }
                 Err(error) => {
@@ -166,19 +162,8 @@ impl GraphInner {
     /// Release unclaimed input packets on forced shutdown, preserving already
     /// published poller output and its contribution to the global queue counters.
     fn discard_queued_inputs(&self, n: NodeId) {
-        let node = &self.nodes[n];
-        for (port, queue) in node.input_queues.iter().enumerate() {
-            let discarded = {
-                let mut queue = queue.lock().expect("queue lock poisoned");
-                let discarded = std::mem::take(&mut *queue);
-                node.input_queue_bytes[port].store(0, Ordering::SeqCst);
-                for packet in &discarded {
-                    self.shared.on_dequeue(packet.byte_size());
-                }
-                discarded
-            };
-            // Payload destructors may call host code; never run them under a queue lock.
-            drop(discarded);
+        for input in &self.nodes[n].input_ports {
+            input.drain_all(&self.shared);
         }
         self.notify_activity();
     }
@@ -210,9 +195,8 @@ impl GraphInner {
         }
         e.subscription.close(self, edge);
         for &(node, port) in &e.consumers {
-            self.nodes[node].input_closed[port].store(true, Ordering::SeqCst);
             // 关闭即「永远不会再有数据」,边界直接到 Done,让下游不必再等这一路
-            self.nodes[node].advance_bound(port, Timestamp::done());
+            self.nodes[node].input_ports[port].mark_closed();
             // 关流会改变就绪判定(空口不再阻塞对齐),必须重扫
             self.schedule_node(node);
             self.mark_close_candidate(node);
@@ -299,6 +283,16 @@ impl GraphInner {
         }
     }
     pub(super) fn start(self: &Arc<Self>) -> Result<()> {
+        self.start_with_spawner(|name, entry| std::thread::Builder::new().name(name).spawn(entry))
+    }
+
+    pub(super) fn start_with_spawner<S>(self: &Arc<Self>, mut spawner: S) -> Result<()>
+    where
+        S: FnMut(
+            String,
+            Box<dyn FnOnce() + Send + 'static>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>,
+    {
         let _lifecycle = self.try_lifecycle_op("start")?;
         let st = self.state();
         if st != State::Initialized {
@@ -341,7 +335,7 @@ impl GraphInner {
         let weak = Arc::downgrade(self);
         for (executor_id, executor) in self.executors.iter().enumerate() {
             if self.nodes.iter().any(|node| node.executor == executor_id) {
-                if let Err(error) = executor.start(weak.clone()) {
+                if let Err(error) = executor.start_with_spawner(weak.clone(), &mut spawner) {
                     abort_started();
                     return Err(Error::State(error));
                 }
@@ -401,11 +395,7 @@ impl GraphInner {
             let mut sched = self.nodes[i].sched.lock().expect("scheduler lock poisoned");
             sched.free_slots.retain(|&slot| slot != 0);
             sched.in_flight += 1;
-            sched.blocked_flush = Some(BlockedFlush::Open);
-            self.blocked_flush_nodes
-                .lock()
-                .expect("blocked flush lock poisoned")
-                .insert(i);
+            self.set_blocked_flush(i, &mut sched, BlockedFlush::Open);
         }
 
         // Inputs may already be closed and drained before start. Their nodes
@@ -437,15 +427,11 @@ impl GraphInner {
                 unsafe { node.ctx_slot(0) }.discard_staging();
                 let mut sched = node.sched.lock().expect("scheduler lock poisoned");
                 if matches!(sched.blocked_flush, Some(BlockedFlush::Open)) {
-                    sched.blocked_flush = None;
+                    self.clear_blocked_flush(i, &mut sched);
                     sched.in_flight -= 1;
                     if !sched.free_slots.contains(&0) {
                         sched.free_slots.push(0);
                     }
-                    self.blocked_flush_nodes
-                        .lock()
-                        .expect("blocked flush lock poisoned")
-                        .remove(&i);
                 }
             }
             for i in 0..self.nodes.len() {
@@ -529,43 +515,10 @@ impl GraphInner {
             node.close_ready.store(false, Ordering::Release);
             node.stats.reset();
             node.kernel.reset_stats();
-            for q in &node.input_queues {
-                let discarded = {
-                    let mut queue = q.lock().expect("queue lock poisoned");
-                    let discarded = std::mem::take(&mut *queue);
-                    for packet in &discarded {
-                        self.shared.on_dequeue(packet.byte_size());
-                    }
-                    discarded
-                };
-                // Payload destructors may call host code; never run them under
-                // the input queue lock (same rule as discard_queued_inputs).
-                drop(discarded);
+            for input in &node.input_ports {
+                input.reset(&self.shared);
             }
-            for bytes in &node.input_queue_bytes {
-                bytes.store(0, Ordering::SeqCst);
-            }
-            for reserved in &node.input_queue_reserved {
-                reserved.store(0, Ordering::SeqCst);
-            }
-            for stats in &node.input_queue_stats {
-                stats.reset();
-            }
-            for c in &node.input_closed {
-                c.store(false, Ordering::SeqCst);
-            }
-            // input_bounds 必须回 pre_stream()(不是上一轮 close 推到的 done())——
-            // 否则 readiness/对齐会认为每个空口「已到流尾」,语义崩坏。
-            for b in &node.input_bounds {
-                *b.lock().expect("bound lock poisoned") = Timestamp::pre_stream();
-            }
-            node.source_done.store(false, Ordering::SeqCst);
-            node.source_waiting.store(false, Ordering::SeqCst);
-            node.source_wait_reason.store(0, Ordering::Relaxed);
-            node.source_wake_deadline_us.store(0, Ordering::Relaxed);
-            node.source_yield_count.store(0, Ordering::Relaxed);
-            node.source_wake_generation.fetch_add(1, Ordering::SeqCst);
-            *node.last_fire.lock().expect("last_fire lock poisoned") = None;
+            node.source.reset();
             // 逐槽复位 Context:此刻 in_flight==0,与 start/Drop 同为「独占相」,无并发。
             for slot in 0..node.ctxs.len() {
                 unsafe { node.ctx_slot(slot) }.reset();
@@ -582,8 +535,7 @@ impl GraphInner {
         self.delegated_running.store(false, Ordering::Release);
         self.closing_cursor.store(0, Ordering::Relaxed);
         self.close_ready_count.store(0, Ordering::Release);
-        self.wakeup_pending.store(false, Ordering::Release);
-        self.wakeup_generation.store(0, Ordering::Release);
+        self.host_signal.reset_wakeup_state();
         {
             let mut a = self.activity.0.lock().unwrap_or_else(|e| e.into_inner());
             a.waiters = 0;

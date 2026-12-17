@@ -7,7 +7,6 @@
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::mem::{align_of, size_of};
-use std::ptr;
 
 use crate::packet::{self, BufferData, BufferView, Builtin, Packet, MAX_DIMS};
 use crate::status::{Error, Result};
@@ -517,16 +516,7 @@ fn validate_layout(
 }
 
 fn layout_is_contiguous(shape: &[i64], strides: &[i64], dtype: i32) -> Result<bool> {
-    let (_, expected, _) = BufferData::checked_layout(shape, dtype)?;
-    if shape.contains(&0) {
-        return Ok(true);
-    }
-    for axis in 0..shape.len() {
-        if shape[axis] > 1 && strides[axis] != expected[axis] {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    packet::is_contiguous_layout(shape, strides, dtype)
 }
 
 fn validate_typed_slice<T: MatElement>(view: &BufferView) -> Result<usize> {
@@ -648,53 +638,10 @@ fn copy_view_to_contiguous(view: &BufferView) -> Result<BufferData> {
     let shape = &view.shape[..view.ndim as usize];
     let strides = &view.strides[..view.ndim as usize];
     validate_layout(shape, strides, view.dtype, view.data, None)?;
-    let mut output = BufferData::new(shape, view.dtype)?;
     let count = element_count(shape)?;
-    if count == 0 {
-        return Ok(output);
+    // SAFETY: `validate_layout` proves every addressed byte of `view` lies within the
+    // borrowed source buffer.
+    unsafe {
+        packet::copy_strided_to_owned(view.data as *const u8, shape, strides, view.dtype, count)
     }
-    let element_size = packet::dtype_size(view.dtype);
-    if layout_is_contiguous(shape, strides, view.dtype)? {
-        // SAFETY: both ranges were validated to contain count * element_size bytes.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                view.data as *const u8,
-                output.bytes.as_mut_ptr(),
-                count * element_size,
-            )
-        };
-        return Ok(output);
-    }
-
-    let source = view.data as *const u8;
-    let destination = output.bytes.as_mut_ptr();
-    let mut coordinates = vec![0i64; shape.len()];
-    for element in 0..count {
-        let offset = coordinates
-            .iter()
-            .zip(strides)
-            .try_fold(0i128, |offset, (&coordinate, &stride)| {
-                offset.checked_add(i128::from(coordinate) * i128::from(stride))
-            })
-            .ok_or_else(|| Error::InvalidArg("Mat copy offset overflow".into()))?;
-        let offset = usize::try_from(offset)
-            .map_err(|_| Error::InvalidArg("Mat copy offset exceeds addressable memory".into()))?;
-        // SAFETY: validation proves this element lies in the source allocation; the destination
-        // has exactly count contiguous elements.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                source.add(offset),
-                destination.add(element * element_size),
-                element_size,
-            )
-        };
-        for axis in (0..shape.len()).rev() {
-            coordinates[axis] += 1;
-            if coordinates[axis] < shape[axis] {
-                break;
-            }
-            coordinates[axis] = 0;
-        }
-    }
-    Ok(output)
 }

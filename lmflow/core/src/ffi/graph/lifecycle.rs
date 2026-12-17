@@ -261,12 +261,10 @@ pub unsafe extern "C" fn lmflow_graph_last_error(g: *mut LMFlowGraph) -> *const 
             std::cell::RefCell::new(std::ffi::CString::default());
     }
     guard_val(c"".as_ptr(), || {
-        let error = match graph_of(g) {
-            Some(gr) => unsafe {
-                std::ffi::CStr::from_ptr(gr.inner().shared.error_cstr()).to_owned()
-            },
-            None => std::ffi::CString::default(),
-        };
+        let error = graph_of(g)
+            .and_then(|gr| gr.last_error())
+            .and_then(|msg| std::ffi::CString::new(msg).ok())
+            .unwrap_or_default();
         GRAPH_ERROR.with(|buffer| {
             let mut buffer = buffer.borrow_mut();
             *buffer = error;

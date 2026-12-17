@@ -7,7 +7,16 @@ pub(super) struct BackpressureStats {
     pub(super) active_waiters: AtomicUsize,
     pub(super) block_events: AtomicU64,
     pub(super) blocked_total_us: AtomicU64,
-    pub(super) blocked_since_us: AtomicI64,
+    blocked_since_us: AtomicI64,
+}
+
+/// Decode an optional timestamp encoded as `0 = unset` or `epoch_us + 1`.
+pub(super) fn elapsed_since_encoded_us(since: i64, now_us: i64) -> u64 {
+    if since == 0 {
+        0
+    } else {
+        now_us.saturating_sub(since.saturating_sub(1)).max(0) as u64
+    }
 }
 
 impl BackpressureStats {
@@ -28,18 +37,14 @@ impl BackpressureStats {
             return None;
         }
         let since = self.blocked_since_us.swap(0, Ordering::SeqCst);
-        let elapsed = now_us.saturating_sub(since.saturating_sub(1)).max(0) as u64;
+        let elapsed = elapsed_since_encoded_us(since, now_us);
         self.blocked_total_us.fetch_add(elapsed, Ordering::Relaxed);
         Some((self.block_events.load(Ordering::Relaxed), elapsed))
     }
 
     pub(super) fn snapshot(&self, now_us: i64) -> BackpressureStatsSnapshot {
         let since = self.blocked_since_us.load(Ordering::SeqCst);
-        let blocked_for_us = if since == 0 {
-            0
-        } else {
-            now_us.saturating_sub(since.saturating_sub(1)).max(0) as u64
-        };
+        let blocked_for_us = elapsed_since_encoded_us(since, now_us);
         BackpressureStatsSnapshot {
             blocked: self.active_waiters.load(Ordering::SeqCst) != 0,
             active_waiters: self.active_waiters.load(Ordering::SeqCst),
@@ -92,10 +97,42 @@ pub(super) struct InputQueueStats {
     pub(super) block_events: AtomicU64,
     pub(super) blocked_total_us: AtomicU64,
     /// 0 = 当前未阻塞；否则为相对 graph epoch 的微秒数 + 1。
-    pub(super) blocked_since_us: AtomicI64,
+    blocked_since_us: AtomicI64,
 }
 
 impl InputQueueStats {
+    pub(super) fn begin_block(&self, now_us: i64) -> Option<u64> {
+        let since = now_us.saturating_add(1);
+        self.blocked_since_us
+            .compare_exchange(0, since, Ordering::SeqCst, Ordering::Relaxed)
+            .ok()
+            .map(|_| self.block_events.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    pub(super) fn finish_block(&self, now_us: i64) -> Option<(u64, u64)> {
+        let since = self.blocked_since_us.swap(0, Ordering::SeqCst);
+        if since == 0 {
+            return None;
+        }
+        let elapsed = elapsed_since_encoded_us(since, now_us);
+        self.blocked_total_us.fetch_add(elapsed, Ordering::Relaxed);
+        Some((self.block_events.load(Ordering::Relaxed), elapsed))
+    }
+
+    pub(super) fn is_blocked(&self, ordering: Ordering) -> bool {
+        self.blocked_since_us.load(ordering) != 0
+    }
+
+    pub(super) fn blocked_for_us(&self, now_us: i64, ordering: Ordering) -> u64 {
+        elapsed_since_encoded_us(self.blocked_since_us.load(ordering), now_us)
+    }
+
+    pub(super) fn total_blocked_us(&self, now_us: i64, ordering: Ordering) -> u64 {
+        self.blocked_total_us
+            .load(Ordering::Relaxed)
+            .saturating_add(self.blocked_for_us(now_us, ordering))
+    }
+
     pub(super) fn reset(&self) {
         self.peak_packets.store(0, Ordering::Relaxed);
         self.peak_bytes.store(0, Ordering::Relaxed);
@@ -174,6 +211,25 @@ impl GraphInner {
     /// 分两步做会露出「索引已空、节点仍有 blocked_flush」的中间态,而 `wait_done` / `is_idle`
     /// 正是读这个索引判死锁的 —— 读到中间态就把正常排空误报成卡死。
     /// 由此锁序恒为 `node.sched` → `blocked_flush_nodes`(见 design.md R2),反向即死锁。
+    /// Record a node's blocked flush while holding `node.sched`, enforcing the R2
+    /// lock order (`node.sched` -> `blocked_flush_nodes`) at compile time.
+    pub(super) fn set_blocked_flush(&self, n: NodeId, sched: &mut NodeSched, kind: BlockedFlush) {
+        sched.blocked_flush = Some(kind);
+        self.blocked_flush_nodes
+            .lock()
+            .expect("blocked flush lock poisoned")
+            .insert(n);
+    }
+
+    /// Clear a node's blocked flush while holding `node.sched` (R2).
+    pub(super) fn clear_blocked_flush(&self, n: NodeId, sched: &mut NodeSched) {
+        sched.blocked_flush = None;
+        self.blocked_flush_nodes
+            .lock()
+            .expect("blocked flush lock poisoned")
+            .remove(&n);
+    }
+
     pub(super) fn drive_invocation_flushes(&self, n: NodeId, mut first: Option<(usize, bool)>) {
         let node = &self.nodes[n];
         loop {
@@ -190,10 +246,7 @@ impl GraphInner {
                             Some(value) => Some(value),
                             None => {
                                 sched.flushing = false;
-                                self.blocked_flush_nodes
-                                    .lock()
-                                    .expect("blocked flush lock poisoned")
-                                    .remove(&n);
+                                self.clear_blocked_flush(n, &mut sched);
                                 None
                             }
                         }
@@ -209,12 +262,12 @@ impl GraphInner {
                     Ok(true) => {}
                     Ok(false) => {
                         let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-                        sched.blocked_flush = Some(BlockedFlush::Invocation { slot, ok });
                         sched.flushing = false;
-                        self.blocked_flush_nodes
-                            .lock()
-                            .expect("blocked flush lock poisoned")
-                            .insert(n);
+                        self.set_blocked_flush(
+                            n,
+                            &mut sched,
+                            BlockedFlush::Invocation { slot, ok },
+                        );
                         return;
                     }
                     Err(error) => {
@@ -299,14 +352,10 @@ impl GraphInner {
         }
         {
             let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-            sched.blocked_flush = None;
+            self.clear_blocked_flush(n, &mut sched);
             sched.flushing = false;
             sched.in_flight -= 1;
             sched.free_slots.push(0);
-            self.blocked_flush_nodes
-                .lock()
-                .expect("blocked flush lock poisoned")
-                .remove(&n);
         }
         self.notify_activity();
         self.finish(n);
@@ -316,64 +365,30 @@ impl GraphInner {
         let node = &self.nodes[n];
         if self.shared.is_cancelled() || self.shared.has_error() {
             unsafe { node.ctx_slot(0) }.discard_staging();
-            unsafe { node.ctx_slot(0) }.clear_inputs();
-            {
-                let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-                sched.blocked_flush = None;
-                sched.flushing = false;
-                sched.closed = true;
-                self.blocked_flush_nodes
-                    .lock()
-                    .expect("blocked flush lock poisoned")
-                    .remove(&n);
-            }
-            for &edge in &node.outputs {
-                self.close_edge(edge);
-            }
-            self.notify_activity();
-            return;
-        }
-        match self.flush_staging(n, 0) {
-            Ok(true) => {
-                unsafe { node.ctx_slot(0) }.clear_inputs();
-                {
-                    let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-                    sched.blocked_flush = None;
-                    sched.flushing = false;
-                    sched.closed = true;
-                    self.blocked_flush_nodes
-                        .lock()
-                        .expect("blocked flush lock poisoned")
-                        .remove(&n);
+        } else {
+            match self.flush_staging(n, 0) {
+                Ok(true) => {}
+                Ok(false) => {
+                    node.sched.lock().expect("scheduler lock poisoned").flushing = false;
+                    return;
                 }
-                for &edge in &node.outputs {
-                    self.close_edge(edge);
+                Err(error) => {
+                    unsafe { node.ctx_slot(0) }.discard_staging();
+                    self.shared.record_error(error);
                 }
-                self.notify_activity();
-            }
-            Ok(false) => {
-                node.sched.lock().expect("scheduler lock poisoned").flushing = false;
-            }
-            Err(error) => {
-                unsafe { node.ctx_slot(0) }.discard_staging();
-                unsafe { node.ctx_slot(0) }.clear_inputs();
-                self.shared.record_error(error);
-                {
-                    let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-                    sched.blocked_flush = None;
-                    sched.flushing = false;
-                    sched.closed = true;
-                    self.blocked_flush_nodes
-                        .lock()
-                        .expect("blocked flush lock poisoned")
-                        .remove(&n);
-                }
-                for &edge in &node.outputs {
-                    self.close_edge(edge);
-                }
-                self.notify_activity();
             }
         }
+        unsafe { node.ctx_slot(0) }.clear_inputs();
+        {
+            let mut sched = node.sched.lock().expect("scheduler lock poisoned");
+            self.clear_blocked_flush(n, &mut sched);
+            sched.flushing = false;
+            sched.closed = true;
+        }
+        for &edge in &node.outputs {
+            self.close_edge(edge);
+        }
+        self.notify_activity();
     }
 
     /// 把某个槽暂存区的输出分发到下游(此时不持有任何算子回调栈)。
@@ -441,12 +456,11 @@ impl GraphInner {
             }
             for &(consumer, port) in &self.edges[edge].consumers {
                 let node = &self.nodes[consumer];
-                if node.input_is_back_edge[port]
-                    || matches!(node.policy, InputPolicy::FixedSize { .. })
-                {
+                let input = &node.input_ports[port];
+                if input.is_back_edge || matches!(node.policy, InputPolicy::FixedSize { .. }) {
                     continue;
                 }
-                let Some(capacity) = node.input_queue_capacity[port] else {
+                let Some(capacity) = input.capacity else {
                     continue;
                 };
                 if count > capacity {
@@ -463,35 +477,29 @@ impl GraphInner {
                         node.in_ports.name(port).unwrap_or("?"),
                     )));
                 }
-                // queue len 与 reservation 必须在同一把 queue 锁下观察/更新。
-                // 否则可能读到旧 len，恰逢另一刷新已入队并释放 reservation，
-                // 两个刷新都以为有空位而共同越过容量。
-                let queue = node.input_queues[port].lock().expect("queue lock poisoned");
-                let queued = queue.len();
-                let reserved = node.input_queue_reserved[port].load(Ordering::SeqCst);
-                let packets_full = queued + reserved + count > capacity;
-                if packets_full {
-                    drop(queue);
-                    self.mark_input_queue_blocked(InputQueueBlockContext {
-                        producer,
-                        consumer,
-                        port,
-                        capacity,
-                        queued,
-                        reserved,
-                        incoming: count,
-                    });
-                    self.release_internal_reservations(&reservations);
-                    return Ok(None);
+                match input.try_reserve(capacity, count) {
+                    ReserveOutcome::Full { queued, reserved } => {
+                        self.mark_input_queue_blocked(InputQueueBlockContext {
+                            producer,
+                            consumer,
+                            port,
+                            capacity,
+                            queued,
+                            reserved,
+                            incoming: count,
+                        });
+                        self.release_internal_reservations(&reservations);
+                        return Ok(None);
+                    }
+                    ReserveOutcome::Reserved => {
+                        reservations.push(InputQueueReservation {
+                            node: consumer,
+                            port,
+                            packets: count,
+                        });
+                        self.finish_input_queue_block(consumer, port, true);
+                    }
                 }
-                node.input_queue_reserved[port].fetch_add(count, Ordering::SeqCst);
-                reservations.push(InputQueueReservation {
-                    node: consumer,
-                    port,
-                    packets: count,
-                });
-                drop(queue);
-                self.finish_input_queue_block(consumer, port, true);
             }
         }
         Ok(Some(reservations))
@@ -499,8 +507,8 @@ impl GraphInner {
 
     pub(super) fn release_internal_reservations(&self, reservations: &[InputQueueReservation]) {
         for reservation in reservations {
-            self.nodes[reservation.node].input_queue_reserved[reservation.port]
-                .fetch_sub(reservation.packets, Ordering::SeqCst);
+            self.nodes[reservation.node].input_ports[reservation.port]
+                .release_reservation(reservation.packets);
         }
     }
 
@@ -518,55 +526,48 @@ impl GraphInner {
             reserved,
             incoming,
         } = context;
-        let stats = &self.nodes[consumer].input_queue_stats[port];
-        let since = self.epoch_us().saturating_add(1);
-        if stats
-            .blocked_since_us
-            .compare_exchange(0, since, Ordering::SeqCst, Ordering::Relaxed)
-            .is_ok()
-        {
-            let event = stats.block_events.fetch_add(1, Ordering::Relaxed) + 1;
-            if event.is_power_of_two() {
-                runtime::log_warn(&format!(
-                    "internal backpressure #{event}: producer `{}` paused by consumer `{}` input \
-                     `{}` (capacity={capacity} packets, queued={queued}, reserved={reserved}, \
-                     incoming={incoming}); the worker was released and will resume after dequeue",
-                    self.nodes[producer].name,
-                    self.nodes[consumer].name,
-                    self.nodes[consumer].in_ports.name(port).unwrap_or("?"),
-                ));
-            }
+        let Some(event) = self.nodes[consumer].input_ports[port]
+            .stats
+            .begin_block(self.epoch_us())
+        else {
+            return;
+        };
+        if event.is_power_of_two() {
+            runtime::log_warn(&format!(
+                "internal backpressure #{event}: producer `{}` paused by consumer `{}` input \
+                 `{}` (capacity={capacity} packets, queued={queued}, reserved={reserved}, \
+                 incoming={incoming}); the worker was released and will resume after dequeue",
+                self.nodes[producer].name,
+                self.nodes[consumer].name,
+                self.nodes[consumer].in_ports.name(port).unwrap_or("?"),
+            ));
         }
     }
 
     pub(super) fn finish_input_queue_block(&self, node: NodeId, port: usize, log_recovery: bool) {
-        let stats = &self.nodes[node].input_queue_stats[port];
-        let since = stats.blocked_since_us.swap(0, Ordering::SeqCst);
-        if since != 0 {
-            let elapsed = self
-                .epoch_us()
-                .saturating_sub(since.saturating_sub(1))
-                .max(0) as u64;
-            stats.blocked_total_us.fetch_add(elapsed, Ordering::Relaxed);
-            let event = stats.block_events.load(Ordering::Relaxed);
-            if log_recovery && event.is_power_of_two() {
-                let producer = self.edges[self.nodes[node].inputs[port]]
-                    .producer
-                    .map(|producer| self.nodes[producer].name.as_str())
-                    .unwrap_or("<graph input>");
-                runtime::log_info(&format!(
-                    "internal backpressure #{event} cleared: producer `{producer}` resumed after \
-                     consumer `{}` input `{}` drained (blocked {elapsed}us)",
-                    self.nodes[node].name,
-                    self.nodes[node].in_ports.name(port).unwrap_or("?"),
-                ));
-            }
+        let Some((event, elapsed)) = self.nodes[node].input_ports[port]
+            .stats
+            .finish_block(self.epoch_us())
+        else {
+            return;
+        };
+        if log_recovery && event.is_power_of_two() {
+            let producer = self.edges[self.nodes[node].input_ports[port].edge]
+                .producer
+                .map(|producer| self.nodes[producer].name.as_str())
+                .unwrap_or("<graph input>");
+            runtime::log_info(&format!(
+                "internal backpressure #{event} cleared: producer `{producer}` resumed after \
+                 consumer `{}` input `{}` drained (blocked {elapsed}us)",
+                self.nodes[node].name,
+                self.nodes[node].in_ports.name(port).unwrap_or("?"),
+            ));
         }
     }
 
     pub(super) fn finish_all_backpressure_blocks(&self) {
         for node in 0..self.nodes.len() {
-            for port in 0..self.nodes[node].input_queues.len() {
+            for port in 0..self.nodes[node].input_ports.len() {
                 self.finish_input_queue_block(node, port, false);
             }
         }
@@ -576,7 +577,8 @@ impl GraphInner {
         let producer_set: BTreeSet<NodeId> = producers.iter().copied().collect();
         let mut details = Vec::new();
         for (consumer, node) in self.nodes.iter().enumerate() {
-            for (port, &edge) in node.inputs.iter().enumerate() {
+            for (port, input) in node.input_ports.iter().enumerate() {
+                let edge = input.edge;
                 let Some(producer) = self.edges[edge].producer else {
                     continue;
                 };

@@ -7,7 +7,10 @@ use std::sync::atomic::Ordering;
 
 use crate::config::StatsLevel;
 
-use super::{EdgeId, GraphInner, InputQueueStatsSnapshot, NodeStatsSnapshot};
+use super::{
+    EdgeId, ExecutorStatsSnapshot, GraphInner, InputQueueStatsSnapshot, NodeId, NodeStatsSnapshot,
+    WatermarkBackpressureStatsSnapshot,
+};
 
 impl GraphInner {
     pub(super) fn queue_depth(&self, edge: EdgeId) -> usize {
@@ -41,8 +44,10 @@ impl GraphInner {
             packets_in: st.packets_in.load(Ordering::Relaxed),
             packets_out: st.packets_out.load(Ordering::Relaxed),
             peak_queue_depth: st.peak_queue_depth.load(Ordering::Relaxed),
-            queued: (0..node.input_queues.len())
-                .map(|p| node.queue_len(p))
+            queued: node
+                .input_ports
+                .iter()
+                .map(super::InputPort::queue_len)
                 .sum(),
         })
     }
@@ -50,7 +55,7 @@ impl GraphInner {
     /// 导出当前 trace 环内容为 Chrome Trace Event Format 的 JSON(chrome://tracing /
     /// perfetto 可直接打开)。未开启 trace(`trace_capacity == 0`)时返回一个合法的空
     /// trace(`{"traceEvents":[],...}`)。多次调用返回环的当前快照,互不影响。
-    pub fn to_chrome_trace(&self) -> String {
+    pub(super) fn to_chrome_trace(&self) -> String {
         let events = self.shared.trace_snapshot();
         let labels: Vec<(String, String)> = self
             .nodes
@@ -58,6 +63,64 @@ impl GraphInner {
             .map(|n| (n.name.clone(), n.kernel_name.clone()))
             .collect();
         crate::trace::to_chrome_trace_json(&events, &labels)
+    }
+
+    pub(super) fn watermark_backpressure_stats(
+        &self,
+        edge: EdgeId,
+    ) -> WatermarkBackpressureStatsSnapshot {
+        let edge = &self.edges[edge];
+        let stats = edge.watermark_backpressure.snapshot(self.epoch_us());
+        WatermarkBackpressureStatsSnapshot {
+            port_name: edge.name.clone(),
+            packet_limit: self.shared.config.max_queued_packets,
+            total_queued_packets: self.shared.total_queued(),
+            blocked: stats.blocked,
+            active_waiters: stats.active_waiters,
+            blocked_for_us: stats.blocked_for_us,
+            block_events: stats.block_events,
+            total_blocked_us: stats.total_blocked_us,
+        }
+    }
+
+    pub(super) fn executor_stats(&self, name: &str) -> Option<ExecutorStatsSnapshot> {
+        let executor = self
+            .executors
+            .iter()
+            .find(|executor| executor.name() == name)?;
+        let stats = executor.stats();
+        let capacity = if executor.is_delegating() {
+            1
+        } else {
+            executor.num_threads()
+        };
+        let mut queued_counts = std::collections::BTreeMap::<NodeId, usize>::new();
+        for node in executor.queued_nodes() {
+            *queued_counts.entry(node).or_default() += 1;
+        }
+        let mut queued_nodes = queued_counts.into_iter().collect::<Vec<_>>();
+        queued_nodes.sort_by(|(left_node, left_count), (right_node, right_count)| {
+            right_count.cmp(left_count).then_with(|| {
+                self.nodes[*left_node]
+                    .name
+                    .cmp(&self.nodes[*right_node].name)
+            })
+        });
+        Some(ExecutorStatsSnapshot {
+            queued: stats.queued,
+            running: stats.running,
+            peak_queued: stats.peak_queued,
+            completed: stats.completed,
+            total_wait_us: stats.total_wait_us,
+            total_execution_us: stats.total_execution_us,
+            queued_for_us: stats.queued_for_us,
+            saturated: stats.queued > 0 && stats.running >= capacity,
+            queued_nodes: queued_nodes
+                .into_iter()
+                .take(5)
+                .map(|(node, count)| format!("{} ({count})", self.nodes[node].name))
+                .collect(),
+        })
     }
 
     pub(super) fn input_queue_stats(
@@ -76,37 +139,30 @@ impl GraphInner {
     ) -> Option<InputQueueStatsSnapshot> {
         let node = self.nodes.get(node_id)?;
         let port_name = node.in_ports.name(port)?.to_string();
-        let stats = node.input_queue_stats.get(port)?;
-        let queued_packets = node.queue_len(port);
-        let queued_bytes = node.input_queue_bytes[port].load(Ordering::SeqCst);
-        let reserved_packets = node.input_queue_reserved[port].load(Ordering::SeqCst);
-        let since = stats.blocked_since_us.load(Ordering::SeqCst);
-        let blocked_for_us = if since == 0 {
-            0
-        } else {
-            now_us.saturating_sub(since.saturating_sub(1)).max(0) as u64
-        };
-        let edge = node.inputs[port];
-        let producer_name = self.edges[edge]
+        let input = node.input_ports.get(port)?;
+        let stats = &input.stats;
+        let queued_packets = input.queue_len();
+        let queued_bytes = input.queued_bytes(Ordering::SeqCst);
+        let reserved_packets = input.reserved();
+        let blocked = stats.is_blocked(Ordering::SeqCst);
+        let blocked_for_us = stats.blocked_for_us(now_us, Ordering::SeqCst);
+        let producer_name = self.edges[input.edge]
             .producer
             .map(|producer| self.nodes[producer].name.clone());
         Some(InputQueueStatsSnapshot {
             node_name: node.name.clone(),
             port_name,
             producer_name,
-            packet_capacity: node.input_queue_capacity[port],
+            packet_capacity: input.capacity,
             queued_packets,
             queued_bytes,
             reserved_packets,
             peak_queued_packets: stats.peak_packets.load(Ordering::Relaxed),
             peak_queued_bytes: stats.peak_bytes.load(Ordering::Relaxed),
-            blocked: since != 0,
+            blocked,
             blocked_for_us,
             block_events: stats.block_events.load(Ordering::Relaxed),
-            total_blocked_us: stats
-                .blocked_total_us
-                .load(Ordering::Relaxed)
-                .saturating_add(blocked_for_us),
+            total_blocked_us: stats.total_blocked_us(now_us, Ordering::SeqCst),
         })
     }
 
@@ -142,7 +198,7 @@ impl GraphInner {
                 "{:<17} {:<12} {:>6}  {:>9}  {:>6}  {:>6}  {:>6}\n",
                 st.node_name, state, st.queued, st.processed, st.errors, avg, st.max_process_us
             ));
-            for port in 0..self.nodes[i].input_queues.len() {
+            for port in 0..self.nodes[i].input_ports.len() {
                 let queue = self.input_queue_stats(i, port).expect("input port exists");
                 let capacity = queue
                     .packet_capacity
