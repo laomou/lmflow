@@ -9,9 +9,9 @@
 //! `mod.rs`,它们在派发路径上,属于并发核心的一部分。
 
 use std::cell::UnsafeCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
 
@@ -21,11 +21,10 @@ use crate::executor::{DelegatingExecutor, Executor, ThreadPool, DEFAULT_EXECUTOR
 use crate::kernel::{Contract, KernelInstance, PortTable};
 use crate::runtime::{self, GraphShared};
 use crate::status::{Error, Result};
-use crate::timestamp::Timestamp;
 
 use super::{
-    Activity, Edge, EdgeId, GraphInner, InputPolicy, InputQueueStats, Node, NodeSched, NodeStats,
-    OnError, State,
+    Activity, Edge, EdgeId, GraphInner, InputPolicy, InputPort, Node, NodeSched, NodeStats,
+    OnError, SourcePacer, State,
 };
 
 // ---------------------------------------------------------------- 构建与校验
@@ -38,15 +37,6 @@ impl GraphInner {
         let plan = GraphPlan::build(cfg)?;
         let diagnostics = plan.diagnostics();
         let cfg = plan.config;
-        let configured_stats = cfg.stats.unwrap_or_else(|| {
-            cfg.stats_timing.map_or(StatsLevel::Basic, |enabled| {
-                if enabled {
-                    StatsLevel::Full
-                } else {
-                    StatsLevel::Basic
-                }
-            })
-        });
         let stats_level = cfg.effective_stats_level();
         let edges: Vec<Edge> = plan
             .edges
@@ -87,11 +77,8 @@ impl GraphInner {
         // 节点侧 `executor` 留空即归默认执行器,归一化到同一个名字。于是默认执行器和
         // 其它执行器完全同构 —— 有名字、可索引、可提交任务,派任务时无需为它开特例。
         let mut executors: Vec<Executor> = vec![Executor::Pool(default_thread_pool(stats_level))];
-        for (executor_index, e) in cfg.executors.iter().enumerate() {
-            executors.push(
-                build_executor(&e.name, e, stats_level)
-                    .map_err(|error| error.context(format!("executors[{executor_index}]")))?,
-            );
+        for e in &cfg.executors {
+            executors.push(build_executor(&e.name, e, stats_level));
         }
         // ---- 收集契约 + 静态类型检查 ----
         //
@@ -203,10 +190,28 @@ impl GraphInner {
             // 上面已校验过名字存在(节点侧留空归一化到默认执行器),故必有下标。
             let executor = planned.executor_index;
 
+            let input_ports = input_edges
+                .into_iter()
+                .zip(ins.names().iter())
+                .zip(back_edge_mask[idx].iter().copied())
+                .map(|((edge, port_name), is_back_edge)| {
+                    InputPort::new(
+                        edge,
+                        n.input_queues.effective_capacity(port_name),
+                        is_back_edge,
+                    )
+                })
+                .collect();
+            let min_period = if n.rate > 0.0 {
+                Some(crate::config::source_rate_period(n.rate).map_err(|error| {
+                    error.context(format!("{}.rate", diagnostic_node_path(n, idx)))
+                })?)
+            } else {
+                None
+            };
             nodes.push(Node {
                 name,
                 kernel_name,
-                inputs: input_edges,
                 outputs: output_edges,
                 in_ports: ins.clone(),
                 executor,
@@ -219,37 +224,9 @@ impl GraphInner {
                 sched: Mutex::new(NodeSched::new(mif)),
                 close_ready: AtomicBool::new(false),
                 stats: NodeStats::default(),
-                input_queues: (0..ins.len())
-                    .map(|_| Mutex::new(VecDeque::new()))
-                    .collect(),
-                input_queue_capacity: ins
-                    .names()
-                    .iter()
-                    .map(|port| n.input_queues.effective_capacity(port))
-                    .collect(),
-                input_queue_reserved: (0..ins.len()).map(|_| AtomicUsize::new(0)).collect(),
-                input_queue_bytes: (0..ins.len()).map(|_| AtomicU64::new(0)).collect(),
-                input_queue_stats: (0..ins.len()).map(|_| InputQueueStats::default()).collect(),
-                input_closed: (0..ins.len()).map(|_| AtomicBool::new(false)).collect(),
+                input_ports,
                 on_error: OnError::from_config(&n.on_error),
-                min_period: if n.rate > 0.0 {
-                    Some(crate::config::source_rate_period(n.rate).map_err(|error| {
-                        error.context(format!("{}.rate", diagnostic_node_path(n, idx)))
-                    })?)
-                } else {
-                    None
-                },
-                last_fire: Mutex::new(None),
-                input_is_back_edge: back_edge_mask[idx].clone(),
-                source_done: AtomicBool::new(false),
-                source_waiting: AtomicBool::new(false),
-                source_wait_reason: AtomicUsize::new(0),
-                source_wake_deadline_us: AtomicI64::new(0),
-                source_yield_count: AtomicU64::new(0),
-                source_wake_generation: AtomicU64::new(0),
-                input_bounds: (0..ins.len())
-                    .map(|_| Mutex::new(Timestamp::pre_stream()))
-                    .collect(),
+                source: SourcePacer::new(min_period),
             });
             // 记录该算子声明的必需 side packet,start 时校验
             for name in &contract.required_side_packets {
@@ -262,20 +239,7 @@ impl GraphInner {
 
         // watchdog 与 trace 都依赖每次回调的计时,故都会把 stats 强制提升为 full。
         // 覆盖了就必须说清是**哪个**触发的 —— 否则宿主只看到自己配的 `stats` 悄悄失效。
-        let forced_by = if configured_stats == StatsLevel::Full {
-            None
-        } else {
-            match (
-                shared.config.watchdog_ms > 0,
-                shared.config.trace_capacity > 0,
-            ) {
-                (true, true) => Some("watchdog_ms > 0 and trace_capacity > 0"),
-                (true, false) => Some("watchdog_ms > 0"),
-                (false, true) => Some("trace_capacity > 0"),
-                (false, false) => None,
-            }
-        };
-        if let Some(reason) = forced_by {
+        if let Some(reason) = shared.config.stats_override_reason() {
             runtime::log_info(&format!(
                 "stats is overridden to full because {reason} (per-call timing is required)"
             ));
@@ -303,10 +267,7 @@ impl GraphInner {
             closing_cursor: AtomicUsize::new(0),
             close_ready_count: AtomicUsize::new(0),
             activity: (Mutex::new(Activity::default()), Condvar::new()),
-            host_callbacks: super::HostCallbacks::default(),
-            wakeup_callback: Mutex::new(None),
-            wakeup_pending: AtomicBool::new(false),
-            wakeup_generation: AtomicU64::new(0),
+            host_signal: super::HostSignal::default(),
             paused: AtomicBool::new(false),
             blocked_flush_nodes: Mutex::new(BTreeSet::new()),
             side_packets: Mutex::new(BTreeMap::new()),
@@ -328,44 +289,25 @@ fn default_thread_pool(stats_level: StatsLevel) -> ThreadPool {
     let n = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    ThreadPool::new_with_stats(DEFAULT_EXECUTOR_NAME, n, Vec::new(), 0, stats_level)
+    ThreadPool::new(DEFAULT_EXECUTOR_NAME, n, Vec::new(), 0, stats_level)
 }
 
-/// 按 `type` 建一个执行器。空 `type` 视作 `ThreadPoolExecutor`(历史默认)。
-///
-/// `DelegatingExecutor` 不拥有线程,故 `num_threads`/`affinity`/`priority` 对它没有意义 ——
-/// 写了就报错,不静默忽略(与「未知值明确拒掉」同规矩)。
+/// 按 `type` 建一个执行器。执行器类型与字段合法性已在 `GraphPlan::build` 校验完成。
 fn build_executor(
     name: &str,
     e: &crate::config::ExecutorConfig,
     stats_level: StatsLevel,
-) -> Result<Executor> {
+) -> Executor {
     if e.r#type == "DelegatingExecutor" {
-        for (field, set) in [
-            ("num_threads", e.num_threads != 0),
-            ("affinity", !e.affinity.is_empty()),
-            ("priority", e.priority != 0),
-        ] {
-            if set {
-                return Err(Error::InvalidArg(format!(
-                    "executor `{name}`: DelegatingExecutor owns no threads, so `{field}` is \
-                     meaningless -- it hands ready nodes back to the host thread. Drop the field, \
-                     or use type: \"ThreadPoolExecutor\" if you wanted engine-owned threads"
-                )));
-            }
-        }
-        return Ok(Executor::Delegating(DelegatingExecutor::new_with_stats(
-            name,
-            stats_level,
-        )));
+        return Executor::Delegating(DelegatingExecutor::new(name, stats_level));
     }
-    Ok(Executor::Pool(ThreadPool::new_with_stats(
+    Executor::Pool(ThreadPool::new(
         name,
         e.num_threads,
         e.affinity.clone(),
         e.priority,
         stats_level,
-    )))
+    ))
 }
 
 fn check_edge_type_compatibility(

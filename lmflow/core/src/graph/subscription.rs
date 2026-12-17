@@ -550,7 +550,7 @@ impl OutputSubscription {
         observer: &Observer,
         packet: &Packet,
     ) -> bool {
-        let Some(_admission) = graph.host_callbacks.enter() else {
+        let Some(_admission) = graph.host_signal.enter() else {
             return true;
         };
         runtime::with_graph_callback(graph.shared.graph_id(), || match observer {

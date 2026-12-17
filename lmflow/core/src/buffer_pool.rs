@@ -82,6 +82,26 @@ pub(crate) fn active() -> Option<Arc<BufferPool>> {
     })
 }
 
+pub(crate) fn allocate(layout: Layout) -> Option<(BufferAllocation, Option<Arc<BufferPool>>)> {
+    let pool = active();
+    let allocation = pool.as_ref().map_or_else(
+        || BufferAllocation {
+            data: unsafe { alloc(layout) },
+            layout,
+        },
+        |pool| pool.take(layout),
+    );
+    (!allocation.data.is_null()).then_some((allocation, pool))
+}
+
+pub(crate) fn deallocate(allocation: BufferAllocation, pool: Option<Arc<BufferPool>>) {
+    if let Some(pool) = pool {
+        pool.release(allocation);
+    } else if !allocation.data.is_null() {
+        unsafe { dealloc(allocation.data, allocation.layout) };
+    }
+}
+
 impl Drop for BufferPoolGuard {
     fn drop(&mut self) {
         ACTIVE_BUFFER_POOL.with(|active| *active.borrow_mut() = self.0.take());

@@ -157,78 +157,36 @@ impl GraphInner {
 
         // 内部消费者:每个输入口一份(仅克隆引用计数)
         for &(node, port) in &edge.consumers {
-            let cap = if self.nodes[node].input_is_back_edge[port] {
+            let consumer = &self.nodes[node];
+            let input = &consumer.input_ports[port];
+            let cap = if input.is_back_edge {
                 Some(1) // 反馈寄存器:cap-1 drop-old,只留最新一包
             } else {
-                match &self.nodes[node].policy {
+                match &consumer.policy {
                     InputPolicy::FixedSize { capacity } => Some(*capacity),
                     _ => None,
                 }
             };
-            let mut dropped = 0u64;
-            let mut evicted = Vec::new();
             // fixed_size and feedback registers destructively evict the queue
             // prefix. Serialize that mutation with try_claim's readiness+pop
             // critical section; the lock order is always consumer sched -> queue.
-            let sched = cap.map(|_| {
-                self.nodes[node]
-                    .sched
-                    .lock()
-                    .expect("scheduler lock poisoned")
-            });
-            let mut q = self.nodes[node].input_queues[port]
-                .lock()
-                .expect("queue lock poisoned");
-            // An accepted send or producer flush may still be dispatching when
-            // cancellation/error closes a consumer. Check under the queue lock
-            // so it cannot refill an input after forced-close cleanup drains it.
-            if self.shared.is_cancelled() || self.shared.has_error() {
-                continue;
-            }
-            for pkt in packets {
-                // fixed_size:满则丢最旧的。这是**有意的有损**策略,且不阻塞上游,
-                // 故与「内部边不背压」不冲突,而是其配套的内存约束手段。
-                if let Some(cap) = cap {
-                    while q.len() >= cap {
-                        if let Some(old) = q.pop_front() {
-                            self.nodes[node].input_queue_bytes[port]
-                                .fetch_sub(old.byte_size(), Ordering::SeqCst);
-                            self.shared.on_dequeue(old.byte_size());
-                            evicted.push(old);
-                            dropped += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                self.shared.on_enqueue(pkt.byte_size());
-                self.nodes[node].input_queue_bytes[port]
-                    .fetch_add(pkt.byte_size(), Ordering::SeqCst);
-                q.push_back(pkt.clone());
-            }
-            let depth = q.len();
-            let queued_bytes = self.nodes[node].input_queue_bytes[port].load(Ordering::SeqCst);
-            self.nodes[node].input_queue_stats[port]
-                .peak_packets
-                .fetch_max(depth, Ordering::Relaxed);
-            self.nodes[node].input_queue_stats[port]
-                .peak_bytes
-                .fetch_max(queued_bytes, Ordering::Relaxed);
-            // 高水位:depth 本就为软限告警算好了,这里顺手 fetch_max —— 定位积压节点。
-            if self.basic_stats() {
-                self.nodes[node]
-                    .stats
-                    .peak_queue_depth
-                    .fetch_max(depth, Ordering::Relaxed);
-            }
-            drop(q);
+            let sched = cap.map(|_| consumer.sched.lock().expect("scheduler lock poisoned"));
+            let outcome = input.enqueue(
+                packets,
+                cap,
+                &self.shared,
+                self.basic_stats().then_some(&consumer.stats),
+            );
             drop(sched);
+            let Some((depth, dropped, evicted)) = outcome else {
+                continue;
+            };
             // Dropping a foreign payload may reenter host code; do it only after
             // releasing both the input queue and consumer scheduler locks.
             drop(evicted);
             // 入队后,该口不会再来 <= 最后这个包时间戳的数据
             if let Some(last) = packets.last() {
-                self.nodes[node].advance_bound(port, last.timestamp().next_allowed_in_stream());
+                input.advance_bound(last.timestamp().next_allowed_in_stream());
             }
             if dropped > 0 {
                 self.note_dropped(edge_id, dropped);
@@ -294,42 +252,23 @@ impl GraphInner {
         self.notify_activity();
     }
 
-    /// 线程池工作线程的入口。
-    pub fn run_node_on_worker(&self, n: NodeId) {
-        self.run_node(n);
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
-        if self.shared.is_cancelled() || self.shared.has_error() {
-            self.resume_blocked_flushes();
-            self.finish_all_backpressure_blocks();
-        }
-        self.notify_activity();
-    }
-
     /// 线程池延迟任务入口：只有当前代次的等待 Source 会被重新放行。
-    pub fn wake_source_on_worker(&self, n: NodeId, generation: u64) {
+    fn wake_source_on_worker(&self, n: NodeId, generation: u64) {
         let node = &self.nodes[n];
-        if node.source_wake_generation.load(Ordering::SeqCst) != generation {
+        if !node.source.try_wake(generation) {
             self.notify_activity();
             return;
         }
-        node.source_waiting.store(false, Ordering::SeqCst);
-        node.source_wait_reason.store(0, Ordering::Relaxed);
-        node.source_wake_deadline_us.store(0, Ordering::Relaxed);
         if matches!(self.state(), State::Running | State::Draining)
             && !self.shared.is_cancelled()
             && !self.shared.has_error()
-            && !node.source_done.load(Ordering::SeqCst)
+            && !node.source.is_done()
         {
             self.schedule_node(n);
         } else {
             let _ = self.maybe_close(n);
         }
         self.notify_activity();
-    }
-
-    pub fn executor_task_completed(&self) {
-        self.notify_activity();
-        self.request_wakeup();
     }
 
     /// 执行器空闲 = 没有已认领调用,且没有委托给宿主线程的待办。
@@ -437,75 +376,41 @@ impl GraphInner {
         // 仍持 sched 锁弹入输入 —— 保证 readiness+pop 原子。该槽此刻独占(刚从 free 取出)。
         let ctx = unsafe { node.ctx_slot(slot) };
         ctx.reset();
+        let stats = self.basic_stats().then_some(&node.stats);
         // 批处理:按就绪期算好的计划,给每个正向口整批弹包。各口取数可以不同
         // (对齐语义,见 `batch_readiness`)。input_ts = 本批末尾的对齐时间戳,下游单调。
         if let Some(plan) = &ready.batch {
             for &(port, count) in &plan.take {
-                let remaining = {
-                    let mut q = node.input_queues[port].lock().expect("queue lock poisoned");
-                    for _ in 0..count {
-                        let Some(p) = q.pop_front() else { break };
-                        node.input_queue_bytes[port].fetch_sub(p.byte_size(), Ordering::SeqCst);
-                        self.shared.on_dequeue(p.byte_size());
-                        if self.basic_stats() {
-                            node.stats.packets_in.fetch_add(1, Ordering::Relaxed);
-                        }
-                        ctx.input_batches[port].push(p);
-                    }
-                    q.len() // 顺手读,省一次同一把锁的再获取(ADR #36)
-                };
+                let input = &node.input_ports[port];
+                let remaining =
+                    input.pop_batch(count, &self.shared, stats, &mut ctx.input_batches[port]);
                 // 每个参与口都推进到末尾时间戳之后 —— 与 sync 一致:即便某口本批一个包
                 // 都没取到,也要告诉下游「本口不会再有 <= last_ts 的数据」。对齐保证了
                 // 各口 <= last_ts 的包都已被消费(每轮取的是全局最小)。
-                node.advance_bound(port, plan.last_ts.next_allowed_in_stream());
-                ctx.inputs_done[port] =
-                    node.input_closed[port].load(Ordering::SeqCst) && remaining == 0;
+                input.advance_bound(plan.last_ts.next_allowed_in_stream());
+                ctx.inputs_done[port] = input.is_closed(Ordering::SeqCst) && remaining == 0;
             }
             // 反馈口:多输入口的 batch 才使 batch + back_edges 成为可能(单口时它凑不出
             // 「至少一个正向口 + 一个反馈口」)。语义与其它策略一致 —— 每次触发读一次最新值,
             // 不参与对齐、不推进 bound。
-            for port in 0..node.input_queues.len() {
-                if !node.input_is_back_edge[port] {
+            for (port, input) in node.input_ports.iter().enumerate() {
+                if !input.is_back_edge {
                     continue;
                 }
-                let (popped, remaining) = {
-                    let mut q = node.input_queues[port].lock().expect("queue lock poisoned");
-                    let p = q.pop_front();
-                    (p, q.len())
-                };
-                if let Some(p) = popped {
-                    node.input_queue_bytes[port].fetch_sub(p.byte_size(), Ordering::SeqCst);
-                    self.shared.on_dequeue(p.byte_size());
-                    if self.basic_stats() {
-                        node.stats.packets_in.fetch_add(1, Ordering::Relaxed);
-                    }
-                    ctx.inputs[port] = Some(p);
-                }
-                ctx.inputs_done[port] =
-                    node.input_closed[port].load(Ordering::SeqCst) && remaining == 0;
+                let (popped, remaining) = input.pop_front(&self.shared, stats);
+                ctx.inputs[port] = popped;
+                ctx.inputs_done[port] = input.is_closed(Ordering::SeqCst) && remaining == 0;
             }
             ctx.input_ts = plan.last_ts;
             return true;
         }
-        for port in 0..node.input_queues.len() {
-            if node.input_is_back_edge[port] {
+        for (port, input) in node.input_ports.iter().enumerate() {
+            if input.is_back_edge {
                 // 反馈寄存器:取最新一包(队列 cap-1),不参与 ts 对齐、不推进 bound。
                 // 首拍(尚无反馈)队列为空 → ctx.inputs[port] = None,内核看到空反馈,自处理。
-                let (popped, remaining) = {
-                    let mut q = node.input_queues[port].lock().expect("queue lock poisoned");
-                    let p = q.pop_front();
-                    (p, q.len())
-                };
-                if let Some(p) = popped {
-                    node.input_queue_bytes[port].fetch_sub(p.byte_size(), Ordering::SeqCst);
-                    self.shared.on_dequeue(p.byte_size());
-                    if self.basic_stats() {
-                        node.stats.packets_in.fetch_add(1, Ordering::Relaxed);
-                    }
-                    ctx.inputs[port] = Some(p);
-                }
-                ctx.inputs_done[port] =
-                    node.input_closed[port].load(Ordering::SeqCst) && remaining == 0;
+                let (popped, remaining) = input.pop_front(&self.shared, stats);
+                ctx.inputs[port] = popped;
+                ctx.inputs_done[port] = input.is_closed(Ordering::SeqCst) && remaining == 0;
                 continue;
             }
             // 只处理「参与本次触发」的口(SyncSet:就绪组;其余策略:全部口)。
@@ -516,31 +421,13 @@ impl GraphInner {
             }
             // 只取时间戳恰好等于 ts 的包;某口在该时刻没有数据是合法的(算子看到空包),
             // 这正是时间戳对齐的语义 —— 若无条件每口弹一个,就会把不同时刻的数据配到一起。
-            // 一次临界区办三件事:读队首 ts、按需弹包、读剩余长度。
-            // 原先 `front_ts` / `pop_front` / `queue_len` 各拿一次**同一把**队列锁(每口 3 次)。
-            // 安全性:全程持 `sched`。fixed_size/反馈队列的 destructive dispatch 也先持
-            // consumer `sched` 再锁 queue,与 readiness+pop 互斥;其余线程只 push 尾部。
-            // 只取时间戳恰好等于 ts 的包;某口在该时刻没有数据是合法的(算子看到空包),
-            // 这正是时间戳对齐的语义 —— 若无条件每口弹一个,就会把不同时刻的数据配到一起。
-            let (popped, remaining) = {
-                let mut q = node.input_queues[port].lock().expect("queue lock poisoned");
-                let hit = q.front().map(|p| p.timestamp()) == Some(ts);
-                let p = if hit { q.pop_front() } else { None };
-                (p, q.len())
-            };
-            if let Some(p) = popped {
-                node.input_queue_bytes[port].fetch_sub(p.byte_size(), Ordering::SeqCst);
-                self.shared.on_dequeue(p.byte_size());
-                if self.basic_stats() {
-                    node.stats.packets_in.fetch_add(1, Ordering::Relaxed);
-                }
-                ctx.inputs[port] = Some(p);
-            }
-            node.advance_bound(port, ts.next_allowed_in_stream());
+            // 一次临界区办三件事:读队首 ts、按需弹包、读剩余长度(ADR #36)。
+            let (popped, remaining) = input.pop_if_timestamp(ts, &self.shared, stats);
+            ctx.inputs[port] = popped;
+            input.advance_bound(ts.next_allowed_in_stream());
             // `remaining` 与 pop 同一临界区内读得。这不改语义:`inputs_done` 还要求
             // `input_closed`,而关流后不再有 push,长度已稳定。
-            ctx.inputs_done[port] =
-                node.input_closed[port].load(Ordering::SeqCst) && remaining == 0;
+            ctx.inputs_done[port] = input.is_closed(Ordering::SeqCst) && remaining == 0;
         }
         // 源节点无输入包,用认领序号当单调时间戳(auto-emit 继承 → 下游单调,复用 seq 重排)。
         ctx.input_ts = if node.is_source() {
@@ -625,66 +512,16 @@ impl GraphInner {
     }
 
     pub(super) fn request_wakeup(&self) {
-        self.wakeup_generation.fetch_add(1, Ordering::AcqRel);
-        if self
-            .wakeup_pending
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let Some(_admission) = self.host_callbacks.enter() else {
-            self.wakeup_pending.store(false, Ordering::Release);
-            return;
-        };
-        let callback_guard = self
-            .wakeup_callback
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(callback) = callback_guard.as_ref() else {
-            self.wakeup_pending.store(false, Ordering::Release);
-            return;
-        };
-        // 持锁调用是刻意的：clear_wakeup_callback 必须等已进入的回调返回，C/Python
-        // 宿主随后才能安全释放 user 指针。回调契约禁止重入 graph API，只允许投递事件。
-        let panicked = catch_unwind(AssertUnwindSafe(|| {
-            runtime::with_graph_callback(self.shared.graph_id(), || callback())
-        }))
-        .is_err();
-        if panicked {
-            self.wakeup_pending.store(false, Ordering::Release);
-        }
-        // Host log callbacks must never run under an engine-internal lock. In particular, a log
-        // callback may wait for another thread that is clearing or replacing this callback.
-        drop(callback_guard);
-        if panicked {
-            runtime::log_warn("graph wakeup callback panicked; wakeup re-armed");
-        }
+        self.host_signal.request_wakeup(self.shared.graph_id());
     }
 
     pub(super) fn set_wakeup_callback(&self, callback: Option<WakeupCallback>) {
-        if callback.is_some() {
-            let Some(_admission) = self.host_callbacks.enter() else {
-                return;
-            };
-            *self
-                .wakeup_callback
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = callback;
-        } else {
-            *self
-                .wakeup_callback
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = None;
-        }
-        self.wakeup_pending.store(false, Ordering::Release);
-        if self.delegated_tasks_pending()
+        let should_notify = self.delegated_tasks_pending()
             || self.shared.is_cancelled()
             || self.shared.has_error()
-            || self.state() == State::Terminated
-        {
-            self.request_wakeup();
-        }
+            || self.state() == State::Terminated;
+        self.host_signal
+            .set_wakeup(callback, should_notify, self.shared.graph_id());
     }
 
     pub(super) fn run_node(&self, n: NodeId) {
@@ -719,52 +556,19 @@ impl GraphInner {
                 let ctx = unsafe { node.ctx_slot(slot) };
                 if node.is_source() {
                     if ctx.source_yield.is_some() {
-                        node.source_yield_count.fetch_add(1, Ordering::Relaxed);
+                        node.source.record_yield();
                     }
                     if ctx.source_done {
-                        node.source_done.store(true, Ordering::SeqCst);
-                        node.source_waiting.store(false, Ordering::SeqCst);
-                        node.source_wait_reason.store(0, Ordering::Relaxed);
-                        node.source_wake_deadline_us.store(0, Ordering::Relaxed);
+                        node.source.mark_done();
                         node.sched
                             .lock()
                             .expect("scheduler lock poisoned")
                             .source_reschedule = None;
-                    } else {
-                        let rate_delay = node.min_period.and_then(|period| {
-                            let last = node.last_fire.lock().expect("last_fire lock poisoned");
-                            last.and_then(|started| period.checked_sub(started.elapsed()))
-                        });
-                        let reschedule = match (ctx.source_yield, rate_delay) {
-                            (Some(yield_delay), Some(rate_delay)) => Some(SourceReschedule {
-                                delay: yield_delay.max(rate_delay),
-                                reason: SourceWaitReason::RateAndYield,
-                            }),
-                            (Some(delay), None) => Some(SourceReschedule {
-                                delay,
-                                reason: SourceWaitReason::Yield,
-                            }),
-                            (None, Some(delay)) => Some(SourceReschedule {
-                                delay,
-                                reason: SourceWaitReason::Rate,
-                            }),
-                            (None, None) => None,
-                        };
-                        if let Some(reschedule) = reschedule {
-                            node.source_waiting.store(true, Ordering::SeqCst);
-                            node.source_wait_reason.store(
-                                match reschedule.reason {
-                                    SourceWaitReason::Rate => 1,
-                                    SourceWaitReason::Yield => 2,
-                                    SourceWaitReason::RateAndYield => 3,
-                                },
-                                Ordering::Relaxed,
-                            );
-                            node.sched
-                                .lock()
-                                .expect("scheduler lock poisoned")
-                                .source_reschedule = Some(reschedule);
-                        }
+                    } else if let Some(reschedule) = node.source.plan_reschedule(ctx.source_yield) {
+                        node.sched
+                            .lock()
+                            .expect("scheduler lock poisoned")
+                            .source_reschedule = Some(reschedule);
                     }
                 } else if ctx.source_yield.is_some() && rc == 0 {
                     return self.complete_invocation(
@@ -898,16 +702,14 @@ impl GraphInner {
     /// Source 的输出必须先按序刷新并释放槽，之后才能安排下一次延迟唤醒。
     pub(super) fn schedule_source_resumption(&self, n: NodeId) {
         let node = &self.nodes[n];
-        if !node.is_source() || !node.source_waiting.load(Ordering::SeqCst) {
+        if !node.is_source() || !node.source.is_waiting() {
             return;
         }
         if self.shared.is_cancelled()
             || self.shared.has_error()
             || !matches!(self.state(), State::Running | State::Draining)
         {
-            node.source_waiting.store(false, Ordering::SeqCst);
-            node.source_wait_reason.store(0, Ordering::Relaxed);
-            node.source_wake_deadline_us.store(0, Ordering::Relaxed);
+            node.source.clear_wait();
             node.sched
                 .lock()
                 .expect("scheduler lock poisoned")
@@ -924,17 +726,9 @@ impl GraphInner {
         let Some(reschedule) = reschedule else {
             return;
         };
-        let generation = node.source_wake_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        node.source_wake_deadline_us.store(
-            self.epoch_us()
-                .saturating_add(reschedule.delay.as_micros().min(i64::MAX as u128) as i64)
-                .saturating_add(1),
-            Ordering::Relaxed,
-        );
+        let generation = node.source.arm_wake(self.epoch_us(), reschedule.delay);
         if !self.executors[node.executor].submit_source_wake(n, generation, reschedule.delay) {
-            node.source_waiting.store(false, Ordering::SeqCst);
-            node.source_wait_reason.store(0, Ordering::Relaxed);
-            node.source_wake_deadline_us.store(0, Ordering::Relaxed);
+            node.source.clear_wait();
         }
         self.notify_activity();
     }
@@ -1000,8 +794,8 @@ impl GraphInner {
         }
 
         // Source rate 只记录本次实际开始时刻；完成后由延迟唤醒节流，不在 worker 内 sleep。
-        if matches!(phase, KernelPhase::Process) && node.min_period.is_some() {
-            *node.last_fire.lock().expect("last_fire lock poisoned") = Some(Instant::now());
+        if matches!(phase, KernelPhase::Process) {
+            node.source.record_fire();
         }
 
         // 安全性:ctx_ptr 来自本槽的 UnsafeCell,该槽此刻独占。
@@ -1059,6 +853,27 @@ impl GraphInner {
             ));
         }
         rc
+    }
+}
+
+impl crate::executor::ExecutorTarget for GraphInner {
+    fn run_task(&self, n: crate::executor::TaskId) {
+        self.run_node(n);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if self.shared.is_cancelled() || self.shared.has_error() {
+            self.resume_blocked_flushes();
+            self.finish_all_backpressure_blocks();
+        }
+        self.notify_activity();
+    }
+
+    fn wake_source(&self, n: crate::executor::TaskId, generation: u64) {
+        self.wake_source_on_worker(n, generation);
+    }
+
+    fn task_completed(&self) {
+        self.notify_activity();
+        self.request_wakeup();
     }
 }
 
@@ -1255,7 +1070,7 @@ input_ports: [a, b]
     fn fixed_size_dispatch_takes_consumer_sched_before_queue() {
         let (_graph, inner, edge) = fixed_size_graph();
         let node = &inner.nodes[0];
-        let queue = node.input_queues[0].lock().unwrap();
+        let queue = node.input_ports[0].queue.lock().unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let dispatch_inner = Arc::clone(&inner);
         let worker = std::thread::spawn(move || {

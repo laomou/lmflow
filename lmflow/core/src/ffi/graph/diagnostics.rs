@@ -3,15 +3,11 @@ use super::*;
 
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_graph_total_queued(g: *mut LMFlowGraph) -> usize {
-    guard_val(0, || {
-        graph_of(g).map_or(0, |gr| gr.inner().shared.total_queued())
-    })
+    guard_val(0, || graph_of(g).map_or(0, |gr| gr.total_queued()))
 }
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_graph_total_queued_bytes(g: *mut LMFlowGraph) -> u64 {
-    guard_val(0, || {
-        graph_of(g).map_or(0, |gr| gr.inner().shared.total_queued_bytes())
-    })
+    guard_val(0, || graph_of(g).map_or(0, |gr| gr.total_queued_bytes()))
 }
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_graph_queue_depth(
@@ -20,7 +16,7 @@ pub unsafe extern "C" fn lmflow_graph_queue_depth(
 ) -> usize {
     guard_val(INVALID_ID, || {
         graph_of(g)
-            .and_then(|gr| cstr(port).and_then(|p| gr.inner().queue_depth_by_name(p)))
+            .and_then(|gr| cstr(port).and_then(|p| gr.queue_depth(p)))
             .unwrap_or(INVALID_ID)
     })
 }
@@ -31,25 +27,21 @@ pub unsafe extern "C" fn lmflow_graph_dropped_count(
 ) -> u64 {
     guard_val(0, || {
         graph_of(g)
-            .and_then(|gr| cstr(port).and_then(|p| gr.inner().dropped_by_name(p)))
+            .and_then(|gr| cstr(port).and_then(|p| gr.dropped_count(p)))
             .unwrap_or(0)
     })
 }
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_graph_num_input_ports(g: *mut LMFlowGraph) -> usize {
-    guard_val(0, || {
-        graph_of(g).map_or(0, |gr| gr.inner().num_input_ports())
-    })
+    guard_val(0, || graph_of(g).map_or(0, |gr| gr.input_port_count()))
 }
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_graph_num_output_ports(g: *mut LMFlowGraph) -> usize {
-    guard_val(0, || {
-        graph_of(g).map_or(0, |gr| gr.inner().num_output_ports())
-    })
+    guard_val(0, || graph_of(g).map_or(0, |gr| gr.output_port_count()))
 }
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_graph_num_nodes(g: *mut LMFlowGraph) -> usize {
-    guard_val(0, || graph_of(g).map_or(0, |gr| gr.inner().nodes_len()))
+    guard_val(0, || graph_of(g).map_or(0, |gr| gr.node_count()))
 }
 
 fn graph_arena() -> &'static runtime::CStrArena {
@@ -65,11 +57,7 @@ pub unsafe extern "C" fn lmflow_graph_input_port_name(
 ) -> *const c_char {
     guard_val(c"".as_ptr(), || {
         graph_of(g)
-            .and_then(|gr| {
-                gr.inner()
-                    .input_port_name_at(idx)
-                    .map(|s| graph_arena().intern(s))
-            })
+            .and_then(|gr| gr.input_port_name(idx).map(|s| graph_arena().intern(s)))
             .unwrap_or(c"".as_ptr())
     })
 }
@@ -80,11 +68,7 @@ pub unsafe extern "C" fn lmflow_graph_output_port_name(
 ) -> *const c_char {
     guard_val(c"".as_ptr(), || {
         graph_of(g)
-            .and_then(|gr| {
-                gr.inner()
-                    .output_port_name_at(idx)
-                    .map(|s| graph_arena().intern(s))
-            })
+            .and_then(|gr| gr.output_port_name(idx).map(|s| graph_arena().intern(s)))
             .unwrap_or(c"".as_ptr())
     })
 }
@@ -92,11 +76,7 @@ pub unsafe extern "C" fn lmflow_graph_output_port_name(
 pub unsafe extern "C" fn lmflow_graph_node_name(g: *mut LMFlowGraph, idx: usize) -> *const c_char {
     guard_val(c"".as_ptr(), || {
         graph_of(g)
-            .and_then(|gr| {
-                gr.inner()
-                    .node_name_at(idx)
-                    .map(|s| graph_arena().intern(s))
-            })
+            .and_then(|gr| gr.node_name(idx).map(|s| graph_arena().intern(s)))
             .unwrap_or(c"".as_ptr())
     })
 }
@@ -107,7 +87,7 @@ pub unsafe extern "C" fn lmflow_graph_node_num_input_ports(
     node_idx: usize,
 ) -> usize {
     guard_val(0, || {
-        graph_of(g).map_or(0, |graph| graph.inner().node_input_ports_len(node_idx))
+        graph_of(g).map_or(0, |graph| graph.node_input_port_count(node_idx))
     })
 }
 
@@ -121,8 +101,7 @@ pub unsafe extern "C" fn lmflow_graph_node_input_port_name(
         graph_of(g)
             .and_then(|graph| {
                 graph
-                    .inner()
-                    .node_input_port_name_at(node_idx, port_idx)
+                    .node_input_port_name(node_idx, port_idx)
                     .map(|name| graph_arena().intern(name))
             })
             .unwrap_or(c"".as_ptr())
@@ -343,15 +322,13 @@ pub unsafe extern "C" fn lmflow_graph_counter_value(
 ) -> i64 {
     guard_val(0, || {
         graph_of(g)
-            .and_then(|gr| cstr(name).map(|n| gr.inner().shared.counter_value(n)))
+            .and_then(|gr| cstr(name).map(|n| gr.counter_value(n)))
             .unwrap_or(0)
     })
 }
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_graph_counter_count(g: *mut LMFlowGraph) -> usize {
-    guard_val(0, || {
-        graph_of(g).map_or(0, |gr| gr.inner().shared.counter_names().len())
-    })
+    guard_val(0, || graph_of(g).map_or(0, |gr| gr.counter_names().len()))
 }
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_graph_counter_name(
@@ -360,13 +337,7 @@ pub unsafe extern "C" fn lmflow_graph_counter_name(
 ) -> *const c_char {
     guard_val(c"".as_ptr(), || {
         graph_of(g)
-            .and_then(|gr| {
-                gr.inner()
-                    .shared
-                    .counter_names()
-                    .get(idx)
-                    .map(|n| graph_arena().intern(n))
-            })
+            .and_then(|gr| gr.counter_names().get(idx).map(|n| graph_arena().intern(n)))
             .unwrap_or(c"".as_ptr())
     })
 }

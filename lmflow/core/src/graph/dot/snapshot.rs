@@ -149,23 +149,12 @@ impl GraphInner {
             .nodes
             .iter()
             .map(|node| {
-                node.input_queue_stats
+                node.input_ports
                     .iter()
-                    .map(|stats| {
-                        let since = stats.blocked_since_us.load(Ordering::Relaxed);
-                        let active_us = if since == 0 {
-                            0
-                        } else {
-                            now_us.saturating_sub(since.saturating_sub(1)).max(0) as u64
-                        };
-                        DotPressureCounters {
-                            block_events: stats.block_events.load(Ordering::Relaxed),
-                            total_blocked_us: stats
-                                .blocked_total_us
-                                .load(Ordering::Relaxed)
-                                .saturating_add(active_us),
-                            dropped: 0,
-                        }
+                    .map(|input| DotPressureCounters {
+                        block_events: input.stats.block_events.load(Ordering::Relaxed),
+                        total_blocked_us: input.stats.total_blocked_us(now_us, Ordering::Relaxed),
+                        dropped: 0,
                     })
                     .collect()
             })

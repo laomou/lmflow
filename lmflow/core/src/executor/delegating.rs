@@ -3,31 +3,27 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::config::StatsLevel;
-use crate::graph::NodeId;
 
 use super::stats::{ExecutorStats, ExecutorStatsSnapshot};
+use super::TaskId;
 
 struct QueuedTask {
     enqueued_at: Option<Instant>,
-    node: NodeId,
+    node: TaskId,
 }
 
 /// 委托执行器:一个线程都不拥有,把就绪节点**交还宿主线程**跑。
 ///
 /// `submit` 只入队，真正执行发生在宿主进入阻塞接口或主动调用 `Graph::pump_step` 时。
 /// 同一张图的委托任务由图级原子闸门保证零并发。
-pub struct DelegatingExecutor {
+pub(crate) struct DelegatingExecutor {
     name: String,
     queue: Mutex<VecDeque<QueuedTask>>,
     stats: ExecutorStats,
 }
 
 impl DelegatingExecutor {
-    pub fn new(name: &str) -> Self {
-        Self::new_with_stats(name, StatsLevel::Full)
-    }
-
-    pub(crate) fn new_with_stats(name: &str, stats_level: StatsLevel) -> Self {
+    pub(crate) fn new(name: &str, stats_level: StatsLevel) -> Self {
         Self {
             name: name.to_string(),
             queue: Mutex::new(VecDeque::new()),
@@ -35,12 +31,12 @@ impl DelegatingExecutor {
         }
     }
 
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
     /// 入队待宿主抽取。委托执行器没有已关停状态，故恒返回 `true`。
-    pub fn submit(&self, node: NodeId) -> bool {
+    pub(crate) fn submit(&self, node: TaskId) -> bool {
         let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
         queue.push_back(QueuedTask {
             enqueued_at: self.stats.full().then(Instant::now),
@@ -50,7 +46,7 @@ impl DelegatingExecutor {
         true
     }
 
-    pub fn pending(&self) -> usize {
+    pub(crate) fn pending(&self) -> usize {
         self.queue
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -58,7 +54,7 @@ impl DelegatingExecutor {
     }
 
     /// 弹一个待办交给宿主线程跑;`None` = 队列空。
-    pub fn take(&self) -> Option<NodeId> {
+    pub(crate) fn take(&self) -> Option<TaskId> {
         let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
         let task = queue.pop_front()?;
         self.stats
@@ -66,7 +62,7 @@ impl DelegatingExecutor {
         Some(task.node)
     }
 
-    pub fn complete(&self, execution: Option<Duration>) {
+    pub(crate) fn complete(&self, execution: Option<Duration>) {
         self.stats.completed(execution);
     }
 
@@ -83,7 +79,7 @@ impl DelegatingExecutor {
             || self.stats.has_running()
     }
 
-    pub(crate) fn queued_nodes(&self) -> Vec<NodeId> {
+    pub(crate) fn queued_nodes(&self) -> Vec<TaskId> {
         self.queue
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -93,14 +89,14 @@ impl DelegatingExecutor {
     }
 
     /// 清空队列(`reset` 用:上一轮的残留不能带进下一轮)。
-    pub fn clear(&self) {
+    pub(crate) fn clear(&self) {
         let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
         let count = queue.len();
         queue.clear();
         self.stats.dropped(count);
     }
 
-    pub fn reset_stats(&self) {
+    pub(crate) fn reset_stats(&self) {
         self.stats.reset();
     }
 }
@@ -111,7 +107,7 @@ mod tests {
 
     #[test]
     fn queues_fifo_and_never_rejects() {
-        let executor = DelegatingExecutor::new("host");
+        let executor = DelegatingExecutor::new("host", StatsLevel::Full);
         assert!(executor.submit(7));
         assert!(executor.submit(8));
         assert_eq!(executor.pending(), 2);
@@ -122,7 +118,7 @@ mod tests {
 
     #[test]
     fn clear_drops_pending() {
-        let executor = DelegatingExecutor::new("host");
+        let executor = DelegatingExecutor::new("host", StatsLevel::Full);
         executor.submit(1);
         executor.submit(2);
         executor.clear();

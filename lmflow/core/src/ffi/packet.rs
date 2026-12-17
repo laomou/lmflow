@@ -4,14 +4,14 @@
 //! 那里定义了整层的约定(catch_unwind 包裹、last_error、空指针检查、布局钉死)。
 #![allow(clippy::missing_safety_doc)]
 
-use std::alloc::Layout;
 use std::ffi::{c_char, c_void};
 use std::sync::Arc;
 
 use crate::buffer_pool::{self, BufferAllocation, BufferPool};
 use crate::metadata::MetadataValue;
 use crate::packet::{
-    self, BufferData, BufferView, Builtin, ExternalBuffer, Packet, PacketBody, Payload,
+    self, AlignedBytes, BufferData, BufferView, Builtin, ExternalBuffer, Packet, PacketBody,
+    Payload, ValidatedStridedLayout,
 };
 use crate::runtime::{self, last_error};
 use crate::status::{code, Error};
@@ -589,15 +589,9 @@ pub const BUF_FLAG_READONLY: u32 = 1;
 pub const DEVICE_CPU: i32 = 0;
 const BUF_FLAG_MASK: u32 = BUF_FLAG_READONLY;
 
-struct ValidatedBuffer<'a> {
-    dims: &'a [i64],
-    strides: &'a [i64],
-    element_size: usize,
-    element_count: usize,
-    byte_size: u64,
-}
-
-fn validate_buffer_descriptor(src: &LMFlowBuffer) -> crate::status::Result<ValidatedBuffer<'_>> {
+fn validate_buffer_descriptor(
+    src: &LMFlowBuffer,
+) -> crate::status::Result<ValidatedStridedLayout<'_>> {
     let ndim = usize::try_from(src.ndim).map_err(|_| {
         Error::InvalidArg(format!(
             "buffer ndim must be in 1..={}, got {}",
@@ -639,84 +633,12 @@ fn validate_buffer_descriptor(src: &LMFlowBuffer) -> crate::status::Result<Valid
             "buffer stride entries after ndim must be zero".into(),
         ));
     }
-
-    let dims = &src.shape[..ndim];
-    let strides = &src.strides[..ndim];
-    let element_size = packet::dtype_size(src.dtype);
-    if element_size == 0 {
-        return Err(Error::InvalidArg(format!(
-            "buffer dtype {} is unknown",
-            src.dtype
-        )));
-    }
-
-    let mut element_count = 1usize;
-    let mut min_offset = 0i128;
-    let mut max_offset = 0i128;
-    for (axis, (&dim, &stride)) in dims.iter().zip(strides).enumerate() {
-        if dim < 0 {
-            return Err(Error::InvalidArg(format!(
-                "buffer shape[{axis}] must not be negative, got {dim}"
-            )));
-        }
-        let dim = usize::try_from(dim)
-            .map_err(|_| Error::InvalidArg(format!("buffer shape[{axis}] is too large")))?;
-        element_count = element_count
-            .checked_mul(dim)
-            .ok_or_else(|| Error::InvalidArg("buffer element count overflow".into()))?;
-        let extent = (dim.saturating_sub(1) as i128)
-            .checked_mul(i128::from(stride))
-            .ok_or_else(|| Error::InvalidArg("buffer stride extent overflow".into()))?;
-        if extent < 0 {
-            min_offset = min_offset
-                .checked_add(extent)
-                .ok_or_else(|| Error::InvalidArg("buffer minimum offset overflow".into()))?;
-        } else {
-            max_offset = max_offset
-                .checked_add(extent)
-                .ok_or_else(|| Error::InvalidArg("buffer maximum offset overflow".into()))?;
-        }
-    }
-    let last_byte = max_offset
-        .checked_add(element_size.saturating_sub(1) as i128)
-        .ok_or_else(|| Error::InvalidArg("buffer byte extent overflow".into()))?;
-    if min_offset < isize::MIN as i128 || last_byte > isize::MAX as i128 {
-        return Err(Error::InvalidArg(format!(
-            "buffer address range [{min_offset}, {last_byte}] exceeds platform pointer offsets"
-        )));
-    }
-    if element_count > 0 && src.data.is_null() {
-        return Err(Error::InvalidArg(
-            "buffer data must be non-null for a non-empty shape".into(),
-        ));
-    }
-    if element_count > 0 {
-        let base = src.data as usize as i128;
-        let first_address = base
-            .checked_add(min_offset)
-            .ok_or_else(|| Error::InvalidArg("buffer start address overflow".into()))?;
-        let last_address = base
-            .checked_add(last_byte)
-            .ok_or_else(|| Error::InvalidArg("buffer end address overflow".into()))?;
-        if first_address < 0 || last_address > usize::MAX as i128 {
-            return Err(Error::InvalidArg(format!(
-                "buffer address range [{first_address}, {last_address}] is outside the platform address space"
-            )));
-        }
-    }
-    let byte_size = element_count
-        .checked_mul(element_size)
-        .ok_or_else(|| Error::InvalidArg("buffer logical byte count overflow".into()))?
-        .try_into()
-        .map_err(|_| Error::InvalidArg("buffer logical byte count exceeds u64".into()))?;
-
-    Ok(ValidatedBuffer {
-        dims,
-        strides,
-        element_size,
-        element_count,
-        byte_size,
-    })
+    packet::validate_strided_layout(
+        &src.shape[..ndim],
+        &src.strides[..ndim],
+        src.dtype,
+        src.data as *const c_void,
+    )
 }
 
 pub(super) fn fill_buffer_view(out: *mut LMFlowBuffer, view: BufferView) {
@@ -747,24 +669,19 @@ unsafe extern "C" fn release_uninitialized_allocation(user_data: *mut c_void) {
     }
     let mut owner = Box::from_raw(user_data as *mut BufferAllocationOwner);
     if let Some(allocation) = owner.allocation.take() {
-        if let Some(pool) = owner.pool.take() {
-            pool.release(allocation);
-        } else if !allocation.data.is_null() {
-            unsafe { std::alloc::dealloc(allocation.data, allocation.layout) };
-        }
+        buffer_pool::deallocate(allocation, owner.pool.take());
     }
 }
 
-fn allocate_buffer(layout: Layout) -> Option<(BufferAllocation, Option<Arc<BufferPool>>)> {
-    let pool = buffer_pool::active();
-    let allocation = pool.as_ref().map_or_else(
-        || BufferAllocation {
-            data: unsafe { std::alloc::alloc(layout) },
-            layout,
-        },
-        |pool| pool.take(layout),
-    );
-    (!allocation.data.is_null()).then_some((allocation, pool))
+unsafe fn parse_buffer_dims<'a>(fn_name: &str, ndim: i32, shape: *const i64) -> Option<&'a [i64]> {
+    if !(1..=packet::MAX_DIMS as i32).contains(&ndim) || shape.is_null() {
+        last_error::set(&format!(
+            "{fn_name}: ndim must be in 1..={}, and shape must be non-null",
+            packet::MAX_DIMS
+        ));
+        return None;
+    }
+    Some(std::slice::from_raw_parts(shape, ndim as usize))
 }
 
 #[no_mangle]
@@ -786,61 +703,26 @@ pub unsafe extern "C" fn lmflow_packet_new_buffer(
     out: *mut LMFlowBuffer,
 ) -> LMFlowPacket {
     guard_val(LMFlowPacket::default(), || {
-        if !(1..=packet::MAX_DIMS as i32).contains(&ndim) || shape.is_null() {
-            last_error::set(&format!(
-                "lmflow_packet_new_buffer: ndim must be in 1..={}, and shape must be non-null",
-                packet::MAX_DIMS
-            ));
+        let Some(dims) = parse_buffer_dims("lmflow_packet_new_buffer", ndim, shape) else {
             return LMFlowPacket::default();
-        }
-        let dims = std::slice::from_raw_parts(shape, ndim as usize);
-        let (shape_array, strides, total) = match BufferData::checked_layout(dims, dtype) {
-            Ok(layout) => layout,
+        };
+        let mut buffer = match BufferData::new(dims, dtype) {
+            Ok(buffer) => buffer,
             Err(error) => {
                 last_error::set(&error.to_string());
                 return LMFlowPacket::default();
             }
         };
-        let layout = match Layout::from_size_align(total.max(1), packet::dtype_alignment(dtype)) {
-            Ok(layout) => layout,
-            Err(_) => {
-                last_error::set("lmflow_packet_new_buffer: invalid allocation layout");
-                return LMFlowPacket::default();
-            }
+        let view = BufferView {
+            data: buffer.bytes.as_mut_ptr() as *mut c_void,
+            shape: buffer.shape,
+            strides: buffer.strides,
+            ndim: buffer.ndim,
+            dtype: buffer.dtype,
+            readonly: false,
         };
-        let Some((allocation, pool)) = allocate_buffer(layout) else {
-            last_error::set(&format!(
-                "lmflow_packet_new_buffer: cannot allocate {total} buffer bytes"
-            ));
-            return LMFlowPacket::default();
-        };
-        unsafe { std::ptr::write_bytes(allocation.data, 0, total) };
-        let owner = Box::new(BufferAllocationOwner {
-            allocation: Some(allocation),
-            pool,
-        });
-        let source = LMFlowBuffer {
-            data: owner.allocation.as_ref().unwrap().data as *mut c_void,
-            shape: shape_array,
-            strides,
-            ndim,
-            dtype,
-            flags: 0,
-            device: DEVICE_CPU,
-            reserved: [0; 2],
-        };
-        let user_data = Box::into_raw(owner) as *mut c_void;
-        let packet = lmflow_packet_adopt_buffer(
-            &source,
-            ts,
-            Some(release_uninitialized_allocation),
-            user_data,
-        );
-        if packet.owner.is_null() {
-            release_uninitialized_allocation(user_data);
-        } else if !out.is_null() {
-            std::ptr::write(out, source);
-        }
+        let packet = own_packet(Packet::from_builtin(Builtin::Buffer(buffer)).at(Timestamp(ts)));
+        fill_buffer_view(out, view);
         packet
     })
 }
@@ -854,14 +736,9 @@ pub unsafe extern "C" fn lmflow_packet_new_buffer_uninit(
     out: *mut LMFlowBuffer,
 ) -> LMFlowPacket {
     guard_val(LMFlowPacket::default(), || {
-        if !(1..=packet::MAX_DIMS as i32).contains(&ndim) || shape.is_null() {
-            last_error::set(&format!(
-                "lmflow_packet_new_buffer_uninit: ndim must be in 1..={}, and shape must be non-null",
-                packet::MAX_DIMS
-            ));
+        let Some(dims) = parse_buffer_dims("lmflow_packet_new_buffer_uninit", ndim, shape) else {
             return LMFlowPacket::default();
-        }
-        let dims = std::slice::from_raw_parts(shape, ndim as usize);
+        };
         let (shape_array, strides, total) = match BufferData::checked_layout(dims, dtype) {
             Ok(layout) => layout,
             Err(error) => {
@@ -869,25 +746,25 @@ pub unsafe extern "C" fn lmflow_packet_new_buffer_uninit(
                 return LMFlowPacket::default();
             }
         };
-        let layout = match Layout::from_size_align(total.max(1), packet::dtype_alignment(dtype)) {
-            Ok(layout) => layout,
-            Err(_) => {
-                last_error::set("lmflow_packet_new_buffer_uninit: invalid allocation layout");
-                return LMFlowPacket::default();
-            }
+        // Share the exact layout alignment as `AlignedBytes` so pooled storage is
+        // reused seamlessly between uninitialized and zeroed engine buffers, while
+        // keeping uninitialized memory behind `ExternalBuffer` (never `&[u8]`).
+        let Some(layout) = AlignedBytes::layout_for(total) else {
+            last_error::set("lmflow_packet_new_buffer_uninit: invalid allocation layout");
+            return LMFlowPacket::default();
         };
-        let Some((allocation, pool)) = allocate_buffer(layout) else {
+        let Some((allocation, pool)) = buffer_pool::allocate(layout) else {
             last_error::set(&format!(
                 "lmflow_packet_new_buffer_uninit: cannot allocate {total} buffer bytes"
             ));
             return LMFlowPacket::default();
         };
         let data = allocation.data;
-        let allocation = Box::new(BufferAllocationOwner {
+        let owner = Box::new(BufferAllocationOwner {
             allocation: Some(allocation),
             pool,
         });
-        let user_data = Box::into_raw(allocation) as *mut c_void;
+        let user_data = Box::into_raw(owner) as *mut c_void;
         let source = LMFlowBuffer {
             data: data as *mut c_void,
             shape: shape_array,
@@ -931,103 +808,20 @@ pub unsafe extern "C" fn lmflow_packet_from_buffer(
                 return LMFlowPacket::default();
             }
         };
-        let dims = validated.dims;
-        let Ok(mut b) = BufferData::new(dims, s.dtype) else {
-            last_error::set("lmflow_packet_from_buffer: invalid shape/dtype");
-            return LMFlowPacket::default();
-        };
-        // 拷进一份行优先连续的缓冲,支持**任意 strides** —— 转置、带步长切片、
-        // 甚至负步长的 numpy 视图都要拷对(否则静默数据损坏)。
-        if validated.element_count > 0 {
-            let esz = validated.element_size;
-            let ndim = dims.len();
-            if ndim >= 1 && esz > 0 {
-                let last = *dims.last().unwrap();
-                let last_stride = validated.strides[ndim - 1];
-                let row_bytes = (last as usize)
-                    .checked_mul(esz)
-                    .expect("validated buffer byte count");
-                let n_rows = validated.element_count / last.max(1) as usize;
-                let src_base = s.data as *const u8;
-                let dst_base = b.bytes.as_mut_ptr();
-                // 先判**整块连续**(strides 恰好是紧密行优先布局),一次拷完。
-                //
-                // 下面的通用路径以「最后一维 = 一行」为单位搬运,而 HWC 图像的最后一维
-                // 正是通道数(2/3/4)—— 于是 1920x1080x2 的帧会退化成 200 万次 2 字节
-                // 拷贝,实测 6.7ms、约 600MB/s,比 memcpy 慢约 30 倍。而 numpy 传进来的
-                // 数组绝大多数是连续的,这条快路径覆盖的正是最常见也最大的那些。
-                let packed = {
-                    let mut expected = esz as i64;
-                    let mut ok = true;
-                    for d in (0..ndim).rev() {
-                        if validated.strides[d] != expected {
-                            ok = false;
-                            break;
-                        }
-                        // dims 的乘积已被 BufferData::new 验证过(它据此分配了 b.bytes),
-                        // 故此处不会溢出;仍用 checked 以防将来放宽校验。
-                        match expected.checked_mul(dims[d]) {
-                            Some(next) => expected = next,
-                            None => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    ok
-                };
-                if packed {
-                    // 与通用路径读取的字节区间完全相同(n_rows * row_bytes == b.bytes.len()),
-                    // 故安全性无差别。
-                    std::ptr::copy_nonoverlapping(src_base, dst_base, b.bytes.len());
-                } else {
-                    // 里程表遍历外层维度索引,按完整 strides 求每行源偏移。
-                    let mut idx = vec![0i64; ndim - 1];
-                    for r in 0..n_rows {
-                        let mut source_offset = 0i128;
-                        for (d, &ix) in idx.iter().enumerate() {
-                            source_offset += i128::from(ix) * i128::from(validated.strides[d]);
-                        }
-                        let source_offset =
-                            isize::try_from(source_offset).expect("validated source offset");
-                        let dofs = r * row_bytes;
-                        if dofs + row_bytes <= b.bytes.len() {
-                            if last_stride == esz as i64 {
-                                // 最后一维连续:整行拷
-                                std::ptr::copy_nonoverlapping(
-                                    src_base.offset(source_offset),
-                                    dst_base.add(dofs),
-                                    row_bytes,
-                                );
-                            } else {
-                                // 最后一维也跳跃(转置/步长切片/负步长):逐元素拷
-                                for k in 0..last {
-                                    let element_offset = source_offset as i128
-                                        + i128::from(k) * i128::from(last_stride);
-                                    std::ptr::copy_nonoverlapping(
-                                        src_base.offset(
-                                            isize::try_from(element_offset)
-                                                .expect("validated element offset"),
-                                        ),
-                                        dst_base.add(dofs + (k as usize) * esz),
-                                        esz,
-                                    );
-                                }
-                            }
-                        }
-                        // 里程表 +1(最右外层维先进位)
-                        for d in (0..ndim - 1).rev() {
-                            idx[d] += 1;
-                            if idx[d] < dims[d] {
-                                break;
-                            }
-                            idx[d] = 0;
-                        }
-                    }
-                }
+        let buffer = match packet::copy_strided_to_owned(
+            s.data as *const u8,
+            validated.dims,
+            validated.strides,
+            s.dtype,
+            validated.element_count,
+        ) {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                last_error::set(&format!("lmflow_packet_from_buffer: {error}"));
+                return LMFlowPacket::default();
             }
-        }
-        own_packet(Packet::from_builtin(Builtin::Buffer(b)).at(Timestamp(ts)))
+        };
+        own_packet(Packet::from_builtin(Builtin::Buffer(buffer)).at(Timestamp(ts)))
     })
 }
 

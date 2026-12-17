@@ -144,7 +144,7 @@ impl Poller {
         loop {
             // Capture before checking the queue, closure, or delegated work so a
             // concurrent producer cannot notify just before we begin waiting.
-            let before = self.graph.activity_gen_pub();
+            let before = self.graph.activity_gen();
             if let Some(packet) = self.inner.pop(&self.graph) {
                 return Ok(Some(packet));
             }
@@ -168,14 +168,14 @@ impl Poller {
                 return Ok(None);
             }
             // Do not let a continuously ready delegated executor bypass timeout.
-            if self.graph.remaining_for_poller(deadline).is_none() {
+            if self.graph.remaining(deadline).is_none() {
                 return Err(Error::Timeout);
             }
             if self.graph.pump_step() {
                 continue;
             }
-            match self.graph.remaining_for_poller(deadline) {
-                Some(duration) => self.graph.wait_activity_since_pub(before, duration),
+            match self.graph.remaining(deadline) {
+                Some(duration) => self.graph.wait_activity_since(before, duration),
                 None => return Err(Error::Timeout),
             }
         }

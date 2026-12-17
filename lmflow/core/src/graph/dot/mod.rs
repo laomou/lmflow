@@ -27,7 +27,8 @@ impl GraphInner {
             .collect::<Vec<_>>();
         let mut port_candidates = Vec::new();
         for (node_id, node) in self.nodes.iter().enumerate() {
-            for (port, &edge) in node.inputs.iter().enumerate() {
+            for (port, input) in node.input_ports.iter().enumerate() {
+                let edge = input.edge;
                 let stats = self
                     .input_queue_stats_at(node_id, port, now_us)
                     .expect("node input port exists");
@@ -100,13 +101,15 @@ impl GraphInner {
                         .unwrap_or(0)
                 };
                 let blocked_ports = node
-                    .input_queue_stats
+                    .input_ports
                     .iter()
-                    .filter(|stats| stats.blocked_since_us.load(Ordering::Relaxed) != 0)
+                    .filter(|input| input.stats.is_blocked(Ordering::Relaxed))
                     .count() as u64;
                 let waiting_ports = waiting[node_id].len() as u64;
-                let queued = (0..node.input_queues.len())
-                    .map(|port| node.queue_len(port))
+                let queued = node
+                    .input_ports
+                    .iter()
+                    .map(super::InputPort::queue_len)
                     .sum::<usize>() as u64;
                 let outgoing_drops = node
                     .outputs
@@ -158,19 +161,21 @@ impl GraphInner {
             .collect::<Vec<_>>();
         let mut stack = active_roots
             .iter()
-            .filter_map(|(node, port)| self.edges[self.nodes[*node].inputs[*port]].producer)
+            .filter_map(|(node, port)| {
+                self.edges[self.nodes[*node].input_ports[*port].edge].producer
+            })
             .collect::<Vec<_>>();
         for (node, port) in active_roots {
             analysis
                 .pressure_edges
-                .insert(self.nodes[node].inputs[port]);
+                .insert(self.nodes[node].input_ports[port].edge);
             analysis.pressure_nodes.insert(node);
         }
         while let Some(node) = stack.pop() {
             if !analysis.pressure_nodes.insert(node) {
                 continue;
             }
-            for &edge in &self.nodes[node].inputs {
+            for edge in self.nodes[node].input_ports.iter().map(|input| input.edge) {
                 if self.edges[edge].is_graph_input {
                     analysis.pressure_edges.insert(edge);
                     continue;
@@ -195,7 +200,7 @@ impl GraphInner {
             NodeRunState::Error
         } else if node.stats.in_flight.load(Ordering::Relaxed) > 0 {
             NodeRunState::Running
-        } else if node.is_source() && node.source_waiting.load(Ordering::SeqCst) {
+        } else if node.is_source() && node.source.is_waiting() {
             NodeRunState::WaitingSource
         } else if closed {
             NodeRunState::Closed
@@ -216,9 +221,9 @@ impl GraphInner {
                 _ => {}
             }
             hotspots.blocked += node
-                .input_queue_stats
+                .input_ports
                 .iter()
-                .filter(|stats| stats.blocked_since_us.load(Ordering::Relaxed) != 0)
+                .filter(|input| input.stats.is_blocked(Ordering::Relaxed))
                 .count();
             hotspots.waiting += self.dot_waiting_ports(node_id).len();
         }
@@ -419,12 +424,13 @@ impl GraphInner {
                 COLORS[n.executor % COLORS.len()].to_string()
             };
             let capacities = n
-                .input_queue_capacity
+                .input_ports
                 .iter()
                 .enumerate()
-                .map(|(port, capacity)| {
-                    let value =
-                        capacity.map_or_else(|| "unbounded".to_string(), |value| value.to_string());
+                .map(|(port, input)| {
+                    let value = input
+                        .capacity
+                        .map_or_else(|| "unbounded".to_string(), |value| value.to_string());
                     format!(
                         "{}={value}",
                         truncate_label(n.in_ports.name(port).unwrap_or("?"), PORT_LABEL_CHARS)
@@ -483,24 +489,20 @@ impl GraphInner {
                 let mut block_events = 0u64;
                 let mut total_blocked_us = 0u64;
                 let mut blocked_ports = 0usize;
-                for port in 0..n.input_queues.len() {
-                    let queue = &n.input_queue_stats[port];
-                    queued_bytes = queued_bytes
-                        .saturating_add(n.input_queue_bytes[port].load(Ordering::Relaxed));
+                for input in &n.input_ports {
+                    let queue = &input.stats;
+                    queued_bytes =
+                        queued_bytes.saturating_add(input.queued_bytes(Ordering::Relaxed));
                     peak_bytes =
                         peak_bytes.saturating_add(queue.peak_bytes.load(Ordering::Relaxed));
                     block_events =
                         block_events.saturating_add(queue.block_events.load(Ordering::Relaxed));
-                    total_blocked_us = total_blocked_us
-                        .saturating_add(queue.blocked_total_us.load(Ordering::Relaxed));
-                    let since = queue.blocked_since_us.load(Ordering::Relaxed);
-                    if since != 0 {
+                    let now_us = snapshot_us.expect("statistics snapshot timestamp exists");
+                    if queue.is_blocked(Ordering::Relaxed) {
                         blocked_ports += 1;
-                        let now_us = snapshot_us.expect("statistics snapshot timestamp exists");
-                        total_blocked_us = total_blocked_us.saturating_add(
-                            now_us.saturating_sub(since.saturating_sub(1)).max(0) as u64,
-                        );
                     }
+                    total_blocked_us = total_blocked_us
+                        .saturating_add(queue.total_blocked_us(now_us, Ordering::Relaxed));
                 }
                 let errs = st.errors.load(Ordering::Relaxed);
                 if let Some(rank) = analysis
@@ -527,27 +529,14 @@ impl GraphInner {
                     || errs > 0;
                 extra.push_str(&format!("\n{}", node_state.label()));
                 if node_state == NodeRunState::WaitingSource {
-                    let reason = match n.source_wait_reason.load(Ordering::Relaxed) {
-                        1 => "rate",
-                        2 => "source_yield",
-                        3 => "rate + source_yield",
-                        _ => "scheduled wake",
-                    };
-                    let deadline = n.source_wake_deadline_us.load(Ordering::Relaxed);
-                    let remaining = if deadline == 0 {
-                        0
-                    } else {
-                        deadline
-                            .saturating_sub(
-                                snapshot_us.expect("statistics snapshot timestamp exists"),
-                            )
-                            .max(0) as u64
-                    };
+                    let wait = n
+                        .source
+                        .wait_snapshot(snapshot_us.expect("statistics snapshot timestamp exists"));
                     extra.push_str(&format!(
                         " · {} remaining · {}\nyield {}×",
-                        duration_us(remaining),
-                        reason,
-                        n.source_yield_count.load(Ordering::Relaxed),
+                        duration_us(wait.remaining_us),
+                        wait.reason_label,
+                        wait.yield_count,
                     ));
                 }
                 if self.stats_level != StatsLevel::Off
@@ -630,10 +619,10 @@ impl GraphInner {
                 if errs > 0 {
                     extra.push_str(&format!(" · {errs} err (+{})", delta.errors));
                 }
-                if diagnostics && !n.input_queues.is_empty() {
+                if diagnostics && !n.input_ports.is_empty() {
                     let waiting_ports = self.dot_waiting_ports(i);
                     extra.push_str("\nports:");
-                    for port in 0..n.input_queues.len() {
+                    for port in 0..n.input_ports.len() {
                         let queue = self
                             .input_queue_stats_at(
                                 i,
@@ -1112,7 +1101,7 @@ impl GraphInner {
         interval: Option<&DotInterval>,
         analysis: Option<&DotAnalysis>,
     ) -> String {
-        let edge = self.nodes[node].inputs[port];
+        let edge = self.nodes[node].input_ports[port].edge;
         let edge_name = &self.edges[edge].name;
         let edge_label = escape_dot(&truncate_label(edge_name, PORT_LABEL_CHARS));
         let Some(snapshot_us) = snapshot_us else {
@@ -1214,22 +1203,19 @@ impl GraphInner {
 
     fn dot_waiting_ports(&self, node_id: usize) -> std::collections::BTreeSet<usize> {
         let node = &self.nodes[node_id];
-        let blocked_ports = (0..node.input_queues.len())
-            .filter(|&port| {
-                !node.input_is_back_edge[port]
-                    && node.input_queue_stats[port]
-                        .blocked_since_us
-                        .load(Ordering::Relaxed)
-                        != 0
-            })
+        let blocked_ports = node
+            .input_ports
+            .iter()
+            .enumerate()
+            .filter(|(_, input)| !input.is_back_edge && input.stats.is_blocked(Ordering::Relaxed))
+            .map(|(port, _)| port)
             .collect::<Vec<_>>();
         if blocked_ports.is_empty() {
             return std::collections::BTreeSet::new();
         }
         let is_empty_open = |port: usize| {
-            !node.input_is_back_edge[port]
-                && !node.input_closed[port].load(Ordering::Relaxed)
-                && node.queue_len(port) == 0
+            let input = &node.input_ports[port];
+            !input.is_back_edge && !input.is_closed(Ordering::Relaxed) && input.queue_len() == 0
         };
         match &node.policy {
             InputPolicy::Immediate => std::collections::BTreeSet::new(),

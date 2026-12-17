@@ -43,15 +43,6 @@ fn rust_and_c_observers_reject_registration_after_start() {
             .code(),
         code::STATE
     );
-    // The compatibility escape hatch must enforce the same rule.
-    assert_eq!(
-        graph
-            .inner()
-            .add_observer_fn("out", std::sync::Arc::new(|_| {}), false)
-            .unwrap_err()
-            .code(),
-        code::STATE
-    );
     graph.close_all_inputs();
     graph.wait_done().unwrap();
     unsafe {
