@@ -8,59 +8,104 @@ Three artifacts ship from one version number: the `lmflow` crate on crates.io, t
 `pylmflow` wheel on PyPI (imported as `lmflow`), and the per-platform native SDK attached
 to each GitHub Release.
 
-## [Unreleased]
+## [0.4.2] — 2026-12-17
+
+### Changed
+
+- **Centralized graph lifecycle, close admission, and output subscription contracts.** Rust now
+  owns graph close/free admission, host callback quiescence, and output subscriptions
+  (`OutputSubscription`), removing the duplicate C++ active-call barrier and centralizing the
+  Python native callback execution boundary. Reentrant `Graph.close()` calls from any host
+  callback (kernel, observer, wakeup, create, or contract) are rejected consistently instead of
+  deadlocking.
+
+- **Tightened Rust core module seams and unified N-D buffer internals.** Removed the internal
+  `Graph::inner()` escape hatch and shallow `graph/api.rs` pass-through wrappers, promoted needed
+  introspection queries onto `Graph`, and kept `GraphInner`/`NodeId`/`EdgeId`/`executor`
+  crate-private. Unified N-D `BUFFER` descriptor validation, strided copy, and pooled allocation
+  across `packet`, `ffi/packet`, and `mat`, and decoupled `executor` from `graph` behind a
+  crate-private seam while keeping C ABI v4 and C++/Python/CLI interfaces unchanged.
 
 ### Fixed
 
-- **Python C ABI callback trampolines contain all exceptions.** Kernel construction/destruction, contract and lifecycle callbacks, NumPy buffer release, graph observers/wakeups, and logging now catch standard and non-standard exceptions before they can cross the C ABI boundary. Regression tests inject both exception kinds at every callback stage.
+- **Graph lifecycle, close, and cancellation hardening.** Fixed concurrent `Graph.close()`,
+  free, wait, and cancel races, GIL/`state_mutex_` lock inversion, async driver and iterator
+  teardown races, premature `KernelPhase::Close` on cancelled startup, and `wait_done` returning
+  open-input errors after kernel aborts or completed cancellations. Opaque FFI graph handles now
+  wait for admitted operations during free while preserving error string lifetimes, and
+  `lmflow_graph_init_from_yaml[_file]` no longer holds graph slot locks across I/O or callbacks.
 
-- **Timestamp-bound subscriber state tracks remaining pollers and observers.** Dropping the last timestamp-bound poller clears the scheduler fast-path flag only when no other timestamp-bound poller or observer remains, restoring timestamp-bound publication without races.
+- **Output subscription and timestamp-bound delivery.** Dropping the last timestamp-bound poller
+  clears the scheduler fast-path flag only when no other timestamp-bound poller or observer
+  remains. `OutputSubscription` seals queues on close, unblocks producers, preserves terminal
+  `Done` delivery under `PollerOverflow::Block` without duplicating explicit `Done` bounds, and
+  invokes callbacks outside registry locks.
 
-- **DOT output escapes control characters in labels and identifiers.** Newlines, carriage returns, tabs, and other control characters are encoded without changing intentional literal backslash sequences, with unit and Graphviz-backed regressions.
+- **Executor startup, scheduling stats, and timeout arithmetic.** Executor startup is now
+  transactional: worker creation failures return an error before entering `Running`, roll back
+  partially started thread pools, and leave the graph retryable from `Initialized`. Executor
+  queued statistics now include delayed tasks, and graph/poller waits avoid `Instant::now() +
+  timeout` overflow panics on large timeouts.
 
-- **Native FFmpeg release archives record their exact runtime ABI requirements.** `FFMPEG-ABI.txt` lists build-time versions and each media plugin's required shared-library ABI majors; documentation now distinguishes the FFmpeg 5.1+ build minimum from runtime compatibility and the separate Python FFmpeg 7.x loader.
+- **Graph configuration, subgraph expansion, metadata comparison, and YAML parameters.** Rejected
+  `source_rate` with parallel `max_in_flight`, duplicate subgraph boundary names, and duplicate
+  graph outputs; resolved contradictory `sync_set` + `back_edges` validation; enforced
+  `check_supported()` via the Rust API; prevented cross-boundary subgraph port collisions and
+  ignored instance fields; compared mixed `i64`/`f64` metadata exactly without `f64` precision
+  loss; avoided wrapping out-of-range unsigned YAML integers in Rust `i64` accessors; and ignored
+  placeholder-like text inside YAML comments while preserving quoted, flow, and block scalar
+  substitution.
 
-- **Python log callback replacement is GIL-safe and interpreter-safe.** Replacing or clearing the callback releases the GIL while the native runtime waits for in-flight dispatches, and the previous callable stays alive until quiescence. The global callback reference is released during `atexit` rather than by a static destructor after interpreter finalization, preventing replacement deadlocks and shutdown crashes.
+- **DOT output escaping and summary formatting.** DOT output escapes control characters, route
+  predicates, and runtime/queue labels without changing intentional literal backslash sequences,
+  and fixes double-escaped newlines in `GraphPlan::to_dot` and `DotAnalysis::summary`.
 
-- **Executor startup is now transactional.** Worker creation failures return an error before the graph enters `Running`; partially started thread pools are stopped, drained, and joined, earlier executors are rolled back, and the graph can retry from `Initialized` without leaked workers or unserviceable queues.
+- **Host callbacks, side packets, and tracing.** Core log callback replacement quiesces in-flight
+  dispatches; wakeup callback panic logging releases the callback mutex before invoking the host
+  log callback; replacing a graph side packet drops the previous packet outside graph locks; and
+  trace thread metadata is bounded by ring capacity.
 
-- **Wakeup callback panic logging no longer holds the wakeup callback mutex.** The callback lock is released before the host log callback runs, so a log callback can safely wait for another thread that clears or replaces the wakeup callback.
+- **C ABI, plugin SDK, Mat, and concurrent packet safety.** `lmflow_packet_as_buffer`,
+  `lmflow_packet_make_mutable_buffer`, poller, runner, and option FFI functions reject null
+  output pointers before inspecting or mutating state; concurrent packet cloning is thread-safe;
+  `RegisterKernelPlugin` bounds-checks `api->struct_size` before reading fields; `Mat::FromPacket`
+  avoids leaking local packets on error; `make_mutable` avoids stale pointers on unwind; empty
+  Mat ROIs keep the parent pointer instead of forming out-of-allocation pointers; and
+  `lmflow_kernel_runner_set_side_packet` packet ownership is explicitly documented and tested.
 
-- **Replacing a graph side packet no longer runs release callbacks under graph locks.** The previous
-  packet is dropped after the side-packet and lifecycle guards are released, so an external buffer
-  release callback can safely re-enter `lmflow_graph_set_side_packet` instead of deadlocking.
+- **Python bindings callback isolation, GIL, and argument validation.** Python C ABI callback
+  trampolines catch Python, standard C++, and non-standard exceptions at every boundary; log
+  callback replacement is GIL-safe and releases global references during `atexit`; `KernelRunner`
+  releases the GIL across native C ABI calls; wakeup callback registration validates callables,
+  guards against reentrant and finalizer deadlocks, and rolls back cleanly on error; timeout
+  arguments (`Poller.next`, `Graph.wait_done`, `Graph.wait_until_idle`) and
+  `Context.source_yield` reject NaN, infinities, negatives, and millisecond overflow; and
+  Python 3.8 async driver and test compatibility is preserved.
 
-- **KernelRunner side-packet ownership is explicit.** The C ABI documentation now states that
-  `lmflow_kernel_runner_set_side_packet` consumes the packet on success and error, including invalid
-  runner handles and side-packet names; C ABI regressions verify exactly-once release on those paths.
+- **FFmpeg audio/video codecs, media I/O, and runtime ABI manifests.** `VideoEncode` preserves
+  input variable-frame-rate timestamps, rejects duplicate or decreasing timestamps, and attributes
+  packet durations accurately under lookahead; `VideoDecode` supplies nominal fallback timestamps
+  for PTS-less initial frames; audio resamplers drain on format, channel-layout, and timestamp
+  transitions using a cumulative sample clock while propagating final AVIO flush failures;
+  `AudioCapture` handles 0-sample priming frames, avoids `S64` conversion UB, propagates drain
+  errors, and guards against 0-byte `memcpy`; audio decoder timestamps and AVIO seek/write extents
+  guard against integer overflow; and native FFmpeg release archives now record exact runtime
+  shared-library ABI requirements in `FFMPEG-ABI.txt`.
 
-- **Packet buffer view FFI rejects null output pointers.** `lmflow_packet_as_buffer`
-  and `lmflow_packet_make_mutable_buffer` now fail before inspecting or mutating
-  the packet, so a rejected request leaves packet storage and ownership unchanged.
+- **Image sequences, OpenCV, and C++ base kernels.** `ParseSequencePattern` accepts plain `%d`
+  placeholders; `ImageSequenceRead` rejects index overflow instead of silently truncating;
+  `ImageSequenceWrite` defers sequence index exhaustion until an additional frame exceeds the
+  pattern range; OpenCV `CvWrap`, `CvView`, and `CvMutable` validate 2D dimensions and
+  row/pixel/channel strides; and C++ base kernels and `flow.hpp` add CPU-device, null-data,
+  overflow, and `Filter` timestamp checks.
 
-- **`VideoEncode` preserves input presentation timestamps and gaps.** Output PTS is normalized to the
-  first frame and retains variable-frame-rate cadence instead of being rebuilt from the frame index.
-  Duplicate or decreasing timestamps are rejected, and the final frame uses the nominal duration from
-  `video.fps_num` / `video.fps_den`. Video decoder fallback timestamps now use the same correct nominal
-  frame duration.
-
-- **Empty Mat ROIs no longer form out-of-allocation pointers.** ROI views with zero width,
-  zero height, or zero HWC channels keep the parent data pointer because they contain no
-  elements to address.
-
-- **Python timeout arguments reject NaN, infinities, negatives, and millisecond overflow.**
-  `Poller.next`, `Graph.wait_done`, and `Graph.wait_until_idle` now validate timeout values
-  before converting them to integer milliseconds, avoiding undefined behavior.
-
-- **OpenCL adapter hardens dispatch and resource lifetimes.** Invalid `DispatchSpec.work_dim`
-  values and zero global work sizes are rejected before allocation; context construction,
-  kernel caches, image pooling, and mapped handoffs now release or safely retain resources on
-  allocation and driver failures. Failed unmaps no longer return still-mapped buffers to the
-  pool.
-
-- **OpenCV adapter validates buffer layouts before wrapping.** `CvWrap`, `CvView`, and
-  `CvMutable` now reject negative or undersized row strides and non-contiguous pixel/channel
-  strides instead of constructing an invalid `cv::Mat`. Row-padded images remain supported.
+- **Vulkan and OpenCL GPU adapters.** Vulkan validates dispatch dimensions and device limits,
+  cleans up partial context construction and failed submits, makes pipeline/command/image/staging/
+  mapped rollback and retirement non-throwing and transactional, and prevents fan-out
+  `DownloadMapped`/`Download` single-map violations. OpenCL rejects invalid `DispatchSpec.work_dim`
+  values and zero global work sizes before allocation and hardens context, kernel cache, image
+  pool, and failed-unmap lifetimes. Both adapters validate CPU device, null data, and image
+  validity in `Upload`/`Download`/`Enqueue`.
 
 ## [0.4.1] — 2026-12-11
 
@@ -674,6 +719,7 @@ cross-compilation to Android / iOS / HarmonyOS.
 Note: the `v0.1.0` git tag and its GitHub Release were removed after publication; the
 crates.io and PyPI artifacts remain available.
 
+[0.4.2]: https://github.com/laomou/lmflow/releases/tag/v0.4.2
 [0.4.1]: https://github.com/laomou/lm-flow/releases/tag/v0.4.1
 [0.4.0]: https://github.com/laomou/lm-flow/releases/tag/v0.4.0
 [0.3.3]: https://github.com/laomou/lm-flow/releases/tag/v0.3.3
