@@ -21,7 +21,7 @@ class TestRunnerPendingInputs(unittest.TestCase):
                 with runner:
                     if started:
                         runner.start()
-                    runner.add_input(0, source, ts=0)
+                    runner.add_input(0, lmflow.Packet.from_numpy(source, copy=False), ts=0)
                     self.assertFalse(source.flags.writeable)
                 self.assertTrue(source.flags.writeable)
                 del source

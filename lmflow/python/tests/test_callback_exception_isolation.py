@@ -154,7 +154,7 @@ class TestCallbackExceptionIsolation(unittest.TestCase):
         for kind, _ in FAULTS:
             with self.subTest(kind=kind):
                 source = np.arange(8, dtype=np.float32)
-                packet = lmflow.Packet.from_numpy(source)
+                packet = lmflow.Packet.from_numpy(source, copy=False)
                 self.assertFalse(source.flags.writeable)
                 _native._arm_callback_fault("numpy.release", kind)
                 del packet
@@ -164,8 +164,8 @@ class TestCallbackExceptionIsolation(unittest.TestCase):
 
     def test_numpy_release_fault_waits_for_the_final_reference(self):
         source = np.arange(8, dtype=np.float32)
-        first = lmflow.Packet.from_numpy(source)
-        second = lmflow.Packet.from_numpy(source)
+        first = lmflow.Packet.from_numpy(source, copy=False)
+        second = lmflow.Packet.from_numpy(source, copy=False)
         _native._arm_callback_fault("numpy.release", "std")
         del first
         gc.collect()

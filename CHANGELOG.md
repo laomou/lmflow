@@ -8,6 +8,16 @@ Three artifacts ship from one version number: the `lmflow` crate on crates.io, t
 `pylmflow` wheel on PyPI (imported as `lmflow`), and the per-platform native SDK attached
 to each GitHub Release.
 
+## [Unreleased]
+
+### Changed
+
+- **NumPy packet ingestion is copy-by-default.** `Packet.from_numpy(array, copy=True)` and
+  bare ndarray `send`/`emit` paths now copy into engine-owned storage, isolating packets
+  from writes through pre-existing writable aliases. Explicit `Packet.from_numpy(array,
+  copy=False)` retains aligned zero-copy adoption; callers must prevent aliases from mutating
+  the shared allocation while a packet retains it.
+
 ## [0.4.2] — 2026-12-17
 
 ### Changed

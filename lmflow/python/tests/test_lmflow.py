@@ -1280,7 +1280,7 @@ class TestNumpy(unittest.TestCase):
             with graph(one_node("PassThroughKernel")) as g:
                 out = g.add_poller("out")
                 g.start()
-                g.input("in").send(view, ts=0)
+                g.input("in").send(lmflow.Packet.from_numpy(view, copy=False), ts=0)
                 got = out.next(timeout=5.0).as_numpy()
                 self.assertTrue(np.array_equal(got, view), f"{name} values must be preserved")
                 self.assertEqual(
@@ -1336,13 +1336,31 @@ output_ports: [out]
             g.close_all_inputs()
             g.wait_done(timeout=5.0)
 
-    def test_send_ndarray_adopts_zero_copy_and_restores_writeability(self):
+    def test_send_ndarray_copies_by_default_to_isolate_aliases(self):
+        with graph(one_node("PassThroughKernel")) as g:
+            out = g.add_poller("out")
+            g.start()
+            src = np.arange(6, dtype=np.int32).reshape(2, 3)
+            alias = src.view()
+
+            g.input("in").send(src, ts=0)
+            self.assertTrue(src.flags.writeable)
+            self.assertTrue(alias.flags.writeable)
+
+            alias[0, 0] = 99
+            arr = out.next(timeout=5.0).as_numpy()
+            self.assertFalse(np.shares_memory(arr, src))
+            self.assertEqual(arr.tolist(), [[0, 1, 2], [3, 4, 5]])
+            g.close_all_inputs()
+            g.wait_done(timeout=5.0)
+
+    def test_send_ndarray_packet_adopts_zero_copy_and_restores_writeability(self):
         with graph(one_node("PassThroughKernel")) as g:
             out = g.add_poller("out")
             g.start()
             src = np.arange(6, dtype=np.int32).reshape(2, 3)
             address = src.__array_interface__["data"][0]
-            g.input("in").send(src, ts=0)
+            g.input("in").send(lmflow.Packet.from_numpy(src, copy=False), ts=0)
             self.assertFalse(src.flags.writeable, "adopted ndarray must be frozen while retained")
             with self.assertRaises(ValueError):
                 src[0, 0] = 99
@@ -1351,7 +1369,7 @@ output_ports: [out]
             self.assertEqual(
                 arr.__array_interface__["data"][0],
                 address,
-                "send(ndarray) must adopt the original allocation without copying",
+                "send(Packet.from_numpy(..., copy=False)) must adopt without copying",
             )
             g.close_all_inputs()
             g.wait_done(timeout=5.0)
@@ -1361,7 +1379,7 @@ output_ports: [out]
     def test_from_numpy_preserves_original_readonly_state(self):
         src = np.arange(4, dtype=np.uint8)
         src.setflags(write=False)
-        packet = lmflow.Packet.from_numpy(src)
+        packet = lmflow.Packet.from_numpy(src, copy=False)
         self.assertFalse(src.flags.writeable)
         self.assertEqual(
             packet.as_numpy().__array_interface__["data"][0],
@@ -1376,7 +1394,7 @@ output_ports: [out]
             g.start()
             src = np.array([0, 1, 2, 3], dtype=np.uint8)
             source_address = src.__array_interface__["data"][0]
-            g.input("in").send(src, ts=0)
+            g.input("in").send(lmflow.Packet.from_numpy(src, copy=False), ts=0)
             arr = out.next(timeout=5.0).as_numpy()
             self.assertEqual(arr.tolist(), [255, 254, 253, 252])
             self.assertEqual(src.tolist(), [0, 1, 2, 3])
@@ -1404,7 +1422,7 @@ input_ports: [in]
         ) as g:
             g.start()
             src = np.arange(8, dtype=np.int16)
-            g.input("in").send(src, ts=0)
+            g.input("in").send(lmflow.Packet.from_numpy(src, copy=False), ts=0)
             try:
                 self.assertTrue(NUMPY_HOLD_STARTED.wait(timeout=5.0))
                 self.assertFalse(src.flags.writeable)
@@ -1424,7 +1442,7 @@ input_ports: [in]
             g.close_all_inputs()
             src = np.arange(4, dtype=np.uint8)
             with self.assertRaises(RuntimeError):
-                inp.send(src, ts=0)
+                inp.send(lmflow.Packet.from_numpy(src, copy=False), ts=0)
             self.assertTrue(
                 src.flags.writeable,
                 "a rejected send still consumes the Packet and must release its ndarray owner",
@@ -1435,7 +1453,7 @@ input_ports: [in]
             g.start()
             g.pause()
             src = np.arange(4, dtype=np.uint8)
-            g.input("in").send(src, ts=0)
+            g.input("in").send(lmflow.Packet.from_numpy(src, copy=False), ts=0)
             self.assertFalse(src.flags.writeable)
             g.cancel()
             with self.assertRaises(RuntimeError):

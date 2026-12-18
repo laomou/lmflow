@@ -72,9 +72,11 @@ Passing a borrowed input packet during its callback retains a separate engine
 reference, so it can be forwarded safely to several outputs. To mutate a borrowed
 input's buffer or metadata, first obtain ownership with ``Context.take_input``.
 
-Passing an ndarray to ``send`` or ``Packet.from_numpy`` is zero-copy. The supplied
+Passing an ndarray to ``send`` or ``Packet.from_numpy`` copies it by default, so
+existing aliases cannot mutate packet storage. For explicit zero-copy, create
+``Packet.from_numpy(array, copy=False)`` and send that Packet. In that path the supplied
 array is marked read-only while any Packet reference retains it, then its original
-writeability is restored. Do not mutate the same allocation through another alias
+writeability is restored; you must not mutate the same allocation through another alias
 while the graph owns it. Kernels that request a writable packet view use copy-on-write,
 so Python-owned input storage is never modified by the engine.
 

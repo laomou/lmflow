@@ -205,8 +205,8 @@ typedef struct {
 拷贝和 CoW 生成的 `BUFFER` 都至少满足 dtype 自然对齐(`lmflow_dtype_align`),因此 C++
 算子可安全把 `data` 强转为对应基本类型指针。零拷贝 `adopt_buffer` 的非空描述符也必须满足:
 基址按 dtype 对齐,且 `shape[i] > 1` 的轴步长是 `lmflow_dtype_align(dtype)` 的倍数;
-不满足时 adopt 失败且不接管所有权。Python `from_numpy` 对不满足条件的视图先复制到对齐缓冲,
-对齐的 numpy / `cv::Mat` 仍可**零拷贝**包住同一块内存。
+不满足时 adopt 失败且不接管所有权。Python `from_numpy` 默认复制,只有显式 `copy=False`
+且对齐的 numpy / `cv::Mat` 才**零拷贝**包住同一块内存;非对齐视图始终先复制到对齐缓冲。
 
 Rust 原生 `Mat` 是这层描述符的类型化 API,不是新的 **Payload** 类型:它仍以
 `LMFLOW_TYPE_BUFFER` 进入 **Packet**,复用同一份存储、引用计数、时间戳和元数据。首版限定 CPU
@@ -1367,18 +1367,22 @@ injection。`bindings.cc` 里的 kernel、observer、wakeup、log、NumPy releas
 `LMFLOW_TYPE_HOST_OBJECT`(7 号)已预留但**未启用**。若将来开放,应利用「引擎在 init
 阶段已知每个节点算子语言」这一点,直接拒绝「原生对象端口接到异语言算子」的拓扑。
 
-### 8.5 零拷贝的正确写法
+### 8.5 NumPy 拷贝与零拷贝的正确写法
 
-对齐的 numpy / `cv::Mat` 通过 external buffer adoption 零拷贝进入图。绑定层持有 ndarray
-引用并把传入数组临时标成只读；最后一个 Packet 引用归零时，释放回调先获取 GIL，再恢复
-原 writeable 标志并 `Py_DECREF`。若字节切片或任意 strides 视图导致基址/有效步长不满足 dtype
-自然对齐，绑定层改用 `from_buffer` 复制到对齐缓冲，原数组保持可写且不建立 adoption owner。
-引擎的队列丢弃/清空路径保证在释放队列锁后才触发释放回调，因此回调可安全重入
-`Poller::is_empty` / `input_queue_stats` 等查询。所有可能等待引擎线程的 Python API 都必须释放
-GIL，否则工作线程最终释放 ndarray 时会与宿主互等。
+`Packet.from_numpy(array, copy=True)` 和直接 `send(array)` 默认复制输入。numpy 的可写标志
+属于单个视图，绑定层无法枚举或撤销已有 alias 的可写权限，因此默认复制是防止宿主并发
+修改 Packet 内存的安全契约。需要零拷贝时显式构造 `Packet.from_numpy(array, copy=False)`
+再发送该 Packet；只有基址和有效步长都满足 dtype 自然对齐的数组才会走 external buffer
+adoption。绑定层持有 ndarray 引用并把传入数组临时标成只读；最后一个 Packet 引用归零时，
+释放回调先获取 GIL，再恢复原 writeable 标志并 `Py_DECREF`。若字节切片或任意 strides 视图
+导致非对齐，即使 `copy=False` 也改用 `from_buffer` 复制到对齐缓冲，原数组保持可写且不建立
+adoption owner。引擎的队列丢弃/清空路径保证在释放队列锁后才触发释放回调，因此回调可安全
+重入 `Poller::is_empty` / `input_queue_stats` 等查询。所有可能等待引擎线程的 Python API 都
+必须释放 GIL，否则工作线程最终释放 ndarray 时会与宿主互等。
 
-调用方不得通过另一个共享同一 allocation 的 numpy alias 并发修改数据。Python-owned
-buffer 以 READONLY 进入引擎，因此算子请求可写视图时会 CoW，不会改坏原数组。
+显式零拷贝时，调用方不得通过另一个共享同一 allocation 的 numpy alias 并发修改数据；把
+传入视图标为只读并不能限制其他 alias。Python-owned buffer 以 READONLY 进入引擎，因此算子
+请求可写视图时会 CoW，不会改坏原数组。
 
 如果数据本来就要由宿主生成，仍可**让引擎分配缓冲**并拿 numpy view 就地写入:
 

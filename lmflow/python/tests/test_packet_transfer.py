@@ -57,7 +57,7 @@ class Fanout(lmflow.Kernel):
 source = np.arange(8, dtype=np.float32)
 source_ref = weakref.ref(source)
 runner = lmflow.KernelRunner("TransferBorrowedFanout", input_ports=1, output_ports=2)
-runner.add_input(0, source, ts=5)
+runner.add_input(0, lmflow.Packet.from_numpy(source, copy=False), ts=5)
 runner.process(5)
 first = runner.try_next(0)
 second = runner.try_next(1)

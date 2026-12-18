@@ -380,10 +380,11 @@ class Packet {
     return new Packet(lmflow_packet_from_bytes(info.ptr, static_cast<size_t>(info.size), ts), true);
   }
 
-  /// 接管 numpy 数组。对齐时零拷贝,否则先复制到对齐的引擎缓冲。
-  /// 零拷贝 Packet 存活期间将传入数组标记为只读;最后一个 Packet 引用释放时在 GIL 下
-  /// 恢复原 writeable 标志并归还 Python 引用。
-  static Packet* from_numpy(const py::array& a, int64_t ts) {
+  /// 默认复制 numpy 数组,避免已有可写别名修改 Packet 使用的内存。
+  /// copy=false 且对齐时零拷贝,否则先复制到对齐的引擎缓冲。零拷贝 Packet 存活期间
+  /// 将传入数组标记为只读;最后一个 Packet 引用释放时在 GIL 下恢复原 writeable 标志
+  /// 并归还 Python 引用。调用方仍须保证没有其他视图修改同一块内存。
+  static Packet* from_numpy(const py::array& a, int64_t ts, bool copy) {
     py::array arr = py::array::ensure(a);
     if (!arr) throw py::value_error("not a valid numpy array");
     if (arr.ndim() < 1 || arr.ndim() > LMFLOW_MAX_DIMS) {
@@ -399,9 +400,9 @@ class Packet {
       b.strides[i] = arr.strides(i);
     }
 
-    // adopt 是零拷贝契约,要求基址和有效步长都满足 dtype 自然对齐。numpy 的
-    // 字节切片/任意 strides 视图很容易破坏这一点;这类视图走 from_buffer 的
-    // 逐字节安全拷贝,避免把未对齐指针交给会做 typed load/store 的 C++ 算子。
+    // 默认复制可以隔离 numpy 无法枚举的已有可写别名。仅显式 copy=false 才考虑
+    // adopt:它要求基址和有效步长都满足 dtype 自然对齐;非对齐视图仍走 from_buffer
+    // 的逐字节安全拷贝,避免把未对齐指针交给会做 typed load/store 的 C++ 算子。
     const size_t alignment = lmflow_dtype_align(b.dtype);
     if (alignment == 0) throw py::value_error("unsupported buffer dtype alignment");
     bool aligned = true;
@@ -413,7 +414,7 @@ class Packet {
         }
       }
     }
-    if (arr.size() > 0 && !aligned) {
+    if (copy || (arr.size() > 0 && !aligned)) {
       LMFlowPacket copied = lmflow_packet_from_buffer(&b, ts);
       if (!copied.payload) {
         throw std::runtime_error("from_numpy failed: " + std::string(lmflow_last_error()));
@@ -474,7 +475,7 @@ static LMFlowPacket to_flow_packet(const py::object& o, int64_t ts) {
     return packet;
   }
   if (py::isinstance<py::array>(o)) {
-    std::unique_ptr<Packet> p(Packet::from_numpy(o.cast<py::array>(), ts));
+    std::unique_ptr<Packet> p(Packet::from_numpy(o.cast<py::array>(), ts, true));
     return p->surrender();
   }
   if (py::isinstance<py::bool_>(o)) return lmflow_packet_from_bool(o.cast<bool>(), ts);
@@ -1566,9 +1567,11 @@ PYBIND11_MODULE(_lmflow, m) {
       .def_static("from_bytes", &Packet::from_bytes, py::arg("value"),
                   py::arg("ts") = LMFLOW_TS_UNSET, "Make a packet from bytes.")
       .def_static("from_numpy", &Packet::from_numpy, py::arg("array"),
-                  py::arg("ts") = LMFLOW_TS_UNSET,
-                  "Adopt a numpy array without copying; it stays read-only until the final packet "
-                  "reference is released");
+                  py::arg("ts") = LMFLOW_TS_UNSET, py::arg("copy") = true,
+                  "Copy a numpy array by default to isolate it from existing aliases. "
+                  "With copy=False, adopt aligned storage without copying; the array stays "
+                  "read-only until the final packet reference is released, and callers must "
+                  "ensure no other view mutates the shared allocation.");
 
   py::class_<Contract>(
       m, "Contract",

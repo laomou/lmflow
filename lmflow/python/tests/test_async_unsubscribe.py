@@ -38,7 +38,7 @@ class TestAsyncUnsubscribe(unittest.TestCase):
             graph.start()
             source = np.arange(8, dtype=np.float64)
             source_ref = weakref.ref(source)
-            graph.input("in").send(source, ts=0)
+            graph.input("in").send(lmflow.Packet.from_numpy(source, copy=False), ts=0)
             graph.wait_until_idle(timeout=2)
             self.assertIsNotNone(source_ref())
 

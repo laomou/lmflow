@@ -24,7 +24,7 @@ class TestRunnerInputLifetime(unittest.TestCase):
                 with lmflow.KernelRunner(kernel, input_ports=1, output_ports=1) as runner:
                     source = np.zeros(16, dtype=np.float32)
                     reference = weakref.ref(source)
-                    runner.add_input(0, source, ts=0)
+                    runner.add_input(0, lmflow.Packet.from_numpy(source, copy=False), ts=0)
                     self.assertFalse(source.flags.writeable)
                     if kernel == "RunnerFailInput":
                         with self.assertRaises(lmflow.KernelError):
