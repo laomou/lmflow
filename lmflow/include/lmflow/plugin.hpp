@@ -36,7 +36,8 @@ inline LMFlowStatus RegisterKernelPlugin(const LMFlowKernelPluginApi* api) {
     if (api->set_error) api->set_error("LMFlow kernel plugin API callbacks are missing");
     return LMFLOW_ERR_INVALID_ARG;
   }
-  if (plugin_detail::ActiveApi()) {
+  if (plugin_detail::ActiveApi() ||
+      plugin_detail::RegistrationFinished().load(std::memory_order_acquire)) {
     if (api->set_error) api->set_error("LMFlow kernel plugin registered more than once");
     return LMFLOW_ERR_STATE;
   }
@@ -50,6 +51,11 @@ inline LMFlowStatus RegisterKernelPlugin(const LMFlowKernelPluginApi* api) {
   }
 
   plugin_detail::ActiveApi() = *api;
+  struct ActiveApiReset {
+    ~ActiveApiReset() { plugin_detail::ActiveApi().reset(); }
+  };
+  [[maybe_unused]] ActiveApiReset active_api_reset;
+
   for (const auto& type : plugin_detail::PendingTypes()) {
     const LMFlowStatus status = api->register_type(type.id, type.name, type.size, type.align);
     if (status != LMFLOW_OK) {
@@ -66,6 +72,7 @@ inline LMFlowStatus RegisterKernelPlugin(const LMFlowKernelPluginApi* api) {
   }
   plugin_detail::PendingTypes().clear();
   plugin_detail::PendingKernels().clear();
+  plugin_detail::RegistrationFinished().store(true, std::memory_order_release);
   return LMFLOW_OK;
 }
 

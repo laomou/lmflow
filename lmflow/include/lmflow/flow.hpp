@@ -10,6 +10,7 @@
 #ifndef LMFLOW_HPP_
 #define LMFLOW_HPP_
 
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -103,10 +104,15 @@ inline std::optional<LMFlowKernelPluginApi>& ActiveApi() {
   static std::optional<LMFlowKernelPluginApi> api;
   return api;
 }
+inline std::atomic<bool>& RegistrationFinished() {
+  static std::atomic<bool> finished{false};
+  return finished;
+}
 inline void SetError(const char* message) {
   if (ActiveApi() && ActiveApi()->set_error) ActiveApi()->set_error(message);
 }
 inline LMFlowStatus QueueKernel(const char* name, const LMFlowKernelVTable* vtable) {
+  if (RegistrationFinished().load(std::memory_order_acquire)) return LMFLOW_ERR_STATE;
   try {
     PendingKernels().push_back({name, vtable});
     return LMFLOW_OK;
@@ -118,6 +124,7 @@ inline LMFlowStatus QueueKernel(const char* name, const LMFlowKernelVTable* vtab
   return LMFLOW_ERR_PANIC;
 }
 inline LMFlowStatus QueueType(uint64_t id, const char* name, size_t size, size_t align) {
+  if (RegistrationFinished().load(std::memory_order_acquire)) return LMFLOW_ERR_STATE;
   try {
     PendingTypes().push_back({id, name, size, align});
     return LMFLOW_OK;
@@ -130,8 +137,13 @@ inline LMFlowStatus QueueType(uint64_t id, const char* name, size_t size, size_t
 }
 inline LMFlowStatus RegisterTypeDescriptor(
     uint64_t id, const char* name, size_t size, size_t align) {
-  if (!ActiveApi()) return QueueType(id, name, size, align);
-  return ActiveApi()->register_type(id, name, size, align);
+  if (RegistrationFinished().load(std::memory_order_acquire)) {
+    // Contract discovery and Packet::Make<T> may first encounter a type after the plugin
+    // entrypoint has returned. Use the host's regular, individually synchronized type API.
+    return lmflow_register_type_descriptor(id, name, size, align);
+  }
+  if (ActiveApi()) return ActiveApi()->register_type(id, name, size, align);
+  return QueueType(id, name, size, align);
 }
 }  // namespace plugin_detail
 #undef LMFLOW_PLUGIN_DETAIL_VISIBILITY

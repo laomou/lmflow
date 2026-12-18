@@ -12,7 +12,7 @@
 #endif
 
 extern "C" TEST_PLUGIN_EXPORT uint32_t lmflow_kernel_plugin_abi_version() {
-  return LMFLOW_KERNEL_PLUGIN_ABI_VERSION + 1u;
+  return 1u;  // Legacy ABI v1 must be rejected by the v2 transactional loader.
 }
 
 extern "C" TEST_PLUGIN_EXPORT LMFlowStatus lmflow_kernel_plugin_register(

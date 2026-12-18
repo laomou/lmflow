@@ -87,6 +87,80 @@ target_link_libraries(mat_test PRIVATE lmflow::kernels)
 add_dependencies(mat_test flow_engine)
 add_test(NAME mat_test COMMAND mat_test)
 
+# ---- Real-DSO plugin staging/rollback tests ----
+# These fixtures exercise the production ABI v2 staging contract and the process-lifetime
+# library policy without depending on CLI discovery.
+set(_plugin_tx_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/plugin_tx_fixtures")
+file(MAKE_DIRECTORY "${_plugin_tx_fixture_dir}")
+
+function(lmflow_add_plugin_tx_fixture target source)
+  add_library(${target} MODULE "${source}")
+  set_target_properties(${target} PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "${target}"
+    LIBRARY_OUTPUT_DIRECTORY "${_plugin_tx_fixture_dir}"
+    RUNTIME_OUTPUT_DIRECTORY "${_plugin_tx_fixture_dir}")
+  target_include_directories(${target} PRIVATE "${LMFLOW_SRC}/include")
+  if(APPLE)
+    set_property(TARGET ${target} APPEND PROPERTY SUFFIX ".dylib")
+  endif()
+endfunction()
+
+lmflow_add_plugin_tx_fixture(lmflow_plugin_tx_valid
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_tx_valid.cc")
+lmflow_add_plugin_tx_fixture(lmflow_plugin_tx_valid_b
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_tx_valid.cc")
+target_compile_definitions(lmflow_plugin_tx_valid_b PRIVATE
+  LMFLOW_TX_PLUGIN_KERNEL_NAME="PluginTxValidB"
+  LMFLOW_TX_PLUGIN_TYPE_NAME="lmflow.test.plugin.tx_valid_b_type")
+lmflow_add_plugin_tx_fixture(lmflow_plugin_tx_valid_c
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_tx_valid.cc")
+target_compile_definitions(lmflow_plugin_tx_valid_c PRIVATE
+  LMFLOW_TX_PLUGIN_KERNEL_NAME="PluginTxValidC"
+  LMFLOW_TX_PLUGIN_TYPE_NAME="lmflow.test.plugin.tx_valid_c_type")
+lmflow_add_plugin_tx_fixture(lmflow_plugin_partial_fail
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_partial_fail.cc")
+
+add_executable(plugin_batch_test plugin_batch_test.cc)
+target_include_directories(plugin_batch_test PRIVATE "${LMFLOW_SRC}/include")
+target_link_libraries(plugin_batch_test PRIVATE lmflow::core ${CMAKE_DL_LIBS})
+add_dependencies(plugin_batch_test flow_engine)
+add_test(NAME plugin_batch_rollback_recovery
+  COMMAND plugin_batch_test
+          "$<TARGET_FILE:lmflow_plugin_tx_valid>"
+          "$<TARGET_FILE:lmflow_plugin_tx_valid_b>"
+          "$<TARGET_FILE:lmflow_plugin_partial_fail>")
+set_tests_properties(plugin_batch_rollback_recovery PROPERTIES LABELS "plugins")
+
+# Compile the same native loader used by the Python extension, then run each scenario in a
+# separate process because loader attempt/loaded state is intentionally process-global.
+add_executable(python_plugin_loader_test
+  python_plugin_loader_test.cc
+  "${LMFLOW_SRC}/python/src/kernel_plugin.cc")
+target_include_directories(python_plugin_loader_test PRIVATE "${LMFLOW_SRC}")
+target_link_libraries(python_plugin_loader_test PRIVATE lmflow::core ${CMAKE_DL_LIBS})
+add_dependencies(python_plugin_loader_test flow_engine)
+set(_python_loader_fixture_args
+  "$<TARGET_FILE:lmflow_plugin_tx_valid>"
+  "$<TARGET_FILE:lmflow_plugin_tx_valid_b>"
+  "$<TARGET_FILE:lmflow_plugin_tx_valid_c>"
+  "$<TARGET_FILE:lmflow_plugin_partial_fail>")
+add_test(NAME python_plugin_loader_success
+  COMMAND python_plugin_loader_test success ${_python_loader_fixture_args})
+add_test(NAME python_plugin_loader_required_failure
+  COMMAND python_plugin_loader_test required_failure ${_python_loader_fixture_args})
+if(NOT WIN32)
+  add_test(NAME python_plugin_loader_optional_failure
+    COMMAND python_plugin_loader_test optional_failure ${_python_loader_fixture_args})
+endif()
+set(_python_loader_tests
+  python_plugin_loader_success
+  python_plugin_loader_required_failure)
+if(NOT WIN32)
+  list(APPEND _python_loader_tests python_plugin_loader_optional_failure)
+endif()
+set_tests_properties(${_python_loader_tests} PROPERTIES LABELS "plugins;python")
+
 if(LMFLOW_BUILD_CLI)
   configure_file("${LMFLOW_ROOT}/lmflow/examples/cli/task.yaml"
       "${CMAKE_CURRENT_BINARY_DIR}/cli_example/task.yaml" COPYONLY)

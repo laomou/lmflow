@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::block::BlockRuntime;
 use crate::config::{parse_port_spec, RouteConfig, RouteMode};
@@ -60,6 +60,18 @@ unsafe impl Send for KernelReg {}
 unsafe impl Sync for KernelReg {}
 
 /// 全局算子注册表。用 BTreeMap 以保证枚举顺序确定(便于诊断输出可复现)。
+// Serializes cross-registry publication with all registry readers/writers. The lock order
+// is always REGISTRY_GATE -> TYPE_REGISTRY -> REGISTRY.
+static REGISTRY_GATE: LazyLock<RwLock<()>> = LazyLock::new(|| RwLock::new(()));
+
+pub(crate) fn registry_read_guard() -> RwLockReadGuard<'static, ()> {
+    REGISTRY_GATE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn registry_write_guard() -> RwLockWriteGuard<'static, ()> {
+    REGISTRY_GATE.write().unwrap_or_else(|e| e.into_inner())
+}
+
 static REGISTRY: LazyLock<Mutex<BTreeMap<String, KernelReg>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
@@ -81,6 +93,7 @@ pub fn register_with_language(
             "kernel `{name}` vtable is missing process (the only required callback)"
         )));
     }
+    let _gate = registry_write_guard();
     let mut reg = REGISTRY.lock().expect("registry lock poisoned");
     if reg.contains_key(name) {
         return Err(Error::InvalidArg(format!(
@@ -98,7 +111,56 @@ pub fn register_with_language(
     Ok(())
 }
 
+/// Atomically publish a plugin's kernel and custom-type registrations.
+///
+/// The type registry lock is acquired before the kernel registry lock. All descriptors and
+/// kernel names are validated before either registry is mutated, so a failed batch is invisible.
+pub fn register_plugin_batch(
+    kernels: Vec<(String, KernelVTable, *mut c_void, KernelLanguage)>,
+    types: Vec<(u64, String, usize, usize)>,
+) -> Result<()> {
+    let descriptors: Vec<_> = types
+        .into_iter()
+        .map(|(id, name, size, align)| (id, crate::packet::TypeDescriptor { name, size, align }))
+        .collect();
+
+    let _gate = registry_write_guard();
+    crate::packet::register_type_descriptors_with(&descriptors, || {
+        let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut staged_names = std::collections::BTreeSet::new();
+
+        for (name, vtable, _, _) in &kernels {
+            if name.is_empty() {
+                return Err(Error::InvalidArg("kernel name must not be empty".into()));
+            }
+            if vtable.process.is_none() {
+                return Err(Error::InvalidArg(format!(
+                    "kernel {name} vtable is missing process (the only required callback)"
+                )));
+            }
+            if !staged_names.insert(name) || registry.contains_key(name) {
+                return Err(Error::InvalidArg(format!(
+                    "kernel {name} already registered or duplicated in plugin batch"
+                )));
+            }
+        }
+
+        for (name, vtable, factory, language) in kernels {
+            registry.insert(
+                name,
+                KernelReg {
+                    vtable,
+                    factory,
+                    language,
+                },
+            );
+        }
+        Ok(())
+    })
+}
+
 pub fn lookup(name: &str) -> Option<KernelReg> {
+    let _gate = registry_read_guard();
     REGISTRY
         .lock()
         .expect("registry lock poisoned")
@@ -107,6 +169,7 @@ pub fn lookup(name: &str) -> Option<KernelReg> {
 }
 
 pub fn registered_names() -> Vec<String> {
+    let _gate = registry_read_guard();
     REGISTRY
         .lock()
         .expect("registry lock poisoned")
@@ -710,5 +773,73 @@ mod tests {
         let err = KernelInstance::create("__definitely_missing__").unwrap_err();
         // 报错要能指导用户 —— 列出可用名字
         assert!(err.to_string().contains("registered"), "{err}");
+    }
+
+    unsafe extern "C" fn batch_test_process(_instance: *mut c_void, _context: *mut c_void) -> i32 {
+        0
+    }
+
+    fn batch_test_vtable() -> KernelVTable {
+        KernelVTable {
+            create: None,
+            get_contract: None,
+            open: None,
+            process: Some(batch_test_process),
+            close: None,
+            destroy: None,
+        }
+    }
+
+    #[test]
+    fn plugin_batch_publishes_kernel_and_type_together() {
+        let kernel_name = "__plugin_batch_atomic_success_test__";
+        let type_name = "lmflow.test.PluginBatchAtomicSuccess";
+        let type_id = crate::packet::fnv1a_type_id(type_name);
+
+        register_plugin_batch(
+            vec![(
+                kernel_name.to_string(),
+                batch_test_vtable(),
+                std::ptr::null_mut(),
+                KernelLanguage::Cpp,
+            )],
+            vec![(type_id, type_name.to_string(), 8, 8)],
+        )
+        .unwrap();
+
+        assert!(lookup(kernel_name).is_some());
+        assert_eq!(
+            crate::packet::type_descriptor(type_id).map(|d| d.name),
+            Some(type_name.to_string())
+        );
+    }
+
+    #[test]
+    fn plugin_batch_validation_failure_publishes_neither_registry() {
+        let existing_name = "__plugin_batch_atomic_existing_test__";
+        let staged_type_name = "lmflow.test.PluginBatchAtomicRollback";
+        let staged_type_id = crate::packet::fnv1a_type_id(staged_type_name);
+        register_with_language(
+            existing_name,
+            batch_test_vtable(),
+            std::ptr::null_mut(),
+            KernelLanguage::Cpp,
+        )
+        .unwrap();
+
+        let error = register_plugin_batch(
+            vec![(
+                existing_name.to_string(),
+                batch_test_vtable(),
+                std::ptr::null_mut(),
+                KernelLanguage::Cpp,
+            )],
+            vec![(staged_type_id, staged_type_name.to_string(), 8, 8)],
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("already registered"));
+        assert!(lookup(existing_name).is_some());
+        assert!(crate::packet::type_descriptor(staged_type_id).is_none());
     }
 }

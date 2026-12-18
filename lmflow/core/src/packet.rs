@@ -198,6 +198,7 @@ pub fn register_type_descriptor(id: u64, name: &str, size: usize, align: usize) 
         size,
         align,
     };
+    let _gate = crate::kernel::registry_write_guard();
     let mut registry = TYPE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing_id) = registry.by_name.get(name) {
         if *existing_id != id {
@@ -222,7 +223,96 @@ pub fn register_type_descriptor(id: u64, name: &str, size: usize, align: usize) 
     Ok(())
 }
 
+/// Validate and publish a batch of plugin type descriptors while the type registry lock
+/// is held. The caller must hold the registry publication write gate. The callback publishes the
+/// matching kernel batch under the fixed TYPE_REGISTRY -> REGISTRY lock order. No registry reader
+/// can observe either side until the complete batch succeeds.
+pub(crate) fn register_type_descriptors_with<F>(
+    descriptors: &[(u64, TypeDescriptor)],
+    publish_kernels: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Result<()>,
+{
+    let mut registry = TYPE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut staged_by_id = BTreeMap::<u64, TypeDescriptor>::new();
+    let mut staged_by_name = BTreeMap::<String, u64>::new();
+
+    for (id, descriptor) in descriptors {
+        if *id < 16 {
+            return Err(Error::InvalidArg(format!(
+                "custom type id {id} is reserved; custom ids must be >= 16"
+            )));
+        }
+        if descriptor.name.is_empty()
+            || descriptor.size == 0
+            || descriptor.align == 0
+            || !descriptor.align.is_power_of_two()
+            || fnv1a_type_id(&descriptor.name) != *id
+        {
+            return Err(Error::InvalidArg(format!(
+                "custom type `{}` has an invalid identity or layout",
+                descriptor.name
+            )));
+        }
+        if let Some(previous_id) = staged_by_name.insert(descriptor.name.clone(), *id) {
+            if previous_id != *id {
+                return Err(Error::InvalidArg(format!(
+                    "custom type name `{}` is staged with conflicting ids",
+                    descriptor.name
+                )));
+            }
+        }
+        if let Some(previous) = staged_by_id.insert(*id, descriptor.clone()) {
+            if previous != *descriptor {
+                return Err(Error::InvalidArg(format!(
+                    "custom type id {id} is staged with conflicting descriptors"
+                )));
+            }
+        }
+        if let Some(existing_id) = registry.by_name.get(&descriptor.name) {
+            if existing_id != id {
+                return Err(Error::InvalidArg(format!(
+                    "custom type name `{}` is already registered with id {existing_id}",
+                    descriptor.name
+                )));
+            }
+        }
+        if let Some(existing) = registry.by_id.get(id) {
+            if existing != descriptor {
+                return Err(Error::InvalidArg(format!(
+                    "custom type id {id} is already registered as `{}` (size={}, align={})",
+                    existing.name, existing.size, existing.align
+                )));
+            }
+        }
+    }
+
+    // Install descriptors while their registry lock is held, then publish kernels.
+    // Readers of type descriptors block until the kernel batch has either committed or rolled
+    // back, so no observer can see a published kernel with a missing custom type descriptor.
+    let mut inserted = Vec::new();
+    for (id, descriptor) in staged_by_id {
+        if !registry.by_id.contains_key(&id) {
+            registry.by_name.insert(descriptor.name.clone(), id);
+            registry.by_id.insert(id, descriptor);
+            inserted.push(id);
+        }
+    }
+
+    if let Err(error) = publish_kernels() {
+        for id in inserted {
+            if let Some(descriptor) = registry.by_id.remove(&id) {
+                registry.by_name.remove(&descriptor.name);
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn type_descriptor(id: u64) -> Option<TypeDescriptor> {
+    let _gate = crate::kernel::registry_read_guard();
     TYPE_REGISTRY
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -268,13 +358,16 @@ pub fn type_name(id: u64) -> String {
         type_id::STR => "Str".to_string(),
         type_id::BUFFER => "Buffer".to_string(),
         type_id::HOST_OBJECT => "HostObject".to_string(),
-        other => TYPE_REGISTRY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .by_id
-            .get(&other)
-            .map(|descriptor| descriptor.name.clone())
-            .unwrap_or_else(|| format!("type#{other}")),
+        other => {
+            let _gate = crate::kernel::registry_read_guard();
+            TYPE_REGISTRY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .by_id
+                .get(&other)
+                .map(|descriptor| descriptor.name.clone())
+                .unwrap_or_else(|| format!("type#{other}"))
+        }
     }
 }
 
