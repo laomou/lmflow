@@ -1337,11 +1337,12 @@ mod tests {
         let guard = tx.commit_with_lifetime(lifetime).unwrap();
 
         let reg = lookup(name).expect("kernel should be registered");
+        let reg_clone = reg.clone();
         assert_eq!(reg.language(), KernelLanguage::C);
         assert_eq!(reg.factory(), factory);
 
-        // Unregistering removes the kernel from REGISTRY, while the retained
-        // KernelReg handle keeps the owner's lifetime guard alive.
+        // Unregistering removes the kernel from REGISTRY, while both cloned
+        // KernelReg handles keep the owner's lifetime guard alive.
         drop(guard);
         assert!(lookup(name).is_none());
         assert!(events.lock().unwrap().is_empty());
@@ -1351,8 +1352,10 @@ mod tests {
         assert_eq!(status, 0);
         assert_eq!(*events.lock().unwrap(), vec!["in_process".to_string()]);
 
-        // Dropping the last KernelReg handle allows the backing lifetime to unload.
+        // Dropping one handle must not unload code while another clone remains.
         drop(reg);
+        assert_eq!(*events.lock().unwrap(), vec!["in_process".to_string()]);
+        drop(reg_clone);
         assert_eq!(
             *events.lock().unwrap(),
             vec!["in_process".to_string(), "library_unloaded".to_string()]
