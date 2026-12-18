@@ -318,7 +318,7 @@ A v5 implementation is not ready to claim ABI compatibility until the actual com
 
 Validated on Linux x86_64 with rustc 1.100.1 (LLVM 23.1.5), GCC 13.3.0, and CMake 3.28.3. The v4 ABI marker remains 4 and the v4 vtable remains 48 bytes on this target; the independent v5 kernel marker is 5.
 
-- `cargo fmt --manifest-path lmflow/core/Cargo.toml -- --check` and the equivalent CLI check passed.
+- `cargo fmt --manifest-path lmflow/core/Cargo.toml -- --check`, the equivalent CLI check, and `cargo fmt --manifest-path lmflow/core/tests/c-abi-fixture/Cargo.toml -- --check` passed.
 - `cargo clippy --offline --manifest-path lmflow/core/Cargo.toml --all-targets -- -D warnings` and the equivalent CLI check passed.
 - `cargo test --offline --manifest-path lmflow/core/Cargo.toml` passed all 160 library tests and every integration/doc test in the default parallel configuration. The two default soak tests and two doctests remain ignored by their existing configuration.
 - `cargo test --offline --manifest-path lmflow/cli/Cargo.toml` passed 8 unit, 13 CLI-run, and 11 configuration-CLI tests.
