@@ -64,11 +64,12 @@ MANIFEST="$SDK_DIR/FFMPEG-ABI.txt"
     else
       dependencies="$(otool -L "$plugin" | awk 'NR > 1 { print $1 }')"
     fi
+    # Bash 3.2 needs the optional leading "(" to balance case patterns in $().
     filtered="$(
       while IFS= read -r dependency; do
         name="${dependency##*/}"
         case "$name" in
-          libavformat.*|libavcodec.*|libavutil.*|libavdevice.*|libswresample.*|libswscale.*)
+          (libavformat.*|libavcodec.*|libavutil.*|libavdevice.*|libswresample.*|libswscale.*)
             printf "    %s\n" "$name"
             ;;
         esac
