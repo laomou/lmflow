@@ -3,6 +3,8 @@
 Status: proposed implementation contract  
 Scope: Rust core in `lmflow/core` and the Rust native-plugin loader in `lmflow/cli/src/plugin.rs`.
 
+This document is the design contract for the lifecycle findings tracked by [#396](https://github.com/laomou/lmflow/issues/396), [#391](https://github.com/laomou/lmflow/issues/391), [#411](https://github.com/laomou/lmflow/issues/411), [#415](https://github.com/laomou/lmflow/issues/415), and [#361](https://github.com/laomou/lmflow/issues/361). **[Issue #417](https://github.com/laomou/lmflow/issues/417) is the implementation tracking issue and the single handoff entry point for execution.** This document defines the intended invariants; #417 defines the phased implementation checklist and evidence required to close the work. It deliberately narrows the implementation scope to Rust-owned code.
+
 This document is the implementation plan for the lifecycle findings tracked by [#396](https://github.com/laomou/lmflow/issues/396), [#391](https://github.com/laomou/lmflow/issues/391), and the new Run-admission issue linked below. It deliberately narrows the audit to Rust-owned code.
 
 ## 1. Scope and exclusions
