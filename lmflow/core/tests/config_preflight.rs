@@ -1,6 +1,6 @@
 mod common;
 
-use lmflow::config::{GraphConfig, GraphPlan};
+use lmflow::config::{GraphConfig, GraphPlan, NodeConfig};
 
 #[test]
 fn preflight_does_not_require_kernel_registration() {
@@ -50,6 +50,42 @@ nodes:
         error.to_string().contains("nodes[0].input_ports[0]"),
         "{error}"
     );
+}
+
+#[test]
+fn preflight_rejects_node_whose_inputs_are_all_back_edges() {
+    let error = GraphConfig::preflight_from_yaml(
+        r#"
+nodes:
+  - name: feedback_only
+    kernel: NotLinkedYet
+    input_ports: [loop]
+    output_ports: [loop]
+    back_edges: [loop]
+output_ports: [loop]
+"#,
+    )
+    .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("nodes[0].back_edges"), "{message}");
+    assert!(message.contains("at least one forward input"), "{message}");
+}
+
+#[test]
+fn graph_plan_rejects_programmatic_node_whose_inputs_are_all_back_edges() {
+    let mut node = NodeConfig::default();
+    node.name = "feedback_only".into();
+    node.kernel = "NotLinkedYet".into();
+    node.input_ports = vec!["loop".into()];
+    node.output_ports = vec!["loop".into()];
+    node.back_edges = vec!["loop".into()];
+    let config = GraphConfig {
+        nodes: vec![node],
+        output_ports: vec!["loop".into()],
+        ..Default::default()
+    };
+    let error = GraphPlan::build(config).unwrap_err().to_string();
+    assert!(error.contains("at least one forward input"), "{error}");
 }
 
 #[test]
