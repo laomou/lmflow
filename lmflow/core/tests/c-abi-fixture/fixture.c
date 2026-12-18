@@ -112,7 +112,7 @@ int lmflow_c_fixture_instance_counts(int *initialized, int *shutdown, int *destr
   *initialized = fixture_initialized;
   *shutdown = fixture_shutdown;
   *destroyed = fixture_destroyed;
-  return fixture_event_count;
+  return (int)fixture_event_count;
 }
 
 LMFlowStatus lmflow_c_fixture_self_test(void) {

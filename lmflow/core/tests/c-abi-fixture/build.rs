@@ -18,8 +18,14 @@ fn main() {
     let target = env::var("TARGET").unwrap();
 
     println!("cargo:rerun-if-changed=fixture.c");
-    println!("cargo:rerun-if-changed={}", include.join("lmflow/flow.h").display());
-    println!("cargo:rerun-if-changed={}", include.join("lmflow/plugin.h").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        include.join("lmflow/flow.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        include.join("lmflow/plugin.h").display()
+    );
     println!("cargo:rerun-if-env-changed=CC");
 
     if target.contains("msvc") {
@@ -35,7 +41,7 @@ fn main() {
                 .arg(format!("/Fd{}", out.join("fixture.pdb").display())),
             "MSVC C compilation",
         );
-        let lib = env::var_os("LIB").unwrap_or_else(|| "lib.exe".into());
+        let lib = env::var_os("AR").unwrap_or_else(|| "lib.exe".into());
         run(
             Command::new(lib)
                 .arg("/NOLOGO")
@@ -55,7 +61,10 @@ fn main() {
             "C compilation",
         );
         let ar = env::var_os("AR").unwrap_or_else(|| "ar".into());
-        run(Command::new(ar).arg("crs").arg(&archive).arg(&object), "C static archive");
+        run(
+            Command::new(ar).arg("crs").arg(&archive).arg(&object),
+            "C static archive",
+        );
     }
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=lmflow_c_abi_fixture");
