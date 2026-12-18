@@ -1,6 +1,7 @@
 mod common;
 
 use lmflow::config::{GraphConfig, GraphPlan, NodeConfig};
+use lmflow::Error;
 
 #[test]
 fn preflight_does_not_require_kernel_registration() {
@@ -210,9 +211,19 @@ output_ports: [out]
 
 const DEEP_GRAPH_NODES: usize = 50_000;
 
-fn linear_graph(close_cycle: bool) -> GraphConfig {
-    let mut nodes = Vec::with_capacity(DEEP_GRAPH_NODES);
-    for index in 0..DEEP_GRAPH_NODES {
+fn run_on_small_stack<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    std::thread::Builder::new()
+        .name("deep-graph-plan-test".to_string())
+        .stack_size(512 * 1024)
+        .spawn(f)
+        .expect("spawn bounded-stack thread")
+        .join()
+        .expect("bounded-stack thread should not panic or overflow")
+}
+
+fn linear_graph(depth: usize, cycle_target: Option<usize>, mark_back_edge: bool) -> GraphConfig {
+    let mut nodes = Vec::with_capacity(depth);
+    for index in 0..depth {
         let mut node = NodeConfig::default();
         node.name = format!("n{index}");
         node.kernel = "NotLinkedYet".into();
@@ -224,23 +235,32 @@ fn linear_graph(close_cycle: bool) -> GraphConfig {
         node.output_ports = vec![format!("e{index}")];
         nodes.push(node);
     }
-    let input_ports = if close_cycle {
-        nodes[0].input_ports = vec![format!("e{}", DEEP_GRAPH_NODES - 1)];
-        Vec::new()
-    } else {
-        vec!["in".into()]
-    };
+    if let Some(target) = cycle_target {
+        let feedback = format!("e{}", depth - 1);
+        nodes[target].input_ports.push(feedback.clone());
+        if mark_back_edge {
+            nodes[target].back_edges.push(feedback);
+        }
+    }
     GraphConfig {
         nodes,
-        input_ports,
-        output_ports: vec![format!("e{}", DEEP_GRAPH_NODES - 1)],
+        input_ports: vec!["in".into()],
+        output_ports: vec![format!("e{}", depth - 1)],
         ..Default::default()
+    }
+}
+
+fn assert_invalid_arg(error: Error, expected: &str) {
+    match error {
+        Error::InvalidArg(message) => assert_eq!(message, expected),
+        other => panic!("expected Error::InvalidArg, got {other:?}"),
     }
 }
 
 #[test]
 fn graph_plan_builds_deep_linear_dag_without_recursing() {
-    let plan = GraphPlan::build(linear_graph(false)).unwrap();
+    let plan = run_on_small_stack(|| GraphPlan::build(linear_graph(DEEP_GRAPH_NODES, None, false)))
+        .expect("deep valid DAG should build on a bounded stack");
     assert_eq!(plan.nodes.len(), DEEP_GRAPH_NODES);
     assert_eq!(plan.nodes[0].inputs, vec!["in"]);
     assert_eq!(
@@ -251,18 +271,100 @@ fn graph_plan_builds_deep_linear_dag_without_recursing() {
 
 #[test]
 fn graph_plan_reports_cycle_in_deep_linear_graph() {
-    let error = GraphPlan::build(linear_graph(true))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("topology cycle"), "{error}");
-    assert!(error.contains("`n0`"), "{error}");
-    assert!(
-        error.contains(&format!("`n{}`", DEEP_GRAPH_NODES - 1)),
-        "{error}"
+    let error =
+        run_on_small_stack(|| GraphPlan::build(linear_graph(DEEP_GRAPH_NODES, Some(0), false)))
+            .expect_err("deep cycle back to root must be rejected");
+    assert_invalid_arg(
+        error,
+        &format!(
+            "topology cycle: node `n0` -> ... -> `n{}`; mark a feedback input with `back_edges`",
+            DEEP_GRAPH_NODES - 1
+        ),
     );
-    assert!(
-        error.contains("mark a feedback input with `back_edges`"),
-        "{error}"
+}
+
+#[test]
+fn graph_plan_reports_cycle_to_interior_node_in_deep_linear_graph() {
+    let target = DEEP_GRAPH_NODES / 2;
+    let error = run_on_small_stack(move || {
+        GraphPlan::build(linear_graph(DEEP_GRAPH_NODES, Some(target), false))
+    })
+    .expect_err("deep cycle back to an interior node must be rejected");
+    assert_invalid_arg(
+        error,
+        &format!(
+            "topology cycle: node `n{target}` -> ... -> `n{}`; mark a feedback input with `back_edges`",
+            DEEP_GRAPH_NODES - 1
+        ),
+    );
+}
+
+#[test]
+fn graph_plan_accepts_deep_feedback_loop_with_back_edge() {
+    let plan =
+        run_on_small_stack(|| GraphPlan::build(linear_graph(DEEP_GRAPH_NODES, Some(0), true)))
+            .expect("deep feedback loop with an explicit back_edge should build");
+    assert_eq!(plan.nodes.len(), DEEP_GRAPH_NODES);
+}
+
+fn config_node(name: &str, input_ports: &[&str], output_ports: &[&str]) -> NodeConfig {
+    let mut node = NodeConfig::default();
+    node.name = name.into();
+    node.kernel = "NotLinkedYet".into();
+    node.input_ports = input_ports.iter().map(|port| (*port).into()).collect();
+    node.output_ports = output_ports.iter().map(|port| (*port).into()).collect();
+    node
+}
+
+#[test]
+fn graph_plan_accepts_diamond_with_parallel_edges() {
+    let config = GraphConfig {
+        nodes: vec![
+            config_node("split", &["in"], &["A:a1", "B:a2", "C:b"]),
+            config_node("left", &["A:a1", "B:a2"], &["l_out"]),
+            config_node("right", &["b"], &["r_out"]),
+            config_node("join", &["L:l_out", "R:r_out"], &["out"]),
+        ],
+        input_ports: vec!["in".into()],
+        output_ports: vec!["out".into()],
+        ..Default::default()
+    };
+    let plan = GraphPlan::build(config).expect("diamond with parallel edges is acyclic");
+    assert_eq!(plan.nodes.len(), 4);
+}
+
+#[test]
+fn graph_plan_rejects_cycle_in_disconnected_component() {
+    let config = GraphConfig {
+        nodes: vec![
+            config_node("acyclic_a", &["in"], &["mid"]),
+            config_node("acyclic_b", &["mid"], &["out"]),
+            config_node("cyc_a", &["y"], &["x"]),
+            config_node("cyc_b", &["x"], &["y"]),
+        ],
+        input_ports: vec!["in".into()],
+        output_ports: vec!["out".into()],
+        ..Default::default()
+    };
+    let error = GraphPlan::build(config).expect_err("disconnected cycle must be rejected");
+    assert_invalid_arg(
+        error,
+        "topology cycle: node `cyc_a` -> ... -> `cyc_b`; mark a feedback input with `back_edges`",
+    );
+}
+
+#[test]
+fn graph_plan_rejects_self_loop() {
+    let config = GraphConfig {
+        nodes: vec![config_node("self_node", &["in", "loop_sig"], &["loop_sig"])],
+        input_ports: vec!["in".into()],
+        output_ports: vec!["loop_sig".into()],
+        ..Default::default()
+    };
+    let error = GraphPlan::build(config).expect_err("self-loop must be rejected");
+    assert_invalid_arg(
+        error,
+        "topology cycle: node `self_node` -> ... -> `self_node`; mark a feedback input with `back_edges`",
     );
 }
 
