@@ -31,9 +31,12 @@ working directory is **never** searched. A missing plugin directory is ignored; 
 directory, missing entry point, ABI mismatch, or registration error fails the command with exit code
 1 before graph execution.
 
-Plugin handles and their code remain loaded until the CLI exits. There is no unload API. Kernel
-names share one global registry with built-ins: duplicate names are rejected. Exact duplicate
-custom type descriptors are idempotent; conflicting descriptors are rejected.
+Plugin handles and their code remain loaded until the CLI exits. There is no unload API. This also
+applies after a registration failure: because earlier registrations cannot be rolled back and the
+global registry may already hold vtables from the failed plugin, the loader retains every library
+that reached registration. Kernel names share one global registry with built-ins: duplicate names
+are rejected. Exact duplicate custom type descriptors are idempotent; conflicting descriptors are
+rejected.
 
 ## Bundled C++ kernels
 
@@ -135,8 +138,14 @@ unresolved for the host to supply:
 | Windows | `.dll` | Link against the `lmflow.exe` import library (`lmflow_cli.lib` beside the CLI when built by CMake). Plugins need the matching MSVC runtime. |
 
 On Linux, a plugin compiled with a different C++ standard library ABI from the host is not safe.
-On Windows, do not place another `lmflow*.dll` in the plugin search path. Keep each plugin and its
-own dependencies in an explicitly trusted installation directory.
+On Windows, plugins are loaded from canonical absolute paths with
+`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`. Dependencies beside the plugin
+are therefore found without adding the current working directory or the whole `PATH`; trusted
+application and system directories remain available. Private dependency DLL basenames must be
+unique across plugin directories and must not reuse an already loaded host, system, or plugin module.
+The loader rejects such collisions before registration rather than allowing Windows module rebinding
+to silently mix dependencies. Keep each plugin and its dependencies in an explicitly trusted
+installation directory, and do not place another `lmflow*.dll` there.
 
 ## ABI and failure behavior
 
@@ -147,8 +156,11 @@ own dependencies in an explicitly trusted installation directory.
   The C++ helper validates the API struct size/version and copies the callbacks before queued
   registrations are flushed.
 - Registration is transactional only in the sense that any failure aborts CLI startup; the process
-  does not continue with a partially loaded plugin set. A failed load does not unload already loaded
-  plugins, but the CLI exits immediately.
+  does not continue with a partially loaded plugin set. Every library that reached registration is
+  retained for the rest of the process, including the failed plugin and earlier successes, because the
+  global registry has no unregister operation and may hold their function pointers/vtables. Embedders
+  must likewise abort or isolate further work after a load failure; retention prevents dangling code
+  pointers but does not make a partial registration usable. The CLI exits immediately.
 - Both the plugin ABI and `lmflow_abi_version()` must match. Bump the plugin ABI when the callback
   table layout or semantics change incompatibly.
 
@@ -165,10 +177,12 @@ locations.
 Configure with `-DLMFLOW_BUILD_CLI=ON -DLMFLOW_BUILD_TESTS=ON` and run:
 
 ```bash
-ctest --test-dir build -R kernel_plugin_cli --output-on-failure
+ctest --test-dir build -R '^kernel_plugin_(cli|retention)$' --output-on-failure
 ```
 
 The integration test builds real shared-library fixtures and covers default discovery,
 `LMFLOW_KERNEL_PATH`, working-directory exclusion, canonical-path deduplication, graph execution,
 custom C++ packet types, independent plugins loaded together, ABI mismatch, missing entry points, and
-duplicate registration.
+duplicate registration. The retention regression additionally forces a partial registration failure
+and invokes vtables from both the failed plugin and an earlier successful plugin after the loader has
+returned an error.

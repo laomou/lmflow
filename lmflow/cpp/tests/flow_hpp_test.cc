@@ -222,12 +222,28 @@ void test_type_id() {
   assert(lmflow::TypeId<PlainType>() >= 16);
   assert(lmflow::TypeId<StableType>() >= 16);
 
-  // 6) 二期类型描述符把名字与布局一起注册。同一声明幂等,同名但布局不同会失败。
+  // 6) type_id 0 是 NONE,不是通配符:带非空 payload 的未知类型包不得被强转成 T。
+  {
+    int value = 42;
+    LMFlowPacket raw{&value, 0, LMFLOW_TS_UNSET, nullptr, nullptr};
+    const lmflow::Packet packet = lmflow::Packet::Borrow(raw);
+    assert(!packet.IsEmpty());
+    assert(packet.TryGet<int>() == nullptr);
+    assert(!packet.Is<int>());
+
+    LMFlowPacket wrong{&value, lmflow::TypeId<StableType>(), LMFLOW_TS_UNSET, nullptr, nullptr};
+    assert(lmflow::Packet::Borrow(wrong).TryGet<int>() == nullptr);
+
+    LMFlowPacket matching{&value, lmflow::TypeId<int>(), LMFLOW_TS_UNSET, nullptr, nullptr};
+    assert(lmflow::Packet::Borrow(matching).TryGet<int>() == &value);
+  }
+
+  // 7) 二期类型描述符把名字与布局一起注册。同一声明幂等,同名但布局不同会失败。
   assert(lmflow::RegisterType<StableType>() == LMFLOW_OK);
   assert(lmflow::RegisterType<StableType>() == LMFLOW_OK);
   assert(lmflow::RegisterType<AlsoStable>() == LMFLOW_ERR_INVALID_ARG);
 
-  // 7) 默认类型名跟随编译器 ABI。这里分别钉住当前支持的两套命名规则,防止
+  // 8) 默认类型名跟随编译器 ABI。这里分别钉住当前支持的两套命名规则,防止
   //    `typeid(T).name()` 行为变化后静默改变 type_id。
   //
   // `core/src/packet.rs` 的 `fnv1a_matches_cpp_sugar_layer` 断言的是「Rust 对字符串
@@ -293,6 +309,19 @@ void test_buffer_layout_helpers() {
   assert(!lmflow::BufferIsContiguous(buffer));
 }
 
+void test_packet_requires_exact_type_id() {
+  PlainType value{42};
+  lmflow::Packet packet = lmflow::Packet::Borrow(
+      LMFlowPacket{&value, 0, LMFLOW_TS_UNSET, nullptr, nullptr});
+  // type_id 0 is LMFLOW_TYPE_NONE, not a wildcard: the payload is not a PlainType.
+  assert(!packet.Is<PlainType>());
+  assert(packet.TryGet<PlainType>() == nullptr);
+
+  packet = lmflow::Packet::Make(value);
+  assert(packet.Is<PlainType>());
+  assert(packet.TryGet<PlainType>() == &packet.Get<PlainType>());
+}
+
 }  // namespace
 
 int main() {
@@ -340,6 +369,7 @@ int main() {
   test_type_id();
   test_buffer_layout_helpers();
   test_adopt_buffer_raii();
+  test_packet_requires_exact_type_id();
 
   std::printf("all flow.hpp unit tests passed\n");
   return 0;

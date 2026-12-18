@@ -5,9 +5,12 @@
 //! directory is deliberately never searched.
 
 use std::cell::RefCell;
+#[cfg(windows)]
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use libloading::Library;
 use lmflow::ffi::LMFlowKernelVTable;
@@ -37,6 +40,20 @@ type RegisterFn = unsafe extern "C" fn(*const KernelPluginApi) -> i32;
 /// valid for as long as this value is alive.
 pub struct PluginLibraries {
     _libraries: Vec<Library>,
+}
+
+// The global kernel/type registry has no unregister operation and may already
+// contain function pointers from a plugin whose registration failed partway.
+// Keep those libraries mapped for the rest of the process instead of leaving
+// the registry with dangling vtables. Callers must still abort after a load
+// failure; this only makes that failure memory-safe.
+static RETAINED_PLUGIN_LIBRARIES: Mutex<Vec<Library>> = Mutex::new(Vec::new());
+
+fn retain_plugin_libraries(libraries: Vec<Library>) {
+    let mut retained = RETAINED_PLUGIN_LIBRARIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    retained.extend(libraries);
 }
 
 unsafe extern "C" fn set_plugin_error(message: *const c_char) {
@@ -140,9 +157,93 @@ fn discover_plugin_paths() -> Result<Vec<PathBuf>, String> {
     Ok(plugins)
 }
 
+fn load_library(path: &Path) -> Result<Library, String> {
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::{
+            Library as WindowsLibrary, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        };
+        // DLL_LOAD_DIR requires an absolute path and searches private dependencies
+        // beside the plugin without consulting PATH or the current directory.
+        unsafe {
+            WindowsLibrary::load_with_flags(
+                path,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        }
+        .map(Into::into)
+        .map_err(|error| format!("cannot load kernel plugin {}: {error}", path.display()))
+    }
+    #[cfg(not(windows))]
+    {
+        unsafe { Library::new(path) }
+            .map_err(|error| format!("cannot load kernel plugin {}: {error}", path.display()))
+    }
+}
+
+#[cfg(windows)]
+fn validate_windows_plugin_directories(plugin_paths: &[PathBuf]) -> Result<(), String> {
+    use libloading::os::windows::Library as WindowsLibrary;
+
+    let mut modules = BTreeMap::<String, PathBuf>::new();
+    for plugin in plugin_paths {
+        let directory = plugin
+            .parent()
+            .ok_or_else(|| format!("kernel plugin {} has no parent directory", plugin.display()))?;
+        let entries = fs::read_dir(directory).map_err(|error| {
+            format!(
+                "cannot read kernel plugin directory {}: {error}",
+                directory.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!(
+                    "cannot read entry in kernel plugin directory {}: {error}",
+                    directory.display()
+                )
+            })?;
+            let path = entry.path();
+            if !path.is_file() || !is_plugin_file_for_os(&path, "windows") {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let name = name.to_ascii_lowercase();
+            let canonical = fs::canonicalize(&path).map_err(|error| {
+                format!(
+                    "cannot resolve kernel plugin DLL {}: {error}",
+                    path.display()
+                )
+            })?;
+            if let Some(previous) = modules.insert(name.clone(), canonical.clone()) {
+                if previous != canonical {
+                    return Err(format!(
+                        "kernel plugin DLL basename collision for {name}: {} and {}; private DLL names must be unique across plugin directories",
+                        previous.display(),
+                        path.display()
+                    ));
+                }
+            }
+            // LoadLibraryEx reuses an already-loaded module with the same base
+            // name even when the requested path differs. Reject that ambiguity
+            // rather than silently binding one plugin to another plugin's DLL.
+            if WindowsLibrary::open_already_loaded(&name).is_ok() {
+                return Err(format!(
+                    "kernel plugin DLL {name} is already loaded; private DLL names must not reuse host, system, or other plugin modules"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn load_one(path: &Path, libraries: &mut Vec<Library>) -> Result<(), String> {
-    let library = unsafe { Library::new(path) }
-        .map_err(|error| format!("cannot load kernel plugin {}: {error}", path.display()))?;
+    let path = fs::canonicalize(path)
+        .map_err(|error| format!("cannot resolve kernel plugin {}: {error}", path.display()))?;
+    let library = load_library(&path)?;
 
     let abi_version = unsafe {
         library
@@ -190,6 +291,9 @@ fn load_one(path: &Path, libraries: &mut Vec<Library>) -> Result<(), String> {
             (!message.is_empty()).then_some(message)
         });
         let detail = detail.unwrap_or_else(|| "no diagnostic provided".to_string());
+        // Registration may already have published some vtables from this
+        // library. Retain it even though startup is about to fail.
+        retain_plugin_libraries(vec![library]);
         return Err(format!(
             "kernel plugin {} failed to register (status {status}): {detail}",
             path.display()
@@ -201,9 +305,19 @@ fn load_one(path: &Path, libraries: &mut Vec<Library>) -> Result<(), String> {
 }
 
 pub fn load_kernel_plugins() -> Result<PluginLibraries, String> {
+    let paths = discover_plugin_paths()?;
+    #[cfg(windows)]
+    validate_windows_plugin_directories(&paths)?;
+
     let mut libraries = Vec::new();
-    for path in discover_plugin_paths()? {
-        load_one(&path, &mut libraries)?;
+    for path in paths {
+        if let Err(error) = load_one(&path, &mut libraries) {
+            // Earlier plugins registered successfully, but their handles were
+            // only owned by this local vector. Keep them alive because the
+            // process-global registry still references their code.
+            retain_plugin_libraries(libraries);
+            return Err(error);
+        }
     }
     Ok(PluginLibraries {
         _libraries: libraries,

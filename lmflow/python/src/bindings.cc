@@ -729,11 +729,13 @@ const LMFlowKernelVTable kPyVTable = {&py_create, &py_get_contract, &py_open,
                                     &py_process, &py_close,       &py_destroy};
 
 void register_python_kernel(const std::string& name, const py::object& cls) {
-  auto* reg = new PyKernelReg{cls, name};
-  py_registry().push_back(reg);
-  check(lmflow_register_kernel_with_language(name.c_str(), &kPyVTable, reg,
+  auto reg = std::make_unique<PyKernelReg>(PyKernelReg{cls, name});
+  check(lmflow_register_kernel_with_language(name.c_str(), &kPyVTable, reg.get(),
                                              LMFLOW_KERNEL_LANGUAGE_PYTHON),
         "register_kernel");
+  // Only successful registrations make interpreter reinitialization unsafe. A failed
+  // registration must not poison later module initialization or leak a Python reference.
+  py_registry().push_back(reg.release());
 }
 
 }  // namespace
@@ -1469,11 +1471,18 @@ void cleanup_log_callback() {
 using namespace lmflow_python;
 
 PYBIND11_MODULE(_lmflow, m) {
+  // Python kernel factories own py::objects and live in the process-global engine
+  // registry. Once one has been registered, a later interpreter cannot safely use
+  // or replace it. Fail during module initialization, before touching any old object.
+  if (!py_registry().empty()) {
+    throw py::import_error(
+        "lmflow cannot be reinitialized after Python kernel registration; "
+        "Python kernels require a single interpreter lifetime per process");
+  }
+
   m.doc() = "Python bindings for the lmflow engine (pybind11)";
 
-  // A subinterpreter can reinitialize this extension after a previous interpreter
-  // finalized. Never touch a py::object from that older interpreter; atexit normally
-  // cleared it, and bypassed teardown deliberately leaks it instead.
+  // Log callbacks are cleared by atexit, or deliberately leaked if teardown was bypassed.
   g_log_cb = nullptr;
   g_log_callback_disabled.store(false, std::memory_order_release);
   py::module_::import("atexit").attr("register")(py::cpp_function(&cleanup_log_callback));

@@ -151,6 +151,24 @@ if(LMFLOW_BUILD_CLI)
 
   add_library(lmflow_plugin_missing_symbol MODULE
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_missing_symbol.cc")
+
+  # Publishes PluginPartialBefore and then fails on the already-registered
+  # PluginScale name. Used to prove failed plugin handles are not unloaded.
+  add_library(lmflow_plugin_partial MODULE
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_partial.cc")
+  set_target_properties(lmflow_plugin_partial PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "lmflow_plugin_partial"
+    LIBRARY_OUTPUT_DIRECTORY "${_plugin_fixture_dir}"
+    RUNTIME_OUTPUT_DIRECTORY "${_plugin_fixture_dir}")
+  target_include_directories(lmflow_plugin_partial PRIVATE "${LMFLOW_SRC}/include")
+  add_dependencies(lmflow_plugin_partial lmflow_cli)
+  if(WIN32)
+    target_link_libraries(lmflow_plugin_partial PRIVATE "${_lmflow_cli_import_lib}")
+  elseif(APPLE)
+    target_link_options(lmflow_plugin_partial PRIVATE
+      "-Wl,-undefined,dynamic_lookup")
+  endif()
   set_target_properties(lmflow_plugin_missing_symbol PROPERTIES
     PREFIX ""
     OUTPUT_NAME "lmflow_plugin_missing_symbol"
@@ -162,6 +180,7 @@ if(LMFLOW_BUILD_CLI)
   if(APPLE)
     set_property(TARGET lmflow_plugin_fixture lmflow_plugin_other
                  lmflow_plugin_abi_mismatch lmflow_plugin_missing_symbol
+                 lmflow_plugin_partial
                  APPEND PROPERTY SUFFIX ".dylib")
   endif()
 
@@ -175,6 +194,27 @@ if(LMFLOW_BUILD_CLI)
             "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/plugin_cli_test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/plugin_cli_test.cmake")
   set_tests_properties(kernel_plugin_cli PROPERTIES LABELS "cli;plugins")
+
+  # The Rust probe includes the production loader, forces a partial plugin
+  # registration failure, then invokes vtables from both the failed plugin and
+  # the earlier successful plugin. This catches use-after-unload regressions.
+  set(_plugin_retention_test_args
+      "-DPLUGIN=$<TARGET_FILE:lmflow_plugin_fixture>"
+      "-DPARTIAL_PLUGIN=$<TARGET_FILE:lmflow_plugin_partial>"
+      "-DCARGO=${CARGO}"
+      "-DMANIFEST=${LMFLOW_SRC}/cli/Cargo.toml"
+      "-DTARGET_DIR=${_lmflow_cli_target_dir}"
+      "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/plugin_retention_test")
+  if(WIN32)
+    list(APPEND _plugin_retention_test_args
+         "-DIMPORT_LIB=${_lmflow_cli_import_lib}")
+  endif()
+  list(APPEND _plugin_retention_test_args
+       "-DRUST_TARGET_ARGS=${_lmflow_rust_target_args}")
+  add_test(NAME kernel_plugin_retention
+    COMMAND "${CMAKE_COMMAND}" ${_plugin_retention_test_args}
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/plugin_retention_test.cmake")
+  set_tests_properties(kernel_plugin_retention PROPERTIES LABELS "cli;plugins")
 endif()
 
 # Image I/O kernels through the real Graph/Kernel path, including Block composition.

@@ -248,7 +248,7 @@ class Packet {
   template <typename T>
   const T* TryGet() const {
     if (!raw_.payload) return nullptr;
-    if (raw_.type_id != 0 && raw_.type_id != TypeId<T>()) return nullptr;
+    if (raw_.type_id != TypeId<T>()) return nullptr;
     return static_cast<const T*>(raw_.payload);
   }
 

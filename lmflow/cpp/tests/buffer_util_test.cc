@@ -12,10 +12,12 @@
 //       cpp/tests/buffer_util_test.cc -o buffer_util_test
 
 #include <cassert>
+#include <cfenv>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 
 #include "buffer_util.hpp"
 
@@ -140,6 +142,53 @@ void test_dtype_plumbing() {
   assert(storage == 0x7C00);
 }
 
+template <typename T>
+void check_integer_rounding(bool unsigned_target) {
+  const double values[] = {-2.6, -2.5, -2.4, -1.5, -0.5,
+                           0.5,  1.5,  2.4,  2.5,  2.6};
+  const int signed_expected[] = {-3, -2, -2, -2, 0, 0, 2, 2, 2, 3};
+  const int unsigned_expected[] = {0, 0, 0, 0, 0, 0, 2, 2, 2, 3};
+  const int* expected = unsigned_target ? unsigned_expected : signed_expected;
+  for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+    assert(lmflow_bufutil::clamp_round<T>(values[i]) == expected[i]);
+  }
+  assert(lmflow_bufutil::clamp_round<T>(
+             std::numeric_limits<double>::quiet_NaN()) == 0);
+  assert(lmflow_bufutil::clamp_round<T>(
+             std::numeric_limits<double>::infinity()) ==
+         std::numeric_limits<T>::max());
+  assert(lmflow_bufutil::clamp_round<T>(
+             -std::numeric_limits<double>::infinity()) ==
+         (unsigned_target ? 0 : std::numeric_limits<T>::min()));
+}
+
+void test_integer_rounding_is_fenv_independent() {
+  struct RoundingModeGuard {
+    int previous = std::fegetround();
+    explicit RoundingModeGuard(int mode) {
+      if (std::fesetround(mode) != 0) {
+        throw std::runtime_error("fesetround failed");
+      }
+    }
+    ~RoundingModeGuard() { std::fesetround(previous); }
+  };
+  const int modes[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+  for (int mode : modes) {
+    RoundingModeGuard guard(mode);
+    check_integer_rounding<int8_t>(false);
+    check_integer_rounding<uint8_t>(true);
+    check_integer_rounding<int16_t>(false);
+    check_integer_rounding<uint16_t>(true);
+    check_integer_rounding<int32_t>(false);
+    check_integer_rounding<int64_t>(false);
+    const double two_to_63 = 9223372036854775808.0;
+    assert(lmflow_bufutil::clamp_round<int64_t>(two_to_63) ==
+           std::numeric_limits<int64_t>::max());
+    assert(lmflow_bufutil::clamp_round<int64_t>(-two_to_63) ==
+           std::numeric_limits<int64_t>::min());
+  }
+}
+
 void test_buffer_layout_validation() {
   uint8_t storage[6]{};
   LMFlowBuffer buffer{};
@@ -155,7 +204,7 @@ void test_buffer_layout_validation() {
   int64_t count = -1;
   assert(lmflow_bufutil::elem_count(buffer, &count) && count == 6);
   assert(lmflow_bufutil::is_contiguous(buffer));
-  assert(lmflow_bufutil::is_cpu_buffer_with_data(buffer));
+  assert(lmflow_bufutil::is_valid_cpu_buffer(buffer));
   assert(!lmflow_bufutil::elem_count(buffer, nullptr));
 
   buffer.ndim = 0;
@@ -180,10 +229,27 @@ void test_buffer_layout_validation() {
   buffer.shape[1] = 3;
   buffer.strides[0] = 3;
   buffer.device = 1;
-  assert(!lmflow_bufutil::is_cpu_buffer_with_data(buffer));
+  assert(!lmflow_bufutil::is_valid_cpu_buffer(buffer));
   buffer.device = LMFLOW_DEVICE_CPU;
   buffer.data = nullptr;
-  assert(!lmflow_bufutil::is_cpu_buffer_with_data(buffer));
+  assert(!lmflow_bufutil::is_valid_cpu_buffer(buffer));
+
+  // A zero dimension makes null storage valid, including higher-rank and
+  // interior-zero shapes. Malformed shapes must still be rejected.
+  for (int zero_axis = 0; zero_axis < 2; ++zero_axis) {
+    buffer.shape[0] = zero_axis == 0 ? 0 : 2;
+    buffer.shape[1] = zero_axis == 1 ? 0 : 3;
+    buffer.strides[0] = buffer.shape[1] == 0 ? 0 : 3;
+    buffer.strides[1] = 1;
+    assert(lmflow_bufutil::is_valid_cpu_buffer(buffer));
+    assert(lmflow_bufutil::is_contiguous(buffer));
+    assert(lmflow_bufutil::elem_count(buffer, &count) && count == 0);
+  }
+  buffer.ndim = 0;
+  assert(!lmflow_bufutil::is_valid_cpu_buffer(buffer));
+  buffer.ndim = 2;
+  buffer.shape[0] = -1;
+  assert(!lmflow_bufutil::is_valid_cpu_buffer(buffer));
 }
 
 }  // namespace
@@ -195,6 +261,7 @@ int main() {
   test_ties_to_even();
   test_roundtrip_exhaustive();
   test_dtype_plumbing();
+  test_integer_rounding_is_fenv_independent();
   test_buffer_layout_validation();
   std::printf("buffer_util_test: all F16 conversion assertions passed\n");
   return 0;

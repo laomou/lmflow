@@ -3,7 +3,11 @@
 # (scikit-build-core 出 wheel 时会开这个开关)。
 
 set(PYBIND11_FINDPYTHON ON)  # 让 pybind11 用现代 FindPython
-find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
+if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
+  find_package(Python REQUIRED COMPONENTS Interpreter Development.Module Development.Embed)
+else()
+  find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
+endif()
 
 # pybind11:vendored git submodule(仓库根 third_party/pybind11),不从 pip 抓。
 add_subdirectory("${LMFLOW_ROOT}/third_party/pybind11" pybind11)
@@ -36,6 +40,16 @@ if(APPLE)
   set_property(TARGET _lmflow PROPERTY INSTALL_RPATH "@loader_path")
 endif()
 add_dependencies(_lmflow flow_engine)  # cargo 先出库再链
+
+if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
+  add_executable(python_interpreter_reinit_test tests/interpreter_reinit_test.cc)
+  target_include_directories(python_interpreter_reinit_test PRIVATE "${Python_INCLUDE_DIRS}")
+  target_link_libraries(python_interpreter_reinit_test PRIVATE Python::Python)
+  target_compile_definitions(python_interpreter_reinit_test PRIVATE
+    LMFLOW_PYTHON_EXTENSION_PATH="$<TARGET_FILE:_lmflow>")
+  add_dependencies(python_interpreter_reinit_test _lmflow)
+  add_test(NAME python_interpreter_reinit_test COMMAND python_interpreter_reinit_test)
+endif()
 
 if(LMFLOW_WITH_CV_TEST)
   target_compile_definitions(_lmflow PRIVATE LMFLOW_WITH_CV_TEST)

@@ -18,7 +18,7 @@ class InvertKernel : public lmflow::Kernel {
     lmflow::Packet p = cc.TakeInput(0);
     LMFlowBuffer src{};
     if (!p.AsBuffer(&src)) return LMFLOW_ERR_INVALID_ARG;
-    if (!lmflow_bufutil::is_cpu_buffer_with_data(src)) return LMFLOW_ERR_INVALID_ARG;
+    if (!lmflow_bufutil::is_valid_cpu_buffer(src)) return LMFLOW_ERR_INVALID_ARG;
     if (src.dtype != LMFLOW_DTYPE_U8 || src.ndim < 2 || src.ndim > LMFLOW_MAX_DIMS)
       return LMFLOW_ERR_INVALID_ARG;
 
@@ -38,7 +38,7 @@ class InvertKernel : public lmflow::Kernel {
       if (LMFlowStatus st = p.MakeMutableBuffer(&buf)) return st;
     }
     if (!lmflow::BufferIsContiguous(buf)) return LMFLOW_ERR_INVALID_ARG;
-    if (!lmflow_bufutil::is_cpu_buffer_with_data(buf)) return LMFLOW_ERR_INVALID_ARG;
+    if (!lmflow_bufutil::is_valid_cpu_buffer(buf)) return LMFLOW_ERR_INVALID_ARG;
 
     int64_t count = 0;
     if (!lmflow_bufutil::elem_count(buf, &count)) return LMFLOW_ERR_INVALID_ARG;

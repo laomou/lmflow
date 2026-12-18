@@ -41,6 +41,145 @@ lmflow::Packet MakeI64(std::initializer_list<int64_t> values) {
   return packet;
 }
 
+void ExpectNoPollerPacket(lmflow::Poller& poller, const char* message,
+                             const char* expected_error = "cancelled") {
+  try {
+    Check(!poller.next_timeout(0), message);
+  } catch (const std::runtime_error& error) {
+    // A terminated graph reports its terminal cancellation/error instead of a
+    // packet. That still proves no aggregate was emitted, but unrelated poller
+    // failures must fail the test.
+    Check(std::strstr(error.what(), expected_error) != nullptr,
+          std::string("unexpected poller error: ") + error.what());
+  }
+}
+
+lmflow::Packet MakeEmptyBuffer(int32_t dtype, int ndim = 1) {
+  LMFlowBuffer buffer{};
+  buffer.device = LMFLOW_DEVICE_CPU;
+  buffer.dtype = dtype;
+  buffer.ndim = ndim;
+  const size_t element_size = lmflow_dtype_size(dtype);
+  for (int i = 0; i < ndim; ++i) {
+    buffer.shape[i] = 0;
+    buffer.strides[i] = static_cast<int64_t>(element_size);
+  }
+  return lmflow::Packet::AdoptBuffer(
+      buffer, [](void*) {}, nullptr);
+}
+
+lmflow::Packet RunEmptyKernel(const char* name, const char* options,
+                              const lmflow::Packet& input) {
+  lmflow::KernelRunner runner(name);
+  if (options) Check(runner.set_options_json(options).ok(), "empty kernel options failed");
+  Check(runner.start().ok(), "empty kernel failed to start");
+  Check(runner.add_input(0, input.Clone()).ok(), "empty kernel input failed");
+  Check(runner.process(0).ok(), "empty kernel process failed");
+  auto output = runner.try_next();
+  Check(output.has_value(), "empty kernel produced no output");
+  return std::move(*output);
+}
+
+void CheckEmptyOutput(const lmflow::Packet& output, int32_t dtype) {
+  LMFlowBuffer buffer{};
+  Check(output.AsBuffer(&buffer), "empty output is not a buffer");
+  Check(buffer.dtype == dtype, "empty output has wrong dtype");
+  int64_t count = -1;
+  Check(lmflow_bufutil::elem_count(buffer, &count) && count == 0,
+        "empty output has wrong shape");
+}
+
+void TestEmptyCpuBuffers() {
+  auto empty_f64 = MakeEmptyBuffer(LMFLOW_DTYPE_F64);
+  CheckEmptyOutput(RunEmptyKernel("CastKernel", R"({"dtype":"f32"})", empty_f64),
+                   LMFLOW_DTYPE_F32);
+  CheckEmptyOutput(RunEmptyKernel("AffineKernel", nullptr, empty_f64),
+                   LMFLOW_DTYPE_F64);
+  CheckEmptyOutput(RunEmptyKernel("ClampKernel", nullptr, empty_f64),
+                   LMFLOW_DTYPE_F64);
+  for (const char* op : {"sum", "mean", "min", "max"}) {
+    const std::string options = std::string("{\"op\":\"") + op + "\"}";
+    auto output = RunEmptyKernel("ReduceKernel", options.c_str(), empty_f64);
+    double value = -1.0;
+    Check(output.AsF64(&value) && value == 0.0,
+          "empty ReduceKernel must emit the additive identity");
+  }
+  CheckEmptyOutput(RunEmptyKernel("InvertKernel", nullptr,
+                                  MakeEmptyBuffer(LMFLOW_DTYPE_U8, 2)),
+                   LMFLOW_DTYPE_U8);
+}
+
+const char* kSumGraphYaml = R"(
+  nodes:
+    - name: sum
+      kernel: SumKernel
+      input_ports: [in]
+      output_ports: [out]
+  input_ports: [in]
+  output_ports: [out]
+)";
+
+void TestSumCloseBehavior() {
+  lmflow::Graph normal = lmflow::Graph::from_yaml(kSumGraphYaml);
+  lmflow::Poller normal_output = normal.add_poller("out");
+  Check(normal.start().ok(), "SumKernel normal graph failed to start");
+  lmflow::Input normal_input = normal.input("in");
+  Check(normal_input.send(lmflow::Packet::FromI64(4).At(0)).ok(),
+        "SumKernel normal input failed");
+  Check(normal_input.send(lmflow::Packet::FromI64(7).At(1)).ok(),
+        "SumKernel normal second input failed");
+  const lmflow::Status normal_status = normal.finish();
+  Check(normal_status.ok(), "SumKernel normal finish failed: " +
+                                std::to_string(normal_status.code()));
+  auto aggregate = normal_output.next_timeout(1000);
+  Check(aggregate.has_value(), "SumKernel emitted no normal aggregate");
+  int64_t total = 0;
+  Check(aggregate->AsI64(&total) && total == 11 &&
+            aggregate->Timestamp() == LMFLOW_TS_POST_STREAM,
+        "SumKernel normal aggregate has wrong value or timestamp");
+  ExpectNoPollerPacket(normal_output,
+                        "SumKernel emitted more than one aggregate");
+
+  lmflow::Graph cancelled = lmflow::Graph::from_yaml(kSumGraphYaml);
+  lmflow::Poller cancelled_output = cancelled.add_poller("out");
+  Check(cancelled.start().ok(), "SumKernel cancel graph failed to start");
+  Check(cancelled.input("in").send(lmflow::Packet::FromI64(5).At(0)).ok(),
+        "SumKernel cancel input failed");
+  cancelled.cancel();
+  Check(cancelled.wait_done_timeout(5000).code() == LMFLOW_ERR_CANCELLED,
+        "SumKernel cancel graph returned wrong terminal status");
+  ExpectNoPollerPacket(cancelled_output,
+                        "SumKernel emitted a partial aggregate after cancellation");
+
+  lmflow::Graph failed = lmflow::Graph::from_yaml(R"(
+    nodes:
+      - name: sum
+        kernel: SumKernel
+        input_ports: [sum_in]
+        output_ports: [sum_out]
+      - name: scale
+        kernel: ScaleKernel
+        input_ports: [scale_in]
+        output_ports: [scale_out]
+        options: {factor: 2}
+    input_ports: [sum_in, scale_in]
+    output_ports: [sum_out, scale_out]
+  )");
+  lmflow::Poller failed_output = failed.add_poller("sum_out");
+  Check(failed.start().ok(), "SumKernel error graph failed to start");
+  Check(failed.input("sum_in").send(lmflow::Packet::FromI64(5).At(0)).ok(),
+        "SumKernel error-graph input failed");
+  Check(failed.input("scale_in")
+            .send(lmflow::Packet::FromI64(
+                std::numeric_limits<int64_t>::max()).At(0)).ok(),
+        "SumKernel error trigger input failed");
+  Check(failed.wait_done_timeout(5000).code() == LMFLOW_ERR_KERNEL,
+        "SumKernel error graph returned wrong terminal status");
+  ExpectNoPollerPacket(
+      failed_output, "SumKernel emitted a partial aggregate after graph error",
+      "integer multiplication overflow");
+}
+
 void TestClampRoundBoundaries() {
   const double nan = std::numeric_limits<double>::quiet_NaN();
   const double inf = std::numeric_limits<double>::infinity();
@@ -341,6 +480,8 @@ void TestClampPreservesI64Endpoints() {
 int main() {
   try {
     TestClampRoundBoundaries();
+    TestEmptyCpuBuffers();
+    TestSumCloseBehavior();
     TestCheckedArithmetic();
     TestStringifyKernel();
     TestFilterTimestampOverflow();

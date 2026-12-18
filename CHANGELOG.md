@@ -18,6 +18,28 @@ to each GitHub Release.
   copy=False)` retains aligned zero-copy adoption; callers must prevent aliases from mutating
   the shared allocation while a packet retains it.
 
+### Fixed
+
+- **C++ and plugin lifetime safety.** `Packet::TryGet<T>()` now requires an exact type identity instead of
+  treating the reserved `type_id == 0` value as a wildcard. The CLI retains every plugin library that
+  reached registration when a later registration fails, because the process-global registry cannot
+  roll back already-published vtables. Windows plugins now search their own absolute directory for
+  dependent DLLs and reject duplicate/already-loaded private DLL basenames before registration.
+
+- **Python interpreter lifecycle.** After Python kernel registration, reinitializing CPython and importing
+  LMFlow again in the same process now raises a clear `ImportError` instead of accessing callbacks and
+  references owned by the previous interpreter. Failed duplicate kernel registrations no longer retain
+  a leaked Python object.
+
+- **Numeric kernel boundary behavior.** Valid empty CPU buffers with null storage are accepted by Cast,
+  Affine, Clamp, Reduce, and Invert. Integer buffer conversion now uses deterministic nearest/ties-to-even
+  rounding independent of the ambient floating-point rounding mode. `SumKernel` emits its post-stream
+  aggregate only on normal close, not after cancellation or an upstream error.
+
+- **Host API validation and allocation.** Option-array C APIs no longer allocate from caller-controlled
+  capacity during length queries or oversized writes. OpenCL `Image::Allocate` rejects a null context
+  before dereferencing it.
+
 ## [0.4.2] — 2026-12-17
 
 ### Changed

@@ -134,8 +134,13 @@ inline bool is_contiguous(const LMFlowBuffer& b) {
   return true;
 }
 
-inline bool is_cpu_buffer_with_data(const LMFlowBuffer& b) {
-  return b.device == LMFLOW_DEVICE_CPU && b.data != nullptr;
+// Empty tensors have no storage to dereference, so a null data pointer is valid
+// exactly when their shape contains a zero dimension. Validate the shape even
+// for non-empty buffers so malformed dimensions never reach the kernels.
+inline bool is_valid_cpu_buffer(const LMFlowBuffer& b) {
+  if (b.device != LMFLOW_DEVICE_CPU) return false;
+  int64_t n = 0;
+  return elem_count(b, &n) && (n == 0 || b.data != nullptr);
 }
 
 // 本工具支持的数值 dtype。
@@ -182,7 +187,17 @@ inline T clamp_round(double v) {
   const double hi = static_cast<double>(std::numeric_limits<T>::max());
   if (v <= lo) return std::numeric_limits<T>::min();
   if (v >= hi) return std::numeric_limits<T>::max();
-  return static_cast<T>(std::nearbyint(v));
+  // nearbyint follows the thread's ambient FP rounding mode. Integer buffer
+  // conversion is defined as nearest with ties-to-even regardless of that mode,
+  // so split the value explicitly instead of consulting the FP environment.
+  double integral = 0.0;
+  const double fraction = std::modf(v, &integral);
+  const double magnitude = std::abs(fraction);
+  if (magnitude > 0.5 ||
+      (magnitude == 0.5 && std::fmod(std::abs(integral), 2.0) == 1.0)) {
+    integral += v < 0.0 ? -1.0 : 1.0;
+  }
+  return static_cast<T>(integral);
 }
 
 inline void write_f64(void* p, int32_t dt, double v) {

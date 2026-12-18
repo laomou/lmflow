@@ -387,11 +387,12 @@ pub unsafe extern "C" fn lmflow_ctx_option_i64_array(
         let (Some(x), Some(k)) = (ctx_ref(c), cstr(key)) else {
             return 0;
         };
-        let mut tmp = vec![0i64; cap];
-        let n = x.options.i64_array(k, &mut tmp);
-        if !out.is_null() && cap > 0 {
-            std::ptr::copy_nonoverlapping(tmp.as_ptr(), out, cap.min(n));
+        let n = x.options.count(k);
+        if out.is_null() || cap == 0 || n == 0 {
+            return n;
         }
+        let out = std::slice::from_raw_parts_mut(out, cap.min(n));
+        x.options.i64_array(k, out);
         n
     })
 }
@@ -407,11 +408,12 @@ pub unsafe extern "C" fn lmflow_ctx_option_f64_array(
         let (Some(x), Some(k)) = (ctx_ref(c), cstr(key)) else {
             return 0;
         };
-        let mut tmp = vec![0f64; cap];
-        let n = x.options.f64_array(k, &mut tmp);
-        if !out.is_null() && cap > 0 {
-            std::ptr::copy_nonoverlapping(tmp.as_ptr(), out, cap.min(n));
+        let n = x.options.count(k);
+        if out.is_null() || cap == 0 || n == 0 {
+            return n;
         }
+        let out = std::slice::from_raw_parts_mut(out, cap.min(n));
+        x.options.f64_array(k, out);
         n
     })
 }
@@ -427,11 +429,12 @@ pub unsafe extern "C" fn lmflow_ctx_option_str_array(
         let (Some(x), Some(k)) = (ctx_ref(c), cstr(key)) else {
             return 0;
         };
-        let mut tmp = vec![std::ptr::null(); cap];
-        let n = x.options.str_array(k, &mut tmp);
-        if !out.is_null() && cap > 0 {
-            std::ptr::copy_nonoverlapping(tmp.as_ptr(), out, cap.min(n));
+        let n = x.options.count(k);
+        if out.is_null() || cap == 0 || n == 0 {
+            return n;
         }
+        let out = std::slice::from_raw_parts_mut(out, cap.min(n));
+        x.options.str_array(k, out);
         n
     })
 }

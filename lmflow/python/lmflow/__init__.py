@@ -30,6 +30,12 @@ down, otherwise engine threads may call back into a dying interpreter and crash.
 Always use ``with lmflow.Graph.from_yaml(...) as g:``, or call ``g.close()``
 explicitly. ``__del__`` is only a fallback and its timing is not guaranteed.
 
+**Interpreter reinitialization** — Python kernel registrations are process-global and keep
+references owned by the interpreter that registered them. Once ``register_kernel`` or
+``@kernel`` has been used, do not finalize that interpreter and start another one in the same
+process; importing the extension in the new interpreter raises ``ImportError``. Normal shutdown
+is supported after every graph and asynchronous subscription has been closed.
+
 **GIL** — a node with no ``executor`` runs on the **default executor**, which is a
 thread pool sized to the CPU count. So by default Python kernels *do* contend for
 the GIL and cannot truly run in parallel; heavy compute belongs in C++ kernels.

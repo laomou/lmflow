@@ -23,6 +23,9 @@ class SumKernel : public lmflow::Kernel {
     return lmflow::Status::Ok();  // 中途不产出
   }
   lmflow::Status Close(lmflow::Context& cc) override {
+    // A post-stream aggregate is a successful final result. Cancellation or an
+    // upstream failure must not turn the partial in-memory total into one.
+    if (cc.CloseReason() != LMFLOW_CLOSE_NORMAL) return lmflow::Status::Ok();
     // 流尾单包位置:表示「整条流结束时的一个汇总结果」
     cc.Emit(0, lmflow::Packet::FromI64(total_).At(LMFLOW_TS_POST_STREAM));
     return lmflow::Status::Ok();

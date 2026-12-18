@@ -113,6 +113,21 @@ void TestConstructorFailureReleasesContext() {
   CHECK(g.queues_created == 1);
 }
 
+void TestImageAllocationRejectsNullContext() {
+  const int64_t shape[] = {4};
+  const std::shared_ptr<lmflow::ocl::Context> context{};
+  const int mems_before = g.mems_created;
+  try {
+    static_cast<void>(lmflow::ocl::Image::Allocate(context, LMFLOW_DTYPE_U8, 1,
+                                                   shape));
+  } catch (const std::invalid_argument &error) {
+    CHECK(std::string(error.what()).find("context") != std::string::npos);
+    CHECK(g.mems_created == mems_before);
+    return;
+  }
+  throw std::runtime_error("expected invalid_argument for null OpenCL context");
+}
+
 void TestImagePoolAllocationFailureReleasesBuffer() {
   const auto &context = lmflow::ocl::Context::Shared();
   const int64_t shape[] = {4};
@@ -494,6 +509,7 @@ cl_int CL_API_CALL __wrap_clEnqueueUnmapMemObject(cl_command_queue, cl_mem,
 int main() {
   try {
     TestConstructorFailureReleasesContext();
+    TestImageAllocationRejectsNullContext();
     TestImagePoolAllocationFailureReleasesBuffer();
     TestDispatchValidationHappensBeforeAllocation();
     TestMappedHandoffAllocationFailureUnmaps();

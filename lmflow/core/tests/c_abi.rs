@@ -1335,6 +1335,129 @@ fn required_option_accessors_reject_null_output_pointers() {
 }
 
 #[test]
+fn option_array_accessors_bound_output_to_length_not_capacity() {
+    let context = test_context(
+        "i: [1, 2, 3]\nf: [1.5, 2.5, 3.5]\ns: [alpha, beta, gamma]\n\
+         ei: []\nef: []\nes: []\n",
+    );
+    let c = &context as *const _ as *const LMFlowContext;
+    let i = cs("i");
+    let f = cs("f");
+    let s = cs("s");
+    let sentinel = cs("sentinel");
+    let ei = cs("ei");
+    let ef = cs("ef");
+    let es = cs("es");
+
+    unsafe {
+        // Empty sequences are also pure length queries, even when the caller
+        // supplies storage and an arbitrarily large capacity.
+        assert_eq!(
+            lmflow_ctx_option_i64_array(c, ei.as_ptr(), std::ptr::null_mut(), usize::MAX),
+            0
+        );
+        assert_eq!(
+            lmflow_ctx_option_f64_array(c, ef.as_ptr(), std::ptr::null_mut(), usize::MAX),
+            0
+        );
+        assert_eq!(
+            lmflow_ctx_option_str_array(c, es.as_ptr(), std::ptr::null_mut(), usize::MAX),
+            0
+        );
+        // Length queries must not allocate or touch caller storage, even with
+        // an attacker-controlled capacity far larger than the option length.
+        assert_eq!(
+            lmflow_ctx_option_i64_array(c, i.as_ptr(), std::ptr::null_mut(), usize::MAX),
+            3
+        );
+        assert_eq!(
+            lmflow_ctx_option_f64_array(c, f.as_ptr(), std::ptr::null_mut(), usize::MAX),
+            3
+        );
+        assert_eq!(
+            lmflow_ctx_option_str_array(c, s.as_ptr(), std::ptr::null_mut(), usize::MAX),
+            3
+        );
+
+        // A zero capacity is also a length query and must not write.
+        let mut i_out = [-99i64; 4];
+        let mut f_out = [-99.0f64; 4];
+        let mut s_out = [sentinel.as_ptr(); 4];
+        assert_eq!(
+            lmflow_ctx_option_i64_array(c, i.as_ptr(), i_out.as_mut_ptr(), 0),
+            3
+        );
+        assert_eq!(
+            lmflow_ctx_option_f64_array(c, f.as_ptr(), f_out.as_mut_ptr(), 0),
+            3
+        );
+        assert_eq!(
+            lmflow_ctx_option_str_array(c, s.as_ptr(), s_out.as_mut_ptr(), 0),
+            3
+        );
+        assert_eq!(i_out, [-99; 4]);
+        assert_eq!(f_out, [-99.0; 4]);
+        assert!(s_out.iter().all(|&p| p == sentinel.as_ptr()));
+
+        assert_eq!(
+            lmflow_ctx_option_i64_array(c, ei.as_ptr(), i_out.as_mut_ptr(), i_out.len()),
+            0
+        );
+        assert_eq!(
+            lmflow_ctx_option_f64_array(c, ef.as_ptr(), f_out.as_mut_ptr(), f_out.len()),
+            0
+        );
+        assert_eq!(
+            lmflow_ctx_option_str_array(c, es.as_ptr(), s_out.as_mut_ptr(), s_out.len()),
+            0
+        );
+        assert_eq!(i_out, [-99; 4]);
+        assert_eq!(f_out, [-99.0; 4]);
+        assert!(s_out.iter().all(|&p| p == sentinel.as_ptr()));
+
+        // Partial fills return the full sequence length and stop at capacity.
+        assert_eq!(
+            lmflow_ctx_option_i64_array(c, i.as_ptr(), i_out.as_mut_ptr(), 2),
+            3
+        );
+        assert_eq!(
+            lmflow_ctx_option_f64_array(c, f.as_ptr(), f_out.as_mut_ptr(), 2),
+            3
+        );
+        assert_eq!(
+            lmflow_ctx_option_str_array(c, s.as_ptr(), s_out.as_mut_ptr(), 2),
+            3
+        );
+        assert_eq!(i_out, [1, 2, -99, -99]);
+        assert_eq!(f_out, [1.5, 2.5, -99.0, -99.0]);
+        assert_eq!(CStr::from_ptr(s_out[0]).to_str().unwrap(), "alpha");
+        assert_eq!(CStr::from_ptr(s_out[1]).to_str().unwrap(), "beta");
+        assert!(s_out[2..].iter().all(|&p| p == sentinel.as_ptr()));
+
+        // Oversized valid buffers receive exactly the sequence, leaving the
+        // remaining caller-owned elements untouched.
+        assert_eq!(
+            lmflow_ctx_option_i64_array(c, i.as_ptr(), i_out.as_mut_ptr(), i_out.len()),
+            3
+        );
+        assert_eq!(
+            lmflow_ctx_option_f64_array(c, f.as_ptr(), f_out.as_mut_ptr(), f_out.len()),
+            3
+        );
+        assert_eq!(
+            lmflow_ctx_option_str_array(c, s.as_ptr(), s_out.as_mut_ptr(), s_out.len()),
+            3
+        );
+        assert_eq!(i_out, [1, 2, 3, -99]);
+        assert_eq!(f_out, [1.5, 2.5, 3.5, -99.0]);
+        assert_eq!(CStr::from_ptr(s_out[0]).to_str().unwrap(), "alpha");
+        assert_eq!(CStr::from_ptr(s_out[1]).to_str().unwrap(), "beta");
+        assert_eq!(CStr::from_ptr(s_out[2]).to_str().unwrap(), "gamma");
+        assert_eq!(s_out[3], sentinel.as_ptr());
+    }
+}
+
+#[test]
 fn bounded_poller_exposes_drop_policy_and_watermark_accounting() {
     common::register_test_kernels();
     unsafe {

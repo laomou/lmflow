@@ -20,8 +20,8 @@ class CastKernel : public lmflow::Kernel {
     LMFlowBuffer in{};
     // 用 LMFLOW_RET_CHECK_MSG:失败时自动带上表达式与 file:line,定位不靠猜。
     LMFLOW_RET_CHECK_MSG(cc, cc.Input(0).AsBuffer(&in), "input is not a buffer");
-    LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::is_cpu_buffer_with_data(in),
-                         "input buffer must be CPU-backed with non-null data");
+    LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::is_valid_cpu_buffer(in),
+                         "input buffer must be CPU-backed with a valid shape and non-null data when non-empty");
     LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::is_math_dtype(in.dtype),
                          "input dtype is not a supported numeric dtype");
     LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::is_contiguous(in), "input buffer must be contiguous");

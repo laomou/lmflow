@@ -430,6 +430,9 @@ class Image {
                                       "Image element count");
     }
     const size_t bytes = detail::CheckedMultiply(count, DtypeSize(dtype), "Image byte size");
+    if (!context) {
+      throw std::invalid_argument("flow/ocl: context must not be null");
+    }
     cl_mem_flags effective = flags;
     const bool caller_chose_host_ptr =
         (flags & (CL_MEM_ALLOC_HOST_PTR | CL_MEM_USE_HOST_PTR)) != 0;

@@ -1343,6 +1343,12 @@ injection。`bindings.cc` 里的 kernel、observer、wakeup、log、NumPy releas
 图必须在**解释器开始销毁之前**停掉,否则工作线程可能回调进正在析构的解释器 → 崩溃。
 因此 `Graph` 实现上下文管理器,`__del__` 只作兜底、不保证时机。文档必须强调 `with`。
 
+**Python 算子注册不支持解释器重新初始化。** 注册表是进程级的,并持有注册时解释器拥有的
+`py::object`;泄漏引用只能避免销毁时访问已停机解释器,不能让旧对象在新解释器中变得有效。
+因此进程内一旦通过 `register_kernel` / `@kernel` 注册过 Python 算子,扩展在后续解释器中
+初始化时会直接抛出 `ImportError`,而不是触碰旧对象或静默保留失效回调。正常关闭所有图与异步
+订阅后结束解释器仍受支持;需要新解释器时必须换进程。
+
 **异步订阅还有一层局部生命周期。** `Graph.events()` 返回的 `AsyncOutputEvents` 与
 `add_poller()` 返回的 `Poller` 都是可移除订阅;提前退出时应使用
 `async with graph.events(port) as events:` 或显式 `await events.aclose()`,直接操作 pull
