@@ -72,7 +72,7 @@ fn invalid_open_output_remains_fatal_but_close_still_cleans_up_once() {
         r.process(vec![], Timestamp(0)).unwrap_err().to_string(),
         error
     );
-    assert_eq!(r.close().unwrap_err().to_string(), error);
+    r.close().unwrap();
     assert_eq!(r.open().unwrap_err().to_string(), error);
     assert!(r.try_output(0).unwrap().is_none());
     drop(r);
@@ -121,15 +121,17 @@ fn missing_side_packet_is_recoverable_and_successful_close_allows_reopen() {
         .contains("missing required side packet"));
     r.set_side_packet("counts", Packet::new(counts.clone()))
         .unwrap();
-    for _ in 0..2 {
-        r.open().unwrap();
+    r.open().unwrap();
+    for run in 0..2 {
+        r.begin_run().unwrap();
         r.process(vec![], Timestamp(0)).unwrap();
         r.close().unwrap();
-        for expected in [1, 2, 3] {
-            assert_eq!(r.try_output(0).unwrap().unwrap().as_i64(), Some(expected));
+        let expected: &[i64] = if run == 0 { &[1, 2, 3] } else { &[2, 3] };
+        for expected in expected {
+            assert_eq!(r.try_output(0).unwrap().unwrap().as_i64(), Some(*expected));
         }
         assert!(r.try_output(0).unwrap().is_none());
     }
-    assert_eq!(counts.opens.load(Ordering::SeqCst), 2);
+    assert_eq!(counts.opens.load(Ordering::SeqCst), 1);
     assert_eq!(counts.closes.load(Ordering::SeqCst), 2);
 }

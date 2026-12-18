@@ -48,7 +48,8 @@ use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::context::Context;
-use crate::kernel::{register_with_language, Contract, KernelLanguage, KernelVTable};
+use crate::kernel::{register_kernel_v5, Contract, KernelLanguage, KernelV5Table};
+use crate::lifecycle::RunTermination;
 use crate::packet::Packet;
 use crate::status::{code, Error, Result};
 use crate::timestamp::Timestamp;
@@ -57,7 +58,7 @@ use crate::timestamp::Timestamp;
 ///
 /// `Default` is how the engine constructs an instance (`T::default()` at create time); real
 /// initialisation — reading node options, allocating long-lived state — belongs in
-/// [`open`](Kernel::open). Only [`process`](Kernel::process) is required.
+/// [`initialize`](Kernel::initialize). Only [`process`](Kernel::process) is required.
 ///
 /// Graph-registered kernels must be `Send`: their instances can be created, opened, executed and
 /// destroyed on different worker threads. Callbacks receive `&mut self`, so the engine serialises
@@ -66,13 +67,36 @@ pub trait Kernel: Default + 'static {
     /// Declare port types and required side packets. Optional: declaring nothing means every
     /// port accepts any payload type.
     fn get_contract(_c: &mut KernelContract) {}
-    /// Called once when the graph starts: read options, allocate long-lived state.
-    fn open(&mut self, _cc: &mut KernelCtx) -> Result<()> {
+    /// Called once for this kernel instance, before the first run. Read options, allocate
+    /// long-lived state, and optionally emit graph-lifetime initialization output here.
+    #[allow(deprecated)]
+    fn initialize(&mut self, cc: &mut KernelCtx) -> Result<()> {
+        self.open(cc)
+    }
+    /// Called before every run. Reset per-run state; must complete before Process.
+    fn begin_run(&mut self, _cc: &mut KernelCtx) -> Result<()> {
         Ok(())
     }
     /// Called on every activation: read the inputs, produce output. **Required.**
     fn process(&mut self, cc: &mut KernelCtx) -> Result<()>;
-    /// Called once when the stream closes: flush, release, finalise.
+    /// Called once for each terminated run, after all Process callbacks for that run.
+    /// The same immutable termination reason is supplied to every node.
+    #[allow(deprecated)]
+    fn end_run(&mut self, cc: &mut KernelCtx, _termination: RunTermination) -> Result<()> {
+        self.close(cc)
+    }
+    /// Called once at final graph/runner teardown, after every EndRun. Release instance-owned
+    /// resources. Cleanup failures are reported separately and never rewrite run termination.
+    fn shutdown(&mut self, _cc: &mut KernelCtx) -> Result<()> {
+        Ok(())
+    }
+    /// Deprecated compatibility hook used by the default [`initialize`](Self::initialize).
+    #[deprecated(note = "implement initialize instead")]
+    fn open(&mut self, _cc: &mut KernelCtx) -> Result<()> {
+        Ok(())
+    }
+    /// Deprecated compatibility hook used by the default [`end_run`](Self::end_run).
+    #[deprecated(note = "implement end_run instead")]
     fn close(&mut self, _cc: &mut KernelCtx) -> Result<()> {
         Ok(())
     }
@@ -87,6 +111,10 @@ pub struct KernelCtx<'a> {
 }
 
 impl KernelCtx<'_> {
+    /// Name of the graph node currently invoking this kernel.
+    pub fn node_name(&self) -> &str {
+        &self.inner.node_name
+    }
     pub fn num_inputs(&self) -> usize {
         self.inner.in_ports.len()
     }
@@ -265,8 +293,26 @@ impl KernelContract<'_> {
 // 签名对齐 crate::kernel::KernelVTable(ctx/contract 用 *mut c_void)。异常/panic 绝不穿越
 // extern "C" 边界:catch_unwind 兜住,失败返回状态码(与 flow.hpp 的 try/catch 对称)。
 
+/// Per-instance state used to adapt legacy Rust open/close implementations
+/// into the v5 lifecycle. Native v5 implementations own this state themselves.
+struct RustKernel<T: Kernel> {
+    kernel: T,
+    shutdown: bool,
+    legacy_close_due: bool,
+}
+
+impl<T: Kernel> RustKernel<T> {
+    fn new() -> Self {
+        Self {
+            kernel: T::default(),
+            shutdown: false,
+            legacy_close_due: false,
+        }
+    }
+}
+
 unsafe extern "C" fn tramp_create<T: Kernel>(_factory: *mut c_void) -> *mut c_void {
-    match catch_unwind(|| Box::into_raw(Box::<T>::default()) as *mut c_void) {
+    match catch_unwind(|| Box::into_raw(Box::new(RustKernel::<T>::new())) as *mut c_void) {
         Ok(p) => p,
         Err(_) => std::ptr::null_mut(), // 构造 panic → null self;后续 open/process 因此报错、图失败
     }
@@ -276,7 +322,9 @@ unsafe extern "C" fn tramp_destroy<T: Kernel>(self_: *mut c_void) {
     if !self_.is_null() {
         // Catch inside the C trampoline: an outer FFI guard cannot catch a
         // panic that has already crossed this non-unwinding ABI boundary.
-        let result = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(self_ as *mut T))));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            drop(Box::from_raw(self_ as *mut RustKernel<T>))
+        }));
         if result.is_err() {
             crate::runtime::log_warn(&format!(
                 "Rust kernel `{}` panicked during destruction (ignored)",
@@ -307,7 +355,7 @@ unsafe extern "C" fn tramp_get_contract<T: Kernel>(_self: *mut c_void, c: *mut c
 }
 
 /// open / process / close 三个 phase 的公共骨架。
-unsafe fn run_phase<T: Kernel>(
+unsafe fn run_phase<T>(
     self_: *mut c_void,
     ctx: *mut c_void,
     f: impl FnOnce(&mut T, &mut KernelCtx) -> Result<()>,
@@ -338,14 +386,65 @@ unsafe fn run_phase<T: Kernel>(
     }
 }
 
-unsafe extern "C" fn tramp_open<T: Kernel>(self_: *mut c_void, ctx: *mut c_void) -> i32 {
-    run_phase::<T>(self_, ctx, |k, cc| k.open(cc))
+unsafe extern "C" fn tramp_initialize<T: Kernel>(self_: *mut c_void, ctx: *mut c_void) -> i32 {
+    run_phase::<RustKernel<T>>(self_, ctx, |state, cc| {
+        state.kernel.initialize(cc)?;
+        // If BeginRun is never reached, Shutdown must still discharge the
+        // legacy Close obligation of a successful Open/Initialize.
+        state.legacy_close_due = true;
+        Ok(())
+    })
+}
+unsafe extern "C" fn tramp_begin_run<T: Kernel>(self_: *mut c_void, ctx: *mut c_void) -> i32 {
+    run_phase::<RustKernel<T>>(self_, ctx, |state, cc| state.kernel.begin_run(cc))
 }
 unsafe extern "C" fn tramp_process<T: Kernel>(self_: *mut c_void, ctx: *mut c_void) -> i32 {
-    run_phase::<T>(self_, ctx, |k, cc| k.process(cc))
+    run_phase::<RustKernel<T>>(self_, ctx, |state, cc| state.kernel.process(cc))
 }
-unsafe extern "C" fn tramp_close<T: Kernel>(self_: *mut c_void, ctx: *mut c_void) -> i32 {
-    run_phase::<T>(self_, ctx, |k, cc| k.close(cc))
+unsafe extern "C" fn tramp_end_run<T: Kernel>(
+    self_: *mut c_void,
+    ctx: *mut c_void,
+    kind: u32,
+    error: *const std::ffi::c_char,
+) -> i32 {
+    let termination = if error.is_null() {
+        if kind == 0 {
+            RunTermination::Normal
+        } else {
+            RunTermination::Cancelled
+        }
+    } else if let Ok(message) = unsafe { std::ffi::CStr::from_ptr(error) }.to_str() {
+        RunTermination::Error(crate::status::Error::Kernel(message.to_string()))
+    } else {
+        (*(ctx as *mut Context)).set_error("end_run received invalid UTF-8 error text");
+        return code::KERNEL;
+    };
+    run_phase::<RustKernel<T>>(self_, ctx, move |state, cc| {
+        state.legacy_close_due = false;
+        state.kernel.end_run(cc, termination)
+    })
+}
+#[allow(deprecated)]
+unsafe extern "C" fn tramp_shutdown<T: Kernel>(self_: *mut c_void, ctx: *mut c_void) -> i32 {
+    run_phase::<RustKernel<T>>(self_, ctx, |state, cc| {
+        if state.shutdown {
+            return Ok(());
+        }
+        state.shutdown = true;
+        let mut first_error = None;
+        if state.legacy_close_due {
+            state.legacy_close_due = false;
+            if let Err(error) = state.kernel.close(cc) {
+                first_error = Some(error);
+            }
+        }
+        if let Err(error) = state.kernel.shutdown(cc) {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    })
 }
 
 /// Register a Rust kernel under `name`.
@@ -371,13 +470,15 @@ unsafe extern "C" fn tramp_close<T: Kernel>(self_: *mut c_void, ctx: *mut c_void
 /// register_kernel::<NotSend>("NotSend");
 /// ```
 pub fn register_kernel<T: Kernel + Send>(name: &str) -> Result<()> {
-    let vt = KernelVTable {
+    let vt = KernelV5Table {
         create: Some(tramp_create::<T>),
         get_contract: Some(tramp_get_contract::<T>),
-        open: Some(tramp_open::<T>),
+        initialize: Some(tramp_initialize::<T>),
+        begin_run: Some(tramp_begin_run::<T>),
         process: Some(tramp_process::<T>),
-        close: Some(tramp_close::<T>),
+        end_run: Some(tramp_end_run::<T>),
+        shutdown: Some(tramp_shutdown::<T>),
         destroy: Some(tramp_destroy::<T>),
     };
-    register_with_language(name, vt, std::ptr::null_mut(), KernelLanguage::Rust)
+    register_kernel_v5(name, vt, std::ptr::null_mut(), KernelLanguage::Rust)
 }

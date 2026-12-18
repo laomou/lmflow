@@ -27,6 +27,21 @@ impl Graph {
     pub fn wait_until_idle(&self) -> Result<()> {
         self.inner.wait_until_idle(None)
     }
+
+    /// Cancel any active run, drain it, and shut down every initialized kernel
+    /// instance exactly once. Cleanup failures are returned separately from the
+    /// run's primary termination.
+    pub fn shutdown(&self) -> Result<crate::lifecycle::CleanupReport> {
+        self.inner.shutdown()
+    }
+
+    pub fn cleanup_report(&self) -> crate::lifecycle::CleanupReport {
+        self.inner.shared.cleanup_report()
+    }
+
+    pub fn termination(&self) -> Option<crate::lifecycle::RunTermination> {
+        self.inner.shared.termination()
+    }
 }
 
 /// Result of one close attempt. Blocked still means the host Close callback
@@ -36,6 +51,93 @@ pub(super) enum CloseAdvance {
     NotReady,
     Completed,
     Blocked,
+}
+
+impl GraphInner {
+    /// End one attempted run during start failure cleanup. Every BeginRun attempt owes EndRun,
+    /// including the callback that returned an error.
+    pub(super) fn end_run_after_failed_start(&self, n: NodeId) {
+        let node = &self.nodes[n];
+        let should_end = {
+            let mut sched = node.sched.lock().expect("scheduler lock poisoned");
+            if !sched.run_active || sched.close_started {
+                false
+            } else {
+                sched.close_started = true;
+                sched.run_active = false;
+                true
+            }
+        };
+        if !should_end {
+            return;
+        }
+        {
+            let ctx = unsafe { node.ctx_slot(0) };
+            ctx.reset();
+            ctx.close_reason = self.shared.close_reason();
+            ctx.input_ts = Timestamp::done();
+        }
+        let rc = self.call_kernel(n, 0, KernelPhase::EndRun);
+        if let Err(error) = self.finish_callback(n, 0, rc) {
+            self.shared.record_cleanup(
+                crate::lifecycle::CleanupPhase::EndRun,
+                Some(&node.name),
+                node.kernel.kernel_name(),
+                error,
+            );
+        }
+        unsafe { node.ctx_slot(0) }.clear_inputs();
+        unsafe { node.ctx_slot(0) }.discard_staging();
+    }
+
+    /// Final teardown for one instance. The attempted flag includes a failing Initialize callback.
+    pub(super) fn shutdown_node(&self, n: NodeId) {
+        let node = &self.nodes[n];
+        let should_shutdown = {
+            let mut sched = node.sched.lock().expect("scheduler lock poisoned");
+            if sched.shutdown || !sched.initialize_attempted {
+                false
+            } else {
+                sched.shutdown = true;
+                true
+            }
+        };
+        if !should_shutdown {
+            return;
+        }
+        {
+            let ctx = unsafe { node.ctx_slot(0) };
+            ctx.reset();
+            ctx.close_reason = self.shared.close_reason();
+            ctx.input_ts = Timestamp::done();
+        }
+        let rc = self.call_kernel(n, 0, KernelPhase::Shutdown);
+        if let Err(error) = self.finish_callback(n, 0, rc) {
+            self.shared.record_cleanup(
+                crate::lifecycle::CleanupPhase::Shutdown,
+                Some(&node.name),
+                node.kernel.kernel_name(),
+                error,
+            );
+        }
+        unsafe { node.ctx_slot(0) }.clear_inputs();
+        unsafe { node.ctx_slot(0) }.discard_staging();
+    }
+
+    /// Shut down every attempted instance in reverse deterministic configuration order.
+    pub(super) fn shutdown_instances(&self) -> crate::lifecycle::CleanupReport {
+        for n in (0..self.nodes.len()).rev() {
+            self.shutdown_node(n);
+        }
+        self.instance_shutdown.store(true, Ordering::Release);
+        self.shared.cleanup_report()
+    }
+
+    pub(super) fn fail_start(&self, error: Error) -> Error {
+        self.shared.record_error(error.clone());
+        self.lifecycle_failed.store(true, Ordering::Release);
+        error
+    }
 }
 
 impl GraphInner {
@@ -74,6 +176,7 @@ impl GraphInner {
         let ready = {
             let sched = node.sched.lock().expect("scheduler lock poisoned");
             sched.opened
+                && sched.run_active
                 && !sched.close_started
                 && sched.in_flight == 0
                 && (force || node.all_inputs_closed_and_drained())
@@ -111,7 +214,7 @@ impl GraphInner {
         // in_flight != 0 表示还有并行调用在跑或等待刷新 —— 必须全部落地才能关。
         {
             let mut s = node.sched.lock().expect("scheduler lock poisoned");
-            if s.close_started || s.in_flight != 0 || !s.opened {
+            if s.close_started || s.in_flight != 0 || !s.opened || !s.run_active {
                 return CloseAdvance::NotReady;
             }
             if !force && !node.all_inputs_closed_and_drained() {
@@ -131,9 +234,18 @@ impl GraphInner {
             ctx.close_reason = self.shared.close_reason();
             ctx.input_ts = Timestamp::done();
         }
-        let rc = self.call_kernel(n, 0, KernelPhase::Close);
-        if let Err(e) = self.finish_callback(n, 0, rc) {
-            self.shared.record_error(e);
+        let rc = self.call_kernel(n, 0, KernelPhase::EndRun);
+        node.sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .run_active = false;
+        if let Err(error) = self.finish_callback(n, 0, rc) {
+            self.shared.record_cleanup(
+                crate::lifecycle::CleanupPhase::EndRun,
+                Some(&node.name),
+                node.kernel.kernel_name(),
+                error,
+            );
         } else {
             match self.flush_staging(n, 0) {
                 Ok(true) => {}
@@ -145,7 +257,12 @@ impl GraphInner {
                 }
                 Err(error) => {
                     unsafe { node.ctx_slot(0) }.discard_staging();
-                    self.shared.record_error(error);
+                    self.shared.record_cleanup(
+                        crate::lifecycle::CleanupPhase::EndRun,
+                        Some(&node.name),
+                        node.kernel.kernel_name(),
+                        error,
+                    );
                 }
             }
         }
@@ -166,6 +283,18 @@ impl GraphInner {
             input.drain_all(&self.shared);
         }
         self.notify_activity();
+    }
+
+    pub(super) fn close_edge_admitted(&self, edge: EdgeId) -> Result<()> {
+        // Callback close is deliberately nonblocking and may defer behind an
+        // active ingress owner. Reset requires the graph to be idle, so no
+        // callback can race generation advancement; rejecting it would break
+        // the established deferred-close contract. Other hosts need a lease.
+        if !crate::runtime::is_graph_callback(self.shared.graph_id()) {
+            let _admission = self.admission()?;
+        }
+        self.close_edge(edge);
+        Ok(())
     }
 
     pub(super) fn close_edge(&self, edge: EdgeId) {
@@ -301,10 +430,16 @@ impl GraphInner {
             )));
         }
 
-        // A failed Open leaves the graph Initialized, but its fatal error is
-        // retained. Do not rerun callbacks or report Running for an unusable graph.
+        // Initialize/BeginRun failures are terminal for this graph instance. The
+        // first primary error remains observable on every later attempt, including
+        // after best-effort shutdown of the partially initialized instance.
         if let Some(error) = self.shared.first_error() {
             return Err(error);
+        }
+        if self.instance_shutdown.load(Ordering::Acquire) {
+            return Err(Error::State(
+                "start is not allowed after final kernel shutdown; build a new graph".into(),
+            ));
         }
         if self.shared.is_cancelled() {
             return Err(Error::Cancelled);
@@ -342,72 +477,131 @@ impl GraphInner {
             }
         }
 
-        // 把 side packets 灌进各节点的**所有** context 槽,然后 open(用槽 0,串行)。
-        // reset 重跑时算子实例被保留、`opened` 仍为 true —— 那种情况下**跳过 open**
-        // (不重跑 open 正是 reset 省重载模型的价值),只重灌 side packet + 复位槽。
-        let mut open_outputs = Vec::new();
+        // Initialize is instance-scoped and survives reset. Every attempted callback,
+        // including one that fails, is eligible for final Shutdown cleanup.
+        type PreRunOutput = (Vec<Vec<Packet>>, Vec<Option<Timestamp>>);
+        let mut pre_run_outputs: Vec<Option<PreRunOutput>> =
+            (0..self.nodes.len()).map(|_| None).collect();
         for (i, node) in self.nodes.iter().enumerate() {
-            let already_open = node.sched.lock().expect("scheduler lock poisoned").opened;
+            let initialized = node.sched.lock().expect("scheduler lock poisoned").opened;
             for slot in 0..node.max_in_flight {
                 // 安全性:尚未开始调度,所有槽空闲,可独占写入。
                 let ctx = unsafe { node.ctx_slot(slot) };
                 ctx.side_packets = sp.clone();
                 ctx.reset();
-                ctx.input_ts = Timestamp::unstarted();
+                ctx.input_ts = Timestamp::min();
             }
-            if already_open {
-                continue; // reset 后重跑:算子实例与其 open 状态都保留,不再 open
+            if initialized {
+                continue;
             }
-            let rc = self.call_kernel(i, 0, KernelPhase::Open);
-            // A successful Open callback needs Close even if output validation fails.
+            node.sched
+                .lock()
+                .expect("scheduler lock poisoned")
+                .initialize_attempted = true;
+            let rc = self.call_kernel(i, 0, KernelPhase::Initialize);
             if rc == 0 {
                 node.sched.lock().expect("scheduler lock poisoned").opened = true;
+                self.side_packets_frozen.store(true, Ordering::Release);
             }
-            if let Err(e) = self.finish_callback(i, 0, rc) {
-                for node in &self.nodes {
-                    unsafe { node.ctx_slot(0) }.discard_staging();
-                }
-                self.shared.record_error(e.clone());
+            if let Err(error) = self.finish_callback(i, 0, rc) {
+                let error = self.fail_start(error);
+                self.shutdown_instances();
                 abort_started();
-                return Err(e);
+                return Err(error);
             }
             let ctx = unsafe { node.ctx_slot(0) };
-            if ctx.staging.iter().any(|packets| !packets.is_empty())
-                || ctx.next_bounds.iter().any(Option::is_some)
+            let output = (
+                std::mem::replace(&mut ctx.staging, vec![Vec::new(); node.outputs.len()]),
+                std::mem::replace(&mut ctx.next_bounds, vec![None; node.outputs.len()]),
+            );
+            if output.0.iter().any(|packets| !packets.is_empty())
+                || output.1.iter().any(Option::is_some)
             {
-                open_outputs.push(i);
+                pre_run_outputs[i] = Some(output);
             }
         }
 
-        // Free may cancel the graph while Open is blocked in a host callback. Do not
-        // publish Running or reserve scheduler state after that shutdown request.
+        // BeginRun is per-run and always precedes Process, including after reset.
+        for i in 0..self.nodes.len() {
+            let node = &self.nodes[i];
+            let ctx = unsafe { node.ctx_slot(0) };
+            ctx.reset();
+            ctx.input_ts = Timestamp::min();
+            node.sched
+                .lock()
+                .expect("scheduler lock poisoned")
+                .run_active = true;
+            let rc = self.call_kernel(i, 0, KernelPhase::BeginRun);
+            if let Err(error) = self.finish_callback(i, 0, rc) {
+                let error = self.fail_start(error);
+                for n in (0..self.nodes.len()).rev() {
+                    self.end_run_after_failed_start(n);
+                }
+                self.shutdown_instances();
+                abort_started();
+                return Err(error);
+            }
+            let ctx = unsafe { node.ctx_slot(0) };
+            let (packets, bounds) = (
+                std::mem::replace(&mut ctx.staging, vec![Vec::new(); node.outputs.len()]),
+                std::mem::replace(&mut ctx.next_bounds, vec![None; node.outputs.len()]),
+            );
+            if packets.iter().any(|packets| !packets.is_empty())
+                || bounds.iter().any(Option::is_some)
+            {
+                let slot = pre_run_outputs[i].get_or_insert_with(|| {
+                    (
+                        vec![Vec::new(); node.outputs.len()],
+                        vec![None; node.outputs.len()],
+                    )
+                });
+                for (dst, src) in slot.0.iter_mut().zip(packets) {
+                    dst.extend(src);
+                }
+                for (dst, src) in slot.1.iter_mut().zip(bounds) {
+                    if src.is_some() {
+                        *dst = src;
+                    }
+                }
+            }
+        }
+
+        // Free may cancel the graph while a host callback is blocked. Do not
+        // publish Running after that shutdown request.
         if self.shared.is_cancelled() {
-            for node in &self.nodes {
-                unsafe { node.ctx_slot(0) }.discard_staging();
+            let error = self.fail_start(Error::Cancelled);
+            for n in (0..self.nodes.len()).rev() {
+                self.end_run_after_failed_start(n);
             }
+            self.shutdown_instances();
             abort_started();
-            return Err(Error::Cancelled);
+            return Err(error);
         }
 
-        // Finish all Open callbacks before publishing initialization output.
-        // Reserve slot 0 so Process/Close cannot reset staging under backpressure.
-        for &i in &open_outputs {
+        // Restore combined Initialize/BeginRun output before Process can run.
+        // Reserve slot 0 so neither callback nor backpressure can reset it.
+        let mut pre_run_indices = Vec::new();
+        for (i, output) in pre_run_outputs.into_iter().enumerate() {
+            let Some((packets, bounds)) = output else {
+                continue;
+            };
+            let ctx = unsafe { self.nodes[i].ctx_slot(0) };
+            ctx.staging = packets;
+            ctx.next_bounds = bounds;
+            pre_run_indices.push(i);
             let mut sched = self.nodes[i].sched.lock().expect("scheduler lock poisoned");
             sched.free_slots.retain(|&slot| slot != 0);
             sched.in_flight += 1;
             self.set_blocked_flush(i, &mut sched, BlockedFlush::Open);
         }
 
-        // Inputs may already be closed and drained before start. Their nodes
-        // become close-ready as soon as Open completes, but no Process finish
-        // will run to publish the lazy candidate. Register them before exposing
-        // Running so an unrelated busy branch cannot starve their Close callbacks.
+        // Inputs may already be closed and drained before start. Register close
+        // candidates before Running so an unrelated branch cannot starve EndRun.
         for i in 0..self.nodes.len() {
             self.mark_close_candidate(i);
         }
         // Serialize the final cancellation check with Graph::cancel, which sets the
-        // cancellation flag while holding the same state lock. Either start publishes
-        // Running first and cancel follows, or start observes cancellation and abstains.
+        // cancellation flag while holding the same state lock.
         let cancelled = {
             let mut state = self.state.lock().expect("state lock poisoned");
             if self.shared.is_cancelled() {
@@ -418,11 +612,7 @@ impl GraphInner {
             }
         };
         if cancelled {
-            // Open reservations and close candidates were published before the final
-            // cancellation check, while state remained Initialized. Roll them back directly
-            // rather than calling resume_blocked_flushes() (which would invoke finish ->
-            // maybe_close -> KernelPhase::Close while start has not even published Running).
-            for &i in &open_outputs {
+            for &i in &pre_run_indices {
                 let node = &self.nodes[i];
                 unsafe { node.ctx_slot(0) }.discard_staging();
                 let mut sched = node.sched.lock().expect("scheduler lock poisoned");
@@ -437,8 +627,13 @@ impl GraphInner {
             for i in 0..self.nodes.len() {
                 self.clear_close_candidate(i);
             }
+            let error = self.fail_start(Error::Cancelled);
+            for n in (0..self.nodes.len()).rev() {
+                self.end_run_after_failed_start(n);
+            }
+            self.shutdown_instances();
             abort_started();
-            return Err(Error::Cancelled);
+            return Err(error);
         }
         self.run_started_us
             .store(self.epoch_us().saturating_add(1), Ordering::Relaxed);
@@ -458,7 +653,21 @@ impl GraphInner {
         Ok(())
     }
 
-    /// 复位为可再次 `start` 的状态,**保留已 open 的算子实例**(省掉每会话重载模型的
+    pub(super) fn shutdown(&self) -> Result<crate::lifecycle::CleanupReport> {
+        let _lifecycle = self.try_lifecycle_op("shutdown")?;
+        let state = self.state();
+        if matches!(state, State::Running | State::Draining) {
+            self.shared.cancel();
+            self.cancel_active_work(true);
+            // Cancellation is the expected primary termination for explicit
+            // shutdown; all kernel cleanup still completes before returning.
+            let _ = self.wait_done(None);
+        }
+        self.close_admission_final()?;
+        Ok(self.shutdown_instances())
+    }
+
+    /// 复位为可再次 `start` 的状态,**保留已初始化的算子实例**(省掉每会话重载模型的
     /// 开销)。字段的「保留 / 复位」分类见 docs/design.md §7.13。
     ///
     /// 前提:图必须**已静止** —— `Terminated` 且 `is_idle()`(没有 worker 还在算子里)。
@@ -469,6 +678,16 @@ impl GraphInner {
     /// 若上一轮因 worker 创建失败而回滚，线程已被 join，下一次 `start` 会重新创建。
     pub(super) fn reset(&self) -> Result<()> {
         let _lifecycle = self.try_lifecycle_op("reset")?;
+        if self.instance_shutdown.load(Ordering::Acquire) {
+            return Err(Error::State(
+                "reset is not allowed after final kernel shutdown".into(),
+            ));
+        }
+        if self.lifecycle_failed.load(Ordering::Acquire) {
+            return Err(self.shared.first_error().unwrap_or_else(|| {
+                Error::State("graph lifecycle failed; build a new graph".into())
+            }));
+        }
         // 1. 校验静止。in_flight==0 且委托队列为空 ⇒ 没有 worker 在 run_node 中途,
         //    故下面所有「无并发」的复位都成立(与 Drop / start 用同一条静止依据)。
         {
@@ -480,6 +699,10 @@ impl GraphInner {
                 ));
             }
         }
+        // Close admission and drain all host leases before touching any run
+        // state. Existing send/poller/wait owners wake with Closed; no waiter
+        // counter is zeroed while an owner still exists.
+        self.close_admission()?;
 
         // 2. 清 GraphShared:先清 error/cancelled,否则下一轮 start 的 try_claim 会被旧
         //    has_error 挡回(mod.rs try_claim 首判)。
@@ -509,8 +732,10 @@ impl GraphInner {
             {
                 let mut sc = node.sched.lock().expect("scheduler lock poisoned");
                 let opened = sc.opened;
+                let initialize_attempted = sc.initialize_attempted;
                 *sc = NodeSched::new(node.max_in_flight);
                 sc.opened = opened;
+                sc.initialize_attempted = initialize_attempted;
             }
             node.close_ready.store(false, Ordering::Release);
             node.stats.reset();
@@ -536,10 +761,6 @@ impl GraphInner {
         self.closing_cursor.store(0, Ordering::Relaxed);
         self.close_ready_count.store(0, Ordering::Release);
         self.host_signal.reset_wakeup_state();
-        {
-            let mut a = self.activity.0.lock().unwrap_or_else(|e| e.into_inner());
-            a.waiters = 0;
-        }
         self.paused.store(false, Ordering::SeqCst);
         self.run_started_us.store(0, Ordering::Relaxed);
         self.e2e_stats.reset();
@@ -550,6 +771,7 @@ impl GraphInner {
 
         // 6. 最后置 state —— 前面的清理对「下一次 start」全部可见后,才对外表现为可 start。
         *self.state.lock().expect("state lock poisoned") = State::Initialized;
+        self.reopen_admission(true);
         Ok(())
     }
 
@@ -558,7 +780,16 @@ impl GraphInner {
     /// 期间会**借用宿主线程**执行主线程任务(默认执行器,§7.9),
     /// 同时等待线程池里的任务完成。
     pub(super) fn wait_done(&self, deadline: Option<std::time::Instant>) -> Result<()> {
+        let _admission = self.admission()?;
+        if self.lifecycle_failed.load(Ordering::Acquire) {
+            if let Some(error) = self.shared.first_error() {
+                return Err(error);
+            }
+        }
         loop {
+            if self.admission_closed() {
+                return Err(Error::Closed);
+            }
             // 先把能自己干的干完
             // A synchronous callback cannot be preempted, but check the deadline
             // between tasks even when delegated work remains continuously ready.
@@ -674,7 +905,16 @@ impl GraphInner {
 
     /// 等到在途任务都处理完(但不结束图)。
     pub(super) fn wait_until_idle(&self, deadline: Option<std::time::Instant>) -> Result<()> {
+        let _admission = self.admission()?;
+        if self.lifecycle_failed.load(Ordering::Acquire) {
+            if let Some(error) = self.shared.first_error() {
+                return Err(error);
+            }
+        }
         loop {
+            if self.admission_closed() {
+                return Err(Error::Closed);
+            }
             while self.remaining(deadline).is_some() && self.run_one_main_task() {}
             self.resume_blocked_flushes();
             // 判断空闲**之前**捕获代数,防止丢唤醒(见 activity_gen)。
@@ -725,38 +965,24 @@ impl Drop for GraphInner {
     /// 兜底关流:图被直接丢弃(没走 wait_done)时,已 open 的算子仍必须收到 Close,
     /// 否则算子里申请的资源(文件、连接、GPU 上下文)不会被释放。
     fn drop(&mut self) {
+        // No host operation may still reference this GraphInner when callbacks
+        // and instances are torn down below.
+        let _ = self.close_admission_final();
         self.quiesce_host_callbacks();
         // 先关停线程池并 join:否则工作线程可能触碰正在析构的节点。
         self.shutdown_executors();
 
-        for n in 0..self.nodes.len() {
-            let need_close = {
-                let s = self.nodes[n].sched.lock().expect("scheduler lock poisoned");
-                s.opened && !s.close_started
-            };
-            if !need_close {
-                continue;
-            }
-            {
-                // 安全性:线程池已 join,此刻只有 drop 这一条执行流,独占成立。用槽 0。
-                let ctx = unsafe { self.nodes[n].ctx_slot(0) };
-                ctx.reset();
-                ctx.close_reason = self.shared.close_reason();
-                ctx.input_ts = Timestamp::done();
-            }
-            let rc = self.call_kernel(n, 0, KernelPhase::Close);
-            if rc != 0 {
-                runtime::log_warn(&format!(
-                    "node `{}`: close returned {rc} during graph destruction (ignored)",
-                    self.nodes[n].name
-                ));
-            }
-            unsafe { self.nodes[n].ctx_slot(0) }.clear_inputs();
-            self.nodes[n]
-                .sched
-                .lock()
-                .expect("scheduler lock poisoned")
-                .closed = true;
+        for n in (0..self.nodes.len()).rev() {
+            self.end_run_after_failed_start(n);
+        }
+        let report = self.shutdown_instances();
+        for failure in report.failures {
+            runtime::log_warn(&format!(
+                "node `{}`: {:?} cleanup failed during graph destruction: {}",
+                failure.node.unwrap_or_default(),
+                failure.phase,
+                failure.error
+            ));
         }
     }
 }

@@ -25,6 +25,10 @@ impl GraphInner {
     }
 
     pub(super) fn send(&self, edge: EdgeId, mut pkt: Packet, blocking: bool) -> Result<()> {
+        // The lease covers the initial state check, every backpressure wait, and
+        // the final ingress commit. Reset cannot advance the generation until it
+        // is dropped, so a Run-N send can never commit into Run N+1.
+        let admission = self.admission()?;
         match self.state() {
             State::Running => {}
             State::Draining | State::Terminated => return Err(Error::Closed),
@@ -59,6 +63,12 @@ impl GraphInner {
         // 全局水位:超限时把压力转化成图输入口背压(§7.5)。
         let mut watermark_blocked = false;
         while self.shared.over_watermark() {
+            if !admission.is_current() {
+                if watermark_blocked {
+                    self.finish_watermark_block(edge, false);
+                }
+                return Err(Error::Closed);
+            }
             if !blocking {
                 return Err(Error::WouldBlock);
             }
@@ -66,7 +76,12 @@ impl GraphInner {
                 watermark_blocked = true;
                 self.begin_watermark_block(edge);
             }
-            // 长时间背压等待期间图可能被取消/出错,及时退出而不是傻等。
+            // 长时间背压等待期间输入可能被关闭,图也可能被取消/出错。
+            // 关流不会关闭 Run Admission,因此必须在这里重新检查输入状态。
+            if self.edges[edge].is_closed() {
+                self.finish_watermark_block(edge, false);
+                return Err(Error::Closed);
+            }
             if self.shared.is_cancelled() {
                 self.finish_watermark_block(edge, false);
                 return Err(Error::Cancelled);
@@ -95,6 +110,9 @@ impl GraphInner {
         // Do not reserve this input while pumping/waiting for watermark space:
         // delegated callbacks may need to close or send on it. Serialize only commit.
         let mut ingress = self.edges[edge].enter_ingress(blocking)?;
+        if !admission.is_current() {
+            return Err(Error::Closed);
+        }
         let result = (|| {
             if self.edges[edge].is_closed() {
                 return Err(Error::Closed);
@@ -349,7 +367,7 @@ impl GraphInner {
         }
         let node = &self.nodes[n];
         let mut s = node.sched.lock().expect("scheduler lock poisoned");
-        if !s.opened || s.close_started {
+        if !s.opened || !s.run_active || s.close_started {
             return false;
         }
         if s.blocked_flush.is_some() {
@@ -814,9 +832,16 @@ impl GraphInner {
         let _buffer_pool = crate::buffer_pool::enter(self.shared.buffer_pool.clone());
         let rc = runtime::with_graph_callback(self.shared.graph_id(), || unsafe {
             match phase {
-                KernelPhase::Open => node.kernel.open(ctx_ptr),
+                KernelPhase::Initialize => node.kernel.initialize(ctx_ptr),
+                KernelPhase::BeginRun => node.kernel.begin_run(ctx_ptr),
                 KernelPhase::Process => node.kernel.process(ctx_ptr),
-                KernelPhase::Close => node.kernel.close(ctx_ptr),
+                KernelPhase::EndRun => {
+                    let termination = self
+                        .shared
+                        .claim_termination(crate::lifecycle::RunTermination::Normal);
+                    node.kernel.end_run(ctx_ptr, &termination)
+                }
+                KernelPhase::Shutdown => node.kernel.shutdown(ctx_ptr),
             }
         });
         if self.full_stats() {
@@ -842,9 +867,11 @@ impl GraphInner {
             // Open/Close 阶段可能是 UNSET 哨兵。
             let input_ts = unsafe { (*ctx_cell).input_ts.0 };
             let tphase = match phase {
-                KernelPhase::Open => crate::trace::TracePhase::Open,
+                KernelPhase::Initialize => crate::trace::TracePhase::Initialize,
+                KernelPhase::BeginRun => crate::trace::TracePhase::BeginRun,
                 KernelPhase::Process => crate::trace::TracePhase::Process,
-                KernelPhase::Close => crate::trace::TracePhase::Close,
+                KernelPhase::EndRun => crate::trace::TracePhase::EndRun,
+                KernelPhase::Shutdown => crate::trace::TracePhase::Shutdown,
             };
             self.shared
                 .record_trace(n as u32, tphase, start_us, us, input_ts);
@@ -891,9 +918,11 @@ impl crate::executor::ExecutorTarget for GraphInner {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum KernelPhase {
-    Open,
+    Initialize,
+    BeginRun,
     Process,
-    Close,
+    EndRun,
+    Shutdown,
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -1119,7 +1148,11 @@ output_ports: [out]
             })
             .unwrap();
         inner.set_state(State::Running);
-        node.sched.lock().unwrap().opened = true;
+        {
+            let mut sched = node.sched.lock().unwrap();
+            sched.opened = true;
+            sched.run_active = true;
+        }
         let reschedule = node
             .source
             .plan_reschedule(Some(Duration::from_secs(60)))

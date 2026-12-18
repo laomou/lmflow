@@ -25,6 +25,7 @@ use crate::runtime::{self, GraphShared};
 use crate::status::{Error, Result};
 use crate::timestamp::Timestamp;
 
+mod admission;
 mod backpressure;
 mod build;
 mod dot;
@@ -37,6 +38,7 @@ mod poller;
 mod scheduler;
 mod subscription;
 
+use admission::Admission;
 use backpressure::*;
 use node::*;
 pub use node::{DotView, State};
@@ -263,6 +265,8 @@ pub(crate) struct GraphInner {
     state: Mutex<State>,
     /// `start` / `reset` 全程独占；注册类 API 取共享读锁，避免 check-then-act 竞争。
     lifecycle: RwLock<()>,
+    /// Host operations hold a run lease across checks, commits, and waits.
+    admission: Admission,
     /// 所有执行器；委托执行器自持交还宿主线程执行的任务队列。
     executors: Vec<Executor>,
     /// 已投递到执行器、尚未跑完的任务数。用于「是否空闲」与终止判定。
@@ -284,6 +288,12 @@ pub(crate) struct GraphInner {
     /// 因下游无损输入队列已满而保留 staging 的节点。下游每次出队后重试这些刷新。
     blocked_flush_nodes: Mutex<BTreeSet<NodeId>>,
     side_packets: Mutex<BTreeMap<String, Packet>>,
+    /// Side packets become immutable once any kernel instance has initialized.
+    side_packets_frozen: AtomicBool,
+    /// A fatal Initialize/BeginRun failure makes this graph instance terminal.
+    lifecycle_failed: AtomicBool,
+    /// Explicit or implicit final instance teardown has completed.
+    instance_shutdown: AtomicBool,
     /// 各算子在 GetContract 里声明的必需 side packet:(名字, 声明它的节点)
     required_side_packets: Vec<(String, String)>,
     /// 计时基准。`Instant` 无法放进原子,故节点统计里存「相对本基准的微秒」。
@@ -392,6 +402,9 @@ impl GraphInner {
     }
 
     pub(super) fn pump_step_with_wakeup(&self) -> bool {
+        if self.admission_closed() {
+            return false;
+        }
         self.host_signal.pump_with_wakeup(
             self.shared.graph_id(),
             || self.pump_step(),
@@ -441,8 +454,8 @@ impl GraphInner {
 ///
 /// Every method takes `&self`. Internal FFI snapshots share the graph lifetime; the owning handle
 /// remains responsible for shutting the graph down and joining worker threads. After termination, [`reset`](Graph::reset) puts the graph back to
-/// a startable state while keeping already-opened kernel instances alive, so an expensive one-off
-/// such as loading a model is not repeated.
+/// a startable state while keeping already-initialized kernel instances alive, so an expensive
+/// one-off such as loading a model is not repeated.
 struct GraphOwner {
     inner: Arc<GraphInner>,
 }
@@ -468,6 +481,10 @@ impl Drop for GraphOwner {
             inner.cancel_active_work(true);
             let _ = inner.wait_done(None);
         }
+        // The owner is going away even when Input/Poller handles retain GraphInner.
+        // Reject and drain their operations before worker teardown; GraphInner::drop
+        // remains the idempotent fallback for snapshots that outlive this owner.
+        let _ = inner.close_admission_final();
         inner.shutdown_executors();
     }
 }
@@ -531,6 +548,13 @@ impl Graph {
                     "side packets must be injected before start".into(),
                 ));
             }
+            if self.inner.side_packets_frozen.load(Ordering::Acquire)
+                || self.inner.instance_shutdown.load(Ordering::Acquire)
+            {
+                return Err(Error::State(
+                    "side packets are immutable after any kernel instance has initialized".into(),
+                ));
+            }
             crate::packet::validate_type_id(pkt.type_id()).map_err(|error| {
                 Error::InvalidArg(format!(
                     "side packet `{name}` carries an invalid type: {error}"
@@ -565,14 +589,14 @@ impl Graph {
             *self.inner.input_by_name.get(port).ok_or_else(|| {
                 Error::NotFound(format!("graph input port `{port}` does not exist"))
             })?;
-        self.inner.close_edge(edge);
+        self.inner.close_edge_admitted(edge)?;
         self.inner.set_state_draining_if_all_inputs_closed();
         Ok(())
     }
 
     pub fn close_all_inputs(&self) {
         for &e in &self.inner.graph_inputs {
-            self.inner.close_edge(e);
+            let _ = self.inner.close_edge_admitted(e);
         }
         self.inner.set_state_draining_if_all_inputs_closed();
     }
@@ -899,7 +923,9 @@ impl Input {
     /// Wait for the current send to finish before closing. From this input's
     /// callback, closure is deferred until its current dispatch has finished.
     pub fn close(&self) {
-        self.graph.close_edge(self.edge);
+        // This compatibility API has no error return. A closed admission gate
+        // means final teardown has begun, so there is no run left to close.
+        let _ = self.graph.close_edge_admitted(self.edge);
         self.graph.set_state_draining_if_all_inputs_closed();
     }
 }

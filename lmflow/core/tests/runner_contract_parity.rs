@@ -147,7 +147,12 @@ fn any_output_rejects_reserved_payload_in_every_phase_without_partial_output() {
                 .send(Packet::from_i64(0).at(Timestamp(0)))
                 .unwrap();
             graph.close_all_inputs();
-            graph.wait_done_timeout(Duration::from_secs(2)).unwrap_err()
+            if phase == 2 {
+                graph.wait_done_timeout(Duration::from_secs(2)).unwrap();
+                graph.cleanup_report().first_error().unwrap().clone()
+            } else {
+                graph.wait_done_timeout(Duration::from_secs(2)).unwrap_err()
+            }
         };
         assert!(error.to_string().contains("HOST_OBJECT"), "{error}");
         assert!(output.try_next().is_none());
@@ -159,8 +164,9 @@ fn any_output_rejects_reserved_payload_in_every_phase_without_partial_output() {
                 .process(vec![Some(Packet::from_i64(0))], Timestamp(0))
                 .unwrap_err(),
             _ => {
-                runner.open().unwrap();
-                runner.close().unwrap_err()
+                runner.initialize().unwrap();
+                runner.begin_run().unwrap();
+                runner.end_run(lmflow::RunTermination::Normal).unwrap_err()
             }
         };
         assert!(error.to_string().contains("HOST_OBJECT"), "{error}");

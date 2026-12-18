@@ -8,6 +8,7 @@ use std::sync::{LazyLock, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::block::BlockRuntime;
 use crate::config::{parse_port_spec, RouteConfig, RouteMode};
 use crate::context::Context;
+use crate::lifecycle::RunTermination;
 use crate::runtime;
 use crate::status::{Error, Result};
 
@@ -24,6 +25,33 @@ pub struct KernelVTable {
     pub close: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
     pub destroy: Option<unsafe extern "C" fn(*mut c_void)>,
 }
+
+/// Version 5 instance/run lifecycle table. This is deliberately separate from the frozen v4
+/// [`KernelVTable`]; v4 callbacks keep their original open/close semantics.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KernelV5Table {
+    pub create: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+    pub get_contract: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    pub initialize: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    pub begin_run: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    pub process: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    /// Immutable termination snapshot. `error` is borrowed UTF-8 for Error, null otherwise.
+    pub end_run:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const std::ffi::c_char) -> i32>,
+    pub shutdown: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    pub destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+#[derive(Clone, Copy)]
+pub struct KernelRegV5 {
+    pub vtable: KernelV5Table,
+    pub factory: *mut c_void,
+    pub language: KernelLanguage,
+}
+
+unsafe impl Send for KernelRegV5 {}
+unsafe impl Sync for KernelRegV5 {}
 
 #[derive(Clone, Copy)]
 pub struct KernelReg {
@@ -75,6 +103,51 @@ pub(crate) fn registry_write_guard() -> RwLockWriteGuard<'static, ()> {
 static REGISTRY: LazyLock<Mutex<BTreeMap<String, KernelReg>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+static REGISTRY_V5: LazyLock<Mutex<BTreeMap<String, KernelRegV5>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+pub fn register_kernel_v5(
+    name: &str,
+    vtable: KernelV5Table,
+    factory: *mut c_void,
+    language: KernelLanguage,
+) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::InvalidArg("kernel name must not be empty".into()));
+    }
+    if vtable.process.is_none() {
+        return Err(Error::InvalidArg(format!(
+            "kernel `{name}` v5 vtable is missing process (the only required callback)"
+        )));
+    }
+    let _gate = registry_write_guard();
+    let mut reg = REGISTRY_V5.lock().expect("v5 registry lock poisoned");
+    let old = REGISTRY.lock().expect("registry lock poisoned");
+    if reg.contains_key(name) || old.contains_key(name) {
+        return Err(Error::InvalidArg(format!(
+            "kernel `{name}` already registered"
+        )));
+    }
+    reg.insert(
+        name.to_string(),
+        KernelRegV5 {
+            vtable,
+            factory,
+            language,
+        },
+    );
+    Ok(())
+}
+
+pub fn lookup_v5(name: &str) -> Option<KernelRegV5> {
+    let _gate = registry_read_guard();
+    REGISTRY_V5
+        .lock()
+        .expect("v5 registry lock poisoned")
+        .get(name)
+        .copied()
+}
+
 pub fn register(name: &str, vtable: KernelVTable, factory: *mut c_void) -> Result<()> {
     register_with_language(name, vtable, factory, KernelLanguage::Unknown)
 }
@@ -95,7 +168,8 @@ pub fn register_with_language(
     }
     let _gate = registry_write_guard();
     let mut reg = REGISTRY.lock().expect("registry lock poisoned");
-    if reg.contains_key(name) {
+    let v5 = REGISTRY_V5.lock().expect("v5 registry lock poisoned");
+    if reg.contains_key(name) || v5.contains_key(name) {
         return Err(Error::InvalidArg(format!(
             "kernel `{name}` already registered"
         )));
@@ -127,6 +201,7 @@ pub fn register_plugin_batch(
     let _gate = registry_write_guard();
     crate::packet::register_type_descriptors_with(&descriptors, || {
         let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let v5 = REGISTRY_V5.lock().unwrap_or_else(|e| e.into_inner());
         let mut staged_names = std::collections::BTreeSet::new();
 
         for (name, vtable, _, _) in &kernels {
@@ -138,7 +213,7 @@ pub fn register_plugin_batch(
                     "kernel {name} vtable is missing process (the only required callback)"
                 )));
             }
-            if !staged_names.insert(name) || registry.contains_key(name) {
+            if !staged_names.insert(name) || registry.contains_key(name) || v5.contains_key(name) {
                 return Err(Error::InvalidArg(format!(
                     "kernel {name} already registered or duplicated in plugin batch"
                 )));
@@ -149,6 +224,115 @@ pub fn register_plugin_batch(
             registry.insert(
                 name,
                 KernelReg {
+                    vtable,
+                    factory,
+                    language,
+                },
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Atomically publish a v5 plugin batch. No v4 entry can share a staged name.
+pub fn register_plugin_batch_v5(
+    kernels: Vec<(String, KernelV5Table, *mut c_void, KernelLanguage)>,
+    types: Vec<(u64, String, usize, usize)>,
+) -> Result<()> {
+    let descriptors: Vec<_> = types
+        .into_iter()
+        .map(|(id, name, size, align)| (id, crate::packet::TypeDescriptor { name, size, align }))
+        .collect();
+    let _gate = registry_write_guard();
+    crate::packet::register_type_descriptors_with(&descriptors, || {
+        let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v5 = REGISTRY_V5.lock().unwrap_or_else(|e| e.into_inner());
+        let mut staged_names = std::collections::BTreeSet::new();
+        for (name, vtable, _, _) in &kernels {
+            if name.is_empty() {
+                return Err(Error::InvalidArg("kernel name must not be empty".into()));
+            }
+            if vtable.process.is_none() {
+                return Err(Error::InvalidArg(format!(
+                    "kernel {name} v5 vtable is missing process (the only required callback)"
+                )));
+            }
+            if !staged_names.insert(name) || registry.contains_key(name) || v5.contains_key(name) {
+                return Err(Error::InvalidArg(format!(
+                    "kernel {name} already registered or duplicated in plugin batch"
+                )));
+            }
+        }
+        for (name, vtable, factory, language) in kernels {
+            v5.insert(
+                name,
+                KernelRegV5 {
+                    vtable,
+                    factory,
+                    language,
+                },
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Atomically publish one plugin batch spanning frozen-v4 and v5 kernels.
+///
+/// A v3 plugin may use both registration callbacks. Neither family nor the shared type
+/// registry may become partially visible when any descriptor/name is invalid.
+pub fn register_plugin_batch_mixed(
+    kernels: Vec<(String, KernelVTable, *mut c_void, KernelLanguage)>,
+    kernels_v5: Vec<(String, KernelV5Table, *mut c_void, KernelLanguage)>,
+    types: Vec<(u64, String, usize, usize)>,
+) -> Result<()> {
+    let descriptors: Vec<_> = types
+        .into_iter()
+        .map(|(id, name, size, align)| (id, crate::packet::TypeDescriptor { name, size, align }))
+        .collect();
+    let _gate = registry_write_guard();
+    crate::packet::register_type_descriptors_with(&descriptors, || {
+        let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v5 = REGISTRY_V5.lock().unwrap_or_else(|e| e.into_inner());
+        let mut staged_names = std::collections::BTreeSet::new();
+        for (name, vtable, _, _) in &kernels {
+            if name.is_empty() || vtable.process.is_none() {
+                return Err(Error::InvalidArg(format!(
+                    "kernel {name} has an empty name or missing process callback"
+                )));
+            }
+            if !staged_names.insert(name) || registry.contains_key(name) || v5.contains_key(name) {
+                return Err(Error::InvalidArg(format!(
+                    "kernel {name} already registered or duplicated in plugin batch"
+                )));
+            }
+        }
+        for (name, vtable, _, _) in &kernels_v5 {
+            if name.is_empty() || vtable.process.is_none() {
+                return Err(Error::InvalidArg(format!(
+                    "kernel {name} has an empty name or missing v5 process callback"
+                )));
+            }
+            if !staged_names.insert(name) || registry.contains_key(name) || v5.contains_key(name) {
+                return Err(Error::InvalidArg(format!(
+                    "kernel {name} already registered or duplicated in plugin batch"
+                )));
+            }
+        }
+        for (name, vtable, factory, language) in kernels {
+            registry.insert(
+                name,
+                KernelReg {
+                    vtable,
+                    factory,
+                    language,
+                },
+            );
+        }
+        for (name, vtable, factory, language) in kernels_v5 {
+            v5.insert(
+                name,
+                KernelRegV5 {
                     vtable,
                     factory,
                     language,
@@ -170,12 +354,20 @@ pub fn lookup(name: &str) -> Option<KernelReg> {
 
 pub fn registered_names() -> Vec<String> {
     let _gate = registry_read_guard();
-    REGISTRY
+    let mut names: std::collections::BTreeSet<String> = REGISTRY
         .lock()
         .expect("registry lock poisoned")
         .keys()
         .cloned()
-        .collect()
+        .collect();
+    names.extend(
+        REGISTRY_V5
+            .lock()
+            .expect("v5 registry lock poisoned")
+            .keys()
+            .cloned(),
+    );
+    names.into_iter().collect()
 }
 
 /// 「算子未注册」的统一报错 —— 必须列出可用名字,否则用户无从下手
@@ -193,6 +385,8 @@ fn not_registered(name: &str) -> Error {
 pub struct KernelInstance {
     self_ptr: *mut c_void,
     vtable: KernelVTable,
+    v5: Option<KernelV5Table>,
+    v4_opened: std::sync::atomic::AtomicBool,
     kernel_name: String,
     language: KernelLanguage,
     graph_id: Option<runtime::GraphId>,
@@ -248,6 +442,22 @@ impl KernelInstance {
         kernel_name: &str,
         graph_id: Option<runtime::GraphId>,
     ) -> Result<Self> {
+        if let Some(reg) = lookup_v5(kernel_name) {
+            let self_ptr = match reg.vtable.create {
+                Some(f) => unsafe { f(reg.factory) },
+                None => std::ptr::null_mut(),
+            };
+            return Ok(Self {
+                self_ptr,
+                vtable: empty_v4_table(),
+                v5: Some(reg.vtable),
+                v4_opened: std::sync::atomic::AtomicBool::new(false),
+                kernel_name: kernel_name.to_string(),
+                language: reg.language,
+                graph_id,
+                internal: None,
+            });
+        }
         let reg = lookup(kernel_name).ok_or_else(|| not_registered(kernel_name))?;
         let self_ptr = match reg.vtable.create {
             // 安全性:create 由算子侧提供,契约是返回可传给其它回调的实例指针。
@@ -257,6 +467,8 @@ impl KernelInstance {
         Ok(Self {
             self_ptr,
             vtable: reg.vtable,
+            v5: None,
+            v4_opened: std::sync::atomic::AtomicBool::new(false),
             kernel_name: kernel_name.to_string(),
             language: reg.language,
             graph_id,
@@ -276,14 +488,9 @@ impl KernelInstance {
             .collect();
         Self {
             self_ptr: std::ptr::null_mut(),
-            vtable: KernelVTable {
-                create: None,
-                get_contract: None,
-                open: None,
-                process: None,
-                close: None,
-                destroy: None,
-            },
+            vtable: empty_v4_table(),
+            v5: None,
+            v4_opened: std::sync::atomic::AtomicBool::new(false),
             kernel_name: "__lmflow.route".into(),
             language: KernelLanguage::Rust,
             graph_id: None,
@@ -303,14 +510,9 @@ impl KernelInstance {
     pub(crate) fn create_block(runtime: BlockRuntime) -> Self {
         Self {
             self_ptr: std::ptr::null_mut(),
-            vtable: KernelVTable {
-                create: None,
-                get_contract: None,
-                open: None,
-                process: None,
-                close: None,
-                destroy: None,
-            },
+            vtable: empty_v4_table(),
+            v5: None,
+            v4_opened: std::sync::atomic::AtomicBool::new(false),
             kernel_name: "__lmflow.block".into(),
             language: KernelLanguage::Rust,
             graph_id: None,
@@ -375,7 +577,11 @@ impl KernelInstance {
     /// runtimes it has no synchronisation of its own. Graph construction uses this to reject
     /// parallel invocation before any callback can run.
     pub(crate) fn requires_serial_callbacks(&self) -> bool {
-        self.internal.is_none() && self.language == KernelLanguage::Rust
+        self.internal.is_none() && (self.language == KernelLanguage::Rust || self.v5.is_some())
+    }
+
+    pub(crate) fn is_v5(&self) -> bool {
+        self.v5.is_some()
     }
 
     /// 调 C 侧 `get_contract` 填充契约。
@@ -383,12 +589,148 @@ impl KernelInstance {
     /// # Safety
     /// `contract` 必须是指向存活 [`Contract`] 的有效指针,且在本调用期间不被其它代码访问。
     pub unsafe fn fill_contract(kernel_name: &str, contract: *mut c_void) -> Result<()> {
+        if let Some(reg) = lookup_v5(kernel_name) {
+            if let Some(f) = reg.vtable.get_contract {
+                unsafe { f(reg.factory, contract) };
+            }
+            return Ok(());
+        }
         let reg = lookup(kernel_name).ok_or_else(|| not_registered(kernel_name))?;
         if let Some(f) = reg.vtable.get_contract {
             // 安全性:contract 指向存活的 Contract;回调期内不会被别处访问。
             unsafe { f(reg.factory, contract) };
         }
         Ok(())
+    }
+
+    /// Initialise instance-owned resources once for the lifetime of this KernelInstance.
+    /// Frozen-v4 callbacks are not invoked here: their Open remains per-run.
+    /// # Safety
+    /// Same exclusivity requirements as [`Self::open`].
+    pub unsafe fn initialize(&self, ctx: *mut c_void) -> i32 {
+        if let Some(InternalRuntime::Block(block)) = &self.internal {
+            let context = unsafe { &mut *(ctx as *mut Context) };
+            return match block.initialize(context) {
+                Ok(()) => 0,
+                Err(error) => {
+                    context.set_error(&error.to_string());
+                    -1
+                }
+            };
+        }
+        if self.internal.is_some() {
+            return 0;
+        }
+        if let Some(v5) = self.v5 {
+            let status = match v5.initialize {
+                Some(f) => unsafe { f(self.self_ptr, ctx) },
+                None => 0,
+            };
+            return unsafe { &mut *(ctx as *mut Context) }.callback_status(status);
+        }
+        0
+    }
+
+    /// Begin one run after successful instance initialization.
+    /// A v4 instance invokes its unchanged legacy Open callback here, on every run.
+    /// # Safety
+    /// Same exclusivity requirements as [`Self::open`].
+    pub unsafe fn begin_run(&self, ctx: *mut c_void) -> i32 {
+        if let Some(InternalRuntime::Block(block)) = &self.internal {
+            let context = unsafe { &mut *(ctx as *mut Context) };
+            return match block.begin_run(context) {
+                Ok(()) => 0,
+                Err(error) => {
+                    context.set_error(&error.to_string());
+                    -1
+                }
+            };
+        }
+        if self.internal.is_some() {
+            return 0;
+        }
+        let Some(v5) = self.v5 else {
+            return self.open_v4(ctx);
+        };
+        let status = match v5.begin_run {
+            Some(f) => unsafe { f(self.self_ptr, ctx) },
+            None => 0,
+        };
+        unsafe { &mut *(ctx as *mut Context) }.callback_status(status)
+    }
+
+    /// End one run with the immutable termination snapshot. A v4 instance invokes its
+    /// unchanged legacy Close callback only if that run's Open succeeded.
+    /// # Safety
+    /// Same exclusivity requirements as [`Self::open`].
+    pub unsafe fn end_run(&self, ctx: *mut c_void, termination: &RunTermination) -> i32 {
+        if let Some(InternalRuntime::Block(block)) = &self.internal {
+            let context = unsafe { &mut *(ctx as *mut Context) };
+            context.close_reason = termination.close_reason();
+            return match block.end_run(context, termination.clone()) {
+                Ok(()) => 0,
+                Err(error) => {
+                    context.set_error(&error.to_string());
+                    -1
+                }
+            };
+        }
+        if self.internal.is_some() {
+            return 0;
+        }
+        let Some(v5) = self.v5 else {
+            return self.close_v4(ctx);
+        };
+        let error = termination.message().map(|error| {
+            std::ffi::CString::new(error)
+                .unwrap_or_else(|_| std::ffi::CString::new("invalid error text").unwrap())
+        });
+        let kind = match termination {
+            RunTermination::Normal => 0,
+            RunTermination::Error(_) => 1,
+            RunTermination::Cancelled => 2,
+        };
+        let status = match v5.end_run {
+            Some(f) => unsafe {
+                f(
+                    self.self_ptr,
+                    ctx,
+                    kind,
+                    error
+                        .as_ref()
+                        .map_or(std::ptr::null(), |text| text.as_ptr()),
+                )
+            },
+            None => 0,
+        };
+        unsafe { &mut *(ctx as *mut Context) }.callback_status(status)
+    }
+
+    /// Release instance-owned resources after every run has ended.
+    /// # Safety
+    /// Same exclusivity requirements as [`Self::open`].
+    pub unsafe fn shutdown(&self, ctx: *mut c_void) -> i32 {
+        if let Some(InternalRuntime::Block(block)) = &self.internal {
+            let context = unsafe { &mut *(ctx as *mut Context) };
+            return match block.shutdown(context) {
+                Ok(()) => 0,
+                Err(error) => {
+                    context.set_error(&error.to_string());
+                    -1
+                }
+            };
+        }
+        if self.internal.is_some() {
+            return 0;
+        }
+        let Some(v5) = self.v5 else {
+            return 0;
+        };
+        let status = match v5.shutdown {
+            Some(f) => unsafe { f(self.self_ptr, ctx) },
+            None => 0,
+        };
+        unsafe { &mut *(ctx as *mut Context) }.callback_status(status)
     }
 
     /// 以下三者传入的 `ctx` 是 `*mut Context` 的擦除形式。
@@ -399,6 +741,11 @@ impl KernelInstance {
     /// 本节点的**独占令牌**(docs/design.md §7.0 R3)—— 否则算子回调可能与引擎
     /// 对同一 Context 的访问竞争。
     pub unsafe fn open(&self, ctx: *mut c_void) -> i32 {
+        self.initialize(ctx)
+    }
+
+    #[allow(dead_code)]
+    unsafe fn open_v4(&self, ctx: *mut c_void) -> i32 {
         if let Some(InternalRuntime::Block(block)) = &self.internal {
             let context = unsafe { &mut *(ctx as *mut Context) };
             return match block.open(context) {
@@ -409,11 +756,29 @@ impl KernelInstance {
                 }
             };
         }
+        if self.v4_opened.load(std::sync::atomic::Ordering::Acquire) {
+            return 0;
+        }
         let status = match self.vtable.open {
             Some(f) => unsafe { f(self.self_ptr, ctx) },
             None => 0,
         };
-        unsafe { &mut *(ctx as *mut Context) }.callback_status(status)
+        let status = unsafe { &mut *(ctx as *mut Context) }.callback_status(status);
+        if status == 0 {
+            self.v4_opened
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        status
+    }
+
+    unsafe fn close_v4(&self, ctx: *mut c_void) -> i32 {
+        if !self
+            .v4_opened
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return 0;
+        }
+        self.close(ctx)
     }
     /// # Safety
     /// 同 [`Self::open`]。
@@ -431,6 +796,13 @@ impl KernelInstance {
                     -1
                 }
             };
+        }
+        if let Some(v5) = self.v5 {
+            let status = match v5.process {
+                Some(f) => unsafe { f(self.self_ptr, ctx) },
+                None => 0,
+            };
+            return unsafe { &mut *(ctx as *mut Context) }.callback_status(status);
         }
         let status = match self.vtable.process {
             Some(f) => unsafe { f(self.self_ptr, ctx) },
@@ -545,6 +917,17 @@ fn route_process(route: &RouteRuntime, context: &mut Context) -> Result<()> {
     }
 }
 
+fn empty_v4_table() -> KernelVTable {
+    KernelVTable {
+        create: None,
+        get_contract: None,
+        open: None,
+        process: None,
+        close: None,
+        destroy: None,
+    }
+}
+
 impl std::fmt::Debug for KernelInstance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "KernelInstance{{`{}`}}", self.kernel_name)
@@ -553,6 +936,20 @@ impl std::fmt::Debug for KernelInstance {
 
 impl Drop for KernelInstance {
     fn drop(&mut self) {
+        if let Some(v5) = self.v5 {
+            if let Some(f) = v5.destroy {
+                if !self.self_ptr.is_null() {
+                    let destroy = || unsafe { f(self.self_ptr) };
+                    if let Some(graph_id) = self.graph_id {
+                        runtime::with_graph_callback(graph_id, destroy);
+                    } else {
+                        destroy();
+                    }
+                }
+            }
+            self.self_ptr = std::ptr::null_mut();
+            return;
+        }
         if let Some(f) = self.vtable.destroy {
             if !self.self_ptr.is_null() {
                 let destroy = || unsafe { f(self.self_ptr) };

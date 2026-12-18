@@ -106,6 +106,35 @@ impl Poller {
         }
     }
 
+    fn closed_admission_error(&self, error: Error) -> Error {
+        match error {
+            Error::Closed => self
+                .graph
+                .shared
+                .first_error()
+                .or_else(|| self.graph.shared.is_cancelled().then_some(Error::Cancelled))
+                .unwrap_or(Error::Closed),
+            error => error,
+        }
+    }
+
+    fn drain_after_final_close(&self) -> Result<Option<Packet>> {
+        if let Some(packet) = self.inner.pop(&self.graph) {
+            return Ok(Some(packet));
+        }
+        if let Some(error) = self.graph.shared.first_error() {
+            return Err(error);
+        }
+        if self.graph.shared.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if self.inner.closed.load(Ordering::SeqCst) {
+            Ok(None)
+        } else {
+            Err(Error::Closed)
+        }
+    }
+
     /// Get the next output as a typed packet, timestamp-bound, or done event.
     ///
     /// Use a poller created by [`Graph::add_poller_with_timestamp_bounds`] to receive all three
@@ -141,7 +170,20 @@ impl Poller {
     }
 
     fn next_deadline(&self, deadline: Option<std::time::Instant>) -> Result<Option<Packet>> {
+        // Keep the lease through pop, terminal checks, pumping, and condvar
+        // waits. Reset drains it before clearing/repopulating the queue, making
+        // the generation check atomic with consumption.
+        let admission = match self.graph.admission() {
+            Ok(admission) => admission,
+            Err(Error::Closed) if self.graph.admission_final_closed() => {
+                return self.drain_after_final_close();
+            }
+            Err(error) => return Err(self.closed_admission_error(error)),
+        };
         loop {
+            if !admission.is_current() {
+                return Err(Error::Closed);
+            }
             // Capture before checking the queue, closure, or delegated work so a
             // concurrent producer cannot notify just before we begin waiting.
             let before = self.graph.activity_gen();
@@ -183,10 +225,31 @@ impl Poller {
 
     /// 非阻塞：仅看现有队列。
     pub fn try_next(&self) -> Option<Packet> {
+        // Final graph destruction preserves already-published output for retained pollers.
+        if self.graph.admission_final_closed() {
+            return self.inner.pop(&self.graph);
+        }
+        // Option-only compatibility API: a transient closed gate has no current-run item.
+        let Ok(admission) = self.graph.admission() else {
+            return None;
+        };
+        if !admission.is_current() {
+            return None;
+        }
         self.inner.pop(&self.graph)
     }
 
     pub fn try_next_result(&self) -> Result<Option<Packet>> {
+        let admission = match self.graph.admission() {
+            Ok(admission) => admission,
+            Err(Error::Closed) if self.graph.admission_final_closed() => {
+                return self.drain_after_final_close();
+            }
+            Err(error) => return Err(self.closed_admission_error(error)),
+        };
+        if !admission.is_current() {
+            return Err(Error::Closed);
+        }
         if let Some(packet) = self.inner.pop(&self.graph) {
             return Ok(Some(packet));
         }

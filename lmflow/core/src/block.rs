@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::config::NodeConfig;
 use crate::context::{Context, Options};
 use crate::kernel::{Contract, KernelInstance, PortTable};
+use crate::lifecycle::{CleanupPhase, RunTermination};
 use crate::packet::Packet;
 use crate::runtime::GraphShared;
 use crate::status::{Error, Result};
@@ -28,12 +29,21 @@ unsafe impl Sync for BlockRuntime {}
 
 struct BlockState {
     stages: Vec<BlockStage>,
+    /// Initialize output is pumped through the linear program only after every
+    /// stage has begun its first run. It is consumed once, not replayed on reset.
+    initialize_outputs: Vec<Vec<Packet>>,
 }
 
 struct BlockStage {
     kernel: KernelInstance,
     contract: Contract,
     context: Context,
+    initialize_attempted: bool,
+    initialized: bool,
+    run_attempted: bool,
+    run_active: bool,
+    run_ended: bool,
+    shutdown: bool,
 }
 
 impl BlockRuntime {
@@ -103,6 +113,12 @@ impl BlockRuntime {
                 kernel,
                 contract,
                 context,
+                initialize_attempted: false,
+                initialized: false,
+                run_attempted: false,
+                run_active: false,
+                run_ended: false,
+                shutdown: false,
             });
         }
 
@@ -122,36 +138,61 @@ impl BlockRuntime {
 
         Ok((
             Self {
-                state: UnsafeCell::new(BlockState { stages }),
+                state: UnsafeCell::new(BlockState {
+                    stages,
+                    initialize_outputs: Vec::new(),
+                }),
             },
             outer_contract,
         ))
     }
 
-    pub(crate) fn open(&self, outer: &mut Context) -> Result<()> {
+    pub(crate) fn initialize(&self, outer: &mut Context) -> Result<()> {
         self.with_state(|state| {
-            let mut opened = 0usize;
-            let mut pending = Vec::new();
+            state.initialize_outputs.clear();
             for index in 0..state.stages.len() {
-                let (callback_succeeded, result) = invoke_open(&mut state.stages[index], outer);
-                if callback_succeeded {
-                    // A successful Open callback creates a Close obligation even when
-                    // its staged output subsequently fails contract validation.
-                    opened += 1;
-                }
+                let stage = &mut state.stages[index];
+                stage.initialize_attempted = true;
+                let result = invoke_initialize(stage, outer);
                 match result {
-                    Ok(outputs) => pending.push((index + 1, outputs)),
-                    Err(error) => {
-                        close_opened_after_failure(&mut state.stages[..opened], outer);
-                        return Err(error);
+                    Ok(outputs) => {
+                        // A successful callback creates an instance-cleanup obligation
+                        // even if its staged output subsequently fails validation.
+                        stage.initialized = true;
+                        state.initialize_outputs.push(outputs);
                     }
+                    Err(error) => return Err(error),
                 }
             }
-            for (start, packets) in pending {
-                match process_from(&mut state.stages, start, packets, outer) {
+            Ok(())
+        })
+    }
+
+    pub(crate) fn begin_run(&self, outer: &mut Context) -> Result<()> {
+        self.with_state(|state| {
+            let mut attempted = Vec::new();
+            for index in 0..state.stages.len() {
+                let stage = &mut state.stages[index];
+                stage.run_attempted = true;
+                attempted.push(index);
+                if let Err(error) = invoke_begin_run(stage, outer) {
+                    end_attempted(
+                        state,
+                        &attempted,
+                        outer,
+                        RunTermination::Error(error.clone()),
+                    );
+                    return Err(error);
+                }
+                stage.run_active = true;
+            }
+            let pending = std::mem::take(&mut state.initialize_outputs);
+            for (index, packets) in pending.into_iter().enumerate() {
+                match process_from(&mut state.stages, index + 1, packets, outer) {
                     Ok(outputs) => outer.staging[0].extend(outputs),
                     Err(error) => {
-                        close_opened_after_failure(&mut state.stages[..opened], outer);
+                        let termination = RunTermination::Error(error.clone());
+                        end_attempted(state, &attempted, outer, termination);
                         return Err(error);
                     }
                 }
@@ -169,24 +210,69 @@ impl BlockRuntime {
         })
     }
 
-    pub(crate) fn close(&self, outer: &mut Context) -> Result<()> {
+    pub(crate) fn end_run(&self, outer: &mut Context, termination: RunTermination) -> Result<()> {
         self.with_state(|state| {
-            let mut first_error = None;
+            outer.close_reason = termination.close_reason();
+            // Upstream EndRun output must flow through downstream stages before
+            // those stages end, so inner EndRun follows dataflow order.
             for index in 0..state.stages.len() {
-                match invoke_close(&mut state.stages[index], outer) {
-                    Ok(packets) => {
-                        match process_from(&mut state.stages, index + 1, packets, outer) {
-                            Ok(outputs) => outer.staging[0].extend(outputs),
-                            Err(error) if first_error.is_none() => first_error = Some(error),
-                            Err(_) => {}
-                        }
-                    }
-                    Err(error) if first_error.is_none() => first_error = Some(error),
-                    Err(_) => {}
+                let stage = &mut state.stages[index];
+                if !stage.run_active {
+                    continue;
+                }
+                stage.run_active = false;
+                stage.run_ended = true;
+                let node_name = stage.context.node_name.clone();
+                let kernel_name = stage.kernel.kernel_name().to_owned();
+                let result =
+                    invoke_end_run(stage, outer, termination.clone()).and_then(|packets| {
+                        let outputs = process_from(&mut state.stages, index + 1, packets, outer)?;
+                        outer.staging[0].extend(outputs);
+                        Ok(())
+                    });
+                if let Err(error) = result {
+                    outer.shared.record_cleanup(
+                        CleanupPhase::EndRun,
+                        Some(&node_name),
+                        &kernel_name,
+                        error,
+                    );
                 }
             }
-            first_error.map_or(Ok(()), Err)
+            Ok(())
         })
+    }
+
+    pub(crate) fn shutdown(&self, outer: &mut Context) -> Result<()> {
+        self.with_state(|state| {
+            for stage in state.stages.iter_mut().rev() {
+                if stage.shutdown {
+                    continue;
+                }
+                stage.shutdown = true;
+                if stage.kernel.is_v5() {
+                    // The v5 contract owes Shutdown for every attempted Initialize,
+                    // including the callback that failed.
+                    if stage.initialize_attempted {
+                        if let Err(error) = invoke_shutdown(stage, outer) {
+                            record_cleanup(outer, stage, CleanupPhase::Shutdown, error);
+                        }
+                    }
+                }
+                // v4 has no Shutdown callback. Its per-run Open/Close obligations
+                // are settled by begin_run/end_run, including failed BeginRun cleanup.
+            }
+            state.initialize_outputs.clear();
+            Ok(())
+        })
+    }
+
+    pub(crate) fn open(&self, outer: &mut Context) -> Result<()> {
+        self.initialize(outer)
+    }
+
+    pub(crate) fn close(&self, outer: &mut Context) -> Result<()> {
+        self.end_run(outer, RunTermination::Normal)
     }
 
     fn with_state<R>(&self, callback: impl FnOnce(&mut BlockState) -> R) -> R {
@@ -213,18 +299,42 @@ fn prepare(stage: &mut BlockStage, outer: &Context) {
     stage.context.close_reason = outer.close_reason;
 }
 
-fn invoke_open(stage: &mut BlockStage, outer: &Context) -> (bool, Result<Vec<Packet>>) {
+fn invoke_initialize(stage: &mut BlockStage, outer: &Context) -> Result<Vec<Packet>> {
     prepare(stage, outer);
     // SAFETY: the enclosing node's invocation token exclusively owns this stage.
     let status = unsafe {
         stage
             .kernel
-            .open(&mut stage.context as *mut Context as *mut c_void)
+            .initialize(&mut stage.context as *mut Context as *mut c_void)
     };
-    let result =
-        crate::invocation::finish(&mut stage.context, &stage.contract.output_types, status)
-            .map(|()| std::mem::take(&mut stage.context.staging[0]));
-    (status == 0, result)
+    // A successful callback owes teardown even when output validation fails.
+    stage.initialized = status == 0;
+    crate::invocation::finish(&mut stage.context, &stage.contract.output_types, status)?;
+    Ok(std::mem::take(&mut stage.context.staging[0]))
+}
+
+fn invoke_begin_run(stage: &mut BlockStage, outer: &Context) -> Result<Vec<Packet>> {
+    prepare(stage, outer);
+    // SAFETY: the enclosing node's invocation token exclusively owns this stage.
+    let status = unsafe {
+        stage
+            .kernel
+            .begin_run(&mut stage.context as *mut Context as *mut c_void)
+    };
+    stage.run_active = status == 0;
+    crate::invocation::finish(&mut stage.context, &stage.contract.output_types, status)?;
+    Ok(std::mem::take(&mut stage.context.staging[0]))
+}
+
+fn invoke_shutdown(stage: &mut BlockStage, outer: &Context) -> Result<()> {
+    prepare(stage, outer);
+    // SAFETY: the enclosing node's invocation token exclusively owns this stage.
+    let status = unsafe {
+        stage
+            .kernel
+            .shutdown(&mut stage.context as *mut Context as *mut c_void)
+    };
+    crate::invocation::finish(&mut stage.context, &stage.contract.output_types, status)
 }
 
 fn invoke_process(stage: &mut BlockStage, packet: Packet, outer: &Context) -> Result<Vec<Packet>> {
@@ -246,16 +356,50 @@ fn invoke_process(stage: &mut BlockStage, packet: Packet, outer: &Context) -> Re
     Ok(std::mem::take(&mut stage.context.staging[0]))
 }
 
-fn invoke_close(stage: &mut BlockStage, outer: &Context) -> Result<Vec<Packet>> {
+fn invoke_end_run(
+    stage: &mut BlockStage,
+    outer: &Context,
+    termination: RunTermination,
+) -> Result<Vec<Packet>> {
     prepare(stage, outer);
+    stage.context.close_reason = termination.close_reason();
     // SAFETY: the enclosing node's invocation token exclusively owns this stage.
     let status = unsafe {
-        stage
-            .kernel
-            .close(&mut stage.context as *mut Context as *mut c_void)
+        stage.kernel.end_run(
+            &mut stage.context as *mut Context as *mut c_void,
+            &termination,
+        )
     };
     crate::invocation::finish(&mut stage.context, &stage.contract.output_types, status)?;
     Ok(std::mem::take(&mut stage.context.staging[0]))
+}
+
+fn end_attempted(
+    state: &mut BlockState,
+    attempted: &[usize],
+    outer: &Context,
+    termination: RunTermination,
+) {
+    for &index in attempted.iter().rev() {
+        let stage = &mut state.stages[index];
+        if !stage.run_active {
+            continue;
+        }
+        stage.run_active = false;
+        stage.run_ended = true;
+        if let Err(error) = invoke_end_run(stage, outer, termination.clone()) {
+            record_cleanup(outer, stage, CleanupPhase::EndRun, error);
+        }
+    }
+}
+
+fn record_cleanup(outer: &Context, stage: &BlockStage, phase: CleanupPhase, error: Error) {
+    outer.shared.record_cleanup(
+        phase,
+        Some(&stage.context.node_name),
+        stage.kernel.kernel_name(),
+        error,
+    );
 }
 
 fn process_from(
@@ -272,18 +416,4 @@ fn process_from(
         packets = next;
     }
     Ok(packets)
-}
-
-fn close_opened_after_failure(stages: &mut [BlockStage], outer: &Context) {
-    for stage in stages.iter_mut().rev() {
-        prepare(stage, outer);
-        stage.context.close_reason = crate::runtime::CLOSE_ERROR;
-        // Best-effort rollback: retain the originating Open/process error.
-        let _ = unsafe {
-            stage
-                .kernel
-                .close(&mut stage.context as *mut Context as *mut c_void)
-        };
-        stage.context.discard_staging();
-    }
 }

@@ -219,7 +219,12 @@ fn close_output_carrying_host_object_is_rejected_before_dispatch() {
         .unwrap();
     graph.close_all_inputs();
 
-    let msg = graph.wait_done().unwrap_err().to_string();
+    graph.wait_done().unwrap();
+    let msg = graph
+        .cleanup_report()
+        .first_error()
+        .expect("close 的非法输出必须记录为 cleanup failure")
+        .to_string();
     assert!(
         msg.contains("HOST_OBJECT") && msg.contains("output port `out`"),
         "close 产出也应在派发前被拒: {msg}"

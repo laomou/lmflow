@@ -374,7 +374,12 @@ impl GraphInner {
                 }
                 Err(error) => {
                     unsafe { node.ctx_slot(0) }.discard_staging();
-                    self.shared.record_error(error);
+                    self.shared.record_cleanup(
+                        crate::lifecycle::CleanupPhase::EndRun,
+                        Some(&node.name),
+                        node.kernel.kernel_name(),
+                        error,
+                    );
                 }
             }
         }

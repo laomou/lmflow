@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use crate::buffer_pool::BufferPool;
 use crate::config::GraphConfig;
+use crate::lifecycle::{CleanupPhase, CleanupReport, RunTermination};
 use crate::status::Error;
 
 // ---------------------------------------------------------------- 日志
@@ -268,6 +269,10 @@ pub struct GraphShared {
     error_c: CStrArena,
     has_error: AtomicBool,
     cancelled: AtomicBool,
+    /// First claimed immutable termination reason for the current run.
+    termination: Mutex<Option<RunTermination>>,
+    /// Cleanup failures are retained separately from the primary termination.
+    cleanup: Mutex<CleanupReport>,
     /// 全局水位统计
     total_queued: AtomicUsize,
     total_queued_bytes: AtomicU64,
@@ -295,6 +300,8 @@ impl GraphShared {
             error_c: CStrArena::default(),
             has_error: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            termination: Mutex::new(None),
+            cleanup: Mutex::new(CleanupReport::default()),
             total_queued: AtomicUsize::new(0),
             total_queued_bytes: AtomicU64::new(0),
             counters: Mutex::new(BTreeMap::new()),
@@ -312,6 +319,7 @@ impl GraphShared {
 
     pub fn record_error(&self, e: Error) {
         let msg = e.to_string();
+        self.claim_termination(RunTermination::Error(e.clone()));
         let mut slot = self.error.lock().expect("error lock poisoned");
         if slot.is_none() {
             *slot = Some(e);
@@ -334,6 +342,8 @@ impl GraphShared {
         *self.error.lock().expect("error lock poisoned") = None;
         self.has_error.store(false, Ordering::SeqCst);
         self.cancelled.store(false, Ordering::SeqCst);
+        *self.termination.lock().expect("termination lock poisoned") = None;
+        *self.cleanup.lock().expect("cleanup lock poisoned") = CleanupReport::default();
         self.total_queued.store(0, Ordering::Relaxed);
         self.total_queued_bytes.store(0, Ordering::Relaxed);
         // 算子自报计数器:新一轮从零计(诊断语义;要跨轮累计的宿主自己在算子里存)。
@@ -395,13 +405,51 @@ impl GraphShared {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.claim_termination(RunTermination::Cancelled);
     }
+
+    /// Claim the run termination once. Later error/cancellation/normal claims are ignored.
+    pub fn claim_termination(&self, termination: RunTermination) -> RunTermination {
+        let mut slot = self.termination.lock().expect("termination lock poisoned");
+        if slot.is_none() {
+            *slot = Some(termination.clone());
+        }
+        slot.clone().expect("termination was just claimed")
+    }
+
+    pub fn termination(&self) -> Option<RunTermination> {
+        self.termination
+            .lock()
+            .expect("termination lock poisoned")
+            .clone()
+    }
+
+    pub fn record_cleanup(
+        &self,
+        phase: CleanupPhase,
+        node: Option<&str>,
+        kernel: &str,
+        error: Error,
+    ) {
+        self.cleanup
+            .lock()
+            .expect("cleanup lock poisoned")
+            .record(phase, node, kernel, error);
+    }
+
+    pub fn cleanup_report(&self) -> CleanupReport {
+        self.cleanup.lock().expect("cleanup lock poisoned").clone()
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
 
     /// 算子 close 时应告知的原因,供其决定是否提交结果。
     pub fn close_reason(&self) -> i32 {
+        if let Some(termination) = self.termination() {
+            return termination.close_reason();
+        }
         if self.is_cancelled() {
             CLOSE_CANCELLED
         } else if self.has_error() {
@@ -529,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn close_reason_priority() {
+    fn close_reason_uses_the_first_claimed_termination() {
         let s = shared();
         assert_eq!(s.close_reason(), CLOSE_NORMAL);
         s.record_error(Error::Kernel("x".into()));
@@ -537,9 +585,14 @@ mod tests {
         s.cancel();
         assert_eq!(
             s.close_reason(),
-            CLOSE_CANCELLED,
-            "cancelled takes priority over error"
+            CLOSE_ERROR,
+            "late cancellation must not rewrite an already claimed error"
         );
+
+        let cancelled = shared();
+        cancelled.cancel();
+        cancelled.record_error(Error::Kernel("later".into()));
+        assert_eq!(cancelled.close_reason(), CLOSE_CANCELLED);
     }
 
     #[test]

@@ -81,7 +81,20 @@ fn abi_output_errors_fail_each_graph_lifecycle_phase_without_partial_output() {
                     .send(Packet::from_i64(0).at(Timestamp(0)))
                     .unwrap();
                 graph.close_all_inputs();
-                graph.wait_done_timeout(Duration::from_secs(2)).unwrap_err()
+                let _ = graph.wait_done_timeout(Duration::from_secs(2));
+                if phase == "close" {
+                    graph
+                        .cleanup_report()
+                        .first_error()
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{operation}/{phase}: EndRun failure missing from cleanup report"
+                            )
+                        })
+                        .clone()
+                } else {
+                    graph.wait_done().unwrap_err()
+                }
             };
             assert!(error.to_string().contains(expected_error), "{error}");
             assert!(

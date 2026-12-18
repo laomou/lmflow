@@ -20,16 +20,24 @@ use crate::timestamp::Timestamp;
 /// 算子回调阶段。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TracePhase {
-    Open,
+    Initialize,
+    BeginRun,
     Process,
+    EndRun,
+    Shutdown,
+    Open,
     Close,
 }
 
 impl TracePhase {
     pub fn as_str(self) -> &'static str {
         match self {
-            TracePhase::Open => "open",
+            TracePhase::Initialize => "initialize",
+            TracePhase::BeginRun => "begin_run",
             TracePhase::Process => "process",
+            TracePhase::EndRun => "end_run",
+            TracePhase::Shutdown => "shutdown",
+            TracePhase::Open => "open",
             TracePhase::Close => "close",
         }
     }

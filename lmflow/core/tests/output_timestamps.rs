@@ -85,9 +85,11 @@ fn close_output_cannot_inherit_done() {
     let g = graph(Timestamp::unset(), true);
     let out = g.add_poller("out").unwrap();
     send_and_close(&g);
+    g.wait_done_timeout(Duration::from_secs(1)).unwrap();
     let err = g
-        .wait_done_timeout(Duration::from_secs(1))
-        .unwrap_err()
+        .cleanup_report()
+        .first_error()
+        .expect("close output timestamp failure must remain observable")
         .to_string();
     assert!(
         err.contains("emitter") && err.contains("timestamp"),

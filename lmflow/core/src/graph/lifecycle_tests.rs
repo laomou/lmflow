@@ -289,7 +289,7 @@ impl Kernel for BlockingSecondOpenKernel {
 }
 
 #[test]
-fn cancelled_start_discards_open_staging_without_invoking_close() {
+fn cancelled_start_ends_attempted_runs_and_discards_staging() {
     let _guard = TEST_LOCK.lock().unwrap();
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -340,13 +340,17 @@ output_ports: [out]
     );
     assert_eq!(
         CANCEL_START_CLOSE_CALLED.load(Ordering::SeqCst),
-        0,
-        "cancelled start must not invoke Close before teardown"
+        1,
+        "cancelled start must end the attempted run exactly once"
     );
+    assert!(matches!(
+        g.termination(),
+        Some(crate::RunTermination::Cancelled)
+    ));
     drop(g);
     assert_eq!(
         CANCEL_START_CLOSE_CALLED.load(Ordering::SeqCst),
         1,
-        "graph drop must still close already-opened nodes"
+        "graph drop must not repeat EndRun"
     );
 }
