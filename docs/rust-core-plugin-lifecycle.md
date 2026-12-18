@@ -9,6 +9,7 @@ This document is the implementation plan for the lifecycle findings tracked by [
 
 ### In scope
 
+- The Rust implementation of the public C ABI in `lmflow/core/src/ffi/**`, wherever it exposes or enforces Graph, Input, Poller, Kernel, plugin, callback, or handle lifecycle semantics. The C ABI is part of the core contract, not an afterthought.
 - Graph and scheduler lifecycle: `lmflow/core/src/graph.rs`, `graph/lifecycle.rs`, `graph/scheduler.rs`, `graph/backpressure.rs`, `graph/subscription.rs`.
 - Kernel instance and registry contracts: `kernel.rs`, `kernel_api.rs`, `kernel_runner.rs`.
 - Runtime callback and executor coordination: `runtime.rs`, `executor.rs`.
@@ -17,8 +18,8 @@ This document is the implementation plan for the lifecycle findings tracked by [
 
 ### Out of scope
 
-- C++ kernel implementations and C++ SDK wrappers.
-- Python bindings and Python kernel wrappers.
+- C++ kernel implementations and C++ SDK wrapper implementation details (but their ABI compatibility requirements must be considered).
+- Python binding implementation details (but their ABI compatibility requirements must be considered).
 - FFmpeg/OpenCL/Vulkan adapter and backend behavior.
 - Hardware-specific qualification and benchmark redesign.
 - Same-raw-pointer concurrent free by a C caller; that is a caller ownership violation, not a Run-lifecycle mechanism.
@@ -235,3 +236,51 @@ Plugin ABI version and core ABI version are separate compatibility markers. Any 
 - Making concurrent free/use of one caller-owned raw C handle safe.
 - Fixing C++ built-in state bugs in #392–#395 in this Rust-only workstream.
 - Introducing a general resource-dependency graph without a demonstrated use case.
+
+
+## 10. C ABI is part of the lifecycle design
+
+The C ABI must be designed together with the Rust lifecycle changes. It is the stable boundary used by external kernel implementations and language bindings; changing only the Rust trait while leaving the C vtable or handle semantics ambiguous would create two incompatible lifecycle models.
+
+### 10.1 Compatibility and versioning
+
+- Keep ABI v4 layout and behavior unchanged for existing binaries.
+- Introduce the lifecycle split only under a new incompatible ABI version (v5); do not append fields to a v4 vtable or reinterpret existing `open/close` callbacks.
+- Version negotiation must reject incompatible plugin/core combinations before invoking plugin callbacks.
+- Update the C header, Rust vtable definitions, plugin ABI metadata, generated/documented ABI manifests, and conformance tests in the same change series.
+- Define whether v5 is a new symbol family or a versioned vtable contract; choose one explicit mechanism and test both older-plugin rejection and supported-version loading.
+
+### 10.2 Vtable lifecycle mapping
+
+The v5 C vtable must express the same phases as the Rust Kernel trait:
+
+- `initialize` / `begin_run` / `process` / `end_run` / `shutdown` / `destroy`.
+- Callback ownership and whether a callback is legal after partial initialization must be explicit.
+- All callbacks return status through the ABI; Rust panics and C++ exceptions must not cross the boundary.
+- `destroy` must be non-throwing/non-panicking and must not be the only place where fallible resource cleanup occurs.
+- EndRun receives one immutable Run termination reason; cleanup failures are reported separately from the primary Run result.
+
+### 10.3 Opaque handle and operation semantics
+
+- Document ownership for Graph, Input, Poller, KernelRunner, and registration handles: who creates, retains, closes, and frees each handle.
+- A raw caller-owned handle must not be concurrently freed while another thread uses that same pointer unless the ABI explicitly adds a synchronized shared-handle mechanism. Do not imply that an internal `Arc` makes a freed raw pointer safe to dereference.
+- Distinguish handle lifetime from Run lifetime. Keeping an Input/Poller handle alive must not let an operation admitted in Run N submit/consume data in Run N+1.
+- External mutating/blocking calls must enter the same Run Admission protocol as Rust APIs. At minimum, cover input send, input close/close-all, and poller reads; specify cancellation, EOF, timeout, and reset behavior.
+- Graph destruction must prevent new operations, cancel active work, wait for operations that have been admitted under the documented ownership model, and only then release callbacks/instances. If the ABI cannot safely coordinate a given caller-owned handle, state the caller synchronization requirement explicitly.
+- Callback reentrancy rules must be explicit. In particular, document which callbacks may call Graph APIs and which must only signal/wake the host.
+
+### 10.4 Error and cleanup reporting
+
+The ABI must preserve the primary Run error while making EndRun/Shutdown failures observable. Do not silently discard cleanup errors or overwrite the original error with a later teardown error. Define a stable status/reporting shape that can represent multiple cleanup failures without requiring a breaking change to existing v4 status functions.
+
+### 10.5 Required ABI conformance tests
+
+- v4 plugin is rejected by v5-only loader before any vtable callback.
+- v5 plugin callback order is Initialize, BeginRun, Process*, EndRun, repeated per run, then Shutdown, Destroy.
+- Partial Initialize failure still invokes the documented cleanup path.
+- EndRun and Shutdown failures do not skip remaining cleanup callbacks.
+- Input send/close and Poller read are run-scoped even when called through C ABI entry points.
+- Graph free/cancel races follow the documented handle ownership and wait semantics.
+- No callback panic/exception crosses the ABI boundary.
+
+The implementation must update Rust API, C header, ABI metadata, and Rust-side FFI tests as one coordinated compatibility change. This does not pull C++ or Python wrapper internals into the review scope; it means the public ABI contract they consume is designed and validated alongside Rust core.
