@@ -1,6 +1,6 @@
 [package]
 name = "lmflow-cli"
-version = "0.4.2"
+version = "0.5.0"
 description = "Command-line interface for the lmflow dataflow graph engine"
 edition = "2021"
 license = "Apache-2.0"
