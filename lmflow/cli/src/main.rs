@@ -587,7 +587,7 @@ fn list_kernels(args: &[String]) -> ExitCode {
         .filter(|name| is_user_visible_kernel(name))
         .map(|name| {
             let language = lookup(&name)
-                .map(|registration| registration.language.label().to_string())
+                .map(|registration| registration.language().label().to_string())
                 .unwrap_or_else(|| "unknown".to_string());
             json!({ "name": name, "language": language })
         })

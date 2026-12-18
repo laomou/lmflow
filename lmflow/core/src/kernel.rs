@@ -28,11 +28,48 @@ pub struct KernelVTable {
     pub destroy: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
-#[derive(Clone, Copy)]
+/// Registered kernel handle returned by [`lookup`].
+///
+/// Holding or cloning a `KernelReg` keeps any attached owner lifetime guard
+/// (for example a dynamically loaded plugin library handle) alive so backing
+/// code cannot unload while the handle exists. Function pointers read from
+/// [`Self::vtable`] or [`Self::factory`] must not be invoked after this handle
+/// (and any other handle retaining the registration, such as a
+/// [`KernelInstance`]) has been dropped.
+#[derive(Clone)]
 pub struct KernelReg {
-    pub vtable: KernelVTable,
-    pub factory: *mut c_void,
-    pub language: KernelLanguage,
+    vtable: KernelVTable,
+    factory: *mut c_void,
+    language: KernelLanguage,
+    /// Optional lifetime keeper (for example `Arc<LoadedLibraries>`) retained
+    /// alongside the vtable/factory pointers in the registry, in returned
+    /// `KernelReg` handles, and in live [`KernelInstance`]s so backing code
+    /// cannot unload while vtables are still reachable or in use.
+    owner_lifetime: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl KernelReg {
+    /// Borrow the kernel's callback vtable.
+    ///
+    /// Any callback pointers copied from the returned table are only valid
+    /// while this `KernelReg` (or another lifetime-retaining handle to the same
+    /// registration) remains alive.
+    pub fn vtable(&self) -> &KernelVTable {
+        &self.vtable
+    }
+
+    /// Return the opaque factory pointer associated with this registration.
+    ///
+    /// The returned pointer is only valid while this `KernelReg` (or another
+    /// lifetime-retaining handle to the same registration) remains alive.
+    pub fn factory(&self) -> *mut c_void {
+        self.factory
+    }
+
+    /// Return the implementation language recorded for this kernel.
+    pub fn language(&self) -> KernelLanguage {
+        self.language
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,10 +126,6 @@ fn next_owner_id() -> RegistrationOwnerId {
 struct RegistryEntry {
     reg: KernelReg,
     owner: Option<RegistrationOwnerId>,
-    /// Optional lifetime keeper (for example `Arc<LoadedLibraries>`) cloned into
-    /// live [`KernelInstance`]s and held during `fill_contract` so backing code
-    /// cannot unload while vtables are still reachable or in use.
-    lifetime: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 /// 全局算子注册表。用 BTreeMap 以保证枚举顺序确定(便于诊断输出可复现)。
@@ -265,13 +298,13 @@ pub(crate) fn commit_registration_transaction(
             type_registry.insert_checked(id, descriptor);
         }
         let owner_id = next_owner_id();
-        for (name, reg) in staged.kernels {
+        for (name, mut reg) in staged.kernels {
+            reg.owner_lifetime = lifetime.clone();
             kernel_registry.insert(
                 name,
                 RegistryEntry {
                     reg,
                     owner: Some(owner_id),
-                    lifetime: lifetime.clone(),
                 },
             );
         }
@@ -314,8 +347,8 @@ pub(crate) fn try_stage_type_descriptor(
 ///
 /// Any attached lifetime handles are dropped strictly outside the registry lock
 /// so unloading a library cannot deadlock on re-entrant registry access.
-/// Existing [`KernelInstance`]s created before unregistration keep their own
-/// cloned lifetime handle alive through `destroy`.
+/// Existing [`KernelInstance`]s and [`KernelReg`] handles obtained before
+/// unregistration keep their own cloned lifetime handle alive until dropped.
 pub fn unregister_owner(owner: RegistrationOwnerId) -> usize {
     let mut removed_lifetimes = Vec::new();
     let removed_count = {
@@ -324,7 +357,7 @@ pub fn unregister_owner(owner: RegistrationOwnerId) -> usize {
         reg.retain(|_, entry| {
             if entry.owner == Some(owner) {
                 count += 1;
-                if let Some(lifetime) = entry.lifetime.take() {
+                if let Some(lifetime) = entry.reg.owner_lifetime.take() {
                     removed_lifetimes.push(lifetime);
                 }
                 false
@@ -360,6 +393,7 @@ pub fn register_with_language(
         vtable,
         factory,
         language,
+        owner_lifetime: None,
     };
 
     let has_tx = ACTIVE_TRANSACTION.with(|cell| cell.borrow().is_some());
@@ -398,22 +432,21 @@ pub fn register_with_language(
         RegistryEntry {
             reg: entry_reg,
             owner: None,
-            lifetime: None,
         },
     );
     Ok(())
 }
 
-fn lookup_entry(name: &str) -> Option<RegistryEntry> {
+/// Look up a registered kernel by name.
+///
+/// The returned [`KernelReg`] clones any attached owner lifetime guard, keeping
+/// dynamically loaded plugin code alive until the handle is dropped.
+pub fn lookup(name: &str) -> Option<KernelReg> {
     REGISTRY
         .lock()
         .expect("registry lock poisoned")
         .get(name)
-        .cloned()
-}
-
-pub fn lookup(name: &str) -> Option<KernelReg> {
-    lookup_entry(name).map(|entry| entry.reg)
+        .map(|entry| entry.reg.clone())
 }
 
 pub fn registered_names() -> Vec<String> {
@@ -498,20 +531,20 @@ impl KernelInstance {
         kernel_name: &str,
         graph_id: Option<runtime::GraphId>,
     ) -> Result<Self> {
-        let entry = lookup_entry(kernel_name).ok_or_else(|| not_registered(kernel_name))?;
-        let self_ptr = match entry.reg.vtable.create {
+        let reg = lookup(kernel_name).ok_or_else(|| not_registered(kernel_name))?;
+        let self_ptr = match reg.vtable.create {
             // 安全性:create 由算子侧提供,契约是返回可传给其它回调的实例指针。
-            Some(f) => unsafe { f(entry.reg.factory) },
+            Some(f) => unsafe { f(reg.factory) },
             None => std::ptr::null_mut(), // 无状态算子
         };
         Ok(Self {
             self_ptr,
-            vtable: entry.reg.vtable,
+            vtable: reg.vtable,
             kernel_name: kernel_name.to_string(),
-            language: entry.reg.language,
+            language: reg.language,
             graph_id,
             internal: None,
-            _owner_lifetime: entry.lifetime,
+            _owner_lifetime: reg.owner_lifetime,
         })
     }
 
@@ -636,11 +669,11 @@ impl KernelInstance {
     /// # Safety
     /// `contract` 必须是指向存活 [`Contract`] 的有效指针,且在本调用期间不被其它代码访问。
     pub unsafe fn fill_contract(kernel_name: &str, contract: *mut c_void) -> Result<()> {
-        let entry = lookup_entry(kernel_name).ok_or_else(|| not_registered(kernel_name))?;
-        if let Some(f) = entry.reg.vtable.get_contract {
-            // 安全性:contract 指向存活的 Contract;回调期内不会被别处访问,entry 持有
-            // lifetime 句柄确保插件动态库在回调返回前不会被卸载。
-            unsafe { f(entry.reg.factory, contract) };
+        let reg = lookup(kernel_name).ok_or_else(|| not_registered(kernel_name))?;
+        if let Some(f) = reg.vtable.get_contract {
+            // 安全性:contract 指向存活的 Contract;回调期内不会被别处访问,reg 持有
+            // owner_lifetime 句柄确保插件动态库在回调返回前不会被卸载。
+            unsafe { f(reg.factory, contract) };
         }
         Ok(())
     }
@@ -1272,6 +1305,57 @@ mod tests {
                 "in_get_contract".to_string(),
                 "library_unloaded".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn lookup_retains_owner_lifetime_after_unregister() {
+        unsafe extern "C" fn record_process(self_ptr: *mut c_void, _ctx: *mut c_void) -> i32 {
+            let events = &*(self_ptr as *const Mutex<Vec<String>>);
+            events.lock().unwrap().push("in_process".to_string());
+            0
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let lifetime = Arc::new(EventTracker {
+            events: Arc::clone(&events),
+            label: "library_unloaded",
+        });
+        let name = "__tx_lookup_lifetime__";
+
+        let tx = RegistrationTransaction::begin().unwrap();
+        let vt = KernelVTable {
+            create: None,
+            get_contract: None,
+            open: None,
+            process: Some(record_process),
+            close: None,
+            destroy: None,
+        };
+        let factory = Arc::as_ptr(&events) as *mut c_void;
+        register_with_language(name, vt, factory, KernelLanguage::C).unwrap();
+        let guard = tx.commit_with_lifetime(lifetime).unwrap();
+
+        let reg = lookup(name).expect("kernel should be registered");
+        assert_eq!(reg.language(), KernelLanguage::C);
+        assert_eq!(reg.factory(), factory);
+
+        // Unregistering removes the kernel from REGISTRY, while the retained
+        // KernelReg handle keeps the owner's lifetime guard alive.
+        drop(guard);
+        assert!(lookup(name).is_none());
+        assert!(events.lock().unwrap().is_empty());
+
+        let process = reg.vtable().process.expect("process callback present");
+        let status = unsafe { process(reg.factory(), std::ptr::null_mut()) };
+        assert_eq!(status, 0);
+        assert_eq!(*events.lock().unwrap(), vec!["in_process".to_string()]);
+
+        // Dropping the last KernelReg handle allows the backing lifetime to unload.
+        drop(reg);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["in_process".to_string(), "library_unloaded".to_string()]
         );
     }
 
