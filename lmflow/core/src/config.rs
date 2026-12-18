@@ -1413,31 +1413,33 @@ pub(crate) fn diagnostic_node_path(node: &NodeConfig, index: usize) -> String {
 
 fn check_preflight_acyclic(adjacency: &[Vec<usize>], config: &GraphConfig) -> Result<()> {
     let mut marks = vec![0u8; adjacency.len()];
-    fn visit(
-        node: usize,
-        adjacency: &[Vec<usize>],
-        marks: &mut [u8],
-        config: &GraphConfig,
-    ) -> Result<()> {
-        marks[node] = 1;
-        for &next in &adjacency[node] {
-            if marks[next] == 1 {
-                let current = preflight_node_label(&config.nodes[node], node);
-                let target = preflight_node_label(&config.nodes[next], next);
-                return Err(Error::InvalidArg(format!(
-                    "topology cycle: node `{target}` -> ... -> `{current}`; mark a feedback input with `back_edges`"
-                )));
-            }
-            if marks[next] == 0 {
-                visit(next, adjacency, marks, config)?;
-            }
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for start in 0..adjacency.len() {
+        if marks[start] != 0 {
+            continue;
         }
-        marks[node] = 2;
-        Ok(())
-    }
-    for node in 0..adjacency.len() {
-        if marks[node] == 0 {
-            visit(node, adjacency, &mut marks, config)?;
+        marks[start] = 1;
+        stack.push((start, 0));
+        while let Some((node, edge_idx)) = stack.last_mut() {
+            let current = *node;
+            if *edge_idx < adjacency[current].len() {
+                let next = adjacency[current][*edge_idx];
+                *edge_idx += 1;
+                if marks[next] == 1 {
+                    let current_label = preflight_node_label(&config.nodes[current], current);
+                    let target_label = preflight_node_label(&config.nodes[next], next);
+                    return Err(Error::InvalidArg(format!(
+                        "topology cycle: node `{target_label}` -> ... -> `{current_label}`; mark a feedback input with `back_edges`"
+                    )));
+                }
+                if marks[next] == 0 {
+                    marks[next] = 1;
+                    stack.push((next, 0));
+                }
+            } else {
+                marks[current] = 2;
+                stack.pop();
+            }
         }
     }
     Ok(())
