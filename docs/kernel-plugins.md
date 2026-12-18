@@ -21,6 +21,7 @@ lmflow-install/
 lmflow kernels --json
 lmflow check-config graph.yaml --json
 lmflow run graph.yaml --json
+lmflow --kernel-abi-v5 run graph.yaml --json
 LMFLOW_KERNEL_PATH=/opt/lmflow-plugins lmflow kernels --json
 ```
 
@@ -38,6 +39,12 @@ publish the complete batch. A discovery, ABI, callback, or batch-validation fail
 core registries unchanged. Kernel names share one global registry with built-ins: duplicate names
 are rejected. Exact duplicate custom type descriptors are idempotent; conflicting descriptors are
 rejected.
+
+## Kernel ABI generations
+
+The engine keeps the frozen v4 C ABI (`LMFlowKernelVTable`, `lmflow_abi_version() == 4`) unchanged. V5 is an explicit, independent symbol family: `LMFlowKernelV5Table`, `lmflow_kernel_abi_version_v5() == 5`, `lmflow_register_kernel_v5`, and the `_v5` runner/graph lifecycle and reporting functions. V5 callbacks are `create/get_contract/initialize/begin_run/process/end_run/shutdown/destroy`; Initialize is once per instance, BeginRun/EndRun occur once per run, and Shutdown is once at final teardown.
+
+Normal CLI plugin loading accepts the frozen plugin ABI v2 and the backward-compatible v3 extension. `--kernel-abi-v5` requires plugin ABI v3 and rejects older plugins before their registration callback. The built-in Rust FileSource/FileSink kernels always use the v5 lifecycle. A v3 plugin may register both v4 and v5 kernels; the host publishes both families and custom types in one atomic transaction. The C++ helper remains a v4 consumer unless separately migrated.
 
 ## Bundled C++ kernels
 
@@ -148,7 +155,8 @@ own dependencies in an explicitly trusted installation directory.
 
 - A plugin exports `lmflow_kernel_plugin_abi_version()` and
   `lmflow_kernel_plugin_register(const LMFlowKernelPluginApi*)`.
-- The current plugin ABI version is **2**. Version 2 makes registration callbacks synchronous and thread-affine: plugins must submit every kernel/type registration on the registration entry point's calling thread before returning. The host then atomically publishes the staged batch. The CLI validates it before calling registration.
+- Plugin ABI **2** is frozen. It makes registration callbacks synchronous and thread-affine: plugins must submit every kernel/type registration on the registration entry point's calling thread before returning. The host then atomically publishes the staged batch. The CLI validates it before calling registration.
+- Plugin ABI **3** preserves the exact v2 prefix and appends `register_kernel_v5` plus a host-owned `core_abi_v5` marker function. Plugins must validate `struct_size`, `abi_version`, and the marker before using appended fields. The marker is supplied by the host; it is not a plugin export.
 - The API contains kernel registration, custom type registration, and an optional error callback.
   The C++ helper validates the API struct size/version and uses the callbacks only while flushing
   registrations during the entrypoint. Its RegisterType<T>() helper may lazily register a type
@@ -160,8 +168,7 @@ own dependencies in an explicitly trusted installation directory.
   when registration fails; the CLI exits without attempting unsafe unload. The lower-level batch
   C API copies descriptors and function pointers, not executable code: any host using it directly
   must keep the DSO and factory storage alive while registered kernels may still be used.
-- Both the plugin ABI and `lmflow_abi_version()` must match. Bump the plugin ABI when the callback
-  table layout or semantics change incompatibly.
+- Plugin ABI and core ABI markers are independent. V2/v4 plugins use `lmflow_abi_version()`; v3/v5 negotiation additionally requires `lmflow_kernel_abi_version_v5() == 5`. Incompatible combinations are rejected before vtable callbacks. Do not append fields to the frozen v2 plugin API or v4 kernel vtable.
 
 ## Trust boundary
 
@@ -183,7 +190,7 @@ ctest --test-dir build -R 'kernel_plugin_cli|plugin_batch_rollback_recovery|pyth
 The CLI integration test builds real shared-library fixtures and covers default discovery,
 `LMFLOW_KERNEL_PATH`, working-directory exclusion, canonical-path deduplication, graph execution,
 custom C++ packet types, independent plugins loaded together, ABI mismatch, missing entry points, and
-duplicate registration.
+duplicate registration. Rust plugin tests also compile a real C ABI-v3 DSO that registers both v4 and v5 kernels, verify mixed atomic publication and duplicate rollback, and prove a failed load remains retained and callable.
 
 The batch rollback/recovery test uses the public batch C ABI with real DSOs. It forces duplicate
 kernel validation to fail after a custom type and kernel were staged, verifies whole-batch rollback

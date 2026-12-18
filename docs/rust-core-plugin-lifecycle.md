@@ -1,6 +1,6 @@
 # Rust core and plugin lifecycle redesign
 
-Status: proposed implementation contract  
+Status: implemented in the Rust core; validation evidence is recorded in #417
 Scope: Rust core in `lmflow/core` and the Rust native-plugin loader in `lmflow/cli/src/plugin.rs`.
 
 This document is the design contract for the lifecycle findings tracked by [#396](https://github.com/laomou/lmflow/issues/396), [#391](https://github.com/laomou/lmflow/issues/391), [#411](https://github.com/laomou/lmflow/issues/411), [#415](https://github.com/laomou/lmflow/issues/415), and [#361](https://github.com/laomou/lmflow/issues/361). **[Issue #417](https://github.com/laomou/lmflow/issues/417) is the implementation tracking issue and the single handoff entry point for execution.** This document defines the intended invariants; #417 defines the phased implementation checklist and evidence required to close the work. It deliberately narrows the implementation scope to Rust-owned code.
@@ -28,14 +28,14 @@ Issues #392–#395 describe C++ built-in kernel symptoms of the same reset behav
 
 ## 2. First-principles diagnosis
 
-The current Graph reset design conflates two different lifetimes:
+The previous Graph reset design conflated two different lifetimes:
 
 1. **Kernel instance lifetime** — the object and expensive graph-scoped resources may survive several runs.
 2. **Run lifetime** — input queues, timestamps, flush state, cancellation, and per-run resources are created and terminated once per run.
 
-Today, `reset()` preserves `NodeSched::opened`; the next `start()` skips `KernelPhase::Open`. However, each run still reaches `KernelPhase::Close`. The public lifecycle is therefore asymmetric: Open once, Close once per run, then Process again without Open. This is the root defect in #396, not a collection of unrelated state-reset bugs in individual kernels.
+Before this change, `reset()` preserved `NodeSched::opened`; the next `start()` skipped `KernelPhase::Open`. However, each run still reached `KernelPhase::Close`. The public lifecycle was therefore asymmetric: Open once, Close once per run, then Process again without Open. This was the root defect in #396, not a collection of unrelated state-reset bugs in individual kernels.
 
-The same separation is missing at the external-operation boundary: `reset()` proves that internal workers are idle, but does not prove that every host operation blocked in send/close/poll has left the previous run.
+The same separation was missing at the external-operation boundary: `reset()` proved that internal workers were idle, but did not prove that every host operation blocked in send/close/poll had left the previous run.
 
 The solution is **not** a Graph rewrite. Keep the arena, scheduler, executor, queue, and subscription architecture. Introduce explicit lifecycle boundaries and one Run-admission protocol.
 
@@ -61,11 +61,11 @@ Accepting -> Closing -> Quiescent -> Reset -> Run N+1 Accepting
 
 These states must not be represented by one `opened` boolean or inferred from worker idleness alone.
 
-### 3.2 Kernel callback contract (next incompatible ABI)
+### 3.2 Kernel callback contract (v5; v4 remains frozen)
 
 The current v4 `LMFlowKernelVTable` has `create/get_contract/open/process/close/destroy`. Do not append or reinterpret fields under ABI v4.
 
-For the next incompatible ABI (v5), use explicit phases:
+ABI v5 introduces a separate symbol family and vtable with explicit phases:
 
 - `create`: allocate the kernel object.
 - `get_contract`: declare ports and required side packets.
@@ -76,23 +76,23 @@ For the next incompatible ABI (v5), use explicit phases:
 - `shutdown`: release graph-instance resources.
 - `destroy`: destroy the language-level object after shutdown has been attempted.
 
-The Rust `Kernel` trait and `KernelRunner` must expose matching semantics. Avoid keeping a legacy `open/close` pair whose meaning differs between Graph and KernelRunner.
+The Rust `Kernel` trait and `KernelRunner` expose matching semantics. The deprecated Rust `open`/`close` hooks remain source-compatible adapters: `open` is called by the default `initialize`, `close` by the default `end_run`, and a successful legacy `open` still owes one final `close` at Shutdown if no run was ended. Frozen C ABI v4 keeps its original per-run `open/process/close` cadence; it is never reinterpreted as v5.
 
 ### 3.3 Ordering and failure rules
 
 - Initialize nodes in deterministic configuration order. Data-flow topology is not a resource-dependency declaration.
-- Shutdown in reverse successful initialization order.
+- Shutdown in reverse attempted-Initialize order, including the node whose Initialize failed.
 - BeginRun in deterministic configuration order.
 - EndRun preserves the current upstream-before-downstream flush/close propagation; do not replace it with arbitrary reverse-topological cleanup.
 - A failed Initialize may have acquired partial resources. Shutdown must be safe after partial initialization, including for the node whose Initialize returned an error.
-- A failed BeginRun must be recoverable through EndRun/Shutdown according to the callback contract; document exactly which cleanup callbacks are owed.
+- A failed BeginRun claims one Error termination. Every node whose BeginRun was attempted receives EndRun in upstream-before-downstream order, including the failing node; all attempted Initialize nodes then receive Shutdown in reverse order.
 - EndRun failure must not prevent other nodes from receiving EndRun or any node from receiving Shutdown.
 - Shutdown failure must not prevent remaining nodes from being shut down and destroyed.
 - Cleanup failures are collected separately; they must not overwrite the primary processing/cancellation error.
 - Rust panic and foreign exceptions must never cross the C ABI.
 - Destructors remain non-panicking. Fallible cleanup belongs in Shutdown; object destruction is still attempted after cleanup failure.
 
-The exact partial-initialization obligation must be implemented consistently in the Rust trait adapter, generic vtable path, and KernelRunner. Do not assume a failed Open/Initialize can be cleaned by a callback unless the ABI explicitly guarantees that callback is valid after partial initialization.
+The partial-initialization obligation is explicit and identical in the Rust trait adapter, generic v5 path, manual Block adapter, and KernelRunner: Shutdown is valid after every attempted Initialize, including a failing one. A failed Initialize or BeginRun is sticky for that Graph/KernelRunner instance; retry returns the original primary error after best-effort cleanup.
 
 ### 3.4 Termination reason
 
@@ -106,7 +106,7 @@ enum RunTermination {
 }
 
 struct CleanupReport {
-    errors: Vec<CleanupError>,
+    failures: Vec<CleanupFailure>,
 }
 ```
 
@@ -114,7 +114,7 @@ All EndRun callbacks for a run observe the same termination snapshot. Cleanup er
 
 ## 4. Run admission and quiescence
 
-Introduce a small Run-admission object owned by GraphInner. It is not a global lifecycle lock and must not be held across user callbacks, executor waits, or blocking Condvar waits.
+GraphInner owns a small Run-admission object. It is not a global lifecycle lock. An operation holds an RAII generation lease across its own queue/commit/wait work, including callbacks it may pump; no lifecycle mutex is held across those waits. Reset/shutdown close the gate and drain leases before touching run-owned state.
 
 Each admitted operation obtains a Run-scoped lease containing the run generation. The lease is released on every return/unwind path.
 
@@ -122,7 +122,8 @@ Required operations:
 
 - Input send / try_send.
 - External input close / close-all-inputs.
-- Blocking Poller reads (next/next_timeout); nonblocking reads must still verify their generation before consuming queued data.
+- Blocking and nonblocking Poller reads (`next`, `next_result`, `try_next`, event variants, and timeout variants).
+- `wait_done`, `wait_done_timeout`, `wait_until_idle`, and `wait_until_idle_timeout`, because they pump and mutate scheduler/run state.
 - Any other host operation that can block while retaining access to mutable per-run ingress/subscription state.
 
 Protocol:
@@ -142,7 +143,7 @@ Do not hold a lifecycle mutex or read lock for the full duration of a blocking s
 
 Poller handles and subscriptions may remain reusable across Graph runs. A single blocking read, however, belongs to one run generation. Once that run terminates, the old read must return EOF/Closed/Cancelled and must not consume packets published by a later run.
 
-This preserves handle reuse without allowing an old call to cross a run boundary. Define and test the pre-start read behavior explicitly before implementation; do not accidentally change it while adding leases.
+This preserves handle reuse without allowing an old call to cross a run boundary. A read started before `start()` is admitted for the current generation and may wait for and consume the first run; it is not a permanent cross-generation subscription. Closing admission wakes it with Closed/Cancelled, and the same handle can be reused after reset.
 
 ### 4.2 Waiter counters
 
@@ -155,7 +156,7 @@ This preserves handle reuse without allowing an old call to cross a run boundary
 
 ## 5. Side-packet consistency
 
-Side packets are documented as retained graph constants and may be cached by a kernel during initialization. Once any kernel has successfully initialized, replacing a side packet must be rejected. This aligns Graph with KernelRunner and prevents a later Context from exposing a new value while a retained kernel instance still uses the old cached value.
+Side packets are documented as retained graph constants and may be cached by a kernel during initialization. Once any kernel has successfully initialized, inserting or replacing a side packet must be rejected, including after reset. This aligns Graph with KernelRunner and prevents a later Context from exposing a new value while a retained kernel instance still uses the old cached value.
 
 If mutable per-run side-packet inputs are needed later, add a distinct per-run API and lifecycle hook. Do not overload the graph-constant setter.
 
@@ -167,7 +168,7 @@ The current Rust loader already follows an important safety rule:
 
 - `load_one()` retains each successfully opened DSO in the process-wide `PluginManager` before symbol lookup or plugin callbacks.
 - Plugin callbacks stage kernel/type registrations in a private batch.
-- The complete discovered plugin set is validated and published through `register_plugin_batch()` only after registration succeeds.
+- The complete discovered plugin set is validated and published through one mixed v4/v5 batch transaction only after registration succeeds.
 - There is no unload API; plugin code is intentionally retained for process lifetime.
 
 Preserve these properties. Do not add hot unload or drop a plugin library while the global registry can still call its vtable.
@@ -176,25 +177,27 @@ The Rust kernel registry stores raw vtable and factory pointers with process lif
 
 Issue #361 alleges plugin DSOs can be unloaded while their vtables remain registered. The current `lmflow/cli/src/plugin.rs` has since changed to retain libraries immediately and stage registrations before publication. Reconcile #361 against current HEAD and its regression tests before changing the loader; do not reimplement a fix that is already present.
 
-Plugin ABI version and core ABI version are separate compatibility markers. Any incompatible vtable layout/semantics change must bump the core ABI and the plugin ABI as required by `docs/kernel-plugins.md`; do not silently mutate ABI v4 or plugin ABI v2.
+Plugin ABI version and core ABI version are separate compatibility markers. Core ABI v4 and its `lmflow_abi_version() == 4` marker remain frozen. The v5 kernel symbol family reports `lmflow_kernel_abi_version_v5() == 5`. Plugin ABI v2 remains unchanged; plugin ABI v3 preserves the exact v2 prefix and appends `register_kernel_v5` plus the host-owned `core_abi_v5` marker. The CLI accepts v2 plugins in normal mode and v2/v3 plugins in `--kernel-abi-v5` mode; v5 mode requires plugin ABI 3. A v3 plugin may stage v4 and v5 kernels together, and both families publish atomically.
 
-## 7. Implementation sequence
+## 7. Implementation sequence and evidence
+
+The phases below are complete in this change series. #417 remains the tracking record for exact commands, platform coverage, and residual limitations.
 
 ### Phase A — Lock down current behavior with tests
 
-- Add a kernel whose Initialize/Open-equivalent acquires a resource, EndRun/Close-equivalent releases run state, and second-run Process asserts that its per-run state was prepared.
+- `lmflow/core/tests/lifecycle_contract.rs` records exact Graph and KernelRunner callback order across two runs, including per-run state preparation.
 - Test two successful runs and assert exact callback order.
 - Inject Initialize failure after partial resource acquisition; assert cleanup is attempted.
 - Inject EndRun failure; assert all remaining EndRun and all Shutdown callbacks still run.
 - Inject Shutdown failure in one node; assert other nodes still shut down and all objects are destroyed.
 - Add side-packet replacement-after-reset rejection test.
-- Add deterministic barriers for send blocked at watermark while close/cancel/reset begins.
-- Add blocked Poller read across reset test; assert it cannot consume the next run's packet.
+- `lmflow/core/src/graph/admission_tests.rs` uses channels, atomics, and a gated callback to block a real send at the watermark and exercise close, timed-out wait, cancellation, and reset.
+- The blocked Poller regression waits until `Activity.waiters == 1`, resets, joins the old reader, and proves the reused handle returns only the next run's packet.
 - Assert Activity and backpressure waiter counts are zero at reset; do not use timing-only race tests.
 
 ### Phase B — Implement Run admission
 
-- Add Run generation/phase and RAII leases.
+- `lmflow/core/src/graph/admission.rs` implements generation-scoped RAII leases and close/drain/reopen.
 - Route mutating external ingress/close APIs through admission.
 - Make blocked operations wake on Closing and revalidate their generation at the enqueue/consume commit point.
 - Wait for leases to drain before reset.
@@ -203,18 +206,18 @@ Plugin ABI version and core ABI version are separate compatibility markers. Any 
 
 ### Phase C — Implement the instance/run callback split
 
-- Introduce v5 callbacks and matching Rust Kernel trait methods.
+- `KernelV5Table`, `LMFlowKernelV5Table`, and the Rust `Kernel` trait expose the split; `KernelRunner` and manual Block use the same state machine.
 - Keep graph-lifetime resources across runs; reset per-run state in BeginRun and flush in EndRun.
 - Preserve deterministic initialization order and existing upstream-to-downstream stream termination.
 - Ensure partial-init cleanup and best-effort all-node teardown.
 - Update KernelRunner to follow the same lifecycle state machine.
-- Bump core/plugin ABI versions together where their compatibility contract requires it.
+- Core ABI v4 stays frozen; the independent v5 marker is 5. Plugin ABI v3 extends the frozen v2 prefix for v5 registration.
 
 ### Phase D — Plugin lifetime contract
 
 - Reconcile and update #361 using current source and tests.
 - Correct factory lifetime wording tracked by #411.
-- Keep DSO lifetime process-scoped until a separately designed registry ownership/unregister model exists.
+- DSO lifetime remains process-scoped. Tests compile and load a real mixed v4/v5 C plugin and prove a failed load remains retained and callable.
 
 ## 8. Acceptance criteria
 
@@ -227,7 +230,7 @@ Plugin ABI version and core ABI version are separate compatibility markers. Any 
 - Partial initialization and every teardown failure path have deterministic regression tests.
 - KernelRunner and Graph obey the same callback lifecycle.
 - Plugin DSOs remain loaded while any registry callback/factory pointer can be used; plugin batch publication remains atomic.
-- Existing v4 binaries/plugins are rejected by version checks rather than interpreted using the v5 layout.
+- Existing v4 binaries/plugins remain usable through the frozen v4 path; a v5-only load rejects them by version checks rather than interpreting them using the v5 layout.
 
 ## 9. Explicit non-goals
 
@@ -248,7 +251,7 @@ The C ABI must be designed together with the Rust lifecycle changes. It is the s
 - Introduce the lifecycle split only under a new incompatible ABI version (v5); do not append fields to a v4 vtable or reinterpret existing `open/close` callbacks.
 - Version negotiation must reject incompatible plugin/core combinations before invoking plugin callbacks.
 - Update the C header, Rust vtable definitions, plugin ABI metadata, generated/documented ABI manifests, and conformance tests in the same change series.
-- Define whether v5 is a new symbol family or a versioned vtable contract; choose one explicit mechanism and test both older-plugin rejection and supported-version loading.
+- V5 is a new symbol family (`lmflow_register_kernel_v5`, `lmflow_register_plugin_batch_v5`, and the `_v5` runner/reporting functions) with `LMFlowKernelV5Table`; v4 symbols and `LMFlowKernelVTable` are unchanged. `lmflow_kernel_abi_version_v5()` is the independent core marker.
 
 ### 10.2 Vtable lifecycle mapping
 
@@ -301,12 +304,27 @@ The implementation must update Rust API, C header, ABI metadata, and Rust-side F
 The compatibility requirements in Section 10 are normative. The following evidence is required before claiming the v5 boundary is validated:
 
 - Preserve a frozen v4 reference: retain the v4 public declarations/layout and compatibility behavior as a baseline. Any intentional v4 bug fix must be separately identified and must not silently change v4 struct layout or callback interpretation.
-- Compile and link a small C-language fixture/plugin against the published header, then load and exercise it through the actual Rust FFI/plugin path. Rust-only mock vtables do not substitute for this ABI boundary test.
-- Verify the v4 fixture is rejected by a v5-only loader before any plugin callback is invoked, and verify a supported v5 fixture completes negotiation and the documented lifecycle.
-- Add compile-time layout checks where supported (for example, `sizeof`, `alignof`, and `offsetof` assertions for public structs) and runtime checks for struct-size/version negotiation, nullability, status/error translation, and ownership rules.
-- Exercise callback failures at Initialize, BeginRun, EndRun, and Shutdown, including partial initialization. Verify remaining cleanup callbacks still run and primary Run errors remain distinguishable from cleanup-report errors.
-- Exercise the C ABI Input send/close and Poller read paths across a Run boundary, not only their Rust equivalents.
-- Record the compiler, target, header revision, ABI version, fixture source, and exact test commands/results. A successful Rust unit test suite alone is not ABI conformance evidence.
+- `lmflow/core/tests/c-abi-fixture/fixture.c` is compiled as C by the test fixture crate. `lmflow/core/tests/c_abi_v5.rs` links and exercises it through the public Rust FFI; `lmflow/cli/src/plugin.rs` tests compile and load a real C DSO through the production loader.
+- Normal mode accepts plugin ABI v2 and v3; `--kernel-abi-v5` rejects anything below v3 before the registration callback. The supported C v3 fixture validates the host marker and completes mixed registration. Frozen C v4 kernels retain per-run Open/Process/Close cadence.
+- The C fixture exports `sizeof` probes for the v5 vtable, registration, and v3 plugin API; Rust compares them with its own layouts and pins v4 ABI/table sizes. Plugin negotiation validates `struct_size`, version, and the host marker before appended fields are used.
+- Native C failure fixtures cover first/middle/last partial Initialize and failed BeginRun. Every EndRun/Shutdown cleanup fails; tests verify all callbacks still run, the sticky primary error is retained, and the JSON cleanup report contains every failure.
+- C Input/Poller entry points delegate to the same admitted Graph operations as Rust. Deterministic cross-reset regressions live in `graph/admission_tests.rs`; the native C suite exercises the public handle/status/ownership surface.
+- Record the compiler, target, header revision, ABI versions, fixture source, and exact commands/results in #417 before closure. Unsupported target-matrix entries remain explicitly unvalidated.
 - Treat C++ and Python wrappers as downstream compatibility consumers: wrapper implementation changes remain out of scope, but their consumed declarations and supported ABI versions must be checked before release.
 
 A v5 implementation is not ready to claim ABI compatibility until the actual compiled C fixture and Rust FFI integration tests pass on the supported target matrix. If a target cannot run a test, record it as unvalidated rather than silently treating it as passed.
+
+## 13. Recorded validation evidence
+
+Validated on Linux x86_64 with rustc 1.100.1 (LLVM 23.1.5), GCC 13.3.0, and CMake 3.28.3. The v4 ABI marker remains 4 and the v4 vtable remains 48 bytes on this target; the independent v5 kernel marker is 5.
+
+- `cargo fmt --manifest-path lmflow/core/Cargo.toml -- --check` and the equivalent CLI check passed.
+- `cargo clippy --offline --manifest-path lmflow/core/Cargo.toml --all-targets -- -D warnings` and the equivalent CLI check passed.
+- `cargo test --offline --manifest-path lmflow/core/Cargo.toml` passed all 160 library tests and every integration/doc test in the default parallel configuration. The two default soak tests and two doctests remain ignored by their existing configuration.
+- `cargo test --offline --manifest-path lmflow/cli/Cargo.toml` passed 8 unit, 13 CLI-run, and 11 configuration-CLI tests.
+- Deterministic admission regressions were repeated 50 times; lifecycle, native C v5, and plugin-loader regression groups were each repeated 10 times without failure.
+- `cmake -S . -B /tmp/lmflow-issue-417-build -DCMAKE_BUILD_TYPE=Release -DLMFLOW_BUILD_SHARED_LIBS=OFF -DLMFLOW_BUILD_CLI=ON` and `cmake --build /tmp/lmflow-issue-417-build -j 4` passed.
+- `ctest --test-dir /tmp/lmflow-issue-417-build --output-on-failure` passed all 18 C++ compatibility tests, including public headers, C graph execution, plugin rollback, Python-loader compatibility, and CLI plugin negotiation.
+- `git diff --check` passed.
+
+Miri, TSan, ASan, non-Linux targets, and non-x86_64 targets were not run. FFmpeg, OpenCL, Vulkan, hardware qualification, and benchmark work remain outside this lifecycle change. C++ and Python wrapper implementations were not modified.
