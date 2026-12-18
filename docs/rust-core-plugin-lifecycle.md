@@ -5,8 +5,6 @@ Scope: Rust core in `lmflow/core` and the Rust native-plugin loader in `lmflow/c
 
 This document is the design contract for the lifecycle findings tracked by [#396](https://github.com/laomou/lmflow/issues/396), [#391](https://github.com/laomou/lmflow/issues/391), [#411](https://github.com/laomou/lmflow/issues/411), [#415](https://github.com/laomou/lmflow/issues/415), and [#361](https://github.com/laomou/lmflow/issues/361). **[Issue #417](https://github.com/laomou/lmflow/issues/417) is the implementation tracking issue and the single handoff entry point for execution.** This document defines the intended invariants; #417 defines the phased implementation checklist and evidence required to close the work. It deliberately narrows the implementation scope to Rust-owned code.
 
-This document is the implementation plan for the lifecycle findings tracked by [#396](https://github.com/laomou/lmflow/issues/396), [#391](https://github.com/laomou/lmflow/issues/391), and the new Run-admission issue linked below. It deliberately narrows the audit to Rust-owned code.
-
 ## 1. Scope and exclusions
 
 ### In scope
@@ -286,3 +284,29 @@ The ABI must preserve the primary Run error while making EndRun/Shutdown failure
 - No callback panic/exception crosses the ABI boundary.
 
 The implementation must update Rust API, C header, ABI metadata, and Rust-side FFI tests as one coordinated compatibility change. This does not pull C++ or Python wrapper internals into the review scope; it means the public ABI contract they consume is designed and validated alongside Rust core.
+
+
+## 11. Implementation tracking and change control
+
+[Issue #417](https://github.com/laomou/lmflow/issues/417) is the single implementation tracking issue and handoff entry point for this design. This document is the normative design contract; #417 owns the executable phase checklist, task status, and implementation evidence.
+
+- Execute the work in the order defined by #417 (baseline/inventory, regression tests, Run Admission, Kernel lifecycle, C ABI, plugin lifetime, final validation). Do not skip baseline capture or implement later phases on top of unverified assumptions.
+- Keep this design and #417 synchronized. If source inspection or a regression test disproves an assumption here, update the relevant design text and checklist before treating the implementation as complete.
+- Every completed checklist item must identify the code change and the test or other evidence that demonstrates it. A code change without the required regression test is not complete.
+- Do not mark a phase complete based only on compilation, a successful happy-path test, or static reasoning where deterministic concurrency/ABI tests are required.
+- Keep unrelated findings and out-of-scope backend/wrapper work in their own issues; do not expand this lifecycle change into a repository-wide rewrite.
+
+## 12. C ABI compatibility acceptance details
+
+The compatibility requirements in Section 10 are normative. The following evidence is required before claiming the v5 boundary is validated:
+
+- Preserve a frozen v4 reference: retain the v4 public declarations/layout and compatibility behavior as a baseline. Any intentional v4 bug fix must be separately identified and must not silently change v4 struct layout or callback interpretation.
+- Compile and link a small C-language fixture/plugin against the published header, then load and exercise it through the actual Rust FFI/plugin path. Rust-only mock vtables do not substitute for this ABI boundary test.
+- Verify the v4 fixture is rejected by a v5-only loader before any plugin callback is invoked, and verify a supported v5 fixture completes negotiation and the documented lifecycle.
+- Add compile-time layout checks where supported (for example, `sizeof`, `alignof`, and `offsetof` assertions for public structs) and runtime checks for struct-size/version negotiation, nullability, status/error translation, and ownership rules.
+- Exercise callback failures at Initialize, BeginRun, EndRun, and Shutdown, including partial initialization. Verify remaining cleanup callbacks still run and primary Run errors remain distinguishable from cleanup-report errors.
+- Exercise the C ABI Input send/close and Poller read paths across a Run boundary, not only their Rust equivalents.
+- Record the compiler, target, header revision, ABI version, fixture source, and exact test commands/results. A successful Rust unit test suite alone is not ABI conformance evidence.
+- Treat C++ and Python wrappers as downstream compatibility consumers: wrapper implementation changes remain out of scope, but their consumed declarations and supported ABI versions must be checked before release.
+
+A v5 implementation is not ready to claim ABI compatibility until the actual compiled C fixture and Rust FFI integration tests pass on the supported target matrix. If a target cannot run a test, record it as unvalidated rather than silently treating it as passed.
