@@ -36,7 +36,12 @@ void* OpenPlugin(const std::string& path) {
   return reinterpret_cast<void*>(handle);
 #else
   void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-  Require(handle != nullptr, "dlopen failed for " + path + ": " + (dlerror() ? dlerror() : ""));
+  if (handle == nullptr) {
+    // dlerror() returns and clears the pending error; read it exactly once.
+    const char* error = dlerror();
+    throw std::runtime_error("dlopen failed for " + path + ": " +
+                             (error != nullptr ? error : "unknown error"));
+  }
   return handle;
 #endif
 }
