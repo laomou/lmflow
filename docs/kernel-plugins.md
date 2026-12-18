@@ -31,9 +31,13 @@ working directory is **never** searched. A missing plugin directory is ignored; 
 directory, missing entry point, ABI mismatch, or registration error fails the command with exit code
 1 before graph execution.
 
-Plugin handles and their code remain loaded until the CLI exits. There is no unload API. Kernel
-names share one global registry with built-ins: duplicate names are rejected. Exact duplicate
-custom type descriptors are idempotent; conflicting descriptors are rejected.
+Plugin handles are owned by a process-wide PluginManager and remain loaded until the CLI exits.
+There is no unload API. The CLI stages every discovered plugin's kernel and custom-type callbacks
+in a private batch; only after every plugin has registered successfully does the core validate and
+publish the complete batch. A discovery, ABI, callback, or batch-validation failure leaves the
+core registries unchanged. Kernel names share one global registry with built-ins: duplicate names
+are rejected. Exact duplicate custom type descriptors are idempotent; conflicting descriptors are
+rejected.
 
 ## Bundled C++ kernels
 
@@ -61,7 +65,9 @@ When `LMFLOW_BUILD_PYTHON=ON`, `LMFLOW_BUILD_FFMPEG_PLUGINS=ON` builds `liblmflo
 `liblmflow_ffmpeg_video_plugin` under the Python package's `kernels/` directory. The extension
 links the shared LMFlow core, and the plugins use the same C ABI as CLI plugins. Unlike the CLI,
 Python treats only these FFmpeg plugins as optional: each is attempted independently, and a
-loader, ABI, registration, or FFmpeg failure is recorded without failing `import lmflow`.
+loader, ABI, registration, or FFmpeg failure is recorded without failing `import lmflow`. Each
+plugin's registrations are staged and atomically published independently, so a failed optional
+plugin cannot leave partial kernel or type entries behind.
 
 These plugins are compiled against FFmpeg 7.x headers but have no link-time FFmpeg dependency.
 At registration time they resolve versioned FFmpeg 7.x shared libraries with `dlopen`/`dlsym`,
@@ -142,13 +148,18 @@ own dependencies in an explicitly trusted installation directory.
 
 - A plugin exports `lmflow_kernel_plugin_abi_version()` and
   `lmflow_kernel_plugin_register(const LMFlowKernelPluginApi*)`.
-- The current plugin ABI version is **1**. The CLI validates it before calling registration.
+- The current plugin ABI version is **2**. Version 2 makes registration callbacks synchronous and thread-affine: plugins must submit every kernel/type registration on the registration entry point's calling thread before returning. The host then atomically publishes the staged batch. The CLI validates it before calling registration.
 - The API contains kernel registration, custom type registration, and an optional error callback.
-  The C++ helper validates the API struct size/version and copies the callbacks before queued
-  registrations are flushed.
-- Registration is transactional only in the sense that any failure aborts CLI startup; the process
-  does not continue with a partially loaded plugin set. A failed load does not unload already loaded
-  plugins, but the CLI exits immediately.
+  The C++ helper validates the API struct size/version and uses the callbacks only while flushing
+  registrations during the entrypoint. Its RegisterType<T>() helper may lazily register a type
+  through the host's ordinary C ABI later, when a graph contract or packet first uses that type.
+- The CLI collects registration callbacks for the complete discovered plugin set before publishing
+  them. Core validates all kernel names and type descriptors, then publishes the batch under the
+  fixed type-registry-to-kernel-registry lock order. A failed callback or validation leaves both
+  registries unchanged. Opened plugin handles remain owned by the process-wide PluginManager even
+  when registration fails; the CLI exits without attempting unsafe unload. The lower-level batch
+  C API copies descriptors and function pointers, not executable code: any host using it directly
+  must keep the DSO and factory storage alive while registered kernels may still be used.
 - Both the plugin ABI and `lmflow_abi_version()` must match. Bump the plugin ABI when the callback
   table layout or semantics change incompatibly.
 
@@ -165,10 +176,19 @@ locations.
 Configure with `-DLMFLOW_BUILD_CLI=ON -DLMFLOW_BUILD_TESTS=ON` and run:
 
 ```bash
-ctest --test-dir build -R kernel_plugin_cli --output-on-failure
+ctest --test-dir build -R 'kernel_plugin_cli|plugin_batch_rollback_recovery|python_plugin_loader' \
+  --output-on-failure
 ```
 
-The integration test builds real shared-library fixtures and covers default discovery,
+The CLI integration test builds real shared-library fixtures and covers default discovery,
 `LMFLOW_KERNEL_PATH`, working-directory exclusion, canonical-path deduplication, graph execution,
 custom C++ packet types, independent plugins loaded together, ABI mismatch, missing entry points, and
 duplicate registration.
+
+The batch rollback/recovery test uses the public batch C ABI with real DSOs. It forces duplicate
+kernel validation to fail after a custom type and kernel were staged, verifies whole-batch rollback
+when a later plugin fails, and confirms previously committed plugins remain executable across later
+failed loads. The Python-loader tests compile the same native loader used by the extension and cover
+successful required/optional plugin publication, idempotence, required-plugin failure rollback, and
+optional-plugin failure preserving an earlier required plugin. Each Python-loader scenario runs in a
+separate process because attempt/loaded state is intentionally process-global.

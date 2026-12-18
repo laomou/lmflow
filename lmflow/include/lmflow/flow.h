@@ -387,6 +387,25 @@ typedef enum {
   LMFLOW_KERNEL_LANGUAGE_C = 4,
 } LMFlowKernelLanguage;
 
+/* Host-side batch descriptors. The arrays and pointed-to names/vtables are borrowed for the
+ * duration of lmflow_register_plugin_batch(); the engine copies all registration data. The
+ * callback code and any factory storage must remain valid for as long as registered kernels can
+ * be instantiated or executed. A dynamic-plugin host must retain the containing DSO; LMFlow's
+ * CLI and Python loaders do this until process exit and expose no unload operation. */
+typedef struct {
+  const char* name;
+  const LMFlowKernelVTable* vtable;
+  void* factory;
+  uint32_t language;
+} LMFlowKernelRegistration;
+
+typedef struct {
+  uint64_t type_id;
+  const char* name;
+  size_t size;
+  size_t align;
+} LMFlowTypeRegistration;
+
 /* 注册算子。同名重复注册返回 LMFLOW_ERR_INVALID_ARG。
  * 生命周期:引擎在本调用内**按值拷贝** *vt 的内容,返回后不再引用该指针 ——
  *   故 vt 可以是**栈上临时量**,无需静态存储。
@@ -396,6 +415,9 @@ LMFlowStatus lmflow_register_kernel(const char* name, const LMFlowKernelVTable* 
 LMFlowStatus lmflow_register_kernel_with_language(
     const char* name, const LMFlowKernelVTable* vt, void* factory,
     LMFlowKernelLanguage language);
+LMFlowStatus lmflow_register_plugin_batch(
+    const LMFlowKernelRegistration* kernels, size_t kernel_count,
+    const LMFlowTypeRegistration* types, size_t type_count);
 
 /* ---------- Contract:在 get_contract 里声明端口类型约束 ----------
  * 端口的数量与名字来自 YAML,故此处可查询后再逐个声明。

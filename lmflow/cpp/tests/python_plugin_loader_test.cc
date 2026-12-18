@@ -1,0 +1,249 @@
+#include "lmflow/flow.h"
+#include "lmflow/plugin.h"
+#include "python/src/kernel_plugin.h"
+
+#include <chrono>
+#include <filesystem>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+
+void Require(bool condition, const std::string &message) {
+  if (!condition)
+    throw std::runtime_error(message);
+}
+
+std::string ErrorText() {
+  const char *error = lmflow_last_error();
+  return error != nullptr ? error : "unknown LMFlow error";
+}
+
+std::string BasePluginName() {
+#if defined(_WIN32)
+  return "lmflow_cpp_plugin.dll";
+#elif defined(__APPLE__)
+  return "liblmflow_cpp_plugin.dylib";
+#else
+  return "liblmflow_cpp_plugin.so";
+#endif
+}
+
+std::string AudioPluginName() {
+#if defined(_WIN32)
+  return "lmflow_ffmpeg_audio_plugin.dll";
+#elif defined(__APPLE__)
+  return "liblmflow_ffmpeg_audio_plugin.dylib";
+#else
+  return "liblmflow_ffmpeg_audio_plugin.so";
+#endif
+}
+
+std::string VideoPluginName() {
+#if defined(_WIN32)
+  return "lmflow_ffmpeg_video_plugin.dll";
+#elif defined(__APPLE__)
+  return "liblmflow_ffmpeg_video_plugin.dylib";
+#else
+  return "liblmflow_ffmpeg_video_plugin.so";
+#endif
+}
+
+struct TempDirectory {
+  std::filesystem::path path;
+
+  TempDirectory() {
+    const auto timestamp =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+#if defined(_WIN32)
+    const int pid = _getpid();
+#else
+    const int pid = getpid();
+#endif
+    path = std::filesystem::temp_directory_path() /
+           ("lmflow-python-plugin-test-" + std::to_string(pid) + "-" +
+            std::to_string(timestamp));
+    std::filesystem::create_directories(path / "kernels");
+  }
+
+  ~TempDirectory() {
+#if !defined(_WIN32)
+    // Windows cannot remove a DLL while it is mapped, and the production loader
+    // intentionally retains every opened DSO until process exit.
+    std::error_code ignored;
+    std::filesystem::remove_all(path, ignored);
+#endif
+  }
+};
+
+void CopyPlugin(const std::string &source,
+                const std::filesystem::path &destination) {
+  Require(std::filesystem::exists(source), "missing plugin fixture: " + source);
+  std::filesystem::copy_file(source, destination,
+                             std::filesystem::copy_options::overwrite_existing);
+}
+
+void ExpectAbsent(const char *type_name, const char *kernel_name) {
+  const uint64_t type_id = lmflow_type_id(type_name);
+  Require(lmflow_type_size(type_id) == 0,
+          std::string(type_name) + " must have no layout");
+  Require(lmflow_kernel_runner_new(kernel_name, 1, 0) == nullptr,
+          std::string(kernel_name) + " must not be published");
+}
+
+LMFlowStatus RunSingleNodeGraph(const std::string &kernel_name) {
+  const std::string yaml = "input_ports: [in]\n"
+                           "nodes:\n"
+                           "  - name: n\n"
+                           "    kernel: " +
+                           kernel_name +
+                           "\n"
+                           "    input_ports: [in]\n";
+  LMFlowGraph *graph = lmflow_graph_new();
+  Require(graph != nullptr, "lmflow_graph_new failed");
+  LMFlowStatus status = lmflow_graph_init_from_yaml(graph, yaml.c_str());
+  if (status == LMFLOW_OK)
+    status = lmflow_graph_start(graph);
+  if (status == LMFLOW_OK) {
+    status =
+        lmflow_graph_add_packet(graph, "in", lmflow_packet_from_i64(42, 0));
+  }
+  lmflow_graph_close_all_inputs(graph);
+  const LMFlowStatus wait_status = lmflow_graph_wait_done(graph);
+  lmflow_graph_free(graph);
+  return status == LMFLOW_OK ? wait_status : status;
+}
+
+void ExpectRuns(const char *kernel_name) {
+  const LMFlowStatus status = RunSingleNodeGraph(kernel_name);
+  Require(status == LMFLOW_OK,
+          std::string(kernel_name) + " must execute: " + ErrorText());
+}
+
+void TestSuccess(const std::string &tx_valid, const std::string &tx_valid_b,
+                 const std::string &tx_valid_c) {
+  TempDirectory directory;
+  CopyPlugin(tx_valid, directory.path / BasePluginName());
+#if !defined(_WIN32)
+  CopyPlugin(tx_valid_b, directory.path / "kernels" / AudioPluginName());
+  CopyPlugin(tx_valid_c, directory.path / "kernels" / VideoPluginName());
+#endif
+
+  lmflow::LoadKernelPlugins(directory.path.string(), true);
+  Require(lmflow_type_size(
+              lmflow_type_id("lmflow.test.plugin.tx_valid_type")) == 16,
+          "required base plugin type must be published");
+  ExpectRuns("PluginTxValid");
+#if !defined(_WIN32)
+  Require(lmflow::HasFfmpegKernels(),
+          "optional plugin must be reported as loaded");
+  Require(lmflow::FfmpegKernelLoadError().empty(),
+          "successful optional plugin must not report an error");
+  Require(lmflow_type_size(
+              lmflow_type_id("lmflow.test.plugin.tx_valid_b_type")) == 16,
+          "optional plugin type must be published");
+  ExpectRuns("PluginTxValidB");
+  Require(lmflow_type_size(
+              lmflow_type_id("lmflow.test.plugin.tx_valid_c_type")) == 16,
+          "second optional plugin type must be published");
+  ExpectRuns("PluginTxValidC");
+#endif
+
+  // The native loader is idempotent after success, and previously published
+  // vtables stay usable.
+  lmflow::LoadKernelPlugins(directory.path.string(), false);
+  ExpectRuns("PluginTxValid");
+#if !defined(_WIN32)
+  ExpectRuns("PluginTxValidB");
+  ExpectRuns("PluginTxValidC");
+#endif
+}
+
+void TestRequiredFailure(const std::string &partial_fail) {
+  TempDirectory directory;
+  CopyPlugin(partial_fail, directory.path / BasePluginName());
+
+  bool threw = false;
+  try {
+    lmflow::LoadKernelPlugins(directory.path.string(), false);
+  } catch (const std::runtime_error &) {
+    threw = true;
+  }
+  Require(threw, "required plugin batch failure must throw");
+  ExpectAbsent("lmflow.test.plugin.partial_type", "PluginPartialFirst");
+
+  // A failed required load is sticky: no later call may expose a partially
+  // published batch.
+  threw = false;
+  try {
+    lmflow::LoadKernelPlugins(directory.path.string(), false);
+  } catch (const std::runtime_error &) {
+    threw = true;
+  }
+  Require(threw,
+          "repeated required plugin load must repeat the sticky failure");
+  ExpectAbsent("lmflow.test.plugin.partial_type", "PluginPartialFirst");
+}
+
+#if !defined(_WIN32)
+void TestOptionalFailure(const std::string &tx_valid,
+                         const std::string &partial_fail) {
+  TempDirectory directory;
+  CopyPlugin(tx_valid, directory.path / BasePluginName());
+  CopyPlugin(partial_fail, directory.path / "kernels" / AudioPluginName());
+
+  // Optional FFmpeg failures must not roll back an earlier required plugin.
+  lmflow::LoadKernelPlugins(directory.path.string(), true);
+  Require(!lmflow::HasFfmpegKernels(),
+          "failed optional plugin must not be reported as loaded");
+  Require(!lmflow::FfmpegKernelLoadError().empty(),
+          "failed optional plugin must report an error");
+  Require(lmflow_type_size(
+              lmflow_type_id("lmflow.test.plugin.tx_valid_type")) == 16,
+          "required plugin type must survive optional plugin failure");
+  ExpectAbsent("lmflow.test.plugin.partial_type", "PluginPartialFirst");
+  ExpectRuns("PluginTxValid");
+
+  lmflow::LoadKernelPlugins(directory.path.string(), true);
+  ExpectRuns("PluginTxValid");
+}
+#endif
+
+} // namespace
+
+int main(int argc, char **argv) {
+  try {
+    Require(argc == 6, "usage: python_plugin_loader_test <mode> <tx_valid> "
+                       "<tx_valid_b> <tx_valid_c> <partial_fail>");
+    const std::string mode = argv[1];
+    const std::string tx_valid = argv[2];
+    const std::string tx_valid_b = argv[3];
+    const std::string tx_valid_c = argv[4];
+    const std::string partial_fail = argv[5];
+    if (mode == "success") {
+      TestSuccess(tx_valid, tx_valid_b, tx_valid_c);
+    } else if (mode == "required_failure") {
+      TestRequiredFailure(partial_fail);
+    } else if (mode == "optional_failure") {
+#if defined(_WIN32)
+      Require(false, "optional plugin mode is unavailable on Windows");
+#else
+      TestOptionalFailure(tx_valid, partial_fail);
+#endif
+    } else {
+      Require(false, "unknown mode: " + mode);
+    }
+    std::cout << "python plugin loader " << mode << " test passed\n";
+    return 0;
+  } catch (const std::exception &error) {
+    std::cerr << "python_plugin_loader_test: " << error.what() << '\n';
+    return 1;
+  }
+}

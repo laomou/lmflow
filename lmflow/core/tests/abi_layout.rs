@@ -11,7 +11,10 @@
 
 use std::mem::{align_of, offset_of, size_of};
 
-use lmflow::ffi::{LMFlowBuffer, LMFlowInputQueueStats, LMFlowNodeStats, LMFlowPacket};
+use lmflow::ffi::{
+    LMFlowBuffer, LMFlowInputQueueStats, LMFlowKernelRegistration, LMFlowNodeStats, LMFlowPacket,
+    LMFlowTypeRegistration,
+};
 
 #[test]
 fn lmflow_packet_layout() {
@@ -22,6 +25,23 @@ fn lmflow_packet_layout() {
     assert_eq!(offset_of!(LMFlowPacket, timestamp), 16);
     assert_eq!(offset_of!(LMFlowPacket, owner), 24);
     assert_eq!(offset_of!(LMFlowPacket, drop_fn), 32);
+}
+
+#[test]
+fn plugin_batch_registration_layout() {
+    assert_eq!(size_of::<LMFlowKernelRegistration>(), 32);
+    assert_eq!(align_of::<LMFlowKernelRegistration>(), 8);
+    assert_eq!(offset_of!(LMFlowKernelRegistration, name), 0);
+    assert_eq!(offset_of!(LMFlowKernelRegistration, vtable), 8);
+    assert_eq!(offset_of!(LMFlowKernelRegistration, factory), 16);
+    assert_eq!(offset_of!(LMFlowKernelRegistration, language), 24);
+
+    assert_eq!(size_of::<LMFlowTypeRegistration>(), 32);
+    assert_eq!(align_of::<LMFlowTypeRegistration>(), 8);
+    assert_eq!(offset_of!(LMFlowTypeRegistration, type_id), 0);
+    assert_eq!(offset_of!(LMFlowTypeRegistration, name), 8);
+    assert_eq!(offset_of!(LMFlowTypeRegistration, size), 16);
+    assert_eq!(offset_of!(LMFlowTypeRegistration, align), 24);
 }
 
 #[test]

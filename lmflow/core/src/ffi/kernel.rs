@@ -105,6 +105,146 @@ unsafe fn register_kernel_impl(
     })
 }
 
+/// Publish a complete plugin registration batch after the loader has staged callbacks.
+///
+/// Rust host wrapper for converting the public C vtable layout before atomic publication.
+/// C callers use lmflow_register_plugin_batch; both paths share the same core transaction.
+pub fn register_plugin_batch(
+    kernels: Vec<(String, LMFlowKernelVTable, *mut c_void, u32)>,
+    types: Vec<(u64, String, usize, usize)>,
+) -> crate::status::Result<()> {
+    type CtxFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+    type ContractFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+
+    let mut converted = Vec::with_capacity(kernels.len());
+    for (name, vtable, factory, language) in kernels {
+        let language = match language {
+            0 => KernelLanguage::Unknown,
+            1 => KernelLanguage::Rust,
+            2 => KernelLanguage::Cpp,
+            3 => KernelLanguage::Python,
+            4 => KernelLanguage::C,
+            other => {
+                return Err(crate::status::Error::InvalidArg(format!(
+                    "unknown kernel implementation language id {other}"
+                )));
+            }
+        };
+        // SAFETY: LMFlowKernelVTable and KernelVTable are repr(C) layouts with identical
+        // callback ABI; the opaque context/contract pointer names are the only type difference.
+        let vtable = unsafe {
+            KernelVTable {
+                create: vtable.create,
+                get_contract: std::mem::transmute::<
+                    Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContract)>,
+                    Option<ContractFn>,
+                >(vtable.get_contract),
+                open: std::mem::transmute::<
+                    Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
+                    Option<CtxFn>,
+                >(vtable.open),
+                process: std::mem::transmute::<
+                    Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
+                    Option<CtxFn>,
+                >(vtable.process),
+                close: std::mem::transmute::<
+                    Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
+                    Option<CtxFn>,
+                >(vtable.close),
+                destroy: vtable.destroy,
+            }
+        };
+        converted.push((name, vtable, factory, language));
+    }
+
+    crate::kernel::register_plugin_batch(converted, types)
+}
+
+/// One kernel registration entry used by the host-side plugin batch API.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LMFlowKernelRegistration {
+    pub name: *const c_char,
+    pub vtable: *const LMFlowKernelVTable,
+    pub factory: *mut c_void,
+    pub language: u32,
+}
+
+/// One custom type registration entry used by the host-side plugin batch API.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LMFlowTypeRegistration {
+    pub type_id: u64,
+    pub name: *const c_char,
+    pub size: usize,
+    pub align: usize,
+}
+
+/// Atomically register a plugin's staged kernels and custom types.
+///
+/// The input arrays and their strings/vtables are borrowed only for this call. The engine copies
+/// all registration data before returning. Callback code and factory storage must remain valid
+/// while registered kernels may be instantiated or executed; dynamic-plugin hosts must retain
+/// the containing library (LMFlow's built-in loaders pin it until process exit).
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_register_plugin_batch(
+    kernels: *const LMFlowKernelRegistration,
+    kernel_count: usize,
+    types: *const LMFlowTypeRegistration,
+    type_count: usize,
+) -> i32 {
+    guard(|| {
+        if (kernel_count != 0 && kernels.is_null()) || (type_count != 0 && types.is_null()) {
+            return fail(crate::status::Error::InvalidArg(
+                "plugin registration batch received a null array".into(),
+            ));
+        }
+
+        let kernel_entries = if kernel_count == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(kernels, kernel_count)
+        };
+        let type_entries = if type_count == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(types, type_count)
+        };
+
+        let mut staged_kernels = Vec::with_capacity(kernel_count);
+        for entry in kernel_entries {
+            let Some(name) = cstr(entry.name).filter(|name| !name.is_empty()) else {
+                return fail(crate::status::Error::InvalidArg(
+                    "plugin batch contains an empty or invalid kernel name".into(),
+                ));
+            };
+            if entry.vtable.is_null() {
+                return fail(crate::status::Error::InvalidArg(format!(
+                    "plugin batch kernel {name} has a null vtable"
+                )));
+            }
+            staged_kernels.push((
+                name.to_string(),
+                *entry.vtable,
+                entry.factory,
+                entry.language,
+            ));
+        }
+
+        let mut staged_types = Vec::with_capacity(type_count);
+        for entry in type_entries {
+            let Some(name) = cstr(entry.name).filter(|name| !name.is_empty()) else {
+                return fail(crate::status::Error::InvalidArg(
+                    "plugin batch contains an empty or invalid type name".into(),
+                ));
+            };
+            staged_types.push((entry.type_id, name.to_string(), entry.size, entry.align));
+        }
+
+        to_status(register_plugin_batch(staged_kernels, staged_types))
+    })
+}
+
 // ---------------------------------------------------------------- Contract
 
 #[no_mangle]

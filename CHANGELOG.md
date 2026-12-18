@@ -8,6 +8,24 @@ Three artifacts ship from one version number: the `lmflow` crate on crates.io, t
 `pylmflow` wheel on PyPI (imported as `lmflow`), and the per-platform native SDK attached
 to each GitHub Release.
 
+## [0.5.0] — 2026-12-18
+
+### Breaking changes
+
+- **Plugin ABI v2 and process-lifetime plugin libraries.** Kernel and type registration callbacks
+  must now run synchronously on the registration entry point's calling thread before it returns.
+  The CLI stages the complete discovered plugin set before publication, while Python stages each
+  plugin independently. Both loaders retain opened shared libraries for the lifetime of the process,
+  including failed loads, and provide no unload API. This prevents registered function pointers from
+  outliving their backing code. The engine C ABI remains v4; batch registration is additive.
+
+### Fixed
+
+- **Atomic plugin registration and rollback.** Core validates every staged type descriptor and kernel
+  name before publishing a batch, and rolls back newly inserted type metadata if kernel publication
+  fails. Failed callbacks or validation leave both registries unchanged. Lazy C++ `RegisterType<T>()`
+  after plugin load remains supported through the synchronized ordinary type-registration API.
+
 ## [0.4.2] — 2026-12-17
 
 ### Changed
@@ -719,6 +737,7 @@ cross-compilation to Android / iOS / HarmonyOS.
 Note: the `v0.1.0` git tag and its GitHub Release were removed after publication; the
 crates.io and PyPI artifacts remain available.
 
+[0.5.0]: https://github.com/laomou/lmflow/releases/tag/v0.5.0
 [0.4.2]: https://github.com/laomou/lmflow/releases/tag/v0.4.2
 [0.4.1]: https://github.com/laomou/lm-flow/releases/tag/v0.4.1
 [0.4.0]: https://github.com/laomou/lm-flow/releases/tag/v0.4.0

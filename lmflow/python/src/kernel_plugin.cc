@@ -41,38 +41,96 @@ constexpr PluginSpec kPlugins[] = {
 #endif
 constexpr size_t kPluginCount = sizeof(kPlugins) / sizeof(kPlugins[0]);
 
+// Owns plugin DSOs for the lifetime of the process. The core registry stores raw
+// callbacks/factory pointers, so handles are retained immediately after dlopen succeeds.
+class PluginManager {
+ public:
+  void Retain(void* handle) {
+    if (handle != nullptr) handles_.push_back(handle);
+  }
+
+ private:
+  // Intentionally no dlclose/FreeLibrary in the destructor: process teardown reclaims
+  // mappings after no further graph execution is possible.
+  std::vector<void*> handles_;
+};
+
 std::mutex g_mutex;
+PluginManager g_plugin_manager;
 bool g_attempted = false;
 bool g_base_loaded = false;
 bool g_plugin_loaded[kPluginCount] = {};
-void* g_plugin_handles[kPluginCount] = {};
 std::string g_base_error;
 std::string g_ffmpeg_error;
 thread_local std::string tls_plugin_error;
+
+void SetErrorCallback(const char* message);
+
+struct StagedKernel {
+  std::string name;
+  LMFlowKernelVTable vtable;
+  void* factory;
+  uint32_t language;
+};
+
+struct StagedType {
+  uint64_t type_id;
+  std::string name;
+  size_t size;
+  size_t align;
+};
+
+thread_local std::vector<StagedKernel>* tls_staged_kernels = nullptr;
+thread_local std::vector<StagedType>* tls_staged_types = nullptr;
+
+struct StagingScope {
+  ~StagingScope() {
+    tls_staged_kernels = nullptr;
+    tls_staged_types = nullptr;
+  }
+};
 
 LMFlowStatus RegisterKernelCallback(const char* name,
                                     const LMFlowKernelVTable* vt,
                                     void* factory,
                                     LMFlowKernelLanguage language) {
-  return lmflow_register_kernel_with_language(name, vt, factory, language);
+  if (name == nullptr || vt == nullptr || tls_staged_kernels == nullptr) {
+    SetErrorCallback("kernel registration called outside an active plugin load or received null");
+    return LMFLOW_ERR_INVALID_ARG;
+  }
+  try {
+    tls_staged_kernels->push_back(
+        StagedKernel{name, *vt, factory, static_cast<uint32_t>(language)});
+    return LMFLOW_OK;
+  } catch (const std::exception& error) {
+    SetErrorCallback(error.what());
+    return LMFLOW_ERR_INVALID_ARG;
+  } catch (...) {
+    SetErrorCallback("failed to stage kernel registration");
+    return LMFLOW_ERR_INVALID_ARG;
+  }
 }
 
 LMFlowStatus RegisterTypeCallback(uint64_t type_id, const char* name,
                                   size_t size, size_t align) {
-  return lmflow_register_type_descriptor(type_id, name, size, align);
+  if (name == nullptr || tls_staged_types == nullptr) {
+    SetErrorCallback("type registration called outside an active plugin load or received null");
+    return LMFLOW_ERR_INVALID_ARG;
+  }
+  try {
+    tls_staged_types->push_back(StagedType{type_id, name, size, align});
+    return LMFLOW_OK;
+  } catch (const std::exception& error) {
+    SetErrorCallback(error.what());
+    return LMFLOW_ERR_INVALID_ARG;
+  } catch (...) {
+    SetErrorCallback("failed to stage type registration");
+    return LMFLOW_ERR_INVALID_ARG;
+  }
 }
 
 void SetErrorCallback(const char* message) {
   tls_plugin_error = message == nullptr ? "" : message;
-}
-
-void ClosePlugin(void* handle) {
-  if (handle == nullptr) return;
-#ifdef _WIN32
-  FreeLibrary(static_cast<HMODULE>(handle));
-#else
-  dlclose(handle);
-#endif
 }
 
 void* OpenPlugin(const std::string& path, std::string* error) {
@@ -148,7 +206,13 @@ std::string RegistrationError(const std::string& path, LMFlowStatus status) {
   if (!tls_plugin_error.empty()) {
     message += ": " + tls_plugin_error;
   } else {
-    message += " (status " + std::to_string(status) + ")";
+    const char* core_error = lmflow_last_error();
+    if (core_error != nullptr && core_error[0] != '\\0') {
+      message += ": ";
+      message += core_error;
+    } else {
+      message += " (status " + std::to_string(status) + ")";
+    }
   }
   return message;
 }
@@ -189,6 +253,9 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
       g_base_error = plugin_error;
       throw std::runtime_error(g_base_error);
     }
+    // dlopen runs static constructors. Retain the DSO immediately so no constructor or ABI
+    // probe can leave registry pointers into a library that a later error path unloads.
+    g_plugin_manager.Retain(handle);
 
     using AbiFunction = uint32_t (*)();
     using RegisterFunction = LMFlowStatus (*)(const LMFlowKernelPluginApi*);
@@ -200,7 +267,6 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
       } else {
         g_base_error = plugin_error;
       }
-      ClosePlugin(handle);
       if (!spec.optional) throw std::runtime_error(g_base_error);
       continue;
     }
@@ -212,7 +278,6 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
       } else {
         g_base_error = plugin_error;
       }
-      ClosePlugin(handle);
       if (!spec.optional) throw std::runtime_error(g_base_error);
       continue;
     }
@@ -223,18 +288,33 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
       } else {
         g_base_error = plugin_error;
       }
-      ClosePlugin(handle);
+
       if (!spec.optional) throw std::runtime_error(g_base_error);
       continue;
     }
 
+    std::vector<StagedKernel> staged_kernels;
+    std::vector<StagedType> staged_types;
+    tls_staged_kernels = &staged_kernels;
+    tls_staged_types = &staged_types;
     tls_plugin_error.clear();
-    const LMFlowStatus status = register_plugin(&api);
-    if (status != LMFLOW_OK) {
-      plugin_error = RegistrationError(path, status);
-      // Registration may have partially succeeded. Keep the library loaded so
-      // any installed vtables remain valid, but do not retry it.
-      g_plugin_handles[i] = handle;
+    LMFlowStatus register_status = LMFLOW_OK;
+    {
+      [[maybe_unused]] StagingScope staging_scope;
+      try {
+        register_status = register_plugin(&api);
+      } catch (const std::exception& error) {
+        SetErrorCallback(error.what());
+        register_status = LMFLOW_ERR_KERNEL;
+      } catch (...) {
+        SetErrorCallback("plugin registration threw an unknown exception");
+        register_status = LMFLOW_ERR_KERNEL;
+      }
+    }
+    if (register_status != LMFLOW_OK) {
+      plugin_error = RegistrationError(path, register_status);
+      // No registry mutation has happened yet. Keep the DSO resident conservatively in case
+      // plugin registration code violated the callback-only contract.
       if (spec.optional) {
         AppendFfmpegError(plugin_error);
         continue;
@@ -243,7 +323,32 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
       throw std::runtime_error(g_base_error);
     }
 
-    g_plugin_handles[i] = handle;
+    std::vector<LMFlowKernelRegistration> kernel_entries;
+    kernel_entries.reserve(staged_kernels.size());
+    for (const auto& entry : staged_kernels) {
+      kernel_entries.push_back(LMFlowKernelRegistration{
+          entry.name.c_str(), &entry.vtable, entry.factory, entry.language});
+    }
+    std::vector<LMFlowTypeRegistration> type_entries;
+    type_entries.reserve(staged_types.size());
+    for (const auto& entry : staged_types) {
+      type_entries.push_back(
+          LMFlowTypeRegistration{entry.type_id, entry.name.c_str(), entry.size, entry.align});
+    }
+
+    // The process-wide PluginManager already owns this DSO before publication exposes callbacks.
+    const LMFlowStatus batch_status = lmflow_register_plugin_batch(
+        kernel_entries.data(), kernel_entries.size(), type_entries.data(), type_entries.size());
+    if (batch_status != LMFLOW_OK) {
+      plugin_error = RegistrationError(path, batch_status);
+      if (spec.optional) {
+        AppendFfmpegError(plugin_error);
+        continue;
+      }
+      g_base_error = plugin_error;
+      throw std::runtime_error(g_base_error);
+    }
+
     g_plugin_loaded[i] = true;
     if (!spec.optional) g_base_loaded = true;
   }

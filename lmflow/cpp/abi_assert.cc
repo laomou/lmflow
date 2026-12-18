@@ -36,6 +36,21 @@ static_assert(offsetof(LMFlowKernelVTable, process) == 24, "vtable::process offs
 static_assert(offsetof(LMFlowKernelVTable, close) == 32, "vtable::close offset changed");
 static_assert(offsetof(LMFlowKernelVTable, destroy) == 40, "vtable::destroy offset changed");
 
+/* Plugin batch registration entries are additive C ABI structs. */
+static_assert(sizeof(LMFlowKernelRegistration) == 32, "LMFlowKernelRegistration size changed");
+static_assert(alignof(LMFlowKernelRegistration) == 8, "LMFlowKernelRegistration alignment changed");
+static_assert(offsetof(LMFlowKernelRegistration, name) == 0, "kernel registration name offset changed");
+static_assert(offsetof(LMFlowKernelRegistration, vtable) == 8, "kernel registration vtable offset changed");
+static_assert(offsetof(LMFlowKernelRegistration, factory) == 16, "kernel registration factory offset changed");
+static_assert(offsetof(LMFlowKernelRegistration, language) == 24, "kernel registration language offset changed");
+
+static_assert(sizeof(LMFlowTypeRegistration) == 32, "LMFlowTypeRegistration size changed");
+static_assert(alignof(LMFlowTypeRegistration) == 8, "LMFlowTypeRegistration alignment changed");
+static_assert(offsetof(LMFlowTypeRegistration, type_id) == 0, "type registration id offset changed");
+static_assert(offsetof(LMFlowTypeRegistration, name) == 8, "type registration name offset changed");
+static_assert(offsetof(LMFlowTypeRegistration, size) == 16, "type registration size offset changed");
+static_assert(offsetof(LMFlowTypeRegistration, align) == 24, "type registration align offset changed");
+
 /* LMFlowBuffer: data | shape[8] | strides[8] | ndim | dtype | flags | device | reserved[2] */
 static_assert(sizeof(LMFlowBuffer) == 8 + 64 + 64 + 4 + 4 + 4 + 4 + 16,
               "LMFlowBuffer size changed — sync Rust side and bump LMFLOW_ABI_VERSION");

@@ -13,6 +13,14 @@ void require(bool condition, const char *message) {
     throw std::runtime_error(message);
 }
 
+LMFlowStatus noop_register_kernel(const char *, const LMFlowKernelVTable *,
+                                    void *, LMFlowKernelLanguage) {
+  return LMFLOW_OK;
+}
+LMFlowStatus noop_register_type(uint64_t, const char *, size_t, size_t) {
+  return LMFLOW_OK;
+}
+
 int g_errors = 0;
 void capture_error(const char *message) {
   require(message && std::strcmp(
@@ -40,6 +48,17 @@ int main() {
     require(lmflow::RegisterKernelPlugin(&api) == LMFLOW_ERR_ABI,
             "a full plugin API with a bad ABI version must be rejected");
     require(g_errors == 1, "the present set_error callback must be called exactly once");
+
+    // ABI v2 callbacks are valid only during the registration entry point.
+    api.abi_version = LMFLOW_KERNEL_PLUGIN_ABI_VERSION;
+    api.register_kernel = noop_register_kernel;
+    api.register_type = noop_register_type;
+    require(lmflow::RegisterKernelPlugin(&api) == LMFLOW_OK,
+            "a valid plugin API must be accepted");
+    require(!lmflow::plugin_detail::ActiveApi().has_value(),
+            "the copied host callbacks must be cleared when registration returns");
+    require(lmflow::plugin_detail::RegistrationFinished().load(),
+            "successful registration must enable lazy custom type registration");
 
     std::cout << "plugin_api_test passed\n";
     return 0;

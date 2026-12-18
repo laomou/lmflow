@@ -5,8 +5,9 @@
  *   uint32_t lmflow_kernel_plugin_abi_version(void);
  *   LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi* api);
  *
- * The host validates the plugin ABI version before calling register. The plugin
- * must copy the API struct if it needs the callbacks after register returns.
+ * The host validates the plugin ABI version before calling register. Registration callbacks are
+ * valid only during that call on the calling thread: the plugin must submit every kernel/type
+ * registration synchronously before returning. The host stages and atomically publishes the batch.
  */
 #ifndef LMFLOW_PLUGIN_H_
 #define LMFLOW_PLUGIN_H_
@@ -27,7 +28,7 @@
 extern "C" {
 #endif
 
-#define LMFLOW_KERNEL_PLUGIN_ABI_VERSION 1u
+#define LMFLOW_KERNEL_PLUGIN_ABI_VERSION 2u
 
 typedef struct LMFlowKernelPluginApi {
   /* Size of this struct in bytes. Must be at least sizeof(LMFlowKernelPluginApi). */
