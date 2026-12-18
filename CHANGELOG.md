@@ -8,6 +8,12 @@ Three artifacts ship from one version number: the `lmflow` crate on crates.io, t
 `pylmflow` wheel on PyPI (imported as `lmflow`), and the per-platform native SDK attached
 to each GitHub Release.
 
+## [0.5.0] — 2026-12-18
+
+### Breaking changes
+
+- **Rust `KernelReg` API:** the public `vtable`, `factory`, and `language` fields are now private, and `KernelReg` is no longer `Copy`. Use `vtable()`, `factory()`, and `language()` to read those values, and call `.clone()` when another owned handle is required. Each handle retains the plugin-library lifetime, preventing callback pointers from outliving their backing dynamic library. The C ABI v4 and plugin ABI v1 are unchanged.
+
 ## [0.4.2] — 2026-12-17
 
 ### Changed
@@ -719,6 +725,7 @@ cross-compilation to Android / iOS / HarmonyOS.
 Note: the `v0.1.0` git tag and its GitHub Release were removed after publication; the
 crates.io and PyPI artifacts remain available.
 
+[0.5.0]: https://github.com/laomou/lmflow/releases/tag/v0.5.0
 [0.4.2]: https://github.com/laomou/lmflow/releases/tag/v0.4.2
 [0.4.1]: https://github.com/laomou/lm-flow/releases/tag/v0.4.1
 [0.4.0]: https://github.com/laomou/lm-flow/releases/tag/v0.4.0
