@@ -1413,14 +1413,23 @@ pub(crate) fn diagnostic_node_path(node: &NodeConfig, index: usize) -> String {
 
 fn check_preflight_acyclic(adjacency: &[Vec<usize>], config: &GraphConfig) -> Result<()> {
     let mut marks = vec![0u8; adjacency.len()];
-    fn visit(
-        node: usize,
-        adjacency: &[Vec<usize>],
-        marks: &mut [u8],
-        config: &GraphConfig,
-    ) -> Result<()> {
-        marks[node] = 1;
-        for &next in &adjacency[node] {
+    // Keep DFS state on the heap so deep valid graphs cannot exhaust the call stack.
+    let mut stack = Vec::new();
+    for root in 0..adjacency.len() {
+        if marks[root] != 0 {
+            continue;
+        }
+        marks[root] = 1;
+        stack.push((root, 0usize));
+        while let Some(&(node, next_index)) = stack.last() {
+            if next_index == adjacency[node].len() {
+                marks[node] = 2;
+                stack.pop();
+                continue;
+            }
+            let next = adjacency[node][next_index];
+            let top = stack.len() - 1;
+            stack[top].1 += 1;
             if marks[next] == 1 {
                 let current = preflight_node_label(&config.nodes[node], node);
                 let target = preflight_node_label(&config.nodes[next], next);
@@ -1429,15 +1438,9 @@ fn check_preflight_acyclic(adjacency: &[Vec<usize>], config: &GraphConfig) -> Re
                 )));
             }
             if marks[next] == 0 {
-                visit(next, adjacency, marks, config)?;
+                marks[next] = 1;
+                stack.push((next, 0));
             }
-        }
-        marks[node] = 2;
-        Ok(())
-    }
-    for node in 0..adjacency.len() {
-        if marks[node] == 0 {
-            visit(node, adjacency, &mut marks, config)?;
         }
     }
     Ok(())

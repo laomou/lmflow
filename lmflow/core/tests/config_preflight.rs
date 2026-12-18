@@ -1,6 +1,6 @@
 mod common;
 
-use lmflow::config::{GraphConfig, GraphPlan};
+use lmflow::config::{GraphConfig, GraphPlan, NodeConfig};
 
 #[test]
 fn preflight_does_not_require_kernel_registration() {
@@ -206,6 +206,64 @@ output_ports: [out]
     let out_b = plan.edges.iter().find(|edge| edge.name == "out_b").unwrap();
     assert_eq!(out_b.producer, Some(2));
     assert_eq!(out_b.consumers, vec![1]);
+}
+
+const DEEP_GRAPH_NODES: usize = 50_000;
+
+fn linear_graph(close_cycle: bool) -> GraphConfig {
+    let mut nodes = Vec::with_capacity(DEEP_GRAPH_NODES);
+    for index in 0..DEEP_GRAPH_NODES {
+        let mut node = NodeConfig::default();
+        node.name = format!("n{index}");
+        node.kernel = "NotLinkedYet".into();
+        node.input_ports = vec![if index == 0 {
+            "in".into()
+        } else {
+            format!("e{}", index - 1)
+        }];
+        node.output_ports = vec![format!("e{index}")];
+        nodes.push(node);
+    }
+    let input_ports = if close_cycle {
+        nodes[0].input_ports = vec![format!("e{}", DEEP_GRAPH_NODES - 1)];
+        Vec::new()
+    } else {
+        vec!["in".into()]
+    };
+    GraphConfig {
+        nodes,
+        input_ports,
+        output_ports: vec![format!("e{}", DEEP_GRAPH_NODES - 1)],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn graph_plan_builds_deep_linear_dag_without_recursing() {
+    let plan = GraphPlan::build(linear_graph(false)).unwrap();
+    assert_eq!(plan.nodes.len(), DEEP_GRAPH_NODES);
+    assert_eq!(plan.nodes[0].inputs, vec!["in"]);
+    assert_eq!(
+        plan.nodes[DEEP_GRAPH_NODES - 1].inputs,
+        vec![format!("e{}", DEEP_GRAPH_NODES - 2)]
+    );
+}
+
+#[test]
+fn graph_plan_reports_cycle_in_deep_linear_graph() {
+    let error = GraphPlan::build(linear_graph(true))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("topology cycle"), "{error}");
+    assert!(error.contains("`n0`"), "{error}");
+    assert!(
+        error.contains(&format!("`n{}`", DEEP_GRAPH_NODES - 1)),
+        "{error}"
+    );
+    assert!(
+        error.contains("mark a feedback input with `back_edges`"),
+        "{error}"
+    );
 }
 
 #[test]
