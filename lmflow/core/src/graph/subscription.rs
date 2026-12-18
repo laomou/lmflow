@@ -443,7 +443,7 @@ impl OutputSubscription {
         })
     }
 
-    #[cfg(any(debug_assertions, test))]
+    #[cfg(test)]
     pub(super) fn check_output_monotonic(
         &self,
         edge: &Edge,
@@ -452,13 +452,27 @@ impl OutputSubscription {
         if packets.is_empty() {
             return Ok(());
         }
+        let last = self.validate_output_monotonic(edge, packets)?;
+        self.commit_output_monotonic(edge, last);
+        Ok(())
+    }
+
+    /// Validate one output batch without changing timestamp history. Multi-output
+    /// flushes use this to preflight every sibling before publishing any of them.
+    #[cfg(any(debug_assertions, test))]
+    pub(super) fn validate_output_monotonic(
+        &self,
+        edge: &Edge,
+        packets: &[Packet],
+    ) -> std::result::Result<Timestamp, String> {
+        debug_assert!(!packets.is_empty());
         // Keep the nested lock order consistent with advance_published_bound:
         // last_published_bound is always acquired before last_sent.
         let published = *self
             .last_published_bound
             .lock()
             .expect("published-bound lock poisoned");
-        let mut last = edge.last_sent.lock().expect("timestamp lock poisoned");
+        let last = edge.last_sent.lock().expect("timestamp lock poisoned");
         let mut previous = *last;
         for packet in packets {
             let timestamp = packet.timestamp();
@@ -476,8 +490,13 @@ impl OutputSubscription {
             }
             previous = timestamp;
         }
-        *last = previous;
-        Ok(())
+        Ok(previous)
+    }
+
+    /// Commit a timestamp already returned by `validate_output_monotonic`.
+    #[cfg(any(debug_assertions, test))]
+    pub(super) fn commit_output_monotonic(&self, edge: &Edge, timestamp: Timestamp) {
+        *edge.last_sent.lock().expect("timestamp lock poisoned") = timestamp;
     }
 
     /// Advance published-bound history. Lower or duplicate bounds retain the

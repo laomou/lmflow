@@ -147,10 +147,6 @@ impl InputPolicy {
 pub(super) struct Ready {
     pub(super) ts: Timestamp,
     pub(super) ports: Option<Vec<usize>>,
-    /// 仅 `batch` 策略:就绪判定时已算好的取包计划。放在这里而不是认领时重算,
-    /// 是为了保住「每口只拿一次队列锁」(ADR #36)—— 判定期已把各口时间戳前缀
-    /// 快照过一次,认领期照计划批量弹出即可,不必再逐轮加锁。
-    pub(super) batch: Option<BatchPlan>,
 }
 
 /// `batch` 策略的认领计划:每个**正向口**本次取多少个包,以及本批末尾的对齐时间戳。
@@ -164,6 +160,15 @@ pub(super) struct BatchPlan {
     pub(super) take: Vec<(usize, usize)>,
     /// 本批最后一轮对齐到的时间戳:用作 `input_ts`,并据此推进各口 bound。
     pub(super) last_ts: Timestamp,
+}
+
+/// 一次原子认领得到的 batch 输入。队列锁从 readiness 快照一直持有到弹包和
+/// bound 推进完成,因此生产者不可能在快照与认领之间插入同时间戳的新包。
+pub(super) struct BatchClaim {
+    pub(super) ts: Timestamp,
+    pub(super) plan: BatchPlan,
+    /// (端口号, 已认领的包, 认领后剩余队列长度)
+    pub(super) batches: Vec<(usize, Vec<Packet>, usize)>,
 }
 
 // ---------------------------------------------------------------- 状态机
@@ -624,6 +629,15 @@ impl InputPort {
     }
 
     pub(super) fn advance_bound(&self, to: Timestamp) {
+        // queue → bound: atomic batch claims hold the queue while reading the
+        // matching bound, so a newly published bound can never be observed
+        // without the packet publication that justifies it.
+        let _queue = self.queue.lock().expect("queue lock poisoned");
+        self.advance_bound_locked(to);
+    }
+
+    /// Advance the bound while the caller holds this port's queue lock.
+    fn advance_bound_locked(&self, to: Timestamp) {
         let mut b = self.bound.lock().expect("bound lock poisoned");
         if to > *b {
             *b = to;
@@ -638,9 +652,9 @@ impl InputPort {
             .map(|p| p.timestamp())
     }
 
-    pub(super) fn peek_timestamps(&self, max: usize) -> Vec<Timestamp> {
-        let q = self.queue.lock().expect("queue lock poisoned");
-        q.iter().take(max).map(|pk| pk.timestamp()).collect()
+    /// Snapshot a prefix from an already-locked queue.
+    fn peek_timestamps_locked(queue: &VecDeque<Packet>, max: usize) -> Vec<Timestamp> {
+        queue.iter().take(max).map(|pk| pk.timestamp()).collect()
     }
 
     fn record_dequeued(&self, packet: &Packet, shared: &GraphShared, stats: Option<&NodeStats>) {
@@ -688,24 +702,6 @@ impl InputPort {
             self.record_dequeued(p, shared, stats);
         }
         (popped, remaining)
-    }
-
-    /// Pop up to `count` packets into `out` under a single queue lock acquisition, returning
-    /// the remaining queue length.
-    pub(super) fn pop_batch(
-        &self,
-        count: usize,
-        shared: &GraphShared,
-        stats: Option<&NodeStats>,
-        out: &mut Vec<Packet>,
-    ) -> usize {
-        let mut q = self.queue.lock().expect("queue lock poisoned");
-        for _ in 0..count {
-            let Some(p) = q.pop_front() else { break };
-            self.record_dequeued(&p, shared, stats);
-            out.push(p);
-        }
-        q.len()
     }
 
     /// Enqueue `packets` (evicting oldest if `lossy_cap` is `Some`). Returns `None` when
@@ -1005,7 +1001,6 @@ impl Node {
             return self.source.can_run().then_some(Ready {
                 ts: Timestamp::unset(),
                 ports: None,
-                batch: None,
             });
         }
         match &self.policy {
@@ -1022,16 +1017,11 @@ impl Node {
                 any.then_some(Ready {
                     ts: min,
                     ports: None,
-                    batch: None,
                 })
             }
-            InputPolicy::Sync | InputPolicy::FixedSize { .. } => {
-                self.sync_align(self.forward_ports()).map(|ts| Ready {
-                    ts,
-                    ports: None,
-                    batch: None,
-                })
-            }
+            InputPolicy::Sync | InputPolicy::FixedSize { .. } => self
+                .sync_align(self.forward_ports())
+                .map(|ts| Ready { ts, ports: None }),
             InputPolicy::SyncSet { sets } => {
                 // 每组独立对齐;取**最早就绪**的那组,本次只带该组的口。
                 let mut best: Option<Ready> = None;
@@ -1041,63 +1031,108 @@ impl Node {
                             best = Some(Ready {
                                 ts,
                                 ports: Some(set.clone()),
-                                batch: None,
                             });
                         }
                     }
                 }
                 best
             }
-            InputPolicy::Batch { size } => self.batch_readiness(*size),
+            // Batch claims snapshot, pop, and publish bounds atomically in
+            // `try_claim`; there is no separate readiness plan to consume.
+            InputPolicy::Batch { .. } => None,
         }
     }
 
-    /// `batch` 策略的就绪判定:把 `sync` 的对齐**连续跑 `size` 轮**(只偷看、不弹出),
-    /// 算出每个正向口本次该取的包数。
-    ///
-    /// **为什么不是「各口各自攒够 `size` 个」**:那会把 0 号口的第 k 个与 1 号口的第 k 个
-    /// 配成一对,而它们未必是同一帧 —— 图像批与掩码批就此错位,且**不会报任何错**。
-    /// 本项目不接受静默的错误行为,故一批 = `size` 个**对齐元组**,对齐规则与 `sync` 完全同源。
-    ///
-    /// 不足一批时**只有所有正向口都已关闭**才把余量刷出(不可能再来数据了);否则继续等 ——
-    /// 提前交付就是过早切批,那也是一种静默的语义偏差。
-    ///
-    /// 锁:每口**只拿一次**队列锁,把前 `size` 个时间戳快照出来,之后纯内存模拟
-    /// (ADR #36)。前缀在此期间稳定 —— `try_claim` 与 `fixed_size`/反馈队列的
-    /// destructive dispatch 都全程持 `sched`,后者按 consumer sched → queue 与
-    /// readiness+pop 互斥;其余队列只往队尾 push。每口游标每轮至多前进 1、共 `size` 轮,
-    /// 故快照 `size` 个足够。
-    pub(super) fn batch_readiness(&self, size: usize) -> Option<Ready> {
+    /// Atomically snapshot, plan, pop, and publish bounds for one batch.
+    /// Queue guards remain live until every packet has been moved into the claim,
+    /// so a producer cannot append between planning and consumption.
+    pub(super) fn claim_batch(
+        &self,
+        size: usize,
+        shared: &GraphShared,
+        stats: Option<&NodeStats>,
+    ) -> Option<BatchClaim> {
         let ports: Vec<usize> = self.forward_ports().collect();
         if ports.is_empty() || size == 0 {
             return None;
         }
-
-        let ts_prefix: Vec<Vec<Timestamp>> = ports
+        let mut queues = self.lock_forward_queues(&ports);
+        let ts_prefix: Vec<Vec<Timestamp>> = queues
             .iter()
-            .map(|&p| self.input_ports[p].peek_timestamps(size))
+            .map(|queue| InputPort::peek_timestamps_locked(queue, size))
             .collect();
+        let bounds: Vec<Timestamp> = ports.iter().map(|&p| self.input_ports[p].bound()).collect();
+        let closed: Vec<bool> = ports
+            .iter()
+            .map(|&p| self.input_ports[p].is_closed(Ordering::SeqCst))
+            .collect();
+        let (ts, plan) = Self::plan_batch(&ports, &ts_prefix, &bounds, &closed, size)?;
+        let next_bound = plan.last_ts.next_allowed_in_stream();
+        let mut batches = Vec::with_capacity(plan.take.len());
+        for &(port, count) in &plan.take {
+            let qi = ports.binary_search(&port).expect("forward port missing");
+            let input = &self.input_ports[port];
+            let mut batch = Vec::with_capacity(count);
+            let remaining = {
+                let queue = &mut *queues[qi];
+                for _ in 0..count {
+                    let packet = queue
+                        .pop_front()
+                        .expect("batch plan changed under queue lock");
+                    input.record_dequeued(&packet, shared, stats);
+                    batch.push(packet);
+                }
+                queue.len()
+            };
+            batches.push((port, batch, remaining));
+            input.advance_bound_locked(next_bound);
+        }
+        Some(BatchClaim { ts, plan, batches })
+    }
 
+    /// Lock every forward input queue in port order. Producers only ever take one
+    /// queue at a time, so this ordering prevents cross-port deadlock.
+    fn lock_forward_queues<'a>(
+        &'a self,
+        ports: &[usize],
+    ) -> Vec<std::sync::MutexGuard<'a, VecDeque<Packet>>> {
+        ports
+            .iter()
+            .map(|&p| {
+                self.input_ports[p]
+                    .queue
+                    .lock()
+                    .expect("queue lock poisoned")
+            })
+            .collect()
+    }
+
+    /// Pure batch alignment over one consistent set of queue prefixes and bounds.
+    fn plan_batch(
+        ports: &[usize],
+        ts_prefix: &[Vec<Timestamp>],
+        bounds: &[Timestamp],
+        closed: &[bool],
+        size: usize,
+    ) -> Option<(Timestamp, BatchPlan)> {
         let mut take = vec![0usize; ports.len()];
         let mut first_ts: Option<Timestamp> = None;
         let mut last_ts = Timestamp::unset();
         let mut rounds = 0usize;
 
         while rounds < size {
-            // 一轮对齐,逻辑同 `sync_align`:游标处有包的口贡献 min_packet,
-            // 没包的口贡献它的 bound —— bound 不够大就说明还可能来更早的包,不能定这一轮。
             let mut min_packet = Timestamp::done();
             let mut min_bound = Timestamp::done();
-            for (pi, &p) in ports.iter().enumerate() {
+            for pi in 0..ports.len() {
                 match ts_prefix[pi].get(take[pi]) {
                     Some(&ts) => min_packet = min_packet.min(ts),
-                    None => min_bound = min_bound.min(self.bound(p)),
+                    None => min_bound = min_bound.min(bounds[pi]),
                 }
             }
             if min_packet == Timestamp::done() || min_bound <= min_packet {
                 break;
             }
-            for (pi, _) in ports.iter().enumerate() {
+            for pi in 0..ports.len() {
                 if ts_prefix[pi].get(take[pi]) == Some(&min_packet) {
                     take[pi] += 1;
                 }
@@ -1110,22 +1145,16 @@ impl Node {
         if rounds == 0 {
             return None;
         }
-        if rounds < size
-            && !ports
-                .iter()
-                .all(|&p| self.input_ports[p].is_closed(Ordering::SeqCst))
-        {
-            return None; // 还会有数据 → 继续攒,别过早切批
+        if rounds < size && !closed.iter().all(|&is_closed| is_closed) {
+            return None;
         }
-
-        Some(Ready {
-            ts: first_ts.unwrap_or_else(Timestamp::unset),
-            ports: None,
-            batch: Some(BatchPlan {
-                take: ports.into_iter().zip(take).collect(),
+        Some((
+            first_ts.unwrap_or_else(Timestamp::unset),
+            BatchPlan {
+                take: ports.iter().copied().zip(take).collect(),
                 last_ts,
-            }),
-        })
+            },
+        ))
     }
 
     /// 在给定的一组输入口上做 sync 对齐,返回对齐到的时间戳(逻辑同 §7.2 的 min_bound>min_packet)。

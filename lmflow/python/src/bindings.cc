@@ -852,12 +852,27 @@ class Poller {
 };
 
 class KernelRunner {
+ private:
+  // Release the GIL before waiting for the mutex: an in-flight Python kernel
+  // callback may need to reacquire it. Members are destroyed in reverse order,
+  // so the mutex is unlocked before the GIL is reacquired.
+  class NativeCall {
+   public:
+    explicit NativeCall(std::mutex& mutex) : gil_(), lock_(mutex) {}
+    NativeCall(const NativeCall&) = delete;
+    NativeCall& operator=(const NativeCall&) = delete;
+
+   private:
+    py::gil_scoped_release gil_;
+    std::unique_lock<std::mutex> lock_;
+  };
+
  public:
   KernelRunner(const std::string& kernel, std::size_t input_ports,
                std::size_t output_ports, const py::object& options,
                const py::dict& side_packets) {
     {
-      py::gil_scoped_release unlock;
+      NativeCall call(h_mu_);
       h_ = lmflow_kernel_runner_new(kernel.c_str(), input_ports, output_ports);
     }
     if (!h_) throw std::runtime_error(std::string("KernelRunner failed: ") + lmflow_last_error());
@@ -867,7 +882,7 @@ class KernelRunner {
             py::module_::import("json").attr("dumps")(options).cast<std::string>();
         LMFlowStatus status;
         {
-          py::gil_scoped_release unlock;
+          NativeCall call(h_mu_);
           status = lmflow_kernel_runner_set_options_json(h_, json.c_str());
         }
         check(status, "KernelRunner.set_options");
@@ -878,7 +893,7 @@ class KernelRunner {
         const LMFlowPacket packet = to_flow_packet(value, LMFLOW_TS_UNSET);
         LMFlowStatus status;
         {
-          py::gil_scoped_release unlock;
+          NativeCall call(h_mu_);
           status = lmflow_kernel_runner_set_side_packet(h_, name.c_str(), packet);
         }
         check(status, "KernelRunner.set_side_packet");
@@ -886,16 +901,14 @@ class KernelRunner {
     } catch (...) {
       LMFlowKernelRunner* runner = h_;
       h_ = nullptr;
-      py::gil_scoped_release unlock;
+      NativeCall call(h_mu_);
       lmflow_kernel_runner_free(runner);
       throw;
     }
   }
   ~KernelRunner() {
-    if (h_) {
-      py::gil_scoped_release unlock;
-      lmflow_kernel_runner_free(h_);
-    }
+    NativeCall call(h_mu_);
+    if (h_) lmflow_kernel_runner_free(h_);
   }
   KernelRunner(const KernelRunner&) = delete;
   KernelRunner& operator=(const KernelRunner&) = delete;
@@ -905,7 +918,7 @@ class KernelRunner {
   void start() {
     LMFlowStatus status;
     {
-      py::gil_scoped_release unlock;
+      NativeCall call(h_mu_);
       status = lmflow_kernel_runner_start(h_);
     }
     check(status, "KernelRunner.start");
@@ -914,7 +927,7 @@ class KernelRunner {
     const LMFlowPacket packet = to_flow_packet(value, ts.value_or(LMFLOW_TS_UNSET));
     LMFlowStatus status;
     {
-      py::gil_scoped_release unlock;
+      NativeCall call(h_mu_);
       status = lmflow_kernel_runner_add_input(h_, port, packet);
     }
     check(status, "KernelRunner.add_input");
@@ -922,7 +935,7 @@ class KernelRunner {
   void process(int64_t timestamp) {
     LMFlowStatus status;
     {
-      py::gil_scoped_release unlock;
+      NativeCall call(h_mu_);
       status = lmflow_kernel_runner_process(h_, timestamp);
     }
     check(status, "KernelRunner.process");
@@ -931,7 +944,7 @@ class KernelRunner {
     LMFlowPacket out{};
     LMFlowStatus status;
     {
-      py::gil_scoped_release unlock;
+      NativeCall call(h_mu_);
       status = lmflow_kernel_runner_try_next(h_, port, &out);
     }
     if (status == LMFLOW_ERR_WOULD_BLOCK) return py::none();
@@ -941,13 +954,14 @@ class KernelRunner {
   void close() {
     LMFlowStatus status;
     {
-      py::gil_scoped_release unlock;
+      NativeCall call(h_mu_);
       status = lmflow_kernel_runner_close(h_);
     }
     check(status, "KernelRunner.close");
   }
 
  private:
+  std::mutex h_mu_;
   LMFlowKernelRunner* h_ = nullptr;
 };
 
@@ -1680,7 +1694,9 @@ PYBIND11_MODULE(_lmflow, m) {
            "when bounded waiting is required.");
 
   py::class_<KernelRunner>(m, "KernelRunner",
-                           "Single-kernel test harness; does not create a Graph.")
+                           "Single-kernel test harness; does not create a Graph. "
+                           "Native calls are serialized across threads; do not re-enter the same "
+                           "runner from a kernel callback.")
       .def(py::init<const std::string&, std::size_t, std::size_t, const py::object&,
                     const py::dict&>(),
            py::arg("kernel"), py::arg("input_ports") = 1,

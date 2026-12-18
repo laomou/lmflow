@@ -252,3 +252,77 @@ fn close_output_behind_implicit_bound_is_reported_without_hanging() {
     }
     unsafe { ManuallyDrop::drop(&mut graph) };
 }
+
+#[derive(Default)]
+struct EmitInvalidSibling;
+
+impl Kernel for EmitInvalidSibling {
+    fn process(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+        c.emit(0, Packet::from_i64(100).at(Timestamp(10)))?;
+        c.emit(1, Packet::from_i64(200).at(Timestamp(10)))?;
+        c.emit(1, Packet::from_i64(201).at(Timestamp(9)))?;
+        Ok(())
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn invalid_sibling_output_does_not_publish_any_staged_output() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        register_kernel::<EmitInvalidSibling>("EmitInvalidSibling").unwrap();
+    });
+
+    let mut graph = ManuallyDrop::new(
+        Graph::from_yaml(
+            r#"
+executors: [{name: pool, type: ThreadPoolExecutor, num_threads: 2}]
+nodes:
+  - name: emitter
+    kernel: EmitInvalidSibling
+    executor: pool
+    input_ports: [in]
+    output_ports: [good, bad]
+    on_error: skip
+input_ports: [in]
+output_ports: [good, bad]
+"#,
+        )
+        .unwrap(),
+    );
+    let good = graph.add_poller("good").unwrap();
+    let bad = graph.add_poller("bad").unwrap();
+    graph.start().unwrap();
+    graph
+        .input("in")
+        .unwrap()
+        .send(Packet::from_i64(1).at(Timestamp(1)))
+        .unwrap();
+    graph.close_all_inputs();
+
+    let result = graph.wait_done_timeout(Duration::from_secs(5));
+    let error = match result {
+        Ok(()) => {
+            // A regression that leaks scheduler state would make Graph::drop hang.
+            unsafe { std::mem::forget(std::ptr::read(&*graph)) };
+            panic!("invalid sibling timestamps must fail the graph");
+        }
+        Err(error) => error,
+    };
+    assert_eq!(graph.state(), State::Terminated, "{error}");
+    assert!(
+        error.to_string().contains("timestamps must be monotonic"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        good.try_next().is_none(),
+        "valid sibling was published before the invalid output was rejected"
+    );
+    assert!(bad.try_next().is_none());
+
+    if let Err(error) = graph.reset() {
+        unsafe { std::mem::forget(std::ptr::read(&*graph)) };
+        panic!("reset after sibling validation failure did not succeed: {error}");
+    }
+    unsafe { ManuallyDrop::drop(&mut graph) };
+}

@@ -358,9 +358,26 @@ impl GraphInner {
         if s.in_flight >= node.max_in_flight {
             return false; // 达容量上限;释放槽后由 finish→schedule_node 重扫
         }
-        // 就绪判定(会短暂锁 input_queues / input_bounds,锁序 sched→queue/bound 一致)
-        let Some(ready) = node.readiness() else {
-            return false;
+        let stats = self.basic_stats().then_some(&node.stats);
+        // Batch claiming is a single queue-locked critical section: readiness,
+        // popping, and bound publication cannot be split by a producer append.
+        let batch_claim = match &node.policy {
+            InputPolicy::Batch { size } => match node.claim_batch(*size, &self.shared, stats) {
+                Some(claim) => Some(claim),
+                None => return false,
+            },
+            _ => None,
+        };
+        let ready = if let Some(claim) = &batch_claim {
+            Ready {
+                ts: claim.ts,
+                ports: None,
+            }
+        } else {
+            let Some(ready) = node.readiness() else {
+                return false;
+            };
+            ready
         };
         let ts = ready.ts;
         let slot = s
@@ -376,18 +393,12 @@ impl GraphInner {
         // 仍持 sched 锁弹入输入 —— 保证 readiness+pop 原子。该槽此刻独占(刚从 free 取出)。
         let ctx = unsafe { node.ctx_slot(slot) };
         ctx.reset();
-        let stats = self.basic_stats().then_some(&node.stats);
-        // 批处理:按就绪期算好的计划,给每个正向口整批弹包。各口取数可以不同
-        // (对齐语义,见 `batch_readiness`)。input_ts = 本批末尾的对齐时间戳,下游单调。
-        if let Some(plan) = &ready.batch {
-            for &(port, count) in &plan.take {
+        // 批处理:取已在认领临界区内弹出的整批。各口取数可以不同,
+        // input_ts = 本批末尾的对齐时间戳,保证下游时间戳单调。
+        if let Some(claim) = batch_claim {
+            for (port, batch, remaining) in claim.batches {
                 let input = &node.input_ports[port];
-                let remaining =
-                    input.pop_batch(count, &self.shared, stats, &mut ctx.input_batches[port]);
-                // 每个参与口都推进到末尾时间戳之后 —— 与 sync 一致:即便某口本批一个包
-                // 都没取到,也要告诉下游「本口不会再有 <= last_ts 的数据」。对齐保证了
-                // 各口 <= last_ts 的包都已被消费(每轮取的是全局最小)。
-                input.advance_bound(plan.last_ts.next_allowed_in_stream());
+                ctx.input_batches[port] = batch;
                 ctx.inputs_done[port] = input.is_closed(Ordering::SeqCst) && remaining == 0;
             }
             // 反馈口:多输入口的 batch 才使 batch + back_edges 成为可能(单口时它凑不出
@@ -401,7 +412,7 @@ impl GraphInner {
                 ctx.inputs[port] = popped;
                 ctx.inputs_done[port] = input.is_closed(Ordering::SeqCst) && remaining == 0;
             }
-            ctx.input_ts = plan.last_ts;
+            ctx.input_ts = claim.plan.last_ts;
             return true;
         }
         for (port, input) in node.input_ports.iter().enumerate() {
@@ -1188,5 +1199,99 @@ output_ports: [out]
             sched_was_held,
             "fixed-size dispatch must acquire consumer sched before the input queue"
         );
+    }
+
+    #[derive(Default)]
+    struct Issue383BatchSink;
+
+    impl Kernel for Issue383BatchSink {
+        fn get_contract(contract: &mut KernelContract) {
+            contract.input_any(0);
+            contract.input_any(1);
+        }
+
+        fn process(&mut self, _context: &mut KernelCtx) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn batch_claim_graph() -> (Graph, Arc<GraphInner>) {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| register_kernel::<Issue383BatchSink>("Issue383BatchSink").unwrap());
+        let graph = Graph::from_yaml(
+            r#"
+executors: [{name: host, type: DelegatingExecutor}]
+nodes:
+  - name: sink
+    kernel: Issue383BatchSink
+    executor: host
+    input_ports: [x, y]
+    input_policy: {type: batch, capacity: 1}
+input_ports: [x, y]
+"#,
+        )
+        .unwrap();
+        let inner = Arc::clone(&graph.inner);
+        (graph, inner)
+    }
+
+    #[test]
+    fn batch_claim_holds_every_forward_queue_until_bound_snapshot() {
+        let (_graph, inner) = batch_claim_graph();
+        let node = &inner.nodes[0];
+        let x = &node.input_ports[0];
+        let y = &node.input_ports[1];
+        let ts = Timestamp(10);
+        y.enqueue(&[Packet::from_i64(1).at(ts)], None, &inner.shared, None)
+            .unwrap();
+        y.advance_bound(ts.next_allowed_in_stream());
+
+        // Block the claim on the second queue. A correct claim keeps the first
+        // queue locked throughout planning, so no producer can publish a new
+        // prefix/bound combination between the two snapshots.
+        let y_queue = y.queue.lock().unwrap();
+        let claim_inner = Arc::clone(&inner);
+        let worker = std::thread::spawn(move || {
+            claim_inner.nodes[0].claim_batch(1, &claim_inner.shared, None)
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut x_was_held = false;
+        while Instant::now() < deadline {
+            if x.queue.try_lock().is_err() {
+                x_was_held = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        drop(y_queue);
+        let first = worker.join().unwrap();
+
+        assert!(
+            x_was_held,
+            "batch claim must hold every forward queue while snapshotting bounds"
+        );
+        assert!(first.is_none(), "an empty open port must prevent the claim");
+        assert_eq!(x.queue_len(), 0);
+        assert_eq!(x.bound(), Timestamp::pre_stream());
+        assert_eq!(y.queue_len(), 1);
+
+        // Publish the missing equal-timestamp packet only after the stale claim
+        // has returned. The next claim must consume it together with y rather
+        // than advancing x's bound past a packet left queued.
+        x.enqueue(&[Packet::from_i64(2).at(ts)], None, &inner.shared, None)
+            .unwrap();
+        x.advance_bound(ts.next_allowed_in_stream());
+        let second = node.claim_batch(1, &inner.shared, None).unwrap();
+        assert_eq!(second.ts, ts);
+        assert_eq!(second.batches.len(), 2);
+        for (_, batch, remaining) in second.batches {
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].timestamp(), ts);
+            assert_eq!(remaining, 0);
+        }
+        assert_eq!(x.queue_len(), 0);
+        assert_eq!(y.queue_len(), 0);
+        assert_eq!(x.bound(), ts.next_allowed_in_stream());
+        assert_eq!(y.bound(), ts.next_allowed_in_stream());
     }
 }

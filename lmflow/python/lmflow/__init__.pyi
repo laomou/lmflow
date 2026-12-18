@@ -103,7 +103,11 @@ class Poller:
     def close(self) -> None: ...
 
 class KernelRunner:
-    """Single-kernel test harness; directly drives one kernel without Graph."""
+    """Single-kernel test harness; directly drives one kernel without Graph.
+
+    Native calls on one runner are serialized across threads. Do not re-enter
+    the same runner from a kernel callback.
+    """
     def __init__(
         self,
         kernel: str,

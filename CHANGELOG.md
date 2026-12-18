@@ -40,6 +40,16 @@ to each GitHub Release.
   capacity during length queries or oversized writes. OpenCL `Image::Allocate` rejects a null context
   before dereferencing it.
 
+- **Batch and output timestamp consistency.** Batch claims now hold every forward input queue while
+  planning, consuming packets, and advancing timestamp bounds, so a concurrent enqueue cannot leave an
+  equal-timestamp packet queued behind an already-advanced bound. Multi-output flushes preflight every
+  non-empty timestamp sequence before publishing any sibling output or bound from that invocation.
+
+- **Python KernelRunner concurrency.** Native calls on one runner, including destruction, are serialized
+  with a per-instance mutex while still releasing the GIL. Concurrent `process` and `try_next` calls can
+  no longer create overlapping mutable references to native runner state. Same-runner reentry from a
+  kernel callback is not supported.
+
 ## [0.4.2] — 2026-12-17
 
 ### Changed

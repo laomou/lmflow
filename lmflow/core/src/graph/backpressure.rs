@@ -409,6 +409,38 @@ impl GraphInner {
             };
             reservations
         };
+        // Validate every non-empty sibling before publishing any of them. The
+        // debug/test timestamp invariant is invocation-atomic: a bad output must
+        // not leak the valid outputs that happen to precede or follow it.
+        #[cfg(any(debug_assertions, test))]
+        let validated_timestamps = {
+            let ctx = unsafe { node.ctx_slot(slot) };
+            let mut validated = Vec::with_capacity(node.outputs.len());
+            for (i, &edge_id) in node.outputs.iter().enumerate() {
+                let packets = &ctx.staging[i];
+                if packets.is_empty() {
+                    continue;
+                }
+                let edge = &self.edges[edge_id];
+                let timestamp = match edge.subscription.validate_output_monotonic(edge, packets) {
+                    Ok(timestamp) => timestamp,
+                    Err(message) => {
+                        self.release_internal_reservations(&reservations);
+                        return Err(Error::Kernel(format!("node `{}`: {}", node.name, message)));
+                    }
+                };
+                validated.push((edge_id, timestamp));
+            }
+            validated
+        };
+        // All batches passed. Commit their timestamp histories before dispatch;
+        // dispatch publishes implicit bounds and may immediately wake consumers.
+        #[cfg(any(debug_assertions, test))]
+        for (edge_id, timestamp) in validated_timestamps {
+            self.edges[edge_id]
+                .subscription
+                .commit_output_monotonic(&self.edges[edge_id], timestamp);
+        }
         // 逐口处理,不再先 `collect` 成一个临时 `Vec<OutputBatch>`(perf 显示那个临时
         // Vec 连带 malloc/free 可观)。仍然**不在调用 `dispatch` 时持有 `&mut Context`** ——
         // 那是本函数原有的安全性质(避免与回调期交出的 `*mut Context` 形成别名),保留。
@@ -619,18 +651,6 @@ impl GraphInner {
         input_ts: Timestamp,
     ) -> bool {
         if !packets.is_empty() {
-            #[cfg(debug_assertions)]
-            if let Err(message) = self.edges[edge]
-                .subscription
-                .check_output_monotonic(&self.edges[edge], packets)
-            {
-                self.shared.record_error(Error::Kernel(format!(
-                    "node `{}`: {}",
-                    self.nodes[n].name, message
-                )));
-                self.notify_activity();
-                return false;
-            }
             if self.basic_stats() {
                 self.nodes[n]
                     .stats
