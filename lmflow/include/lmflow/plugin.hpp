@@ -11,6 +11,7 @@
 #include "plugin.h"
 
 #include <cstddef>
+#include <cstring>
 
 #ifndef LMFLOW_KERNEL_PLUGIN
 #define LMFLOW_KERNEL_PLUGIN 1
@@ -49,8 +50,47 @@ inline LMFlowStatus RegisterKernelPlugin(const LMFlowKernelPluginApi* api) {
     return LMFLOW_ERR_PANIC;
   }
 
-  plugin_detail::ActiveApi() = *api;
-  for (const auto& type : plugin_detail::PendingTypes()) {
+  const auto& pending_types = plugin_detail::PendingTypes();
+  for (size_t i = 0; i < pending_types.size(); ++i) {
+    const auto& type = pending_types[i];
+    if (!type.name || type.name[0] == '\0' || type.id < 16 || type.size == 0 ||
+        type.align == 0 || (type.align & (type.align - 1)) != 0) {
+      if (api->set_error) api->set_error("LMFlow kernel plugin queued an invalid custom type");
+      return LMFLOW_ERR_INVALID_ARG;
+    }
+    for (size_t j = 0; j < i; ++j) {
+      const auto& prev = pending_types[j];
+      const bool same_id = prev.id == type.id;
+      const bool same_name = std::strcmp(prev.name, type.name) == 0;
+      if (same_id || same_name) {
+        if (!(same_id && same_name && prev.size == type.size && prev.align == type.align)) {
+          if (api->set_error) {
+            api->set_error("LMFlow kernel plugin queued conflicting custom type descriptors");
+          }
+          return LMFLOW_ERR_INVALID_ARG;
+        }
+      }
+    }
+  }
+
+  const auto& pending_kernels = plugin_detail::PendingKernels();
+  for (size_t i = 0; i < pending_kernels.size(); ++i) {
+    const auto& kernel = pending_kernels[i];
+    if (!kernel.name || kernel.name[0] == '\0' || !kernel.vtable || !kernel.vtable->process) {
+      if (api->set_error) {
+        api->set_error("LMFlow kernel plugin queued an invalid kernel descriptor");
+      }
+      return LMFLOW_ERR_INVALID_ARG;
+    }
+    for (size_t j = 0; j < i; ++j) {
+      if (std::strcmp(pending_kernels[j].name, kernel.name) == 0) {
+        if (api->set_error) api->set_error("LMFlow kernel plugin queued duplicate kernel names");
+        return LMFLOW_ERR_INVALID_ARG;
+      }
+    }
+  }
+
+  for (const auto& type : pending_types) {
     const LMFlowStatus status = api->register_type(type.id, type.name, type.size, type.align);
     if (status != LMFLOW_OK) {
       if (api->set_error && !plugin_detail::PendingError().empty()) {
@@ -59,11 +99,12 @@ inline LMFlowStatus RegisterKernelPlugin(const LMFlowKernelPluginApi* api) {
       return status;
     }
   }
-  for (const auto& kernel : plugin_detail::PendingKernels()) {
+  for (const auto& kernel : pending_kernels) {
     const LMFlowStatus status = api->register_kernel(
         kernel.name, kernel.vtable, nullptr, LMFLOW_KERNEL_LANGUAGE_CPP);
     if (status != LMFLOW_OK) return status;
   }
+  plugin_detail::ActiveApi() = *api;
   plugin_detail::PendingTypes().clear();
   plugin_detail::PendingKernels().clear();
   return LMFLOW_OK;

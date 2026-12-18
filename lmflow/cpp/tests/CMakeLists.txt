@@ -13,6 +13,57 @@ target_link_libraries(plugin_api_test PRIVATE lmflow::kernels)
 add_dependencies(plugin_api_test flow_engine)
 add_test(NAME plugin_api_test COMMAND plugin_api_test)
 
+set(_plugin_tx_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/plugin_fixtures")
+file(MAKE_DIRECTORY "${_plugin_tx_fixture_dir}")
+
+add_library(lmflow_plugin_partial_fail MODULE
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_partial_fail.cc")
+set_target_properties(lmflow_plugin_partial_fail PROPERTIES
+  PREFIX ""
+  OUTPUT_NAME "lmflow_plugin_partial_fail"
+  LIBRARY_OUTPUT_DIRECTORY "${_plugin_tx_fixture_dir}"
+  RUNTIME_OUTPUT_DIRECTORY "${_plugin_tx_fixture_dir}")
+target_include_directories(lmflow_plugin_partial_fail PRIVATE "${LMFLOW_SRC}/include")
+
+add_library(lmflow_plugin_tx_valid MODULE
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_tx_valid.cc")
+set_target_properties(lmflow_plugin_tx_valid PROPERTIES
+  PREFIX ""
+  OUTPUT_NAME "lmflow_plugin_tx_valid"
+  LIBRARY_OUTPUT_DIRECTORY "${_plugin_tx_fixture_dir}"
+  RUNTIME_OUTPUT_DIRECTORY "${_plugin_tx_fixture_dir}")
+target_include_directories(lmflow_plugin_tx_valid PRIVATE "${LMFLOW_SRC}/include")
+
+add_library(lmflow_plugin_tx_valid_b MODULE
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_tx_valid.cc")
+set_target_properties(lmflow_plugin_tx_valid_b PROPERTIES
+  PREFIX ""
+  OUTPUT_NAME "lmflow_plugin_tx_valid_b"
+  LIBRARY_OUTPUT_DIRECTORY "${_plugin_tx_fixture_dir}"
+  RUNTIME_OUTPUT_DIRECTORY "${_plugin_tx_fixture_dir}")
+target_include_directories(lmflow_plugin_tx_valid_b PRIVATE "${LMFLOW_SRC}/include")
+target_compile_definitions(lmflow_plugin_tx_valid_b PRIVATE
+  LMFLOW_TX_PLUGIN_KERNEL_NAME="PluginTxValidB"
+  LMFLOW_TX_PLUGIN_TYPE_NAME="lmflow.test.plugin.tx_valid_b_type")
+
+if(APPLE)
+  set_property(TARGET lmflow_plugin_partial_fail lmflow_plugin_tx_valid
+               lmflow_plugin_tx_valid_b
+               APPEND PROPERTY SUFFIX ".dylib")
+endif()
+
+add_executable(plugin_transaction_test plugin_transaction_test.cc)
+target_include_directories(plugin_transaction_test PRIVATE "${LMFLOW_SRC}/include")
+target_link_libraries(plugin_transaction_test PRIVATE lmflow::core ${CMAKE_DL_LIBS})
+add_dependencies(plugin_transaction_test flow_engine
+  lmflow_plugin_partial_fail lmflow_plugin_tx_valid lmflow_plugin_tx_valid_b)
+add_test(NAME plugin_transaction_test
+  COMMAND plugin_transaction_test
+          "$<TARGET_FILE:lmflow_plugin_tx_valid>"
+          "$<TARGET_FILE:lmflow_plugin_tx_valid_b>"
+          "$<TARGET_FILE:lmflow_plugin_partial_fail>")
+set_tests_properties(plugin_transaction_test PROPERTIES LABELS "plugins")
+
 # buffer_util.hpp 的 F16 软件转换测试:同样纯头、不链引擎(只用 inline 函数)。
 # 期望值是硬编码的 IEEE 754 位模式,不依赖 `_Float16` —— 故在 MSVC / arm64 上同样有效。
 add_executable(buffer_util_test buffer_util_test.cc)
@@ -172,6 +223,7 @@ if(LMFLOW_BUILD_CLI)
             "-DOTHER_PLUGIN=$<TARGET_FILE:lmflow_plugin_other>"
             "-DMISMATCH_PLUGIN=$<TARGET_FILE:lmflow_plugin_abi_mismatch>"
             "-DMISSING_SYMBOL_PLUGIN=$<TARGET_FILE:lmflow_plugin_missing_symbol>"
+            "-DPARTIAL_FAIL_PLUGIN=$<TARGET_FILE:lmflow_plugin_partial_fail>"
             "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/plugin_cli_test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/plugin_cli_test.cmake")
   set_tests_properties(kernel_plugin_cli PROPERTIES LABELS "cli;plugins")

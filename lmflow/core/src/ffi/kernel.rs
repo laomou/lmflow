@@ -105,6 +105,46 @@ unsafe fn register_kernel_impl(
     })
 }
 
+/// Internal plugin loader transaction hooks (used by the in-repo Python binding and
+/// C++ tests; intentionally absent from public `include/lmflow/flow.h` / C ABI v4).
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_internal_plugin_tx_begin() -> i32 {
+    guard(|| {
+        last_error::take();
+        to_status(crate::kernel::begin_registration_transaction())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_internal_plugin_tx_commit(out_owner_id: *mut u64) -> i32 {
+    guard(
+        || match crate::kernel::commit_registration_transaction(None) {
+            Ok(owner) => {
+                if !out_owner_id.is_null() {
+                    *out_owner_id = owner.raw();
+                }
+                code::OK
+            }
+            Err(error) => fail(error),
+        },
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_internal_plugin_tx_abort() {
+    guard_val((), || {
+        crate::kernel::abort_registration_transaction();
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_internal_unregister_kernel_owner(owner_id: u64) -> usize {
+    guard_val(0, || {
+        crate::kernel::RegistrationOwnerId::from_raw(owner_id)
+            .map_or(0, crate::kernel::unregister_owner)
+    })
+}
+
 // ---------------------------------------------------------------- Contract
 
 #[no_mangle]

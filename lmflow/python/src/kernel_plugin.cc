@@ -2,6 +2,12 @@
 
 #include "lmflow/plugin.h"
 
+extern "C" {
+LMFlowStatus lmflow_internal_plugin_tx_begin(void);
+LMFlowStatus lmflow_internal_plugin_tx_commit(uint64_t* out_owner_id);
+void lmflow_internal_plugin_tx_abort(void);
+}
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -46,6 +52,7 @@ bool g_attempted = false;
 bool g_base_loaded = false;
 bool g_plugin_loaded[kPluginCount] = {};
 void* g_plugin_handles[kPluginCount] = {};
+uint64_t g_plugin_owners[kPluginCount] = {};
 std::string g_base_error;
 std::string g_ffmpeg_error;
 thread_local std::string tls_plugin_error;
@@ -147,11 +154,29 @@ std::string RegistrationError(const std::string& path, LMFlowStatus status) {
   std::string message = path + " failed to register kernel plugin";
   if (!tls_plugin_error.empty()) {
     message += ": " + tls_plugin_error;
+  } else if (const char* engine_error = lmflow_last_error();
+             engine_error != nullptr && engine_error[0] != '\0') {
+    message += ": ";
+    message += engine_error;
   } else {
     message += " (status " + std::to_string(status) + ")";
   }
   return message;
 }
+
+struct PluginTransactionGuard {
+  bool active = false;
+  ~PluginTransactionGuard() {
+    if (active) lmflow_internal_plugin_tx_abort();
+  }
+  void Abort() {
+    if (active) {
+      active = false;
+      lmflow_internal_plugin_tx_abort();
+    }
+  }
+  void Release() { active = false; }
+};
 
 }  // namespace
 
@@ -229,12 +254,41 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
     }
 
     tls_plugin_error.clear();
+    PluginTransactionGuard tx;
+    const LMFlowStatus tx_status = lmflow_internal_plugin_tx_begin();
+    if (tx_status != LMFLOW_OK) {
+      plugin_error = RegistrationError(path, tx_status);
+      ClosePlugin(handle);
+      if (spec.optional) {
+        AppendFfmpegError(plugin_error);
+        continue;
+      }
+      g_base_error = plugin_error;
+      throw std::runtime_error(g_base_error);
+    }
+    tx.active = true;
+
     const LMFlowStatus status = register_plugin(&api);
     if (status != LMFLOW_OK) {
       plugin_error = RegistrationError(path, status);
-      // Registration may have partially succeeded. Keep the library loaded so
-      // any installed vtables remain valid, but do not retry it.
-      g_plugin_handles[i] = handle;
+      // Abort the staging transaction before unloading so no partial vtables
+      // from this failed plugin remain in the global registry.
+      tx.Abort();
+      ClosePlugin(handle);
+      if (spec.optional) {
+        AppendFfmpegError(plugin_error);
+        continue;
+      }
+      g_base_error = plugin_error;
+      throw std::runtime_error(g_base_error);
+    }
+
+    uint64_t owner_id = 0;
+    tx.Release();
+    const LMFlowStatus commit_status = lmflow_internal_plugin_tx_commit(&owner_id);
+    if (commit_status != LMFLOW_OK) {
+      plugin_error = RegistrationError(path, commit_status);
+      ClosePlugin(handle);
       if (spec.optional) {
         AppendFfmpegError(plugin_error);
         continue;
@@ -244,6 +298,7 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
     }
 
     g_plugin_handles[i] = handle;
+    g_plugin_owners[i] = owner_id;
     g_plugin_loaded[i] = true;
     if (!spec.optional) g_base_loaded = true;
   }

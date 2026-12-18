@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 
 if(NOT DEFINED CLI OR NOT DEFINED PLUGIN OR NOT DEFINED OTHER_PLUGIN
-   OR NOT DEFINED MISMATCH_PLUGIN
+   OR NOT DEFINED MISMATCH_PLUGIN OR NOT DEFINED PARTIAL_FAIL_PLUGIN
    OR NOT DEFINED MISSING_SYMBOL_PLUGIN OR NOT DEFINED TEST_DIR)
   message(FATAL_ERROR "plugin CLI test requires CLI and plugin fixture paths")
 endif()
@@ -16,11 +16,14 @@ set(_plugin_dir "${TEST_DIR}/plugins")
 set(_mismatch_dir "${TEST_DIR}/mismatch")
 set(_missing_symbol_dir "${TEST_DIR}/missing-symbol")
 set(_duplicate_dir "${TEST_DIR}/duplicate")
+set(_partial_fail_dir "${TEST_DIR}/partial-fail")
+set(_batch_fail_dir "${TEST_DIR}/batch-fail")
 
 file(REMOVE_RECURSE "${TEST_DIR}")
 file(MAKE_DIRECTORY "${_default_bin}/kernels" "${_env_bin}" "${_cwd_bin}"
                     "${_failure_bin}" "${_work}" "${_plugin_dir}"
-                    "${_mismatch_dir}" "${_missing_symbol_dir}" "${_duplicate_dir}")
+                    "${_mismatch_dir}" "${_missing_symbol_dir}" "${_duplicate_dir}"
+                    "${_partial_fail_dir}" "${_batch_fail_dir}")
 file(COPY "${CLI}" DESTINATION "${_default_bin}")
 file(COPY "${CLI}" DESTINATION "${_env_bin}")
 file(COPY "${CLI}" DESTINATION "${_cwd_bin}")
@@ -37,6 +40,9 @@ file(COPY "${MISMATCH_PLUGIN}" DESTINATION "${_mismatch_dir}")
 file(COPY "${MISSING_SYMBOL_PLUGIN}" DESTINATION "${_missing_symbol_dir}")
 file(COPY "${PLUGIN}" DESTINATION "${_duplicate_dir}")
 configure_file("${PLUGIN}" "${_duplicate_dir}/copy-${_plugin_name}" COPYONLY)
+file(COPY "${PARTIAL_FAIL_PLUGIN}" DESTINATION "${_partial_fail_dir}")
+file(COPY "${OTHER_PLUGIN}" DESTINATION "${_batch_fail_dir}")
+file(COPY "${PARTIAL_FAIL_PLUGIN}" DESTINATION "${_batch_fail_dir}")
 
 file(WRITE "${_work}/input.txt" "1\n2\n3\n")
 file(WRITE "${_work}/scale.yaml" [=[
@@ -200,6 +206,10 @@ _expect_failure("${_failure_bin}/${_cli_name}" "${_mismatch_dir}"
 _expect_failure("${_failure_bin}/${_cli_name}" "${_missing_symbol_dir}"
                 "does not export lmflow_kernel_plugin_abi_version" "${_work}")
 _expect_failure("${_failure_bin}/${_cli_name}" "${_duplicate_dir}"
+                "(registered more than once|already registered)" "${_work}")
+_expect_failure("${_failure_bin}/${_cli_name}" "${_partial_fail_dir}"
+                "(registered more than once|already registered)" "${_work}")
+_expect_failure("${_failure_bin}/${_cli_name}" "${_batch_fail_dir}"
                 "(registered more than once|already registered)" "${_work}")
 
 message(STATUS "plugin CLI integration test passed")

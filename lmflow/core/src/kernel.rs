@@ -1,9 +1,12 @@
 //! 算子:vtable 抽象、全局注册表、端口表与契约。
 
+use std::any::Any;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::block::BlockRuntime;
 use crate::config::{parse_port_spec, RouteConfig, RouteMode};
@@ -59,9 +62,281 @@ impl KernelLanguage {
 unsafe impl Send for KernelReg {}
 unsafe impl Sync for KernelReg {}
 
+/// Opaque identifier associating a set of kernel registrations with their owner
+/// (for example a dynamically loaded plugin library batch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RegistrationOwnerId(u64);
+
+impl RegistrationOwnerId {
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+
+    pub fn from_raw(raw: u64) -> Option<Self> {
+        (raw != 0).then_some(Self(raw))
+    }
+}
+
+static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_owner_id() -> RegistrationOwnerId {
+    let id = NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed);
+    assert!(id != 0, "registration owner id overflow");
+    RegistrationOwnerId(id)
+}
+
+#[derive(Clone)]
+struct RegistryEntry {
+    reg: KernelReg,
+    owner: Option<RegistrationOwnerId>,
+    /// Optional lifetime keeper (for example `Arc<LoadedLibraries>`) cloned into
+    /// live [`KernelInstance`]s and held during `fill_contract` so backing code
+    /// cannot unload while vtables are still reachable or in use.
+    lifetime: Option<Arc<dyn Any + Send + Sync>>,
+}
+
 /// 全局算子注册表。用 BTreeMap 以保证枚举顺序确定(便于诊断输出可复现)。
-static REGISTRY: LazyLock<Mutex<BTreeMap<String, KernelReg>>> =
+static REGISTRY: LazyLock<Mutex<BTreeMap<String, RegistryEntry>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+#[derive(Default)]
+struct StagedRegistration {
+    types: crate::packet::TypeRegistry,
+    kernels: BTreeMap<String, KernelReg>,
+}
+
+thread_local! {
+    static ACTIVE_TRANSACTION: RefCell<Option<StagedRegistration>> = const { RefCell::new(None) };
+}
+
+/// RAII owner handle for a committed batch of kernel registrations.
+///
+/// Dropping this guard removes every kernel owned by this registration batch
+/// from the global registry before any attached library handle can be unloaded.
+#[derive(Debug)]
+pub struct KernelRegistrationGuard {
+    owner: RegistrationOwnerId,
+    active: bool,
+}
+
+impl KernelRegistrationGuard {
+    pub fn owner_id(&self) -> RegistrationOwnerId {
+        self.owner
+    }
+
+    /// Explicitly unregister every kernel associated with this handle.
+    pub fn unregister(mut self) -> usize {
+        self.active = false;
+        unregister_owner(self.owner)
+    }
+
+    /// Release the guard without unregistering its kernels (for process-lifetime
+    /// registrations whose backing library stays loaded until exit).
+    pub fn leak(mut self) -> RegistrationOwnerId {
+        self.active = false;
+        self.owner
+    }
+}
+
+impl Drop for KernelRegistrationGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            unregister_owner(self.owner);
+        }
+    }
+}
+
+/// Thread-scoped staging transaction for kernel and custom type registrations.
+///
+/// While active on the current thread, [`register`], [`register_with_language`],
+/// and [`crate::packet::register_type_descriptor`] validate and stage entries
+/// instead of publishing them to the global registries. Calling [`Self::commit`]
+/// or [`Self::commit_with_lifetime`] validates and publishes all staged entries
+/// atomically; calling [`Self::abort`] or dropping the transaction discards all
+/// staged entries without modifying the global registries.
+#[derive(Debug)]
+pub struct RegistrationTransaction {
+    active: bool,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl RegistrationTransaction {
+    pub fn begin() -> Result<Self> {
+        begin_registration_transaction()?;
+        Ok(Self {
+            active: true,
+            _not_send: PhantomData,
+        })
+    }
+
+    pub fn commit(self) -> Result<KernelRegistrationGuard> {
+        self.commit_impl(None)
+    }
+
+    pub fn commit_with_lifetime(
+        self,
+        lifetime: Arc<dyn Any + Send + Sync>,
+    ) -> Result<KernelRegistrationGuard> {
+        self.commit_impl(Some(lifetime))
+    }
+
+    fn commit_impl(
+        mut self,
+        lifetime: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> Result<KernelRegistrationGuard> {
+        self.active = false;
+        let owner = commit_registration_transaction(lifetime)?;
+        Ok(KernelRegistrationGuard {
+            owner,
+            active: true,
+        })
+    }
+
+    pub fn abort(mut self) {
+        if self.active {
+            self.active = false;
+            abort_registration_transaction();
+        }
+    }
+}
+
+impl Drop for RegistrationTransaction {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            abort_registration_transaction();
+        }
+    }
+}
+
+pub(crate) fn begin_registration_transaction() -> Result<()> {
+    ACTIVE_TRANSACTION.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_some() {
+            return Err(Error::State(
+                "a kernel registration transaction is already active on this thread".into(),
+            ));
+        }
+        *slot = Some(StagedRegistration::default());
+        Ok(())
+    })
+}
+
+pub(crate) fn abort_registration_transaction() {
+    ACTIVE_TRANSACTION.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+pub(crate) fn commit_registration_transaction(
+    lifetime: Option<Arc<dyn Any + Send + Sync>>,
+) -> Result<RegistrationOwnerId> {
+    let staged = ACTIVE_TRANSACTION
+        .with(|cell| cell.borrow_mut().take())
+        .ok_or_else(|| {
+            Error::State("no kernel registration transaction is active on this thread".into())
+        })?;
+
+    let result = {
+        // Fixed global lock order: TYPE_REGISTRY -> REGISTRY.
+        let mut type_registry = crate::packet::lock_type_registry();
+        let mut kernel_registry = REGISTRY.lock().expect("registry lock poisoned");
+
+        // Phase 1: validate every staged type and kernel before mutating global state.
+        let mut types_to_insert = Vec::new();
+        for (id, descriptor) in staged.types.iter() {
+            match type_registry.check_insert(*id, descriptor) {
+                Ok(true) => types_to_insert.push((*id, descriptor.clone())),
+                Ok(false) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for name in staged.kernels.keys() {
+            if kernel_registry.contains_key(name) {
+                return Err(Error::InvalidArg(format!(
+                    "kernel `{name}` already registered"
+                )));
+            }
+        }
+
+        // Phase 2: all validations succeeded; publish atomically.
+        for (id, descriptor) in types_to_insert {
+            type_registry.insert_checked(id, descriptor);
+        }
+        let owner_id = next_owner_id();
+        for (name, reg) in staged.kernels {
+            kernel_registry.insert(
+                name,
+                RegistryEntry {
+                    reg,
+                    owner: Some(owner_id),
+                    lifetime: lifetime.clone(),
+                },
+            );
+        }
+        Ok(owner_id)
+    };
+    drop(lifetime);
+    result
+}
+
+pub(crate) fn try_stage_type_descriptor(
+    id: u64,
+    descriptor: &crate::packet::TypeDescriptor,
+) -> Option<Result<()>> {
+    let has_tx = ACTIVE_TRANSACTION.with(|cell| cell.borrow().is_some());
+    if !has_tx {
+        return None;
+    }
+
+    let needs_global_insert = {
+        let registry = crate::packet::lock_type_registry();
+        match registry.check_insert(id, descriptor) {
+            Ok(needs_insert) => needs_insert,
+            Err(error) => return Some(Err(error)),
+        }
+    };
+
+    Some(ACTIVE_TRANSACTION.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let staged = slot
+            .as_mut()
+            .expect("active transaction disappeared on current thread");
+        if staged.types.check_insert(id, descriptor)? && needs_global_insert {
+            staged.types.insert_checked(id, descriptor.clone());
+        }
+        Ok(())
+    }))
+}
+
+/// Remove every kernel registration owned by `owner` from the global registry.
+///
+/// Any attached lifetime handles are dropped strictly outside the registry lock
+/// so unloading a library cannot deadlock on re-entrant registry access.
+/// Existing [`KernelInstance`]s created before unregistration keep their own
+/// cloned lifetime handle alive through `destroy`.
+pub fn unregister_owner(owner: RegistrationOwnerId) -> usize {
+    let mut removed_lifetimes = Vec::new();
+    let removed_count = {
+        let mut reg = REGISTRY.lock().expect("registry lock poisoned");
+        let mut count = 0usize;
+        reg.retain(|_, entry| {
+            if entry.owner == Some(owner) {
+                count += 1;
+                if let Some(lifetime) = entry.lifetime.take() {
+                    removed_lifetimes.push(lifetime);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        count
+    };
+    drop(removed_lifetimes);
+    removed_count
+}
 
 pub fn register(name: &str, vtable: KernelVTable, factory: *mut c_void) -> Result<()> {
     register_with_language(name, vtable, factory, KernelLanguage::Unknown)
@@ -81,6 +356,37 @@ pub fn register_with_language(
             "kernel `{name}` vtable is missing process (the only required callback)"
         )));
     }
+    let entry_reg = KernelReg {
+        vtable,
+        factory,
+        language,
+    };
+
+    let has_tx = ACTIVE_TRANSACTION.with(|cell| cell.borrow().is_some());
+    if has_tx {
+        {
+            let reg = REGISTRY.lock().expect("registry lock poisoned");
+            if reg.contains_key(name) {
+                return Err(Error::InvalidArg(format!(
+                    "kernel `{name}` already registered"
+                )));
+            }
+        }
+        return ACTIVE_TRANSACTION.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let staged = slot
+                .as_mut()
+                .expect("active transaction disappeared on current thread");
+            if staged.kernels.contains_key(name) {
+                return Err(Error::InvalidArg(format!(
+                    "kernel `{name}` already registered"
+                )));
+            }
+            staged.kernels.insert(name.to_string(), entry_reg);
+            Ok(())
+        });
+    }
+
     let mut reg = REGISTRY.lock().expect("registry lock poisoned");
     if reg.contains_key(name) {
         return Err(Error::InvalidArg(format!(
@@ -89,21 +395,25 @@ pub fn register_with_language(
     }
     reg.insert(
         name.to_string(),
-        KernelReg {
-            vtable,
-            factory,
-            language,
+        RegistryEntry {
+            reg: entry_reg,
+            owner: None,
+            lifetime: None,
         },
     );
     Ok(())
 }
 
-pub fn lookup(name: &str) -> Option<KernelReg> {
+fn lookup_entry(name: &str) -> Option<RegistryEntry> {
     REGISTRY
         .lock()
         .expect("registry lock poisoned")
         .get(name)
-        .copied()
+        .cloned()
+}
+
+pub fn lookup(name: &str) -> Option<KernelReg> {
+    lookup_entry(name).map(|entry| entry.reg)
 }
 
 pub fn registered_names() -> Vec<String> {
@@ -134,6 +444,9 @@ pub struct KernelInstance {
     language: KernelLanguage,
     graph_id: Option<runtime::GraphId>,
     internal: Option<InternalRuntime>,
+    // Retained until after Drop invokes `vtable.destroy(self_ptr)` (Rust runs
+    // Drop::drop before dropping struct fields).
+    _owner_lifetime: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 enum InternalRuntime {
@@ -185,19 +498,20 @@ impl KernelInstance {
         kernel_name: &str,
         graph_id: Option<runtime::GraphId>,
     ) -> Result<Self> {
-        let reg = lookup(kernel_name).ok_or_else(|| not_registered(kernel_name))?;
-        let self_ptr = match reg.vtable.create {
+        let entry = lookup_entry(kernel_name).ok_or_else(|| not_registered(kernel_name))?;
+        let self_ptr = match entry.reg.vtable.create {
             // 安全性:create 由算子侧提供,契约是返回可传给其它回调的实例指针。
-            Some(f) => unsafe { f(reg.factory) },
+            Some(f) => unsafe { f(entry.reg.factory) },
             None => std::ptr::null_mut(), // 无状态算子
         };
         Ok(Self {
             self_ptr,
-            vtable: reg.vtable,
+            vtable: entry.reg.vtable,
             kernel_name: kernel_name.to_string(),
-            language: reg.language,
+            language: entry.reg.language,
             graph_id,
             internal: None,
+            _owner_lifetime: entry.lifetime,
         })
     }
 
@@ -234,6 +548,7 @@ impl KernelInstance {
                 missing_metadata: AtomicU64::new(0),
                 evaluation_errors: AtomicU64::new(0),
             })),
+            _owner_lifetime: None,
         }
     }
 
@@ -252,6 +567,7 @@ impl KernelInstance {
             language: KernelLanguage::Rust,
             graph_id: None,
             internal: Some(InternalRuntime::Block(runtime)),
+            _owner_lifetime: None,
         }
     }
 
@@ -320,10 +636,11 @@ impl KernelInstance {
     /// # Safety
     /// `contract` 必须是指向存活 [`Contract`] 的有效指针,且在本调用期间不被其它代码访问。
     pub unsafe fn fill_contract(kernel_name: &str, contract: *mut c_void) -> Result<()> {
-        let reg = lookup(kernel_name).ok_or_else(|| not_registered(kernel_name))?;
-        if let Some(f) = reg.vtable.get_contract {
-            // 安全性:contract 指向存活的 Contract;回调期内不会被别处访问。
-            unsafe { f(reg.factory, contract) };
+        let entry = lookup_entry(kernel_name).ok_or_else(|| not_registered(kernel_name))?;
+        if let Some(f) = entry.reg.vtable.get_contract {
+            // 安全性:contract 指向存活的 Contract;回调期内不会被别处访问,entry 持有
+            // lifetime 句柄确保插件动态库在回调返回前不会被卸载。
+            unsafe { f(entry.reg.factory, contract) };
         }
         Ok(())
     }
@@ -710,5 +1027,284 @@ mod tests {
         let err = KernelInstance::create("__definitely_missing__").unwrap_err();
         // 报错要能指导用户 —— 列出可用名字
         assert!(err.to_string().contains("registered"), "{err}");
+    }
+
+    unsafe extern "C" fn noop_process(_self_ptr: *mut c_void, _ctx: *mut c_void) -> i32 {
+        0
+    }
+
+    fn noop_vtable() -> KernelVTable {
+        KernelVTable {
+            create: None,
+            get_contract: None,
+            open: None,
+            process: Some(noop_process),
+            close: None,
+            destroy: None,
+        }
+    }
+
+    struct EventTracker {
+        events: Arc<Mutex<Vec<String>>>,
+        label: &'static str,
+    }
+
+    impl Drop for EventTracker {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push(self.label.to_string());
+        }
+    }
+
+    #[test]
+    fn registration_transaction_stages_and_commits_atomically() {
+        let kernel_name = "__tx_atomic_commit_kernel__";
+        let type_name = "lmflow.test.tx.atomic_commit";
+        let type_id = crate::packet::fnv1a_type_id(type_name);
+
+        let tx = RegistrationTransaction::begin().unwrap();
+        crate::packet::register_type_descriptor(type_id, type_name, 16, 8).unwrap();
+        register_with_language(
+            kernel_name,
+            noop_vtable(),
+            std::ptr::null_mut(),
+            KernelLanguage::Cpp,
+        )
+        .unwrap();
+
+        // Neither type nor kernel is visible before commit.
+        assert!(crate::packet::type_descriptor(type_id).is_none());
+        assert!(lookup(kernel_name).is_none());
+
+        let guard = tx.commit().unwrap();
+        assert!(crate::packet::type_descriptor(type_id).is_some());
+        assert!(lookup(kernel_name).is_some());
+
+        assert_eq!(guard.unregister(), 1);
+        assert!(lookup(kernel_name).is_none());
+    }
+
+    #[test]
+    fn registration_transaction_abort_rolls_back_partial_registrations() {
+        let existing_name = "__tx_partial_existing__";
+        let first_name = "__tx_partial_first__";
+        let type_name = "lmflow.test.tx.partial_abort";
+        let type_id = crate::packet::fnv1a_type_id(type_name);
+
+        let existing_tx = RegistrationTransaction::begin().unwrap();
+        register(existing_name, noop_vtable(), std::ptr::null_mut()).unwrap();
+        let _existing_guard = existing_tx.commit().unwrap();
+
+        let tx = RegistrationTransaction::begin().unwrap();
+        crate::packet::register_type_descriptor(type_id, type_name, 8, 8).unwrap();
+        register(first_name, noop_vtable(), std::ptr::null_mut()).unwrap();
+        // Second kernel collides with existing kernel (Trigger A).
+        let err = register(existing_name, noop_vtable(), std::ptr::null_mut()).unwrap_err();
+        assert!(err.to_string().contains("already registered"), "{err}");
+        tx.abort();
+
+        // Nothing from the failed transaction became visible.
+        assert!(lookup(first_name).is_none());
+        assert!(crate::packet::type_descriptor(type_id).is_none());
+        assert!(lookup(existing_name).is_some());
+
+        // Subsequent valid registration of the same kernel and type succeeds cleanly.
+        let retry = RegistrationTransaction::begin().unwrap();
+        crate::packet::register_type_descriptor(type_id, type_name, 8, 8).unwrap();
+        register(first_name, noop_vtable(), std::ptr::null_mut()).unwrap();
+        let retry_guard = retry.commit().unwrap();
+        assert!(lookup(first_name).is_some());
+        assert!(crate::packet::type_descriptor(type_id).is_some());
+        drop(retry_guard);
+        assert!(lookup(first_name).is_none());
+    }
+
+    #[test]
+    fn registration_transaction_commit_collision_publishes_nothing() {
+        let first_name = "__tx_race_first__";
+        let raced_name = "__tx_race_second__";
+        let type_name = "lmflow.test.tx.race_commit";
+        let type_id = crate::packet::fnv1a_type_id(type_name);
+
+        let tx = RegistrationTransaction::begin().unwrap();
+        crate::packet::register_type_descriptor(type_id, type_name, 32, 8).unwrap();
+        register(first_name, noop_vtable(), std::ptr::null_mut()).unwrap();
+        register(raced_name, noop_vtable(), std::ptr::null_mut()).unwrap();
+
+        // Another thread commits `raced_name` before our transaction commits.
+        let other_guard = std::thread::spawn(move || {
+            let other_tx = RegistrationTransaction::begin().unwrap();
+            register(raced_name, noop_vtable(), std::ptr::null_mut()).unwrap();
+            other_tx.commit().unwrap()
+        })
+        .join()
+        .unwrap();
+
+        let err = tx.commit().unwrap_err();
+        assert!(err.to_string().contains("already registered"), "{err}");
+        // Commit failed atomically: neither `first_name` nor `type_name` was published.
+        assert!(lookup(first_name).is_none());
+        assert!(crate::packet::type_descriptor(type_id).is_none());
+        assert!(lookup(raced_name).is_some());
+
+        drop(other_guard);
+        assert!(lookup(raced_name).is_none());
+    }
+
+    #[test]
+    fn nested_registration_transaction_is_rejected_without_corrupting_outer() {
+        let name = "__tx_nested_outer__";
+        let tx = RegistrationTransaction::begin().unwrap();
+        register(name, noop_vtable(), std::ptr::null_mut()).unwrap();
+
+        let err = RegistrationTransaction::begin().unwrap_err();
+        assert!(matches!(err, Error::State(_)), "{err}");
+
+        let guard = tx.commit().unwrap();
+        assert!(lookup(name).is_some());
+        drop(guard);
+        assert!(lookup(name).is_none());
+    }
+
+    #[test]
+    fn guard_unregisters_before_lifetime_drops_and_live_instance_retains_lifetime() {
+        static DESTROY_EVENTS: Mutex<Option<Arc<Mutex<Vec<String>>>>> = Mutex::new(None);
+
+        unsafe extern "C" fn create_dummy(_factory: *mut c_void) -> *mut c_void {
+            std::ptr::dangling_mut::<c_void>()
+        }
+        unsafe extern "C" fn destroy_record(_self_ptr: *mut c_void) {
+            if let Some(events) = DESTROY_EVENTS.lock().unwrap().as_ref() {
+                events.lock().unwrap().push("destroy".to_string());
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        *DESTROY_EVENTS.lock().unwrap() = Some(Arc::clone(&events));
+
+        let name = "__tx_lifetime_ordered__";
+        let lifetime = Arc::new(EventTracker {
+            events: Arc::clone(&events),
+            label: "library_unloaded",
+        });
+        let tx = RegistrationTransaction::begin().unwrap();
+        let vt = KernelVTable {
+            create: Some(create_dummy),
+            get_contract: None,
+            open: None,
+            process: Some(noop_process),
+            close: None,
+            destroy: Some(destroy_record),
+        };
+        register(name, vt, std::ptr::null_mut()).unwrap();
+        let guard = tx.commit_with_lifetime(lifetime).unwrap();
+
+        let instance = KernelInstance::create(name).unwrap();
+        // Dropping the registration guard removes the kernel from REGISTRY,
+        // while the live KernelInstance keeps the backing library alive.
+        drop(guard);
+        assert!(lookup(name).is_none());
+        assert!(events.lock().unwrap().is_empty());
+
+        // Dropping the instance runs `vtable.destroy` strictly before unloading.
+        drop(instance);
+        let recorded = events.lock().unwrap().clone();
+        *DESTROY_EVENTS.lock().unwrap() = None;
+        assert_eq!(
+            recorded,
+            vec!["destroy".to_string(), "library_unloaded".to_string()]
+        );
+    }
+
+    #[test]
+    fn fill_contract_retains_lifetime_during_callback() {
+        struct ContractState {
+            guard: Mutex<Option<KernelRegistrationGuard>>,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        unsafe extern "C" fn get_contract_check(factory: *mut c_void, _contract: *mut c_void) {
+            let state = &*(factory as *const ContractState);
+            // Unregister while `fill_contract` is executing: the library lifetime
+            // must remain alive until `get_contract` returns.
+            let guard = state.guard.lock().unwrap().take();
+            drop(guard);
+            state
+                .events
+                .lock()
+                .unwrap()
+                .push("in_get_contract".to_string());
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let lifetime = Arc::new(EventTracker {
+            events: Arc::clone(&events),
+            label: "library_unloaded",
+        });
+        let state = Box::new(ContractState {
+            guard: Mutex::new(None),
+            events: Arc::clone(&events),
+        });
+        let state_ptr = (&*state as *const ContractState) as *mut c_void;
+
+        let name = "__tx_contract_lifetime__";
+        let tx = RegistrationTransaction::begin().unwrap();
+        let vt = KernelVTable {
+            create: None,
+            get_contract: Some(get_contract_check),
+            open: None,
+            process: Some(noop_process),
+            close: None,
+            destroy: None,
+        };
+        register(name, vt, state_ptr).unwrap();
+        let guard = tx.commit_with_lifetime(lifetime).unwrap();
+        *state.guard.lock().unwrap() = Some(guard);
+
+        let empty = Arc::new(PortTable::build(&[], "test").unwrap());
+        let mut contract = Contract::new(Arc::clone(&empty), empty);
+        unsafe {
+            KernelInstance::fill_contract(name, (&mut contract as *mut Contract).cast()).unwrap();
+        }
+        assert!(lookup(name).is_none());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "in_get_contract".to_string(),
+                "library_unloaded".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn internal_ffi_plugin_transaction_roundtrip() {
+        let name = "__tx_internal_ffi_kernel__";
+        unsafe {
+            assert_eq!(
+                crate::ffi::lmflow_internal_plugin_tx_begin(),
+                crate::status::code::OK
+            );
+            register(name, noop_vtable(), std::ptr::null_mut()).unwrap();
+            assert!(lookup(name).is_none());
+            crate::ffi::lmflow_internal_plugin_tx_abort();
+            assert!(lookup(name).is_none());
+
+            assert_eq!(
+                crate::ffi::lmflow_internal_plugin_tx_begin(),
+                crate::status::code::OK
+            );
+            register(name, noop_vtable(), std::ptr::null_mut()).unwrap();
+            let mut owner_id: u64 = 0;
+            assert_eq!(
+                crate::ffi::lmflow_internal_plugin_tx_commit(&mut owner_id),
+                crate::status::code::OK
+            );
+            assert_ne!(owner_id, 0);
+            assert!(lookup(name).is_some());
+            assert_eq!(
+                crate::ffi::lmflow_internal_unregister_kernel_owner(owner_id),
+                1
+            );
+            assert!(lookup(name).is_none());
+        }
     }
 }

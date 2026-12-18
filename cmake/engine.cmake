@@ -143,6 +143,14 @@ function(_lmflow_add_windows_exports target)
       lmflow_internal_graph_close
       lmflow_internal_is_graph_callback)
   endif()
+  if(LMFLOW_BUILD_PYTHON OR LMFLOW_BUILD_TESTS)
+    # In-repo plugin loader transaction hooks, intentionally absent from public flow.h / C ABI v4.
+    list(APPEND _lmflow_exports
+      lmflow_internal_plugin_tx_begin
+      lmflow_internal_plugin_tx_commit
+      lmflow_internal_plugin_tx_abort
+      lmflow_internal_unregister_kernel_owner)
+  endif()
   list(REMOVE_DUPLICATES _lmflow_exports)
   list(SORT _lmflow_exports)
 

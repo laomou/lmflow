@@ -144,11 +144,21 @@ own dependencies in an explicitly trusted installation directory.
   `lmflow_kernel_plugin_register(const LMFlowKernelPluginApi*)`.
 - The current plugin ABI version is **1**. The CLI validates it before calling registration.
 - The API contains kernel registration, custom type registration, and an optional error callback.
-  The C++ helper validates the API struct size/version and copies the callbacks before queued
-  registrations are flushed.
-- Registration is transactional only in the sense that any failure aborts CLI startup; the process
-  does not continue with a partially loaded plugin set. A failed load does not unload already loaded
-  plugins, but the CLI exits immediately.
+  The C++ helper validates the API struct size/version and queued descriptors locally, flushes
+  registrations through the host callbacks, and marks the plugin active only after every queued
+  registration succeeds.
+- Plugin loading is transactional at both the single-plugin and multi-plugin CLI load levels:
+  - Kernel and custom type descriptors are staged and validated before publishing to the global
+    registries. If a plugin fails partway through registration, or if a later plugin in the same
+    load batch fails, no registrations from that failed load are published and the libraries opened
+    during that load are unloaded cleanly (the CLI then exits with status 1 before graph execution).
+  - Committed plugin registrations are associated with an owner token and library lifetime handle,
+    so previously committed plugins remain registered and loaded across a later failed load, dropping
+    a loaded plugin handle unregisters its kernels before the backing libraries can unload, and live
+    kernel instances retain the library lifetime through `destroy`.
+  - In Python, the required base plugin and each optional FFmpeg plugin load in individual
+    per-plugin transactions, so a failed optional plugin rolls back its staged registrations and
+    unloads without invalidating already-loaded plugins.
 - Both the plugin ABI and `lmflow_abi_version()` must match. Bump the plugin ABI when the callback
   table layout or semantics change incompatibly.
 

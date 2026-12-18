@@ -157,20 +157,68 @@ pub fn fnv1a_type_id(mangled_name: &str) -> u64 {
 }
 
 #[derive(Default)]
-struct TypeRegistry {
+pub(crate) struct TypeRegistry {
     by_id: BTreeMap<u64, TypeDescriptor>,
     by_name: BTreeMap<String, u64>,
+}
+
+impl TypeRegistry {
+    /// Validate whether `(id, descriptor)` can be inserted into this registry.
+    ///
+    /// Returns `Ok(true)` if the entry is new and should be inserted, `Ok(false)` if an identical
+    /// descriptor is already present (idempotent), or `Err` if the id or name conflicts with an
+    /// existing entry.
+    pub(crate) fn check_insert(&self, id: u64, descriptor: &TypeDescriptor) -> Result<bool> {
+        if let Some(existing_id) = self.by_name.get(&descriptor.name) {
+            if *existing_id != id {
+                return Err(Error::InvalidArg(format!(
+                    "custom type name `{}` is already registered with id {existing_id}, \
+                     cannot reuse it with id {id}",
+                    descriptor.name
+                )));
+            }
+        }
+        if let Some(existing) = self.by_id.get(&id) {
+            if existing == descriptor {
+                return Ok(false);
+            }
+            return Err(Error::InvalidArg(format!(
+                "custom type id {id} is already registered as `{}` (size={}, align={}), \
+                 cannot register `{}` (size={}, align={})",
+                existing.name,
+                existing.size,
+                existing.align,
+                descriptor.name,
+                descriptor.size,
+                descriptor.align
+            )));
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn insert_checked(&mut self, id: u64, descriptor: TypeDescriptor) {
+        self.by_name.insert(descriptor.name.clone(), id);
+        self.by_id.insert(id, descriptor);
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&u64, &TypeDescriptor)> {
+        self.by_id.iter()
+    }
 }
 
 static TYPE_REGISTRY: std::sync::LazyLock<std::sync::Mutex<TypeRegistry>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(TypeRegistry::default()));
 
-/// Strictly register a custom type's stable name and ABI layout.
-///
-/// Re-registering the exact same descriptor is idempotent. Reusing an id or name for a different
-/// layout is rejected so a hash collision or inconsistent declaration cannot silently pass the
-/// port contract's numeric `type_id` check.
-pub fn register_type_descriptor(id: u64, name: &str, size: usize, align: usize) -> Result<()> {
+pub(crate) fn lock_type_registry() -> std::sync::MutexGuard<'static, TypeRegistry> {
+    TYPE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn validate_type_descriptor(
+    id: u64,
+    name: &str,
+    size: usize,
+    align: usize,
+) -> Result<TypeDescriptor> {
     if id < 16 {
         return Err(Error::InvalidArg(format!(
             "custom type id {id} is reserved; custom ids must be >= 16"
@@ -192,33 +240,31 @@ pub fn register_type_descriptor(id: u64, name: &str, size: usize, align: usize) 
             "custom type `{name}` must use its stable-name id {expected_id}, got {id}"
         )));
     }
-
-    let descriptor = TypeDescriptor {
+    Ok(TypeDescriptor {
         name: name.to_string(),
         size,
         align,
-    };
-    let mut registry = TYPE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing_id) = registry.by_name.get(name) {
-        if *existing_id != id {
-            return Err(Error::InvalidArg(format!(
-                "custom type name `{name}` is already registered with id {existing_id}, \
-                 cannot reuse it with id {id}"
-            )));
-        }
+    })
+}
+
+/// Strictly register a custom type's stable name and ABI layout.
+///
+/// Re-registering the exact same descriptor is idempotent. Reusing an id or name for a different
+/// layout is rejected so a hash collision or inconsistent declaration cannot silently pass the
+/// port contract's numeric `type_id` check.
+///
+/// When a [`crate::kernel::RegistrationTransaction`] is active on the current thread, the
+/// descriptor is validated and staged in the transaction instead of mutating the global registry
+/// immediately.
+pub fn register_type_descriptor(id: u64, name: &str, size: usize, align: usize) -> Result<()> {
+    let descriptor = validate_type_descriptor(id, name, size, align)?;
+    if let Some(staged_result) = crate::kernel::try_stage_type_descriptor(id, &descriptor) {
+        return staged_result;
     }
-    if let Some(existing) = registry.by_id.get(&id) {
-        if existing == &descriptor {
-            return Ok(());
-        }
-        return Err(Error::InvalidArg(format!(
-            "custom type id {id} is already registered as `{}` (size={}, align={}), \
-             cannot register `{name}` (size={size}, align={align})",
-            existing.name, existing.size, existing.align
-        )));
+    let mut registry = lock_type_registry();
+    if registry.check_insert(id, &descriptor)? {
+        registry.insert_checked(id, descriptor);
     }
-    registry.by_name.insert(name.to_string(), id);
-    registry.by_id.insert(id, descriptor);
     Ok(())
 }
 
