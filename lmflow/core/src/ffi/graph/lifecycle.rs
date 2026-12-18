@@ -181,6 +181,64 @@ pub unsafe extern "C" fn lmflow_graph_wait_until_idle_timeout(g: *mut LMFlowGrap
     })
 }
 
+/// Explicit v5 instance teardown. Cleanup failures are reported separately.
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_graph_shutdown_v5(g: *mut LMFlowGraph) -> i32 {
+    guard(|| {
+        with_graph(g, |graph| {
+            graph.shutdown().map_or(code::OK, |report| {
+                if report.is_empty() {
+                    code::OK
+                } else {
+                    // The primary termination remains available through termination_v5; status
+                    // exposes that cleanup occurred while JSON retains every failure.
+                    code::KERNEL
+                }
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_graph_cleanup_report_json_v5(g: *mut LMFlowGraph) -> *const c_char {
+    guard_val(c"".as_ptr(), || {
+        let Some(graph) = graph_of(g) else {
+            last_error::set("graph not yet initialized");
+            return c"".as_ptr();
+        };
+        store_thread_string(graph.cleanup_report().to_json())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_graph_termination_v5(
+    g: *mut LMFlowGraph,
+    kind_out: *mut u32,
+    error_out: *mut *const c_char,
+) -> i32 {
+    guard(|| {
+        if kind_out.is_null() || error_out.is_null() {
+            return fail(Error::InvalidArg(
+                "termination output pointers are null".into(),
+            ));
+        }
+        let Some(graph) = graph_of(g) else {
+            return fail(Error::State("graph not yet initialized".into()));
+        };
+        let Some(termination) = graph.termination() else {
+            return code::WOULD_BLOCK;
+        };
+        *kind_out = match &termination {
+            crate::lifecycle::RunTermination::Normal => super::TERMINATION_NORMAL,
+            crate::lifecycle::RunTermination::Error(_) => super::TERMINATION_ERROR,
+            crate::lifecycle::RunTermination::Cancelled => super::TERMINATION_CANCELLED,
+        };
+        let text = termination.message().unwrap_or_default();
+        *error_out = store_thread_string(text);
+        code::OK
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_graph_pump_step(g: *mut LMFlowGraph) -> bool {
     guard_val(false, || {

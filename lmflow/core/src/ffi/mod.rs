@@ -27,7 +27,14 @@ use crate::kernel_runner::KernelRunner;
 use crate::runtime::last_error;
 use crate::status::{code, Error};
 
+/// Frozen compatibility marker for the original open/close C ABI.
 pub const ABI_VERSION: u32 = 4;
+/// Explicit marker for the separate instance/run lifecycle ABI. It never replaces v4.
+pub const ABI_VERSION_V5: u32 = 5;
+
+pub const TERMINATION_NORMAL: u32 = 0;
+pub const TERMINATION_ERROR: u32 = 1;
+pub const TERMINATION_CANCELLED: u32 = 2;
 
 pub const INVALID_ID: usize = usize::MAX;
 pub const LMFLOW_POLLER_BLOCK: i32 = 0;
@@ -60,6 +67,19 @@ fn guard_val<T, F: FnOnce() -> T>(default: T, f: F) -> T {
 fn fail(e: Error) -> i32 {
     last_error::set(&e.to_string());
     e.code()
+}
+
+/// Store a response string in thread-local storage. Valid until the next call on this thread.
+pub(super) fn store_thread_string(value: String) -> *const c_char {
+    thread_local! {
+        static RESPONSE: std::cell::RefCell<std::ffi::CString> =
+            std::cell::RefCell::new(std::ffi::CString::default());
+    }
+    RESPONSE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        *slot = std::ffi::CString::new(value).unwrap_or_default();
+        slot.as_ptr()
+    })
 }
 
 fn to_status(r: crate::status::Result<()>) -> i32 {

@@ -410,13 +410,66 @@ typedef struct {
  * 生命周期:引擎在本调用内**按值拷贝** *vt 的内容,返回后不再引用该指针 ——
  *   故 vt 可以是**栈上临时量**,无需静态存储。
  *   **factory 例外**:它被长期保存(每次实例化算子时回传给 create/get_contract),
- *   故须指向静态存储或至少活到图销毁的对象。不用 factory 时传 NULL。 */
+ *   故须指向静态存储或至少活到注册整体可用期的对象(当前为进程生命周期)。
+ *   不用 factory 时传 NULL。 */
 LMFlowStatus lmflow_register_kernel(const char* name, const LMFlowKernelVTable* vt, void* factory);
 LMFlowStatus lmflow_register_kernel_with_language(
     const char* name, const LMFlowKernelVTable* vt, void* factory,
     LMFlowKernelLanguage language);
 LMFlowStatus lmflow_register_plugin_batch(
     const LMFlowKernelRegistration* kernels, size_t kernel_count,
+    const LMFlowTypeRegistration* types, size_t type_count);
+
+/* ---------- Explicit v5 instance/run lifecycle (independent of frozen v4) ----------
+ * v4 types and functions above retain their layout and open/close semantics. A kernel is
+ * registered either as v4 or v5 under one name; the two registries reject duplicate names.
+ * Only process is required. Initialize runs once per Graph/KernelRunner instance; BeginRun and
+ * EndRun run once per generation; Shutdown runs once at final teardown. Initialize, BeginRun and
+ * EndRun may emit output; Shutdown output is discarded. The host invokes Shutdown for every
+ * attempted Initialize, including the failing node, in reverse attempt order. Failed BeginRun
+ * receives EndRun for all attempted BeginRun nodes before Shutdown. EndRun failures never replace
+ * the immutable primary termination and are retained in CleanupReport JSON.
+ *
+ * create/get_contract/initialize/begin_run/process/shutdown receive callback-scoped Context.
+ * factory is process-lifetime storage. end_run receives an immutable kind (0 normal, 1 error,
+ * 2 cancelled) and borrowed NUL-terminated UTF-8 error text for kind 1, NULL otherwise. The text
+ * is valid only during the callback. No exception or panic may cross the C boundary. Callbacks
+ * must not destroy their own Graph or KernelRunner; the host rejects reentrant destruction. */
+typedef struct {
+  void* (*create)(void* factory);
+  void (*get_contract)(void* factory, LMFlowContract* out);
+  LMFlowStatus (*initialize)(void* self, LMFlowContext* ctx);
+  LMFlowStatus (*begin_run)(void* self, LMFlowContext* ctx);
+  LMFlowStatus (*process)(void* self, LMFlowContext* ctx);
+  LMFlowStatus (*end_run)(void* self, LMFlowContext* ctx, uint32_t kind, const char* error);
+  LMFlowStatus (*shutdown)(void* self, LMFlowContext* ctx);
+  void (*destroy)(void* self);
+} LMFlowKernelV5Table;
+
+#define LMFLOW_KERNEL_ABI_VERSION_V5 5u
+#define LMFLOW_TERMINATION_NORMAL 0u
+#define LMFLOW_TERMINATION_ERROR 1u
+#define LMFLOW_TERMINATION_CANCELLED 2u
+
+uint32_t lmflow_kernel_abi_version_v5(void);
+LMFlowStatus lmflow_register_kernel_v5(
+    const char* name, const LMFlowKernelV5Table* vt, void* factory);
+LMFlowStatus lmflow_register_kernel_v5_with_language(
+    const char* name, const LMFlowKernelV5Table* vt, void* factory,
+    LMFlowKernelLanguage language);
+
+typedef struct {
+  const char* name;
+  const LMFlowKernelV5Table* vtable;
+  void* factory;
+  uint32_t language;
+} LMFlowKernelV5Registration;
+
+/* Arrays/names/vtables are borrowed only during this call; callback code and factory storage
+ * must remain alive while registry entries can be called. Publication is atomic across the
+ * complete kernel/type batch and rejects names already present in either ABI registry. */
+LMFlowStatus lmflow_register_plugin_batch_v5(
+    const LMFlowKernelV5Registration* kernels, size_t kernel_count,
     const LMFlowTypeRegistration* types, size_t type_count);
 
 /* ---------- Contract:在 get_contract 里声明端口类型约束 ----------
@@ -661,13 +714,13 @@ const char* lmflow_ctx_options_json(const LMFlowContext*);
  *   side packet  = 宿主在运行前注入的**对象**,可以是任意 payload(含自定义类型)。
  * 没有 side packet 就无法把「一个已经初始化好的模型」交给算子 —— options 做不到。
  *
- * 必须在 lmflow_graph_start 之前设置(之后返回 LMFLOW_ERR_STATE)。
+ * 必须在第一次成功 Initialize 之前设置(之后返回 LMFLOW_ERR_STATE)。
  * 调用即消费 pkt 的所有权,**无论返回 OK 或错误**,调用方都不得再 drop。
- * 设置成功后引擎持有到 graph 释放;同名重复设置以最后一次为准。
- * 被替换的旧 pkt 在释放内部锁后销毁,其外部 buffer release_fn 可重入本接口。 */
+ * 设置成功后引擎持有到 graph 释放;初始化后禁止插入或替换,reset 后仍保持冻结。
+ * 初始化前同名重复设置以最后一次为准;被替换的旧 pkt 在释放内部锁后销毁。 */
 LMFlowStatus lmflow_graph_set_side_packet(LMFlowGraph*, const char* name, LMFlowPacket pkt);
 
-/* 算子在 open/process/close 内按名字读取(**借用**,不得 drop)。
+/* 算子在 initialize/begin_run/process/end_run 内按名字读取(**借用**,不得 drop)。
  * 名字不存在时返回空包,可用 lmflow_ctx_has_side_packet 先判断。 */
 LMFlowPacket lmflow_ctx_side_packet(const LMFlowContext*, const char* name);
 bool lmflow_ctx_has_side_packet(const LMFlowContext*, const char* name);
@@ -690,11 +743,11 @@ LMFlowStatus lmflow_graph_init_from_yaml(LMFlowGraph*, const char* yaml);
 /* 同上,从文件读取(读文件失败亦返回错误并置 lmflow_last_error)。 */
 LMFlowStatus lmflow_graph_init_from_yaml_file(LMFlowGraph*, const char* path);
 LMFlowStatus lmflow_graph_start(LMFlowGraph*);
-/* 复位已结束的图,使其可再次 start —— **保留已 open 的算子实例**(省掉每会话
- * 重建图 + 重跑 open,如重新加载模型)。图须处于 Terminated 且静止(通常先
- * lmflow_graph_wait_done),否则返回 LMFLOW_ERR_STATE。
- * 复位后队列/统计/时间戳状态归零;已注入的 side packet 与已注册的 poller/observer
- * 保留 —— 宿主可复用同一 poller 句柄取下一轮输出。 */
+/* 复位已结束的图,使其可再次 start —— **保留已 Initialize 的算子实例**(省掉每会话
+ * 重建图 + 重跑模型初始化),但每个新 run 都会重新 BeginRun。图须处于 Terminated
+ * 且静止(通常先 lmflow_graph_wait_done),否则返回 LMFLOW_ERR_STATE。
+ * 复位先关闭并排空旧 run 的外部操作准入,再清空队列/统计/时间戳状态;已注入并冻结的
+ * side packet 与已注册的 poller/observer 保留 —— 宿主可复用同一 poller 句柄取下一轮输出。 */
 LMFlowStatus lmflow_graph_reset(LMFlowGraph*);
 /* 释放图句柄:未结束时先 cancel + wait;正常完成状态保留。
  * 可与其他图 API 调用并发:释放会拒绝之后的新调用,并等待已进入的调用返回后才完成关停;
@@ -785,9 +838,9 @@ uint64_t lmflow_poller_dropped_count(LMFlowPoller*);
 void lmflow_poller_free(LMFlowPoller*);
 
 /* ---------- 单算子测试驱动 ----------
- * 不解析 Graph YAML、不启动 executor，直接执行 kernel 的
- * get_contract/open/process/close 生命周期。Rust/C++/Python 注册的 kernel
- * 都可以用同一套接口测试。 */
+ * 不解析 Graph YAML、不启动 executor。旧 start/process/close 接口保留:v4 kernel
+ * 保持每 run Open/Process/Close;v5 kernel 的 start 执行 Initialize,process 首次调用
+ * 会 BeginRun,close 结束当前 run。新代码应优先使用下面的显式 v5 生命周期接口。 */
 LMFlowKernelRunner* lmflow_kernel_runner_new(
     const char* kernel, size_t input_ports, size_t output_ports);
 void lmflow_kernel_runner_free(LMFlowKernelRunner*);
@@ -802,11 +855,30 @@ LMFlowStatus lmflow_kernel_runner_add_input(
     LMFlowKernelRunner*, size_t port, LMFlowPacket packet);
 /* 运行一次 process，使用 timestamp 作为本次调用的 input_timestamp。 */
 LMFlowStatus lmflow_kernel_runner_process(LMFlowKernelRunner*, int64_t timestamp);
-/* 非阻塞读取 process/close 产生的输出；暂无输出返回 LMFLOW_ERR_WOULD_BLOCK。
+/* 非阻塞读取 process/end_run 产生的输出；暂无输出返回 LMFLOW_ERR_WOULD_BLOCK。
  * out 为 NULL 时返回 LMFLOW_ERR_INVALID_ARG,且不消费 packet。 */
 LMFlowStatus lmflow_kernel_runner_try_next(
     LMFlowKernelRunner*, size_t port, LMFlowPacket* out);
 LMFlowStatus lmflow_kernel_runner_close(LMFlowKernelRunner*);
+
+/* Explicit v5 runner lifecycle. Legacy start/process/close remain the v4-compatible path.
+ * initialize and begin_run are idempotent while their phase is active; end_run is idempotent
+ * after a run has ended; shutdown is idempotent and is also performed by free/drop. */
+LMFlowStatus lmflow_kernel_runner_initialize_v5(LMFlowKernelRunner*);
+LMFlowStatus lmflow_kernel_runner_begin_run_v5(LMFlowKernelRunner*);
+LMFlowStatus lmflow_kernel_runner_end_run_v5(
+    LMFlowKernelRunner*, uint32_t kind, const char* error);
+/* Returns KERNEL when cleanup failed; inspect JSON for every failure. Never overwrites the
+ * primary termination. Output staged by Shutdown is discarded. */
+LMFlowStatus lmflow_kernel_runner_shutdown_v5(LMFlowKernelRunner*);
+/* Stable JSON: {"failures":[{"phase","node","kernel","code","error"}]}. The returned string
+ * is thread-local and valid until the next response-string call on this thread; copy if needed. */
+const char* lmflow_kernel_runner_cleanup_report_json_v5(LMFlowKernelRunner*);
+/* Writes kind/error and returns OK; WOULD_BLOCK means no termination has been claimed.
+ * Both output pointers must be non-NULL. error is thread-local, borrowed, and empty unless
+ * kind is LMFLOW_TERMINATION_ERROR. */
+LMFlowStatus lmflow_kernel_runner_termination_v5(
+    LMFlowKernelRunner*, uint32_t* kind_out, const char** error_out);
 /* 同一端口上可以同时挂多个 poller 与多个 observer,各自**独立收到一份**
  * (引擎按订阅者数递增引用计数,不复制 payload)。poller_free 可移除 poller;
  * observer 注册后不支持移除。
@@ -817,6 +889,16 @@ LMFlowStatus lmflow_graph_observe(LMFlowGraph*, const char* port, void (*cb)(voi
                               void* user);
 LMFlowStatus lmflow_graph_observe_ex(LMFlowGraph*, const char* port, bool observe_timestamp_bounds,
                                  void (*cb)(void* user, LMFlowPacket pkt), void* user);
+
+/* Explicit v5 graph teardown and reporting. Shutdown cancels/drains the active run, invokes
+ * EndRun obligations, then Shutdown once per attempted Initialize in reverse order. Concurrent
+ * use/free of the same raw handle is caller misuse; Input/Poller handles retain Graph resources. */
+LMFlowStatus lmflow_graph_shutdown_v5(LMFlowGraph*);
+/* Same thread-local JSON ownership rule as the runner report. */
+const char* lmflow_graph_cleanup_report_json_v5(LMFlowGraph*);
+/* Same output/ownership rules as lmflow_kernel_runner_termination_v5. */
+LMFlowStatus lmflow_graph_termination_v5(
+    LMFlowGraph*, uint32_t* kind_out, const char** error_out);
 
 /* ---------- 终止 ----------
  * cancel 的确切语义(**不是抢占**):停止调度新任务、丢弃在途包、唤醒所有等待者;
