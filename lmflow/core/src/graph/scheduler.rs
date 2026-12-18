@@ -701,6 +701,10 @@ impl GraphInner {
 
     /// Source 的输出必须先按序刷新并释放槽，之后才能安排下一次延迟唤醒。
     pub(super) fn schedule_source_resumption(&self, n: NodeId) {
+        self.schedule_source_resumption_inner(n, || {});
+    }
+
+    fn schedule_source_resumption_inner(&self, n: NodeId, before_wake: impl FnOnce()) {
         let node = &self.nodes[n];
         if !node.is_source() || !node.source.is_waiting() {
             return;
@@ -726,8 +730,16 @@ impl GraphInner {
         let Some(reschedule) = reschedule else {
             return;
         };
+        // Test seam: pause after the initial admission check to race cancellation
+        // with the executor's queue admission.
+        before_wake();
         let generation = node.source.arm_wake(self.epoch_us(), reschedule.delay);
-        if !self.executors[node.executor].submit_source_wake(n, generation, reschedule.delay) {
+        if !self.executors[node.executor].submit_source_wake_if(
+            n,
+            generation,
+            reschedule.delay,
+            || !self.shared.is_cancelled() && !self.shared.has_error(),
+        ) {
             node.source.clear_wait();
         }
         self.notify_activity();
@@ -1064,6 +1076,85 @@ input_ports: [a, b]
             .position(|edge| edge.name == "a")
             .unwrap();
         (graph, inner, edge)
+    }
+
+    #[derive(Default)]
+    struct Issue360Source;
+
+    impl Kernel for Issue360Source {
+        fn get_contract(contract: &mut KernelContract) {
+            contract.output_type(0, crate::packet::type_id::I64);
+        }
+
+        fn process(&mut self, context: &mut KernelCtx) -> Result<()> {
+            context.source_done();
+            Ok(())
+        }
+    }
+
+    fn source_pool_graph() -> (Graph, Arc<GraphInner>) {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| register_kernel::<Issue360Source>("Issue360Source").unwrap());
+        let graph = Graph::from_yaml(
+            r#"
+executors: [{name: cpu, type: ThreadPoolExecutor, num_threads: 1}]
+nodes:
+  - {name: source, kernel: Issue360Source, executor: cpu, input_ports: [], output_ports: [out]}
+input_ports: []
+output_ports: [out]
+"#,
+        )
+        .unwrap();
+        let inner = Arc::clone(&graph.inner);
+        (graph, inner)
+    }
+
+    #[test]
+    fn cancellation_during_source_resumption_cannot_requeue_delayed_wake() {
+        let (graph, inner) = source_pool_graph();
+        let node = &inner.nodes[0];
+        inner.executors[node.executor]
+            .start_with_spawner(Arc::downgrade(&inner), &mut |name, entry| {
+                std::thread::Builder::new().name(name).spawn(entry)
+            })
+            .unwrap();
+        inner.set_state(State::Running);
+        node.sched.lock().unwrap().opened = true;
+        let reschedule = node
+            .source
+            .plan_reschedule(Some(Duration::from_secs(60)))
+            .unwrap();
+        node.sched.lock().unwrap().source_reschedule = Some(reschedule);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let scheduler = Arc::clone(&inner);
+        let worker = std::thread::spawn(move || {
+            scheduler.schedule_source_resumption_inner(0, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+
+        let entered = entered_rx.recv_timeout(Duration::from_secs(1));
+        graph.cancel();
+        let _ = release_tx.send(());
+        worker.join().unwrap();
+        entered.unwrap();
+
+        assert!(
+            !inner.executors[node.executor].has_pending_work(),
+            "cancelled source resumption must not leave a delayed wake behind"
+        );
+        assert!(!node.source.is_waiting());
+        let error = graph.wait_done_timeout(Duration::from_secs(1)).unwrap_err();
+        assert!(matches!(error, Error::Cancelled), "got {error:?}");
+        assert_eq!(graph.state(), State::Terminated);
+
+        graph.reset().unwrap();
+        graph.start().unwrap();
+        graph.wait_done_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(graph.state(), State::Terminated);
     }
 
     #[test]

@@ -258,18 +258,25 @@ impl ThreadPool {
         true
     }
 
-    pub(crate) fn submit_source_wake(
+    /// Queue a source wake only if `accept` still approves it.
+    ///
+    /// The predicate runs while holding the same queue lock used by
+    /// `clear_delayed`, so a caller can publish a cancellation flag before
+    /// clearing delayed work without racing a later submission past that clear.
+    /// It must not block or call back into this executor.
+    pub(crate) fn submit_source_wake_if(
         &self,
         node: TaskId,
         generation: u64,
         delay: Duration,
+        accept: impl FnOnce() -> bool,
     ) -> bool {
         let mut queue = self
             .shared
             .queue
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if self.shared.stop.load(Ordering::SeqCst) {
+        if self.shared.stop.load(Ordering::SeqCst) || !accept() {
             return false;
         }
         let task = Task::WakeSource(node, generation);
@@ -433,7 +440,7 @@ mod tests {
     #[test]
     fn delayed_tasks_are_counted_until_cleared() {
         let pool = ThreadPool::new("test", 1, vec![], 0, StatsLevel::Full);
-        assert!(pool.submit_source_wake(7, 1, Duration::from_secs(60)));
+        assert!(pool.submit_source_wake_if(7, 1, Duration::from_secs(60), || true));
 
         let stats = pool.stats();
         assert_eq!(pool.pending(), 1);
@@ -446,10 +453,20 @@ mod tests {
     }
 
     #[test]
+    fn rejected_source_wake_does_not_enter_either_queue() {
+        let pool = ThreadPool::new("test", 1, vec![], 0, StatsLevel::Full);
+        assert!(!pool.submit_source_wake_if(7, 1, Duration::ZERO, || false));
+        assert!(!pool.submit_source_wake_if(7, 1, Duration::from_secs(60), || false));
+        assert!(!pool.has_pending_work());
+        assert_eq!(pool.pending(), 0);
+        assert_eq!(pool.stats().queued, 0);
+    }
+
+    #[test]
     fn clearing_delayed_tasks_keeps_ready_task_accounting() {
         let pool = ThreadPool::new("test", 1, vec![], 0, StatsLevel::Full);
         assert!(pool.submit(1));
-        assert!(pool.submit_source_wake(7, 1, Duration::from_secs(60)));
+        assert!(pool.submit_source_wake_if(7, 1, Duration::from_secs(60), || true));
 
         pool.clear_delayed();
 
@@ -480,7 +497,7 @@ mod tests {
         .unwrap();
         assert_eq!(pool.worker_count(), 2);
         assert!(pool.submit(3));
-        assert!(pool.submit_source_wake(9, 4, Duration::ZERO));
+        assert!(pool.submit_source_wake_if(9, 4, Duration::ZERO, || true));
         pool.shutdown();
 
         assert_eq!(*target.ran.lock().unwrap(), vec![3]);
