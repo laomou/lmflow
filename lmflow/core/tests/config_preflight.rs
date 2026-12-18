@@ -53,6 +53,42 @@ nodes:
 }
 
 #[test]
+fn preflight_rejects_node_whose_inputs_are_all_back_edges() {
+    let error = GraphConfig::preflight_from_yaml(
+        r#"
+nodes:
+  - name: feedback_only
+    kernel: NotLinkedYet
+    input_ports: [loop]
+    output_ports: [loop]
+    back_edges: [loop]
+output_ports: [loop]
+"#,
+    )
+    .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("nodes[0].back_edges"), "{message}");
+    assert!(message.contains("at least one forward input"), "{message}");
+}
+
+#[test]
+fn graph_plan_rejects_programmatic_node_whose_inputs_are_all_back_edges() {
+    let mut node = NodeConfig::default();
+    node.name = "feedback_only".into();
+    node.kernel = "NotLinkedYet".into();
+    node.input_ports = vec!["loop".into()];
+    node.output_ports = vec!["loop".into()];
+    node.back_edges = vec!["loop".into()];
+    let config = GraphConfig {
+        nodes: vec![node],
+        output_ports: vec!["loop".into()],
+        ..Default::default()
+    };
+    let error = GraphPlan::build(config).unwrap_err().to_string();
+    assert!(error.contains("at least one forward input"), "{error}");
+}
+
+#[test]
 fn preflight_rejects_duplicate_subgraph_input_boundary_names() {
     let error = GraphConfig::preflight_from_yaml(
         r#"

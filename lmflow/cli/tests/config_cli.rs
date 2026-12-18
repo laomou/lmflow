@@ -190,6 +190,33 @@ nodes:
 }
 
 #[test]
+fn json_rejects_node_whose_inputs_are_all_back_edges() {
+    let path = write_config(
+        r#"
+nodes:
+  - name: feedback_only
+    kernel: NotLinkedYet
+    input_ports: [loop]
+    output_ports: [loop]
+    back_edges: [loop]
+output_ports: [loop]
+"#,
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_lmflow"))
+        .args(["check-config", path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["ok"], false);
+    assert!(value["diagnostics"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("at least one forward input"));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn dot_output_visualizes_static_plan_without_loading_kernels() {
     let path = write_config(
         r#"
