@@ -182,7 +182,7 @@ impl Poller {
         };
         loop {
             if !admission.is_current() {
-                return Err(Error::Closed);
+                return Err(self.closed_admission_error(Error::Closed));
             }
             // Capture before checking the queue, closure, or delegated work so a
             // concurrent producer cannot notify just before we begin waiting.
@@ -248,7 +248,7 @@ impl Poller {
             Err(error) => return Err(self.closed_admission_error(error)),
         };
         if !admission.is_current() {
-            return Err(Error::Closed);
+            return Err(self.closed_admission_error(Error::Closed));
         }
         if let Some(packet) = self.inner.pop(&self.graph) {
             return Ok(Some(packet));

@@ -6,6 +6,6 @@ publish = false
 
 [lib]
 name = "lmflow_c_abi_fixture"
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib"]
 
 [workspace]

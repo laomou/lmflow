@@ -323,6 +323,7 @@ Validated on Linux x86_64 with rustc 1.100.1 (LLVM 23.1.5), GCC 13.3.0, and CMak
 - `cargo test --offline --manifest-path lmflow/core/Cargo.toml` passed all 160 library tests and every integration/doc test in the default parallel configuration. The two default soak tests and two doctests remain ignored by their existing configuration.
 - `cargo test --offline --manifest-path lmflow/cli/Cargo.toml` passed 8 unit, 13 CLI-run, and 11 configuration-CLI tests.
 - Deterministic admission regressions were repeated 50 times; lifecycle, native C v5, and plugin-loader regression groups were each repeated 10 times without failure.
+- The Graph-drop/Poller cancellation regression suite was repeated 50 times after CI exposed a stale-admission error-mapping race; all runs passed.
 - `cmake -S . -B /tmp/lmflow-issue-417-build -DCMAKE_BUILD_TYPE=Release -DLMFLOW_BUILD_SHARED_LIBS=OFF -DLMFLOW_BUILD_CLI=ON` and `cmake --build /tmp/lmflow-issue-417-build -j 4` passed.
 - `ctest --test-dir /tmp/lmflow-issue-417-build --output-on-failure` passed all 18 C++ compatibility tests, including public headers, C graph execution, plugin rollback, Python-loader compatibility, and CLI plugin negotiation.
 - `git diff --check` passed.
