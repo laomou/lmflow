@@ -162,6 +162,25 @@ own dependencies in an explicitly trusted installation directory.
 - Both the plugin ABI and `lmflow_abi_version()` must match. Bump the plugin ABI when the callback
   table layout or semantics change incompatibly.
 
+## Rust API compatibility
+
+The Rust `KernelReg` handle returned by `lmflow::kernel::lookup` retains the backing
+plugin-library lifetime. Its callback table and factory pointer are exposed through read-only
+accessors:
+
+```rust
+let registration = lmflow::kernel::lookup("ExampleDouble").unwrap();
+let callbacks = registration.vtable();
+let factory = registration.factory();
+let language = registration.language();
+```
+
+Because a copied handle must retain that lifetime, `KernelReg` implements `Clone` but no longer
+implements `Copy`. Replace direct field access with the accessors above and replace implicit
+copies with explicit `.clone()`. Do not extract callback pointers and use them after every
+lifetime-retaining `KernelReg` handle has been dropped. This Rust API change does not alter the
+public C ABI v4 or plugin ABI v1.
+
 ## Trust boundary
 
 Loading a plugin executes native code inside the CLI process. A plugin has the same privileges as
