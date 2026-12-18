@@ -132,14 +132,15 @@ impl Executor {
         }
     }
 
-    pub(crate) fn submit_source_wake(
+    pub(crate) fn submit_source_wake_if(
         &self,
         node: TaskId,
         generation: u64,
         delay: Duration,
+        accept: impl FnOnce() -> bool,
     ) -> bool {
         match self {
-            Self::Pool(pool) => pool.submit_source_wake(node, generation, delay),
+            Self::Pool(pool) => pool.submit_source_wake_if(node, generation, delay, accept),
             Self::Delegating(_) => false,
         }
     }
