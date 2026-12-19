@@ -71,6 +71,20 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
       tests/fixtures/ffmpeg_runtime_conflict.cc)
     add_library(lmflow_ffmpeg_runtime_consumer MODULE
       tests/fixtures/ffmpeg_runtime_consumer.cc)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      string(REGEX MATCH "^[0-9]+" _lmflow_avutil_major
+        "${FFMPEG_libavutil_VERSION}")
+      set(_lmflow_avutil_conflict_map
+        "${CMAKE_CURRENT_BINARY_DIR}/ffmpeg_runtime_avutil_conflict.map")
+      file(WRITE "${_lmflow_avutil_conflict_map}"
+        "LIBAVUTIL_${_lmflow_avutil_major} {\n"
+        "  global: av_frame_alloc; av_malloc; lmflow_test_frame_alloc_calls;\n"
+        "          lmflow_test_av_malloc_calls;\n"
+        "  local: *;\n"
+        "};\n")
+      target_link_options(lmflow_ffmpeg_runtime_conflict PRIVATE
+        "-Wl,--version-script=${_lmflow_avutil_conflict_map}")
+    endif()
     add_dependencies(ffmpeg_runtime_isolation_test flow_engine
       lmflow_python_cpp_plugin lmflow_ffmpeg_audio_plugin
       lmflow_ffmpeg_video_plugin lmflow_ffmpeg_runtime_conflict
@@ -94,7 +108,8 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
     # the loader itself uninstrumented so the ASan test covers a plugin loaded
     # into an ASan host, not only a loader compiled with ASan.
     add_library(ffmpeg_runtime_loader OBJECT
-      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime.cc")
+      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime.cc"
+      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_elf.cc")
     target_include_directories(ffmpeg_runtime_loader
       PUBLIC "${LMFLOW_SRC}" ${FFMPEG_INCLUDE_DIRS})
     target_compile_options(ffmpeg_runtime_loader PUBLIC ${FFMPEG_CFLAGS_OTHER})
@@ -108,11 +123,33 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
         tests/fixtures/ffmpeg_runtime_allocator.cc)
       add_library(lmflow_ffmpeg_runtime_internal_conflict MODULE
         tests/fixtures/ffmpeg_runtime_internal_conflict.cc)
+      add_library(lmflow_ffmpeg_runtime_constructor_conflict MODULE
+        tests/fixtures/ffmpeg_runtime_constructor_conflict.cc)
+      add_library(lmflow_ffmpeg_runtime_constructor_candidate MODULE
+        tests/fixtures/ffmpeg_runtime_constructor_candidate.cc)
+      target_link_options(lmflow_ffmpeg_runtime_constructor_candidate PRIVATE
+        "-Wl,-soname,libavutil.so.${_lmflow_avutil_major}")
+      add_executable(ffmpeg_runtime_constructor_test
+        tests/ffmpeg_runtime_constructor_test.cc)
+      target_link_libraries(ffmpeg_runtime_constructor_test
+        PRIVATE ffmpeg_runtime_loader Threads::Threads ${CMAKE_DL_LIBS})
+      set(_lmflow_avutil_internal_conflict_map
+        "${CMAKE_CURRENT_BINARY_DIR}/ffmpeg_runtime_avutil_internal_conflict.map")
+      file(WRITE "${_lmflow_avutil_internal_conflict_map}"
+        "LIBAVUTIL_${_lmflow_avutil_major} {\n"
+        "  global: av_log; lmflow_test_av_log_calls;\n"
+        "  local: *;\n"
+        "};\n")
+      target_link_options(lmflow_ffmpeg_runtime_internal_conflict PRIVATE
+        "-Wl,--version-script=${_lmflow_avutil_internal_conflict_map}")
       add_dependencies(ffmpeg_runtime_isolation_test
         lmflow_ffmpeg_runtime_allocator)
       add_dependencies(ffmpeg_runtime_allocator_test
         lmflow_ffmpeg_runtime_allocator
         lmflow_ffmpeg_runtime_internal_conflict)
+      add_dependencies(ffmpeg_runtime_constructor_test
+        lmflow_ffmpeg_runtime_constructor_conflict
+        lmflow_ffmpeg_runtime_constructor_candidate)
 
       # Interposition requires RTLD_LOCAL, which is safe only when no host
       # FFmpeg ABI is visible. This case must fail before calling that ABI.
@@ -141,6 +178,113 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
         LABELS "python;ffmpeg;loader;allocator"
         ENVIRONMENT
           "LD_PRELOAD=$<TARGET_FILE:lmflow_ffmpeg_runtime_allocator>")
+
+      # Constructors run inside dlopen, before any post-load check can reject
+      # the object. The preflight validator must catch this conflict first.
+      add_test(NAME ffmpeg_runtime_constructor_conflict
+        COMMAND ffmpeg_runtime_constructor_test
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_constructor_conflict>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_constructor_candidate>")
+      set_tests_properties(ffmpeg_runtime_constructor_conflict PROPERTIES
+        LABELS "python;ffmpeg;loader;constructor"
+        ENVIRONMENT
+          "LD_PRELOAD=$<TARGET_FILE:lmflow_ffmpeg_runtime_allocator>")
+
+      # The fallback validator parses ELF metadata before dlopen. Exercise each
+      # supported hash layout, malformed table bounds/alignment, exact symbol
+      # versions, versioned relocations, and the SHN_ABS policy.
+      add_executable(ffmpeg_runtime_elf_test tests/ffmpeg_runtime_elf_test.cc)
+      target_include_directories(ffmpeg_runtime_elf_test PRIVATE "${LMFLOW_ROOT}")
+      target_link_libraries(ffmpeg_runtime_elf_test
+        PRIVATE ffmpeg_runtime_loader Threads::Threads ${CMAKE_DL_LIBS})
+      function(_lmflow_add_ffmpeg_elf_fixture target source)
+        add_library(${target} MODULE ${source})
+        target_link_options(${target} PRIVATE "-Wl,-soname,lib${target}.so")
+      endfunction()
+      _lmflow_add_ffmpeg_elf_fixture(lmflow_ffmpeg_runtime_elf_gnu
+        tests/fixtures/ffmpeg_runtime_elf_fixture.cc)
+      target_compile_definitions(lmflow_ffmpeg_runtime_elf_gnu PRIVATE
+        LMFLOW_ELF_SYMBOL=lmflow_elf_probe_gnu)
+      target_link_options(lmflow_ffmpeg_runtime_elf_gnu PRIVATE
+        "-Wl,--hash-style=gnu")
+      _lmflow_add_ffmpeg_elf_fixture(lmflow_ffmpeg_runtime_elf_sysv
+        tests/fixtures/ffmpeg_runtime_elf_fixture.cc)
+      target_compile_definitions(lmflow_ffmpeg_runtime_elf_sysv PRIVATE
+        LMFLOW_ELF_SYMBOL=lmflow_elf_probe_sysv)
+      target_link_options(lmflow_ffmpeg_runtime_elf_sysv PRIVATE
+        "-Wl,--hash-style=sysv")
+      _lmflow_add_ffmpeg_elf_fixture(lmflow_ffmpeg_runtime_elf_both
+        tests/fixtures/ffmpeg_runtime_elf_fixture.cc)
+      target_compile_definitions(lmflow_ffmpeg_runtime_elf_both PRIVATE
+        LMFLOW_ELF_SYMBOL=lmflow_elf_probe_both)
+      target_link_options(lmflow_ffmpeg_runtime_elf_both PRIVATE
+        "-Wl,--hash-style=both")
+
+      foreach(_version IN ITEMS a b)
+        set(_target "lmflow_ffmpeg_runtime_elf_version_${_version}")
+        set(_version_name "LMFLOW_ELF_${_version}")
+        string(TOUPPER "${_version_name}" _version_name)
+        _lmflow_add_ffmpeg_elf_fixture(${_target}
+          tests/fixtures/ffmpeg_runtime_elf_versioned.cc)
+        target_compile_definitions(${_target} PRIVATE
+          LMFLOW_ELF_VERSION_NAME=${_version_name})
+        set(_map "${CMAKE_CURRENT_BINARY_DIR}/${_target}.map")
+        file(WRITE "${_map}"
+          "${_version_name} {\n"
+          "  global: lmflow_elf_versioned_probe; lmflow_elf_versioned_calls; "
+          "lmflow_elf_versioned_reset;\n"
+          "};\n")
+        target_link_options(${_target} PRIVATE
+          "-Wl,--version-script=${_map}" "-Wl,--hash-style=both")
+      endforeach()
+
+      # A distinct SONAME with the same symbol version must still conflict.
+      _lmflow_add_ffmpeg_elf_fixture(lmflow_ffmpeg_runtime_elf_version_a_copy
+        tests/fixtures/ffmpeg_runtime_elf_versioned.cc)
+      target_compile_definitions(lmflow_ffmpeg_runtime_elf_version_a_copy PRIVATE
+        LMFLOW_ELF_VERSION_NAME=LMFLOW_ELF_A)
+      target_link_options(lmflow_ffmpeg_runtime_elf_version_a_copy PRIVATE
+        "-Wl,--version-script=${CMAKE_CURRENT_BINARY_DIR}/lmflow_ffmpeg_runtime_elf_version_a.map"
+        "-Wl,--hash-style=both")
+
+      # Unversioned host definitions can capture versioned relocations, and
+      # hidden versioned definitions can capture unversioned relocations.
+      _lmflow_add_ffmpeg_elf_fixture(lmflow_ffmpeg_runtime_elf_unversioned
+        tests/fixtures/ffmpeg_runtime_elf_unversioned.cc)
+      target_link_options(lmflow_ffmpeg_runtime_elf_unversioned PRIVATE
+        "-Wl,--hash-style=both")
+
+      _lmflow_add_ffmpeg_elf_fixture(lmflow_ffmpeg_runtime_elf_absolute_same
+        tests/fixtures/ffmpeg_runtime_elf_absolute.cc)
+      target_compile_definitions(lmflow_ffmpeg_runtime_elf_absolute_same PRIVATE
+        LMFLOW_ELF_ABSOLUTE_VALUE=4660)
+      _lmflow_add_ffmpeg_elf_fixture(lmflow_ffmpeg_runtime_elf_absolute_different
+        tests/fixtures/ffmpeg_runtime_elf_absolute.cc)
+      target_compile_definitions(lmflow_ffmpeg_runtime_elf_absolute_different
+        PRIVATE LMFLOW_ELF_ABSOLUTE_VALUE=22136)
+      add_dependencies(ffmpeg_runtime_elf_test
+        lmflow_ffmpeg_runtime_elf_gnu lmflow_ffmpeg_runtime_elf_sysv
+        lmflow_ffmpeg_runtime_elf_both
+        lmflow_ffmpeg_runtime_elf_version_a lmflow_ffmpeg_runtime_elf_version_b
+        lmflow_ffmpeg_runtime_elf_version_a_copy
+        lmflow_ffmpeg_runtime_elf_unversioned
+        lmflow_ffmpeg_runtime_elf_absolute_same
+        lmflow_ffmpeg_runtime_elf_absolute_different)
+      add_test(NAME ffmpeg_runtime_elf_metadata
+        COMMAND "${Python_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/ffmpeg_runtime_elf_metadata_test.py"
+          "$<TARGET_FILE:ffmpeg_runtime_elf_test>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_gnu>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_sysv>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_both>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_version_a>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_version_b>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_version_a_copy>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_unversioned>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_absolute_same>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_absolute_different>")
+      set_tests_properties(ffmpeg_runtime_elf_metadata PROPERTIES
+        LABELS "python;ffmpeg;loader;elf")
     endif()
 
     include(CheckCXXSourceCompiles)

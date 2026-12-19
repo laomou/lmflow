@@ -6,12 +6,13 @@
 #define LMFLOW_FFMPEG_RUNTIME_NO_ALIASES
 #endif
 #include "ffmpeg_runtime.hpp"
+#include "ffmpeg_runtime_elf.h"
 
 #include <dlfcn.h>
 
 #if defined(__GLIBC__)
-#include <elf.h>
 #include <link.h>
+#include <unistd.h>
 #endif
 
 #include <cstdint>
@@ -49,11 +50,10 @@ thread_local std::string tls_error;
 
 std::string LibraryName(const LibrarySpec& spec) {
 #if defined(__APPLE__)
-  return std::string(spec.stem) + "." +
-         std::to_string(spec.expected_major) + ".dylib";
+  return std::string(spec.stem) + "." + std::to_string(spec.expected_major) +
+         ".dylib";
 #else
-  return std::string(spec.stem) + ".so." +
-         std::to_string(spec.expected_major);
+  return std::string(spec.stem) + ".so." + std::to_string(spec.expected_major);
 #endif
 }
 
@@ -66,9 +66,22 @@ std::vector<std::string> SearchDirectories() {
       if (!item.empty()) dirs.push_back(item);
     }
   }
+#if defined(__linux__)
+  if (const char* env = std::getenv("LD_LIBRARY_PATH")) {
+    std::istringstream stream(env);
+    std::string item;
+    while (std::getline(stream, item, ':')) {
+      if (!item.empty()) dirs.push_back(item);
+    }
+  }
+#endif
   const char* common_dirs[] = {
       "/usr/local/lib",
+      "/usr/local/lib64",
       "/usr/lib",
+      "/usr/lib64",
+      "/lib",
+      "/lib64",
       "/usr/lib/x86_64-linux-gnu",
       "/lib/x86_64-linux-gnu",
       "/usr/lib/aarch64-linux-gnu",
@@ -88,7 +101,8 @@ std::vector<std::string> SearchDirectories() {
 #endif
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
-    __has_feature(memory_sanitizer) || __has_feature(undefined_behavior_sanitizer)
+    __has_feature(memory_sanitizer) ||                                     \
+    __has_feature(undefined_behavior_sanitizer)
 #define LMFLOW_FFMPEG_COMPILED_WITH_SANITIZER 1
 #endif
 #endif
@@ -120,8 +134,8 @@ bool AllocatorInterposed() {
     const char* version;
   };
   const SymbolVersion symbols[] = {
-      {"malloc", "GLIBC_2.2.5"},       {"free", "GLIBC_2.2.5"},
-      {"calloc", "GLIBC_2.2.5"},       {"realloc", "GLIBC_2.2.5"},
+      {"malloc", "GLIBC_2.2.5"},         {"free", "GLIBC_2.2.5"},
+      {"calloc", "GLIBC_2.2.5"},         {"realloc", "GLIBC_2.2.5"},
       {"posix_memalign", "GLIBC_2.2.5"}, {"aligned_alloc", "GLIBC_2.16"},
       {"memalign", "GLIBC_2.2.5"},
   };
@@ -150,8 +164,8 @@ int LibraryOpenFlags() {
   // selected above instead of a host application's other FFmpeg ABI.
   //
   // RTLD_DEEPBIND also bypasses allocator and sanitizer interposition. Preserve
-  // those contracts when present; export validation then rejects host FFmpeg
-  // ABI collisions instead of silently binding through the wrong library.
+  // those contracts when present; pre-load ELF validation then rejects host
+  // FFmpeg ABI collisions before relocations or constructors can use them.
   if (!SanitizerRuntimeActive() && !AllocatorInterposed()) {
     flags |= RTLD_DEEPBIND;
   }
@@ -199,158 +213,63 @@ void* OpenLibrary(const LibrarySpec& spec, int flags, std::string* attempted) {
   return handle;
 }
 
-std::string HostSymbolConflictError(const char* name, void* host_symbol) {
-  Dl_info host_info{};
-  dladdr(host_symbol, &host_info);
-  return std::string("host FFmpeg symbol '") + name +
-         "' conflicts with the selected runtime library (" +
-         (host_info.dli_fname != nullptr ? host_info.dli_fname
-                                         : "unknown host object") +
-         "); cannot safely disable RTLD_DEEPBIND while allocator or "
-         "sanitizer interposition is active";
+#if defined(__GLIBC__)
+std::string FindLibraryFile(const LibrarySpec& spec, std::string* attempted) {
+  const std::string name = LibraryName(spec);
+  for (const auto& dir : SearchDirectories()) {
+    const std::string path = dir + "/" + name;
+    if (::access(path.c_str(), R_OK) == 0) return path;
+    if (attempted != nullptr) *attempted += path + "; ";
+  }
+
+  // A library that is already loaded is safe to inspect through its link_map:
+  // RTLD_NOLOAD cannot run relocations or constructors. This also covers
+  // installations that are discoverable only through the system loader cache.
+  dlerror();
+  void* handle = dlopen(name.c_str(), RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL);
+  if (handle != nullptr) {
+    link_map* map = nullptr;
+    if (dlinfo(handle, RTLD_DI_LINKMAP, &map) == 0 && map != nullptr &&
+        map->l_name != nullptr && map->l_name[0] != '\0' &&
+        ::access(map->l_name, R_OK) == 0) {
+      std::string path = map->l_name;
+      dlclose(handle);
+      return path;
+    }
+    dlclose(handle);
+  }
+  (void)dlerror();
+  return {};
 }
 
-#if defined(__GLIBC__)
-bool ValidateExportedSymbols(void* handle, std::string* error) {
-  // Without RTLD_DEEPBIND, glibc may bind FFmpeg's internal and transitive
-  // references to an already-global host symbol before the selected dependency
-  // group. Checking only the API table below would miss symbols such as av_log,
-  // so inspect every default-visibility GLOBAL/WEAK dynamic export instead.
-  link_map* map = nullptr;
-  if (dlinfo(handle, RTLD_DI_LINKMAP, &map) != 0 || map == nullptr ||
-      map->l_ld == nullptr) {
-    *error = "could not inspect the ELF dynamic symbol table";
+bool PreflightLibraries(std::vector<std::string>* paths, std::string* error) {
+  paths->assign(kLibraryCount, {});
+  std::string missing;
+  for (size_t i = 0; i < kLibraryCount; ++i) {
+    std::string attempted;
+    (*paths)[i] = FindLibraryFile(kLibraries[i], &attempted);
+    if ((*paths)[i].empty()) {
+      missing += LibraryName(kLibraries[i]) + " (tried " + attempted +
+                 "loader cache); ";
+    }
+  }
+
+  // Validate every selected file before the first real dlopen. In particular,
+  // a later library may be an automatic DT_NEEDED dependency of an earlier one.
+  for (size_t i = 0; i < kLibraryCount; ++i) {
+    if ((*paths)[i].empty()) continue;
+    if (!lmflow::ffmpeg_runtime::detail::ValidateElfLibrary(
+            (*paths)[i], LibraryName(kLibraries[i]), error)) {
+      *error = LibraryName(kLibraries[i]) + ": " + *error;
+      return false;
+    }
+  }
+  if (!missing.empty()) {
+    *error =
+        "could not locate FFmpeg runtime libraries for pre-load "
+        "validation: " +
+        missing + "; set LMFLOW_FFMPEG_LIBRARY_DIR to the FFmpeg lib dir";
     return false;
-  }
-
-  const ElfW(Sym)* symbols = nullptr;
-  const char* strings = nullptr;
-  size_t string_size = 0;
-  size_t symbol_entry_size = sizeof(ElfW(Sym));
-  const ElfW(Word)* sysv_hash = nullptr;
-  const ElfW(Word)* gnu_hash = nullptr;
-  for (const ElfW(Dyn)* entry = map->l_ld; entry->d_tag != DT_NULL; ++entry) {
-    switch (entry->d_tag) {
-      case DT_SYMTAB:
-        symbols = reinterpret_cast<const ElfW(Sym)*>(entry->d_un.d_ptr);
-        break;
-      case DT_STRTAB:
-        strings = reinterpret_cast<const char*>(entry->d_un.d_ptr);
-        break;
-      case DT_STRSZ:
-        string_size = static_cast<size_t>(entry->d_un.d_val);
-        break;
-      case DT_SYMENT:
-        symbol_entry_size = static_cast<size_t>(entry->d_un.d_val);
-        break;
-      case DT_HASH:
-        sysv_hash = reinterpret_cast<const ElfW(Word)*>(entry->d_un.d_ptr);
-        break;
-      case DT_GNU_HASH:
-        gnu_hash = reinterpret_cast<const ElfW(Word)*>(entry->d_un.d_ptr);
-        break;
-      default:
-        break;
-    }
-  }
-
-  if (symbols == nullptr || strings == nullptr || string_size == 0 ||
-      symbol_entry_size != sizeof(ElfW(Sym))) {
-    *error = "the ELF dynamic symbol table is incomplete or unsupported";
-    return false;
-  }
-
-  size_t symbol_count = 0;
-  if (sysv_hash != nullptr) {
-    // DT_HASH stores nchain at index 1, including undefined symbols.
-    symbol_count = static_cast<size_t>(sysv_hash[1]);
-  } else if (gnu_hash != nullptr) {
-    const ElfW(Word) bucket_count = gnu_hash[0];
-    const ElfW(Word) symbol_offset = gnu_hash[1];
-    const ElfW(Word) bloom_count = gnu_hash[2];
-    if (bucket_count == 0 || bloom_count == 0 ||
-        bloom_count > SIZE_MAX / sizeof(ElfW(Addr))) {
-      *error = "the ELF GNU hash table is malformed";
-      return false;
-    }
-    // The header and bucket/chain arrays use 32-bit words, while the bloom
-    // filter uses pointer-sized words (64-bit on LP64).
-    const ElfW(Addr)* bloom = reinterpret_cast<const ElfW(Addr)*>(gnu_hash + 4);
-    const ElfW(Word)* buckets =
-        reinterpret_cast<const ElfW(Word)*>(bloom + bloom_count);
-    const ElfW(Word)* chains = buckets + bucket_count;
-    ElfW(Word) max_index = 0;
-    bool found_symbol = false;
-    for (ElfW(Word) bucket = 0; bucket < bucket_count; ++bucket) {
-      ElfW(Word) index = buckets[bucket];
-      if (index == 0) continue;  // Empty bucket.
-      if (index < symbol_offset) {
-        *error = "the ELF GNU hash table has an invalid symbol index";
-        return false;
-      }
-      for (;;) {
-        const ElfW(Word) hash = chains[index - symbol_offset];
-        if (!found_symbol || index > max_index) max_index = index;
-        found_symbol = true;
-        if ((hash & 1u) != 0) break;  // End of this bucket's chain.
-        if (index == std::numeric_limits<ElfW(Word)>::max()) {
-          *error = "the ELF GNU hash table has an unterminated chain";
-          return false;
-        }
-        ++index;
-      }
-    }
-    if (found_symbol) {
-      if (max_index == std::numeric_limits<size_t>::max()) {
-        *error = "the ELF GNU hash table has too many symbols";
-        return false;
-      }
-      symbol_count = static_cast<size_t>(max_index) + 1;
-    }
-  } else {
-    *error = "the ELF dynamic symbol table has no supported hash table";
-    return false;
-  }
-
-  for (size_t i = 0; i < symbol_count; ++i) {
-    const ElfW(Sym)& symbol = symbols[i];
-    const unsigned bind = symbol.st_info >> 4;
-    const unsigned visibility = symbol.st_other & 0x3u;
-    if (symbol.st_shndx == SHN_UNDEF || symbol.st_shndx == SHN_ABS ||
-        (bind != STB_GLOBAL && bind != STB_WEAK) || visibility != STV_DEFAULT ||
-        symbol.st_name == 0 || symbol.st_name >= string_size) {
-      continue;
-    }
-
-    const char* name = strings + symbol.st_name;
-    if (std::memchr(name, '\0', string_size - symbol.st_name) == nullptr) {
-      *error = "the ELF dynamic string table is malformed";
-      return false;
-    }
-
-    dlerror();
-    void* selected_symbol = dlsym(handle, name);
-    const char* selected_error = dlerror();
-    if (selected_error != nullptr || selected_symbol == nullptr) {
-      *error = std::string("exported symbol '") + name +
-               "' could not be resolved from the selected runtime";
-      if (selected_error != nullptr) {
-        *error += ": ";
-        *error += selected_error;
-      }
-      return false;
-    }
-
-    dlerror();
-    void* host_symbol = dlsym(RTLD_DEFAULT, name);
-    // dlsym reports an error for the ordinary case where this selected-only
-    // export has no process-wide definition. A non-null mismatch is the
-    // conflict; a null lookup simply means there is nothing to interpose.
-    (void)dlerror();
-    if (host_symbol != nullptr && host_symbol != selected_symbol) {
-      *error = HostSymbolConflictError(name, host_symbol);
-      return false;
-    }
   }
   return true;
 }
@@ -387,25 +306,40 @@ bool LoadLocked() {
   tls_error.clear();
   const int open_flags = LibraryOpenFlags();
   const bool validate_host_symbols = ShouldValidateHostSymbols(open_flags);
+#if defined(__GLIBC__)
+  std::vector<std::string> preflight_paths;
+  if (validate_host_symbols &&
+      !PreflightLibraries(&preflight_paths, &tls_error)) {
+    return false;
+  }
+#endif
   for (size_t i = 0; i < kLibraryCount; ++i) {
     const LibrarySpec& spec = kLibraries[i];
     std::string attempted;
-    void* handle = OpenLibrary(spec, open_flags, &attempted);
+    void* handle = nullptr;
+#if defined(__GLIBC__)
+    if (validate_host_symbols) {
+      attempted = preflight_paths[i];
+      dlerror();
+      handle = dlopen(preflight_paths[i].c_str(), open_flags);
+    } else
+#endif
+    {
+      handle = OpenLibrary(spec, open_flags, &attempted);
+    }
     if (handle == nullptr) {
+      if (const char* error = dlerror())
+        attempted += " (" + std::string(error) + ")";
       tls_error = "FFmpeg runtime library " + LibraryName(spec) +
                   " could not be loaded; tried: " + attempted;
       return false;
     }
     g_handles[i] = handle;
-    if (validate_host_symbols && !ValidateExportedSymbols(handle, &tls_error)) {
-      tls_error = LibraryName(spec) + ": " + tls_error;
-      return false;
-    }
 
-#define LMFLOW_FFMPEG_RUNTIME_RESOLVE(name)                       \
-  if (!ResolveSymbol(handle, #name, &name, &tls_error)) {            \
-    tls_error = LibraryName(spec) + ": " + tls_error;                \
-    return false;                                                  \
+#define LMFLOW_FFMPEG_RUNTIME_RESOLVE(name)               \
+  if (!ResolveSymbol(handle, #name, &name, &tls_error)) { \
+    tls_error = LibraryName(spec) + ": " + tls_error;     \
+    return false;                                         \
   }
 
     switch (i) {
@@ -506,8 +440,8 @@ bool LoadLocked() {
     const unsigned found_major = version() >> 16;
     if (found_major != static_cast<unsigned>(spec.expected_major)) {
       tls_error = LibraryName(spec) + " reports FFmpeg major " +
-                  std::to_string(found_major) + ", but this kernel plugin was " +
-                  "built for FFmpeg " +
+                  std::to_string(found_major) +
+                  ", but this kernel plugin was " + "built for FFmpeg " +
                   std::to_string(LIBAVCODEC_VERSION_MAJOR) + ".x (major " +
                   std::to_string(spec.expected_major) + ")";
       return false;
