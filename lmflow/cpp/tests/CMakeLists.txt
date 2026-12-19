@@ -267,6 +267,8 @@ if(LMFLOW_BUILD_CLI)
     add_library(lmflow_plugin_windows_private MODULE
       "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_windows_private.cc")
     target_link_libraries(lmflow_plugin_windows_private PRIVATE lmflow_plugin_windows_dep)
+    add_dependencies(lmflow_plugin_windows_private lmflow_cli)
+    target_link_libraries(lmflow_plugin_windows_private PRIVATE "${_lmflow_cli_import_lib}")
     set_target_properties(lmflow_plugin_windows_private PROPERTIES
       PREFIX ""
       OUTPUT_NAME "lmflow_plugin_windows_private"
