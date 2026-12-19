@@ -983,3 +983,65 @@ pub unsafe extern "C" fn lmflow_packet_make_mutable_bytes(
         r
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    use crate::buffer_pool::{allocation_attempts_for_test, reset_allocation_attempts_for_test};
+
+    #[test]
+    fn uninitialized_buffer_null_output_does_not_allocate_storage() {
+        reset_allocation_attempts_for_test();
+
+        unsafe {
+            let shape = [4i64];
+            let mut rejected = lmflow_packet_new_buffer_uninit(
+                1,
+                shape.as_ptr(),
+                0, /*U8*/
+                7,
+                std::ptr::null_mut(),
+            );
+            assert!(
+                rejected.owner.is_null(),
+                "null out must not return an owned uninitialized packet"
+            );
+            assert!(rejected.payload.is_null());
+            assert!(rejected.drop_fn.is_none());
+            assert!(CStr::from_ptr(last_error::get())
+                .to_string_lossy()
+                .contains("lmflow_packet_new_buffer_uninit: out is null"));
+            assert_eq!(
+                allocation_attempts_for_test(),
+                0,
+                "null out must be rejected before buffer storage allocation"
+            );
+            lmflow_packet_drop(&mut rejected);
+
+            // The rejection must not poison the normal full-overwrite path.
+            let mut buffer = LMFlowBuffer::default();
+            let mut packet =
+                lmflow_packet_new_buffer_uninit(1, shape.as_ptr(), 0 /*U8*/, 11, &mut buffer);
+            assert!(
+                !packet.owner.is_null(),
+                "allocation failed after null-out rejection: {}",
+                CStr::from_ptr(last_error::get()).to_string_lossy()
+            );
+            assert_eq!(
+                allocation_attempts_for_test(),
+                1,
+                "valid output should allocate exactly one buffer"
+            );
+            std::ptr::write_bytes(buffer.data as *mut u8, 0x5a, shape[0] as usize);
+            let mut view = LMFlowBuffer::default();
+            assert!(lmflow_packet_as_buffer(&packet, &mut view));
+            assert_eq!(
+                std::slice::from_raw_parts(view.data as *const u8, shape[0] as usize),
+                &[0x5a; 4]
+            );
+            lmflow_packet_drop(&mut packet);
+        }
+    }
+}
