@@ -23,6 +23,10 @@ to each GitHub Release.
 
 ### Fixed
 
+- **ZipKernel partial-tag input resolution.** When only one of the A/B tags is present,
+  the other operand now uses the unoccupied declaration-order index instead of falling
+  back to the same port. Fully tagged, fully untagged, and reversed declarations retain
+  their established behavior.
 - **Reentrant Rust Graph owner destruction.** Dropping the final `Arc<Graph>` inside an observer,
   wakeup, or kernel callback now closes host-callback admission immediately and defers callback
   quiescence, worker join, and instance shutdown to a helper thread instead of waiting for the
