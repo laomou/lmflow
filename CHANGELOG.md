@@ -23,6 +23,10 @@ to each GitHub Release.
 
 ### Fixed
 
+- **Reentrant Rust Graph owner destruction.** Dropping the final `Arc<Graph>` inside an observer,
+  wakeup, or kernel callback now closes host-callback admission immediately and defers callback
+  quiescence, worker join, and instance shutdown to a helper thread instead of waiting for the
+  calling callback itself. Owner destruction from any other thread remains synchronous.
 - **Uninitialized buffer C ABI output validation.** `lmflow_packet_new_buffer_uninit` now
   rejects a null output descriptor before allocating or publishing storage, returns an empty
   Packet, and records `lmflow_last_error`.
