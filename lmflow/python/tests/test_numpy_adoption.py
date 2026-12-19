@@ -5,6 +5,22 @@ import lmflow
 
 
 class TestNumpyAdoption(unittest.TestCase):
+    def test_zero_copy_adoption_leaves_existing_alias_writable(self):
+        base = np.arange(4, dtype=np.float32)
+        alias = base.view()
+        packet = lmflow.Packet.from_numpy(alias)
+
+        # The adopted array itself is protected, but NumPy writeability is per view.
+        # The public contract therefore requires callers not to mutate any alias
+        # of the same allocation while a packet retains it.
+        self.assertFalse(alias.flags.writeable)
+        self.assertTrue(base.flags.writeable)
+        base[0] = 99
+        self.assertEqual(alias[0], 99)
+
+        del packet
+        self.assertTrue(alias.flags.writeable)
+
     def test_repeated_adoption_restores_writability_after_last_release(self):
         import gc
 

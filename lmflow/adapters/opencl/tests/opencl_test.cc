@@ -136,6 +136,15 @@ int main() {
       rejected = true;
     }
     CHECK(rejected);
+
+    const int64_t valid_shape[] = {4};
+    rejected = false;
+    try {
+      (void)lmflow::ocl::Image::Allocate(nullptr, LMFLOW_DTYPE_F32, 1, valid_shape);
+    } catch (const std::invalid_argument& error) {
+      rejected = std::string(error.what()).find("context must not be null") != std::string::npos;
+    }
+    CHECK(rejected);
   }
 
   try {

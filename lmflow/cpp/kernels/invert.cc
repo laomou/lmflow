@@ -18,8 +18,12 @@ class InvertKernel : public lmflow::Kernel {
     lmflow::Packet p = cc.TakeInput(0);
     LMFlowBuffer src{};
     if (!p.AsBuffer(&src)) return LMFLOW_ERR_INVALID_ARG;
-    if (!lmflow_bufutil::is_cpu_buffer_with_data(src)) return LMFLOW_ERR_INVALID_ARG;
+    if (!lmflow_bufutil::is_cpu_buffer(src)) return LMFLOW_ERR_INVALID_ARG;
     if (src.dtype != LMFLOW_DTYPE_U8 || src.ndim < 2 || src.ndim > LMFLOW_MAX_DIMS)
+      return LMFLOW_ERR_INVALID_ARG;
+    int64_t count = 0;
+    if (!lmflow_bufutil::elem_count(src, &count) ||
+        !lmflow_bufutil::has_data_for_count(src, count))
       return LMFLOW_ERR_INVALID_ARG;
 
     // MakeMutableBuffer preserves external strides for an exclusive writable
@@ -38,10 +42,11 @@ class InvertKernel : public lmflow::Kernel {
       if (LMFlowStatus st = p.MakeMutableBuffer(&buf)) return st;
     }
     if (!lmflow::BufferIsContiguous(buf)) return LMFLOW_ERR_INVALID_ARG;
-    if (!lmflow_bufutil::is_cpu_buffer_with_data(buf)) return LMFLOW_ERR_INVALID_ARG;
+    if (!lmflow_bufutil::is_cpu_buffer(buf)) return LMFLOW_ERR_INVALID_ARG;
 
-    int64_t count = 0;
-    if (!lmflow_bufutil::elem_count(buf, &count)) return LMFLOW_ERR_INVALID_ARG;
+    if (!lmflow_bufutil::elem_count(buf, &count) ||
+        !lmflow_bufutil::has_data_for_count(buf, count))
+      return LMFLOW_ERR_INVALID_ARG;
     auto* bytes = static_cast<uint8_t*>(buf.data);
     for (int64_t i = 0; i < count; ++i)
       bytes[static_cast<size_t>(i)] = static_cast<uint8_t>(255 - bytes[static_cast<size_t>(i)]);

@@ -46,6 +46,11 @@ to each GitHub Release.
   include/subgraph expansion is depth-bounded. The schema now covers route predicates, port syntax,
   manual Block stages, executor names, input-policy limits, explicit null Option fields, and the
   documented local-validation boundary.
+- **Platform and backend boundaries.** Windows plugin loading searches each plugin directory for private
+  DLLs without using the current directory or raw PATH, and rejects ambiguous same-basename private DLLs
+  before load. OpenCL image allocation rejects a null context, numeric kernels accept valid zero-element
+  CPU buffers, and SumKernel emits its aggregate only on normal termination. NumPy zero-copy alias
+  responsibility and ambient floating-point rounding behavior are documented explicitly.
 
 ## [0.5.0] — 2026-12-18
 

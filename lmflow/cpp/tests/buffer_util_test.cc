@@ -155,7 +155,8 @@ void test_buffer_layout_validation() {
   int64_t count = -1;
   assert(lmflow_bufutil::elem_count(buffer, &count) && count == 6);
   assert(lmflow_bufutil::is_contiguous(buffer));
-  assert(lmflow_bufutil::is_cpu_buffer_with_data(buffer));
+  assert(lmflow_bufutil::is_cpu_buffer(buffer));
+  assert(lmflow_bufutil::has_data_for_count(buffer, 6));
   assert(!lmflow_bufutil::elem_count(buffer, nullptr));
 
   buffer.ndim = 0;
@@ -180,10 +181,15 @@ void test_buffer_layout_validation() {
   buffer.shape[1] = 3;
   buffer.strides[0] = 3;
   buffer.device = 1;
-  assert(!lmflow_bufutil::is_cpu_buffer_with_data(buffer));
+  assert(!lmflow_bufutil::is_cpu_buffer(buffer));
   buffer.device = LMFLOW_DEVICE_CPU;
+
   buffer.data = nullptr;
-  assert(!lmflow_bufutil::is_cpu_buffer_with_data(buffer));
+  assert(!lmflow_bufutil::has_data_for_count(buffer, 6));
+  buffer.shape[0] = 0;
+  assert(lmflow_bufutil::elem_count(buffer, &count) && count == 0);
+  assert(lmflow_bufutil::is_contiguous(buffer));
+  assert(lmflow_bufutil::has_data_for_count(buffer, count));
 }
 
 }  // namespace

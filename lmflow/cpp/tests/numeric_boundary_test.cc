@@ -41,6 +41,98 @@ lmflow::Packet MakeI64(std::initializer_list<int64_t> values) {
   return packet;
 }
 
+void ReleaseEmptyBuffer(void*) {}
+
+lmflow::Packet MakeEmptyCpuBuffer(int32_t dtype) {
+  LMFlowBuffer buffer{};
+  buffer.device = LMFLOW_DEVICE_CPU;
+  buffer.dtype = dtype;
+  buffer.ndim = 2;
+  buffer.shape[0] = 0;
+  buffer.shape[1] = 3;
+  buffer.strides[0] = 3 * static_cast<int64_t>(lmflow_dtype_size(dtype));
+  buffer.strides[1] = static_cast<int64_t>(lmflow_dtype_size(dtype));
+  return lmflow::Packet::AdoptBuffer(buffer, ReleaseEmptyBuffer, nullptr);
+}
+
+void TestEmptyCpuBuffers() {
+  struct BufferCase {
+    const char* name;
+    const char* options;
+    int32_t input_dtype;
+  };
+  const BufferCase cases[] = {
+      {"CastKernel", R"({"dtype":"f32"})", LMFLOW_DTYPE_F32},
+      {"AffineKernel", R"({"scale":2,"shift":1})", LMFLOW_DTYPE_F32},
+      {"ClampKernel", R"({"min":0,"max":1})", LMFLOW_DTYPE_F32},
+      {"InvertKernel", "{}", LMFLOW_DTYPE_U8},
+  };
+  for (const auto& item : cases) {
+    lmflow::KernelRunner runner(item.name);
+    Check(runner.set_options_json(item.options).ok(),
+          std::string(item.name) + " empty-buffer options failed");
+    Check(runner.initialize().ok() && runner.begin_run().ok(),
+          std::string(item.name) + " empty-buffer initialize failed");
+    Check(runner.add_input(0, MakeEmptyCpuBuffer(item.input_dtype)).ok(),
+          std::string(item.name) + " empty-buffer input failed");
+    Check(runner.process(0).ok(),
+          std::string(item.name) + " rejected a zero-element CPU buffer");
+    auto output = runner.try_next();
+    Check(output.has_value(), std::string(item.name) + " produced no empty output");
+    LMFlowBuffer buffer{};
+    Check(output->AsBuffer(&buffer),
+          std::string(item.name) + " empty output is not a buffer");
+    int64_t count = -1;
+    Check(lmflow_bufutil::elem_count(buffer, &count) && count == 0,
+          std::string(item.name) + " empty output has the wrong element count");
+    Check(runner.end_run().ok() && runner.shutdown().ok(),
+          std::string(item.name) + " empty-buffer cleanup failed");
+  }
+
+  lmflow::KernelRunner runner("ReduceKernel");
+  Check(runner.set_options_json(R"({"op":"sum"})").ok(),
+        "ReduceKernel empty-buffer options failed");
+  Check(runner.initialize().ok() && runner.begin_run().ok(),
+        "ReduceKernel empty-buffer initialize failed");
+  Check(runner.add_input(0, MakeEmptyCpuBuffer(LMFLOW_DTYPE_F32)).ok(),
+        "ReduceKernel empty-buffer input failed");
+  Check(runner.process(0).ok(),
+        "ReduceKernel rejected a zero-element CPU buffer");
+  auto output = runner.try_next();
+  Check(output.has_value(), "ReduceKernel produced no empty reduction");
+  double value = -1.0;
+  Check(output->AsF64(&value) && value == 0.0,
+        "ReduceKernel empty reduction must be zero");
+  Check(runner.end_run().ok() && runner.shutdown().ok(),
+        "ReduceKernel empty-buffer cleanup failed");
+}
+
+void TestSumTerminationOutput() {
+  const uint32_t kinds[] = {LMFLOW_TERMINATION_NORMAL, LMFLOW_TERMINATION_ERROR,
+                            LMFLOW_TERMINATION_CANCELLED};
+  for (uint32_t kind : kinds) {
+    lmflow::KernelRunner runner("SumKernel");
+    Check(runner.initialize().ok() && runner.begin_run().ok(),
+          "SumKernel termination test failed to initialize");
+    Check(runner.add_input(0, lmflow::Packet::FromI64(7)).ok(),
+          "SumKernel termination test input failed");
+    Check(runner.process(0).ok(), "SumKernel termination test process failed");
+    Check(runner.end_run(kind, kind == LMFLOW_TERMINATION_ERROR ? "injected" : nullptr).ok(),
+          "SumKernel termination test end_run failed");
+    auto output = runner.try_next();
+    if (kind == LMFLOW_TERMINATION_NORMAL) {
+      Check(output.has_value(), "SumKernel normal termination produced no aggregate");
+      int64_t value = 0;
+      Check(output->AsI64(&value) && value == 7,
+            "SumKernel normal termination aggregate is wrong");
+    } else {
+      Check(!output.has_value(),
+            "SumKernel published an aggregate for abnormal termination");
+    }
+    Check(runner.shutdown().ok(), "SumKernel termination test shutdown failed");
+  }
+}
+
 void TestClampRoundBoundaries() {
   const double nan = std::numeric_limits<double>::quiet_NaN();
   const double inf = std::numeric_limits<double>::infinity();
@@ -386,6 +478,8 @@ int main() {
   try {
     TestClampRoundBoundaries();
     TestCheckedArithmetic();
+    TestEmptyCpuBuffers();
+    TestSumTerminationOutput();
     TestStringifyKernel();
     TestFilterTimestampOverflow();
     TestScaleOverflow();

@@ -147,8 +147,13 @@ unresolved for the host to supply:
 | Windows | `.dll` | Link against the `lmflow.exe` import library (`lmflow_cli.lib` beside the CLI when built by CMake). Plugins need the matching MSVC runtime. |
 
 On Linux, a plugin compiled with a different C++ standard library ABI from the host is not safe.
-On Windows, do not place another `lmflow*.dll` in the plugin search path. Keep each plugin and its
-own dependencies in an explicitly trusted installation directory.
+On Windows, the CLI loads an absolute plugin path with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`: private dependencies are searched beside that plugin, while the
+working directory and raw `PATH` entries are not added. Keep each plugin and its own dependencies in
+an explicitly trusted installation directory. Before loading, the CLI also rejects a plugin set whose
+directories contain different DLL files with the same basename, because Windows can otherwise bind
+both plugins to the first same-named module already loaded. Rename private dependencies or move the
+plugins into separate processes when they need incompatible same-named DLLs.
 
 ## ABI and failure behavior
 
@@ -189,7 +194,11 @@ ctest --test-dir build -R 'kernel_plugin_cli|plugin_batch_rollback_recovery|pyth
 The CLI integration test builds real shared-library fixtures and covers default discovery,
 `LMFLOW_KERNEL_PATH`, working-directory exclusion, canonical-path deduplication, graph execution,
 custom C++ packet types, independent plugins loaded together, ABI mismatch, missing entry points, and
-duplicate registration. Rust plugin tests also compile and load real C DSOs through the production loader, verify atomic publication and duplicate rollback, and prove a failed load remains retained and callable.
+duplicate registration. On Windows, `windows_plugin_private_dependency` additionally verifies that a
+private dependency beside the plugin wins over a same-named working-directory decoy and that two
+plugin directories with different same-named dependencies are rejected before loading. Rust plugin
+tests also compile and load real C DSOs through the production loader, verify atomic publication and
+duplicate rollback, and prove a failed load remains retained and callable.
 
 The batch rollback/recovery test uses the public batch C ABI with real DSOs. It forces duplicate
 kernel validation to fail after a custom type and kernel were staged, verifies whole-batch rollback

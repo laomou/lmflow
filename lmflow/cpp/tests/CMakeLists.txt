@@ -239,6 +239,52 @@ if(LMFLOW_BUILD_CLI)
                  APPEND PROPERTY SUFFIX ".dylib")
   endif()
 
+  if(WIN32)
+    set(_windows_plugin_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/windows_plugin_fixtures")
+    file(MAKE_DIRECTORY "${_windows_plugin_fixture_dir}/private"
+                     "${_windows_plugin_fixture_dir}/decoy")
+
+    add_library(lmflow_plugin_windows_dep SHARED
+      "${CMAKE_CURRENT_SOURCE_DIR}/kernels/windows_private_dep.cc")
+    set_target_properties(lmflow_plugin_windows_dep PROPERTIES
+      PREFIX ""
+      OUTPUT_NAME "lmflow_plugin_windows_dep"
+      RUNTIME_OUTPUT_DIRECTORY "${_windows_plugin_fixture_dir}/private"
+      ARCHIVE_OUTPUT_DIRECTORY "${_windows_plugin_fixture_dir}/dep-lib")
+    target_include_directories(lmflow_plugin_windows_dep PRIVATE "${LMFLOW_SRC}/include")
+
+    add_library(lmflow_plugin_windows_dep_decoy SHARED
+      "${CMAKE_CURRENT_SOURCE_DIR}/kernels/windows_private_dep.cc")
+    target_compile_definitions(lmflow_plugin_windows_dep_decoy PRIVATE
+      LMFLOW_WINDOWS_DEP_VALUE=99)
+    set_target_properties(lmflow_plugin_windows_dep_decoy PROPERTIES
+      PREFIX ""
+      OUTPUT_NAME "lmflow_plugin_windows_dep"
+      RUNTIME_OUTPUT_DIRECTORY "${_windows_plugin_fixture_dir}/decoy"
+      ARCHIVE_OUTPUT_DIRECTORY "${_windows_plugin_fixture_dir}/decoy-lib")
+    target_include_directories(lmflow_plugin_windows_dep_decoy PRIVATE "${LMFLOW_SRC}/include")
+
+    add_library(lmflow_plugin_windows_private MODULE
+      "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_windows_private.cc")
+    target_link_libraries(lmflow_plugin_windows_private PRIVATE lmflow_plugin_windows_dep)
+    set_target_properties(lmflow_plugin_windows_private PROPERTIES
+      PREFIX ""
+      OUTPUT_NAME "lmflow_plugin_windows_private"
+      RUNTIME_OUTPUT_DIRECTORY "${_windows_plugin_fixture_dir}/private"
+      LIBRARY_OUTPUT_DIRECTORY "${_windows_plugin_fixture_dir}/private")
+    target_include_directories(lmflow_plugin_windows_private PRIVATE "${LMFLOW_SRC}/include")
+
+    add_test(NAME windows_plugin_private_dependency
+      COMMAND "${CMAKE_COMMAND}"
+              "-DCLI=${_lmflow_cli_binary}"
+              "-DPLUGIN=$<TARGET_FILE:lmflow_plugin_windows_private>"
+              "-DDEP=$<TARGET_FILE:lmflow_plugin_windows_dep>"
+              "-DDECOY=$<TARGET_FILE:lmflow_plugin_windows_dep_decoy>"
+              "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/windows_plugin_dependency_test"
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/windows_plugin_dependency_test.cmake")
+    set_tests_properties(windows_plugin_private_dependency PROPERTIES LABELS "cli;plugins;windows")
+  endif()
+
   add_test(NAME kernel_plugin_cli
     COMMAND "${CMAKE_COMMAND}"
             "-DCLI=${_lmflow_cli_binary}"
