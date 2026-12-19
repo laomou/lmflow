@@ -277,7 +277,8 @@ LMFlowPacket lmflow_packet_new_buffer(int32_t ndim, const int64_t* shape, int32_
  * buffer 池复用同尺寸存储(池有界,超出容量时正常释放);复用不会改变未初始化语义。
  * 调用方必须在 clone、send、emit、as_buffer 或其它任何读取/共享操作前写满全部字节。
  * 未写满即移交或读取该 Packet 的行为未定义。仅应用于输出会被完整覆写的算子；
- * 需要确定的初始值时继续使用 lmflow_packet_new_buffer。 */
+ * 需要确定的初始值时继续使用 lmflow_packet_new_buffer。
+ * out 必须非 NULL;为 NULL 时返回空 Packet、不分配存储并设置 lmflow_last_error。 */
 LMFlowPacket lmflow_packet_new_buffer_uninit(int32_t ndim, const int64_t* shape, int32_t dtype,
                                              int64_t ts, LMFlowBuffer* out);
 
