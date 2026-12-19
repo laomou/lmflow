@@ -1,4 +1,6 @@
 use std::alloc::{alloc, dealloc, Layout};
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
@@ -65,6 +67,21 @@ thread_local! {
     static ACTIVE_BUFFER_POOL: RefCell<Option<Arc<BufferPool>>> = const { RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static ALLOCATION_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_allocation_attempts_for_test() {
+    ALLOCATION_ATTEMPTS.with(|attempts| attempts.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn allocation_attempts_for_test() -> usize {
+    ALLOCATION_ATTEMPTS.with(Cell::get)
+}
+
 pub(crate) struct BufferPoolGuard(Option<Arc<BufferPool>>);
 
 pub(crate) fn enter(pool: Arc<BufferPool>) -> BufferPoolGuard {
@@ -83,6 +100,9 @@ pub(crate) fn active() -> Option<Arc<BufferPool>> {
 }
 
 pub(crate) fn allocate(layout: Layout) -> Option<(BufferAllocation, Option<Arc<BufferPool>>)> {
+    #[cfg(test)]
+    ALLOCATION_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
+
     let pool = active();
     let allocation = pool.as_ref().map_or_else(
         || BufferAllocation {
