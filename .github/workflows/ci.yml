@@ -310,6 +310,10 @@ jobs:
         run: |
           cmake --build build/python-ci --target python_embedded_reinitialize_test -j
           ctest --test-dir build/python-ci -R '^python_embedded_reinitialize$' --output-on-failure
+      - name: FFmpeg runtime symbol isolation regression
+        run: |
+          cmake --build build/python-ci --target ffmpeg_runtime_isolation_test -j
+          ctest --test-dir build/python-ci -R '^ffmpeg_runtime_isolation$' --output-on-failure
       - name: Verify optional FFmpeg plugin loading
         run: |
           python - <<'PY'

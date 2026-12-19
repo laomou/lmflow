@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #ifndef LMFLOW_FFMPEG_RUNTIME_NO_ALIASES
 #define LMFLOW_FFMPEG_RUNTIME_NO_ALIASES
 #endif
@@ -70,12 +74,26 @@ std::vector<std::string> SearchDirectories() {
   return dirs;
 }
 
+int LibraryOpenFlags() {
+  int flags = RTLD_NOW | RTLD_LOCAL;
+#if defined(__GLIBC__) && defined(RTLD_DEEPBIND)
+  // RTLD_LOCAL prevents publication into the process-wide scope, but glibc
+  // still gives already-global symbols precedence over this dependency group.
+  // Deep binding keeps FFmpeg's internal references on the exact libraries
+  // selected above instead of a host application's other FFmpeg ABI. macOS
+  // uses a two-level namespace, so RTLD_LOCAL is sufficient there.
+  flags |= RTLD_DEEPBIND;
+#endif
+  return flags;
+}
+
 void* OpenLibrary(const LibrarySpec& spec, std::string* attempted) {
   const std::string name = LibraryName(spec);
+  const int flags = LibraryOpenFlags();
   for (const auto& dir : SearchDirectories()) {
     const std::string path = dir + "/" + name;
     dlerror();
-    if (void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+    if (void* handle = dlopen(path.c_str(), flags)) {
       return handle;
     }
     if (attempted) {
@@ -89,7 +107,7 @@ void* OpenLibrary(const LibrarySpec& spec, std::string* attempted) {
     }
   }
   dlerror();
-  void* handle = dlopen(name.c_str(), RTLD_NOW | RTLD_GLOBAL);
+  void* handle = dlopen(name.c_str(), flags);
   if (attempted) {
     *attempted += name;
     if (const char* error = dlerror()) {

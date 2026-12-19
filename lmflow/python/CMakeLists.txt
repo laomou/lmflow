@@ -56,6 +56,40 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
   set_tests_properties(python_embedded_reinitialize PROPERTIES
     LABELS "python;lifecycle"
     ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:_lmflow>")
+
+  if(_lmflow_build_python_ffmpeg_plugins)
+    # Compile the same native loader used by the extension. This test must not
+    # link FFmpeg itself: it preloads a conflicting ABI and verifies the runtime
+    # loader neither uses nor publishes those overlapping symbols.
+    add_executable(ffmpeg_runtime_isolation_test
+      tests/ffmpeg_runtime_isolation_test.cc
+      "${LMFLOW_SRC}/python/src/kernel_plugin.cc")
+    target_include_directories(ffmpeg_runtime_isolation_test PRIVATE "${LMFLOW_SRC}")
+    target_link_libraries(ffmpeg_runtime_isolation_test
+      PRIVATE lmflow::core ${CMAKE_DL_LIBS})
+    add_library(lmflow_ffmpeg_runtime_conflict MODULE
+      tests/fixtures/ffmpeg_runtime_conflict.cc)
+    add_library(lmflow_ffmpeg_runtime_consumer MODULE
+      tests/fixtures/ffmpeg_runtime_consumer.cc)
+    add_dependencies(ffmpeg_runtime_isolation_test flow_engine
+      lmflow_python_cpp_plugin lmflow_ffmpeg_audio_plugin
+      lmflow_ffmpeg_video_plugin lmflow_ffmpeg_runtime_conflict
+      lmflow_ffmpeg_runtime_consumer)
+    if(APPLE)
+      target_link_options(lmflow_ffmpeg_runtime_consumer PRIVATE
+        "-Wl,-undefined,dynamic_lookup")
+    elseif(UNIX)
+      target_link_options(lmflow_ffmpeg_runtime_consumer PRIVATE "-Wl,-z,lazy")
+    endif()
+
+    add_test(NAME ffmpeg_runtime_isolation
+      COMMAND ffmpeg_runtime_isolation_test
+        "$<TARGET_FILE_DIR:lmflow_python_cpp_plugin>"
+        "$<TARGET_FILE:lmflow_ffmpeg_runtime_conflict>"
+        "$<TARGET_FILE:lmflow_ffmpeg_runtime_consumer>")
+    set_tests_properties(ffmpeg_runtime_isolation PROPERTIES
+      LABELS "python;ffmpeg;loader")
+  endif()
 endif()
 
 # 装进 wheel 的 lmflow 包:scikit-build-core 把 install 产物打进 wheel 的 lmflow/。
