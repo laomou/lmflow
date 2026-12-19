@@ -13,6 +13,7 @@ class VideoEncodeKernel : public lmflow::Kernel {
   }
 
   lmflow::Status BeginRun(lmflow::Context& cc) override {
+    encoder_.reset();
     const char* format = nullptr;
     if (cc.RequireOption("format", &format) != LMFLOW_OK || !format || !*format)
       return cc.Fail("VideoEncode requires option format");

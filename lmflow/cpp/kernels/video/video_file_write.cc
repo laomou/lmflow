@@ -22,6 +22,8 @@ class VideoFileWriteKernel : public lmflow::Kernel {
       return cc.Fail("options.path is required for VideoFileWrite");
     path_ = path;
     const bool append = cc.OptionBool("append", false);
+    if (output_.is_open()) output_.close();
+    output_.clear();
     output_.open(path_, std::ios::binary | (append ? std::ios::app : std::ios::trunc));
     if (!output_)
       return cc.Fail(("VideoFileWrite: cannot open file for writing: " + path_).c_str());
@@ -42,11 +44,22 @@ class VideoFileWriteKernel : public lmflow::Kernel {
   }
 
   lmflow::Status EndRun(lmflow::Context& cc) override {
-    if (output_.is_open()) {
-      output_.flush();
-      if (!output_) return cc.Fail("VideoFileWrite: failed to flush output file");
-      output_.close();
-    }
+    if (!output_.is_open()) return lmflow::Status::Ok();
+    output_.flush();
+    const bool flushed = static_cast<bool>(output_);
+    output_.close();
+    const bool closed = static_cast<bool>(output_);
+    if (!flushed)
+      return cc.Fail("VideoFileWrite: failed to flush output file");
+    if (!closed)
+      return cc.Fail("VideoFileWrite: failed to close output file");
+    return lmflow::Status::Ok();
+  }
+
+  lmflow::Status Shutdown(lmflow::Context& cc) override {
+    if (!output_.is_open()) return lmflow::Status::Ok();
+    output_.close();
+    if (!output_) return cc.Fail("VideoFileWrite: failed to close output file");
     return lmflow::Status::Ok();
   }
 

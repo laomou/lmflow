@@ -13,6 +13,8 @@ class AudioEncodeKernel : public lmflow::Kernel {
   }
 
   lmflow::Status BeginRun(lmflow::Context& cc) override {
+    encoder_.reset();
+    has_frames_ = false;
     const char* format = nullptr;
     if (cc.RequireOption("format", &format) != LMFLOW_OK || !format || !*format)
       return cc.Fail("AudioEncode requires option format");

@@ -201,6 +201,8 @@ class MediaMuxKernel : public lmflow::Kernel {
   }
 
   lmflow::Status BeginRun(lmflow::Context &cc) override {
+    std::vector<uint8_t>().swap(video_bytes_);
+    std::vector<uint8_t>().swap(audio_bytes_);
     const std::string format(cc.OptionStr("format", "mp4"));
     if (format != "mp4")
       return cc.Fail(("MediaMux option format must be mp4, got " + format).c_str());
@@ -226,17 +228,21 @@ class MediaMuxKernel : public lmflow::Kernel {
   }
 
   lmflow::Status EndRun(lmflow::Context &cc) override {
+    std::vector<uint8_t> video_bytes;
+    std::vector<uint8_t> audio_bytes;
+    video_bytes.swap(video_bytes_);
+    audio_bytes.swap(audio_bytes_);
     if (cc.TerminationKind() != LMFLOW_TERMINATION_KIND_NORMAL)
       return lmflow::Status::Ok();
-    if (video_bytes_.empty())
+    if (video_bytes.empty())
       return cc.Fail("MediaMux requires a non-empty video input on port 0");
-    if (audio_bytes_.empty())
+    if (audio_bytes.empty())
       return cc.Fail("MediaMux requires a non-empty audio input on port 1");
 
     std::vector<uint8_t> output_bytes;
     std::string error;
     int64_t packet_count = 0;
-    if (!Mux(video_bytes_, audio_bytes_, &output_bytes, &packet_count, &error))
+    if (!Mux(video_bytes, audio_bytes, &output_bytes, &packet_count, &error))
       return cc.Fail(("MediaMux: " + error).c_str());
     lmflow::Packet packet =
         lmflow::ffmpeg::MakeBytesPacket(output_bytes).At(LMFLOW_TS_POST_STREAM);

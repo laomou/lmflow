@@ -43,6 +43,8 @@ class ImageSequenceReadKernel : public lmflow::Kernel {
       return cc.Fail(error.c_str());
     }
     next_index_ = start_;
+    frames_read_ = 0;
+    done_ = false;
     return lmflow::Status::Ok();
   }
 

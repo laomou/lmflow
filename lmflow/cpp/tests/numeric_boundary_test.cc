@@ -260,6 +260,38 @@ void TestSumOverflow() {
   }
 }
 
+void TestRangeSourceAndSumReset() {
+  lmflow::Graph graph = lmflow::Graph::from_yaml(R"(
+    nodes:
+      - name: range
+        kernel: RangeSourceKernel
+        output_ports: [value]
+        options: {count: 4}
+      - name: sum
+        kernel: SumKernel
+        input_ports: [value]
+        output_ports: [total]
+    input_ports: []
+    output_ports: [total]
+  )");
+  lmflow::Poller poller = graph.add_poller("total");
+  const auto run = [&](int64_t expected_sum, const char* name) {
+    Check(graph.start().ok(), std::string(name) + " start failed");
+    Check(graph.finish().ok(), std::string(name) + " finish failed");
+    auto output = poller.next_timeout(5000);
+    Check(output.has_value(), std::string(name) + " produced no sum");
+    int64_t value = 0;
+    Check(output->AsI64(&value), std::string(name) + " output is not I64");
+    Check(value == expected_sum, std::string(name) + " retained prior-session state");
+    Check(!poller.next_timeout(0).has_value(),
+          std::string(name) + " produced more than one sum");
+  };
+
+  run(6, "first RangeSource/Sum run");
+  Check(graph.reset().ok(), "RangeSource/Sum graph reset failed");
+  run(6, "second RangeSource/Sum run");
+}
+
 void TestFeedbackAddOverflow() {
   const std::pair<int64_t, int64_t> cases[] = {
       {std::numeric_limits<int64_t>::max(), 1},
@@ -360,6 +392,7 @@ int main() {
     TestZipOverflow();
     TestBatchSumOverflow();
     TestSumOverflow();
+    TestRangeSourceAndSumReset();
     TestFeedbackAddOverflow();
     TestCastIntegerBoundaries();
     TestClampPreservesI64Endpoints();

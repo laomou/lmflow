@@ -41,6 +41,7 @@ class ImageSequenceWriteKernel : public lmflow::Kernel {
     quality_ = cc.OptionI64("quality", 90);
     if (quality_ < 1 || quality_ > 100)
       return cc.Fail("ImageSequenceWrite options.quality must be in [1, 100]");
+    exhausted_ = false;
     return lmflow::Status::Ok();
   }
 
