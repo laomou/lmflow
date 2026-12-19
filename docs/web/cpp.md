@@ -1233,7 +1233,7 @@ namespace lmflow {
 int      CvDepth(int32_t dtype);
 int32_t  DtypeFromCv(int cv_depth);
 cv::Mat  CvWrap(const LMFlowBuffer& b);                 // zero-copy, no ownership
-const cv::Mat CvView(const Packet& pkt);                // read-only zero-copy view
+const cv::Mat CvView(const Packet& pkt);                // zero-copy; read-only by caller contract
 LMFlowStatus  CvMutable(Packet& pkt, cv::Mat* out);     // writable; copies only if shared
 Packet   NewMatPacket(int rows, int cols, int channels, int32_t dtype, cv::Mat* out);
 Packet   PacketFromMat(const cv::Mat& m);               // copies m into a new packet
@@ -1249,6 +1249,12 @@ zero row strides on non-empty views, transposed/planar layouts, column padding, 
 shapes or channel counts are rejected with `std::invalid_argument`. `PacketFromMat` accepts only
 2-D Mats. `CvMutable` and `NewMatPacket` reject a null output pointer; `NewMatPacket` throws
 `std::runtime_error` if engine allocation fails, before touching the output Mat.
+
+`CvView` is a zero-copy view whose read-only behavior is a **caller contract**, not a type-system or
+runtime guarantee. A `const cv::Mat` makes the Mat header const; it does not make the pixel storage
+const, and `cv::Mat::data` remains `uchar*`. Never write through `CvView().data`, `const_cast`, or
+another mutable alias. Such writes bypass Packet copy-on-write and can corrupt every packet sharing
+the allocation. Use `CvMutable` for all writes; it copies first when the packet is shared.
 
 Use `AdoptMat(std::move(mat))` when an existing OpenCV allocation should enter the graph without
 copying. It retains a `cv::Mat` header, so normal Mats and non-contiguous ROIs remain alive through

@@ -13,8 +13,16 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 #include "lmflow/opencv.hpp"
+
+using CvViewResult =
+    decltype(lmflow::CvView(std::declval<const lmflow::Packet&>()));
+static_assert(
+    std::is_same_v<CvViewResult, const cv::Mat>,
+    "CvView is a caller-discipline read-only view; writes require CvMutable");
 
 #define CHECK(condition)                                                        \
   do {                                                                          \
@@ -179,9 +187,10 @@ int main() {
     buffer.strides[0] = 12;
     buffer.strides[1] = 1;
     lmflow::Packet packet = AdoptExternalBuffer(buffer);
-    cv::Mat view = lmflow::CvView(packet);
+    storage[12 + 3] = 31;
+    const cv::Mat view = lmflow::CvView(packet);
     CHECK(view.rows == 2 && view.cols == 4 && view.step[0] == 12);
-    view.at<uint8_t>(1, 3) = 31;
+    CHECK(view.at<uint8_t>(1, 3) == 31);
     cv::Mat mutable_view;
     CHECK(lmflow::CvMutable(packet, &mutable_view) == LMFLOW_OK);
     CHECK(mutable_view.step[0] == 12);
@@ -354,6 +363,29 @@ int main() {
                  std::string::npos;
     }
     CHECK(rejected);
+  }
+
+  // 21) CvView 的只读是调用方契约:它仍别名原始存储,写入必须走 CvMutable 的 CoW。
+  {
+    cv::Mat original;
+    lmflow::Packet packet =
+        lmflow::NewMatPacket(2, 2, 1, LMFLOW_DTYPE_U8, &original);
+    original.setTo(11);
+    const uint8_t* original_address = original.data;
+
+    const cv::Mat read_only = lmflow::CvView(packet);
+    CHECK(read_only.data == original_address);
+
+    lmflow::Packet shared = packet.Clone();
+    cv::Mat writable;
+    CHECK(lmflow::CvMutable(packet, &writable) == LMFLOW_OK);
+    CHECK(writable.data != read_only.data);
+    writable.at<uint8_t>(0, 0) = 99;
+
+    // 旧只读视图和 shared 都仍指向原 allocation,不能被 CvMutable 的写入污染。
+    CHECK(read_only.at<uint8_t>(0, 0) == 11);
+    CHECK(lmflow::CvView(shared).at<uint8_t>(0, 0) == 11);
+    CHECK(lmflow::CvView(packet).at<uint8_t>(0, 0) == 99);
   }
 
   std::printf("all lmflow OpenCV adapter tests passed\n");

@@ -5,8 +5,12 @@
  * 引擎与 flow.h / flow.hpp 均不依赖 OpenCV,所以没装 OpenCV 也能编译整个 core。
  *
  * 只读 vs 可写(对应 payload 的不可变共享 + CoW 语义):
- *   CvView(pkt)        -> const cv::Mat   只读视图,零拷贝
+ *   CvView(pkt)        -> const cv::Mat   零拷贝只读视图(调用方自律)
  *   CvMutable(pkt,&m)  -> 可写 cv::Mat    独占则零拷贝,被共享才复制
+ *
+ * 注意:const cv::Mat 只约束 header,不约束像素存储;cv::Mat::data 仍是 uchar*。
+ * 因此 CvView 的只读是调用方契约,不是类型系统或运行时强制。需要写入时必须使用
+ * CvMutable,不能通过 CvView 的 data、const_cast 或其他 alias 绕过 CoW。
  *
  * 就地改写的标准写法(线性管线全程零拷贝):
  *   lmflow::Status Process(lmflow::Context& cc) override {
@@ -125,7 +129,11 @@ inline cv::Mat CvWrap(const LMFlowBuffer& b) {
                  static_cast<size_t>(b.strides[0]));
 }
 
-/// 输入包的**只读**视图(零拷贝)。非缓冲包抛异常(会被糖层蹦床转成错误码)。
+/// 输入包的零拷贝视图(非缓冲包抛异常,会被糖层蹦床转成错误码)。
+///
+/// 只读是调用方契约:const cv::Mat 不会把像素存储变成 const,cv::Mat::data 仍为
+/// uchar*,通过它或 const_cast 写入会绕过 Packet 的 CoW。需要写入时必须使用
+/// CvMutable;不得通过本视图的任何可变 alias 修改像素。
 inline const cv::Mat CvView(const Packet& pkt) {
   LMFlowBuffer b{};
   if (!pkt.AsBuffer(&b)) throw std::invalid_argument("flow: input is not an LMFlowBuffer packet");
