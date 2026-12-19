@@ -1,2 +1,2 @@
-// Test-only shared library without the LMFlow plugin entry points.
-extern "C" int lmflow_test_not_a_plugin() { return 0; }
+// Test-only shared library with the ABI marker but without the registration entry point.
+extern "C" unsigned int lmflow_kernel_plugin_abi_version() { return 3; }

@@ -320,22 +320,28 @@ fn validate_private_dll_basenames(paths: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
-fn load_one(path: &Path) -> Result<(), String> {
+fn load_one(path: &Path) -> Result<bool, String> {
     let library = Arc::new(open_plugin_library(path)?);
     // dlopen runs constructors. Retain the DSO before resolving symbols or calling plugin code,
     // since constructors/ABI probes must not be able to leave registry pointers into an unloaded DSO.
     retain_plugin_library(Arc::clone(&library));
 
-    let abi_version = unsafe {
-        *library
-            .get::<AbiVersionFn>(b"lmflow_kernel_plugin_abi_version\0")
-            .map_err(|error| {
-                format!(
+    let abi_version =
+        match unsafe { library.get::<AbiVersionFn>(b"lmflow_kernel_plugin_abi_version\0") } {
+            Ok(symbol) => *symbol,
+            Err(error) => {
+                // Windows plugin directories may also contain private dependency DLLs. They are
+                // loaded and retained above, but only DLLs exporting the plugin ABI marker are
+                // registration candidates. Other platforms keep strict missing-entrypoint errors.
+                if cfg!(windows) {
+                    return Ok(false);
+                }
+                return Err(format!(
                     "kernel plugin {} does not export lmflow_kernel_plugin_abi_version: {error}",
                     path.display()
-                )
-            })?
-    };
+                ));
+            }
+        };
     let version =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { abi_version() }))
             .map_err(|_| {
@@ -403,7 +409,7 @@ fn load_one(path: &Path) -> Result<(), String> {
         ));
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// Version negotiation completes before the plugin registration callback or any kernel
@@ -414,7 +420,9 @@ pub fn load_kernel_plugins() -> Result<PluginLibraries, String> {
     validate_private_dll_basenames(&paths)?;
     let staging_guard = StagingGuard::begin()?;
     for path in paths {
-        load_one(&path)?;
+        if !load_one(&path)? {
+            continue;
+        }
     }
 
     let staging = staging_guard.finish();

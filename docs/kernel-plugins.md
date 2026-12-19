@@ -29,7 +29,11 @@ non-recursive, scans the executable-adjacent directory before `LMFLOW_KERNEL_PAT
 for deterministic order, and canonicalizes paths so the same file is not loaded twice. The current
 working directory is **never** searched. A missing plugin directory is ignored; an unreadable
 directory, missing entry point, ABI mismatch, or registration error fails the command with exit code
-1 before graph execution.
+1 before graph execution. On Windows, a DLL that does not export
+`lmflow_kernel_plugin_abi_version` is treated as a private dependency: it is loaded and retained but
+not registered. A DLL that exports the marker must also export
+`lmflow_kernel_plugin_register`; otherwise discovery fails. Other platforms require every discovered
+shared library to be a plugin.
 
 Plugin handles are owned by a process-wide PluginManager and remain loaded until the CLI exits.
 There is no unload API. The CLI stages every discovered plugin's kernel and custom-type callbacks

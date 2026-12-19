@@ -250,7 +250,7 @@ Not completed:
 | OpenCL | POCL CI; local no-device/failure tests; null-context and empty-buffer regressions | CPU ICD is not physical GPU qualification. External queue interop, in-flight teardown, mapping flags, and real GPU/driver behavior remain incomplete. |
 | Vulkan | Local adapter suite and CI Vulkan job; v5 callback migration | No physical GPU qualification in this snapshot. Software Vulkan must not be reported as GPU coverage. |
 | OpenCV | CI adapter/consumer/Python CV job | Local optional CV tests were skipped when the extension lacked OpenCV; no new independent adapter audit here. |
-| Windows plugins | GNU cross-check, MSVC CI, new private-dependency fixture | Fixture proves DLL-load-dir selection, CWD-decoy resistance, kernel execution, and duplicate-basename rejection once CI runs. No local Windows execution was available. |
+| Windows plugins | GNU cross-check, MSVC CI, new private-dependency fixture | Fixture covers DLL-load-dir selection, CWD-decoy resistance, kernel execution, private-dependency discovery, and duplicate-basename rejection once CI runs. No local Windows execution was available. |
 | Android / iOS | CI cross-builds; Android Vulkan API 31 link check | Compile/link evidence only; no device execution. |
 | macOS | CI native core/plugin tests | No local macOS execution in this snapshot. |
 
@@ -258,8 +258,8 @@ Not completed:
 
 | Issue | Classification | Current evidence |
 |---|---|---|
-| #380 | Defect fixed in this branch | Windows loader uses explicit safe search flags; private-dependency fixture added |
-| #381 | Defect mitigated by enforced policy | Windows loader rejects duplicate private DLL basenames before load; fixture added |
+| #380 | Defect fixed in this branch | Windows loader uses explicit safe search flags; markerless DLLs are retained as private dependencies; fixture added |
+| #381 | Defect mitigated by enforced policy | Windows loader rejects duplicate private DLL basenames before load; marked DLLs missing the register entrypoint still fail; fixture added |
 | #368 | Defect fixed in this branch | Null OpenCL image context rejected before dereference; regression added |
 | #373 | Defect fixed in this branch | Zero-element CPU buffers accept null data; Cast/Affine/Clamp/Reduce/Invert regressions added |
 | #376 | Defect fixed in this branch | Sum emits only for normal termination; normal/error/cancel regression added |
@@ -277,6 +277,7 @@ Not completed:
 - Windows GNU target `cargo check`: passed.
 - Windows fixture `.cc` syntax compilation: passed.
 - Repeated regressions: numeric boundary, buffer utility, OpenCL failure, and NumPy adoption each 20/20.
+- Post-fix Windows loader regression: full Rust core/CLI tests, fmt, Clippy, CTest 27/27 (4 OpenCL device skips), and Windows GNU `cargo check` passed.
 - Targeted C++ ASan/UBSan: 3/3 passed.
 
 ## CI and portability assessment
