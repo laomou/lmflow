@@ -17,7 +17,8 @@ std::string g_fault_kind;
 
 bool valid_fault_stage(const std::string& stage) {
   return stage == "create" || stage == "destroy" || stage == "contract" ||
-         stage == "open" || stage == "process" || stage == "close" ||
+         stage == "initialize" || stage == "begin_run" || stage == "process" ||
+         stage == "end_run" || stage == "shutdown" ||
          stage == "numpy.release" || stage == "observer" || stage == "wakeup" ||
          stage == "log";
 }

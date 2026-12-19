@@ -32,7 +32,7 @@ class PyResizeKernel(lmflow.Kernel):
         c.input_set_any(0)
         c.output_set_any(0)
 
-    def open(self, cc):
+    def initialize(self, cc):
         self.width = cc.option_int("width", 320)
         self.height = cc.option_int("height", 240)
 

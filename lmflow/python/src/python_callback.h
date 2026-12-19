@@ -191,7 +191,7 @@ R run_value(const char* stage, const char* context, F&& fn, R fallback) {
                      std::forward<F>(fn));
 }
 
-// Kernel open/process/close callbacks translate failures into the engine context.
+// Kernel lifecycle callbacks translate failures into the engine context.
 template <typename F>
 LMFlowStatus run_status(const char* stage, LMFlowContext* context, F&& fn) {
   static_assert(std::is_same_v<decltype(fn()), LMFlowStatus>,

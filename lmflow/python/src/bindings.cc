@@ -3,12 +3,12 @@
  *
  * 公开调用走 include/flow.h 这一层 C ABI,和 C++ 算子走同一条路 ——
  * 引擎对「算子是什么语言写的」一无所知。绑定另用两个仓内私有符号获取图身份与
- * 关闭状态;它们不进入稳定 flow.h / C ABI v4。
+ * 关闭状态;它们不进入稳定 flow.h / C ABI v5。
  *
  * 三件必须处理对的事:
  *
  *  1. **GIL**
- *     - 算子的 open/process/close 由引擎线程回调 → 进入 Python 前必须 acquire;
+ *     - 算子的 initialize/begin_run/process/end_run/shutdown 由引擎线程回调 → 进入 Python 前必须 acquire;
  *     - 宿主侧一切可能阻塞的接口(wait_done / poller.next / send / graph 析构)
  *       必须 release,否则引擎线程拿不到 GIL,直接死锁。
  *
@@ -47,7 +47,7 @@
 #include "python_callback.h"
 
 // In-repository binding interface. These symbols are intentionally absent from the
-// stable public flow.h / C ABI v4; only this bundled adapter may call them.
+// stable public flow.h / C ABI v5; only this bundled adapter may call them.
 extern "C" LMFlowStatus lmflow_internal_graph_close(LMFlowGraph* graph);
 extern "C" int lmflow_internal_is_graph_callback(LMFlowGraph* graph);
 
@@ -540,7 +540,7 @@ class Context {
 
   std::string node_name() const { return lmflow_ctx_node_name(c_); }
   std::string kernel_name() const { return lmflow_ctx_kernel_name(c_); }
-  int close_reason() const { return static_cast<int>(lmflow_ctx_close_reason(c_)); }
+  int termination_kind() const { return static_cast<int>(lmflow_ctx_termination_kind(c_)); }
 
   bool input_is_empty(size_t i) const { return lmflow_ctx_input_is_empty(c_, i); }
   bool input_is_done(size_t i) const { return lmflow_ctx_input_is_done(c_, i); }
@@ -694,7 +694,7 @@ LMFlowStatus py_invoke(void* self, LMFlowContext* ctx, const char* method) {
   }
   return callback::run_status(method, ctx, [&]() -> LMFlowStatus {
     auto* obj = static_cast<py::object*>(self);
-    if (!py::hasattr(*obj, method)) return LMFLOW_OK;  // open/close 可选
+    if (!py::hasattr(*obj, method)) return LMFLOW_OK;
     Context pc(ctx);
     callback::invoke(obj->attr(method),
                              py::cast(pc, py::return_value_policy::move));
@@ -702,16 +702,25 @@ LMFlowStatus py_invoke(void* self, LMFlowContext* ctx, const char* method) {
   });
 }
 
-LMFlowStatus py_open(void* self, LMFlowContext* c) noexcept {
-  return py_invoke(self, c, "open");
+LMFlowStatus py_initialize(void* self, LMFlowContext* c) noexcept {
+  return py_invoke(self, c, "initialize");
+}
+
+LMFlowStatus py_begin_run(void* self, LMFlowContext* c) noexcept {
+  return py_invoke(self, c, "begin_run");
 }
 
 LMFlowStatus py_process(void* self, LMFlowContext* c) noexcept {
   return py_invoke(self, c, "process");
 }
 
-LMFlowStatus py_close(void* self, LMFlowContext* c) noexcept {
-  return py_invoke(self, c, "close");
+LMFlowStatus py_end_run(void* self, LMFlowContext* c, uint32_t kind,
+                        const char* error) noexcept {
+  return py_invoke(self, c, "end_run");
+}
+
+LMFlowStatus py_shutdown(void* self, LMFlowContext* c) noexcept {
+  return py_invoke(self, c, "shutdown");
 }
 
 void py_get_contract(void* factory, LMFlowContract* out) noexcept {
@@ -724,8 +733,8 @@ void py_get_contract(void* factory, LMFlowContract* out) noexcept {
   });
 }
 
-const LMFlowKernelVTable kPyVTable = {&py_create, &py_get_contract, &py_open,
-                                    &py_process, &py_close,       &py_destroy};
+const LMFlowKernelVTable kPyVTable = {&py_create, &py_get_contract, &py_initialize, &py_begin_run,
+                                    &py_process, &py_end_run, &py_shutdown, &py_destroy};
 
 void register_python_kernel(const std::string& name, const py::object& cls) {
   auto* reg = new PyKernelReg{cls, name};
@@ -897,15 +906,35 @@ class KernelRunner {
   KernelRunner(const KernelRunner&) = delete;
   KernelRunner& operator=(const KernelRunner&) = delete;
 
-  KernelRunner& enter() { return *this; }
-  void exit(const py::args&) { close(); }
-  void start() {
+  KernelRunner& enter() {
+    initialize();
+    return *this;
+  }
+  void exit(const py::args&) {
+    try {
+      end_run(LMFLOW_TERMINATION_KIND_NORMAL, nullptr);
+    } catch (...) {
+    }
+    try {
+      shutdown();
+    } catch (...) {
+    }
+  }
+  void initialize() {
     LMFlowStatus status;
     {
       py::gil_scoped_release unlock;
-      status = lmflow_kernel_runner_start(h_);
+      status = lmflow_kernel_runner_initialize(h_);
     }
-    check(status, "KernelRunner.start");
+    check(status, "KernelRunner.initialize");
+  }
+  void begin_run() {
+    LMFlowStatus status;
+    {
+      py::gil_scoped_release unlock;
+      status = lmflow_kernel_runner_begin_run(h_);
+    }
+    check(status, "KernelRunner.begin_run");
   }
   void add_input(std::size_t port, const py::object& value, std::optional<int64_t> ts) {
     const LMFlowPacket packet = to_flow_packet(value, ts.value_or(LMFLOW_TS_UNSET));
@@ -935,13 +964,36 @@ class KernelRunner {
     check(status, "KernelRunner.try_next");
     return py::cast(new Packet(out, true), py::return_value_policy::take_ownership);
   }
-  void close() {
+  void end_run(uint32_t kind = LMFLOW_TERMINATION_KIND_NORMAL,
+                const char* error = nullptr) {
     LMFlowStatus status;
     {
       py::gil_scoped_release unlock;
-      status = lmflow_kernel_runner_close(h_);
+      status = lmflow_kernel_runner_end_run(h_, kind, error);
     }
-    check(status, "KernelRunner.close");
+    check(status, "KernelRunner.end_run");
+  }
+  void shutdown() {
+    LMFlowStatus status;
+    {
+      py::gil_scoped_release unlock;
+      status = lmflow_kernel_runner_shutdown(h_);
+    }
+    check(status, "KernelRunner.shutdown");
+  }
+  std::string cleanup_report_json() {
+    const char* report = lmflow_kernel_runner_cleanup_report_json(h_);
+    return report ? report : "{}";
+  }
+  py::object termination() {
+    uint32_t kind = 0;
+    const char* error = nullptr;
+    check(lmflow_kernel_runner_termination(h_, &kind, &error),
+          "KernelRunner.termination");
+    if (kind == LMFLOW_TERMINATION_KIND_NORMAL) return py::none();
+    py::object message = py::none();
+    if (error) message = py::str(error);
+    return py::make_tuple(kind, message);
   }
 
  private:
@@ -1260,7 +1312,7 @@ class Graph {
         if (graph && lmflow_internal_is_graph_callback(graph)) {
           throw std::runtime_error(
               "Graph.close() cannot be called from a Python kernel callback "
-              "(open/process/close/create/get_contract/destroy, observer, or wakeup): "
+              "(initialize/begin_run/process/end_run/shutdown/create/get_contract/destroy, observer, or wakeup): "
               "close waits for the callback itself to return. "
               "Close the graph from outside the callback after it returns.");
         }
@@ -1488,9 +1540,9 @@ PYBIND11_MODULE(_lmflow, m) {
   m.attr("TS_DONE") = LMFLOW_TS_DONE;
   m.attr("INVALID_ID") = static_cast<uint64_t>(LMFLOW_INVALID_ID);
 
-  m.attr("CLOSE_NORMAL") = static_cast<int>(LMFLOW_CLOSE_NORMAL);
-  m.attr("CLOSE_ERROR") = static_cast<int>(LMFLOW_CLOSE_ERROR);
-  m.attr("CLOSE_CANCELLED") = static_cast<int>(LMFLOW_CLOSE_CANCELLED);
+  m.attr("TERMINATION_NORMAL") = static_cast<int>(LMFLOW_TERMINATION_KIND_NORMAL);
+  m.attr("TERMINATION_ERROR") = static_cast<int>(LMFLOW_TERMINATION_KIND_ERROR);
+  m.attr("TERMINATION_CANCELLED") = static_cast<int>(LMFLOW_TERMINATION_KIND_CANCELLED);
 
   m.def("abi_version", &lmflow_abi_version);
   m.def("load_kernels", &lmflow::LoadKernelPlugins,
@@ -1588,12 +1640,12 @@ PYBIND11_MODULE(_lmflow, m) {
 
   py::class_<Context>(
       m, "Context",
-      "Per-invocation context for a kernel's open/process/close: read inputs and options, write outputs.")
+      "Per-invocation context for a kernel lifecycle callback: read inputs and options, write outputs.")
       .def_property_readonly("num_inputs", &Context::num_inputs)
       .def_property_readonly("num_outputs", &Context::num_outputs)
       .def_property_readonly("node_name", &Context::node_name)
       .def_property_readonly("kernel_name", &Context::kernel_name)
-      .def_property_readonly("close_reason", &Context::close_reason, "Why close fired (see CloseReason).")
+      .def_property_readonly("termination_kind", &Context::termination_kind, "Immutable termination for end_run (see TerminationKind).")
       .def_property_readonly("input_timestamp", &Context::input_timestamp,
                              "The aligned timestamp of this invocation.")
       .def("input_id", &Context::input_id, py::arg("tag"), py::arg("index") = 0)
@@ -1674,14 +1726,19 @@ PYBIND11_MODULE(_lmflow, m) {
            py::arg("kernel"), py::arg("input_ports") = 1,
            py::arg("output_ports") = 1, py::arg("options") = py::none(),
            py::arg("side_packets") = py::dict())
-      .def("start", &KernelRunner::start)
+       .def("initialize", &KernelRunner::initialize)
+       .def("begin_run", &KernelRunner::begin_run)
       .def("__enter__", &KernelRunner::enter, py::return_value_policy::reference_internal)
       .def("__exit__", &KernelRunner::exit)
       .def("add_input", &KernelRunner::add_input, py::arg("port"), py::arg("value"),
            py::arg("ts") = std::nullopt)
       .def("process", &KernelRunner::process, py::arg("timestamp"))
       .def("try_next", &KernelRunner::try_next, py::arg("port") = 0)
-      .def("close", &KernelRunner::close);
+      .def("end_run", &KernelRunner::end_run, py::arg("kind") = static_cast<uint32_t>(LMFLOW_TERMINATION_KIND_NORMAL),
+             py::arg("error") = nullptr)
+       .def("shutdown", &KernelRunner::shutdown)
+       .def("cleanup_report_json", &KernelRunner::cleanup_report_json)
+       .def("termination", &KernelRunner::termination);
 
   py::class_<Graph>(m, "Graph")
       .def(py::init<>())

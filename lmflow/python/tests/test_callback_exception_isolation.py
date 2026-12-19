@@ -6,6 +6,8 @@ the process instead of producing a normal unittest failure.
 """
 
 import gc
+import json
+import re
 import sys
 import unittest
 from unittest import mock
@@ -86,23 +88,41 @@ class TestCallbackExceptionIsolation(unittest.TestCase):
 
     def test_status_callbacks_return_kernel_errors(self):
         for kind, message in FAULTS:
-            for stage in ("open", "process", "close"):
+            for stage in ("initialize", "begin_run", "process", "end_run", "shutdown"):
                 with self.subTest(kind=kind, stage=stage):
                     _native._arm_callback_fault(stage, kind)
-                    with lmflow.KernelRunner(
-                        "TrampolineFaultKernel", input_ports=1, output_ports=0
-                    ) as runner:
-                        if stage != "open":
-                            runner.start()
-                        if stage == "process":
-                            runner.add_input(0, 1, ts=0)
-                            action = lambda: runner.process(0)
-                        elif stage == "close":
-                            action = runner.close
-                        else:
-                            action = runner.start
+                    if stage == "initialize":
                         with self.assertRaisesRegex(lmflow.KernelError, message):
-                            action()
+                            with lmflow.KernelRunner(
+                                "TrampolineFaultKernel", input_ports=1, output_ports=0
+                            ):
+                                pass
+                    else:
+                        with lmflow.KernelRunner(
+                            "TrampolineFaultKernel", input_ports=1, output_ports=0
+                        ) as runner:
+                            if stage != "begin_run":
+                                runner.begin_run()
+                            if stage == "process":
+                                runner.add_input(0, 1, ts=0)
+                                action = lambda: runner.process(0)
+                            elif stage == "end_run":
+                                action = runner.end_run
+                            elif stage == "shutdown":
+                                action = runner.shutdown
+                            else:
+                                action = runner.begin_run
+                            with self.assertRaisesRegex(lmflow.KernelError, message):
+                                action()
+                            if stage == "shutdown":
+                                report = json.loads(runner.cleanup_report_json())
+                                self.assertTrue(
+                                    any(
+                                        re.search(message, failure["error"])
+                                        for failure in report["failures"]
+                                    ),
+                                    report,
+                                )
                     self.assert_fault_consumed()
 
     def test_create_failure_returns_null_instead_of_crossing_abi(self):
@@ -113,7 +133,7 @@ class TestCallbackExceptionIsolation(unittest.TestCase):
                     with lmflow.KernelRunner(
                         "TrampolineFaultKernel", input_ports=1, output_ports=0
                     ) as runner:
-                        runner.start()
+                        runner.begin_run()
                 self.assert_fault_consumed()
 
     def test_python_create_failure_returns_null_instead_of_crossing_abi(self):
@@ -122,7 +142,7 @@ class TestCallbackExceptionIsolation(unittest.TestCase):
                 with lmflow.KernelRunner(
                     "TrampolineBrokenCreateKernel", input_ports=1, output_ports=0
                 ) as runner:
-                    runner.start()
+                    runner.begin_run()
             unraisablehook.assert_called()
 
     def test_python_contract_failure_sets_engine_error(self):
@@ -234,7 +254,7 @@ class TestCallbackExceptionIsolation(unittest.TestCase):
                 with lmflow.KernelRunner(
                     "TrampolineLogKernel", input_ports=1, output_ports=0
                 ) as runner:
-                    runner.start()
+                    runner.begin_run()
                     runner.add_input(0, 1, ts=0)
                     _native._arm_callback_fault("log", kind)
                     runner.process(0)
@@ -249,7 +269,7 @@ class TestCallbackExceptionIsolation(unittest.TestCase):
             with lmflow.KernelRunner(
                 "TrampolineLogKernel", input_ports=1, output_ports=0
             ) as runner:
-                runner.start()
+                runner.begin_run()
                 runner.add_input(0, 1, ts=0)
                 runner.process(0)
             unraisablehook.assert_called()

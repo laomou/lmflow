@@ -62,7 +62,7 @@ runner.process(5)
 first = runner.try_next(0)
 second = runner.try_next(1)
 del source
-runner.close()
+runner.end_run()
 gc.collect()
 if source_ref() is None:
     os._exit(3)

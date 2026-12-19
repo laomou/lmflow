@@ -128,7 +128,7 @@ __all__ = [
     "DoneEvent",
     "AsyncOutputEvents",
     "LogLevel",
-    "CloseReason",
+    "TerminationKind",
     "GraphState",
     "DotView",
     "Timeout",
@@ -189,12 +189,12 @@ class LogLevel:
     DEBUG = 3
 
 
-class CloseReason:
-    """Why a kernel's ``close`` fired — use it to decide whether to emit results."""
+class TerminationKind:
+    """Why a kernel's ``end_run`` fired — use it to decide whether to emit results."""
 
-    NORMAL = _native.CLOSE_NORMAL
-    ERROR = _native.CLOSE_ERROR
-    CANCELLED = _native.CLOSE_CANCELLED
+    NORMAL = _native.TERMINATION_NORMAL
+    ERROR = _native.TERMINATION_ERROR
+    CANCELLED = _native.TERMINATION_CANCELLED
 
 
 class GraphState:
@@ -681,13 +681,13 @@ class AsyncOutputEvents(AsyncIterator[OutputEvent]):
 class Kernel:
     """Base class for Python kernels.
 
-    Subclasses implement ``process`` (required), optionally ``open`` / ``close``,
+    Subclasses implement ``process`` (required), optionally ``initialize`` / ``begin_run`` / ``end_run`` / ``shutdown``,
     and optionally a static ``get_contract(c)`` to declare port types and required
     side packets.
 
-    Lifecycle is engine-managed: one instance per graph node; ``open`` runs once at
-    graph start, ``process`` once per packet (or per aligned timestamp), ``close``
-    once at input-close.
+    Lifecycle is engine-managed: one instance per graph node; ``initialize`` runs once,
+    ``begin_run`` and ``end_run`` bracket every run, ``process`` runs once per packet,
+    and ``shutdown`` runs once at final teardown.
 
     These methods run synchronously on an engine callback thread. Do not call
     :meth:`Graph.close` from inside them: closing waits for the callback to return and
@@ -698,8 +698,8 @@ class Kernel:
     folded into the graph-level error — they never cross the FFI boundary and crash.
     """
 
-    def open(self, cc: Context) -> None:
-        """Called once at graph start. Read options and acquire resources here."""
+    def initialize(self, cc: Context) -> None:
+        """Called once per instance. Read options and acquire long-lived resources here."""
 
     def process(self, cc: Context) -> None:
         """Called once per packet. Must be implemented."""
@@ -707,8 +707,14 @@ class Kernel:
             f"{type(self).__name__} must implement process(self, cc)"
         )
 
-    def close(self, cc: Context) -> None:
-        """Called once at input-close. Emit summary results here — but check ``cc.close_reason`` first."""
+    def begin_run(self, cc: Context) -> None:
+        """Called before every run. Acquire or reset per-run resources here."""
+
+    def end_run(self, cc: Context) -> None:
+        """Called once per run. Emit final results only for normal termination."""
+
+    def shutdown(self, cc: Context) -> None:
+        """Called once at final teardown, after failed initialization too."""
 
 
 def kernel(name: str) -> Callable[[type], type]:
@@ -947,8 +953,8 @@ class Graph:
         self._g.start()
 
     def reset(self) -> None:
-        """Reset a finished graph so it can be started again, **keeping already-opened
-        kernel instances** — avoids rebuilding the graph and re-running ``open`` (e.g.
+        """Reset a finished graph so it can be started again, **keeping initialized
+        kernel instances** — avoids rebuilding the graph and re-running ``initialize`` (e.g.
         reloading a model) for every session.
 
         The graph must be Terminated and idle (call :meth:`wait_done` first), else raises.

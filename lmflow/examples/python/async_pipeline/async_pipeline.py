@@ -20,7 +20,7 @@ import lmflow
 
 @lmflow.kernel("AsyncOffset")
 class AsyncOffset(lmflow.Kernel):
-    def open(self, context):
+    def initialize(self, context):
         self.offset = context.option_int("offset", 0)
 
     def process(self, context):

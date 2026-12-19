@@ -12,7 +12,7 @@ class PendingInputCloseProbe(lmflow.Kernel):
 
 
 class TestRunnerPendingInputs(unittest.TestCase):
-    def test_context_exit_discards_unprocessed_input_before_reuse(self):
+    def test_context_exit_discards_unprocessed_input_and_requires_new_instance(self):
         for started in (False, True):
             with self.subTest(started=started):
                 runner = lmflow.KernelRunner("PendingInputCloseProbe", input_ports=1, output_ports=1)
@@ -20,12 +20,17 @@ class TestRunnerPendingInputs(unittest.TestCase):
                 reference = weakref.ref(source)
                 with runner:
                     if started:
-                        runner.start()
+                        runner.begin_run()
                     runner.add_input(0, source, ts=0)
                     self.assertFalse(source.flags.writeable)
                 self.assertTrue(source.flags.writeable)
                 del source
                 self.assertIsNone(reference())
+                with self.assertRaisesRegex(RuntimeError, "shut down"):
+                    runner.initialize()
+                runner = lmflow.KernelRunner(
+                    "PendingInputCloseProbe", input_ports=1, output_ports=1
+                )
                 with runner:
                     runner.add_input(0, 42, ts=1)
                     runner.process(1)

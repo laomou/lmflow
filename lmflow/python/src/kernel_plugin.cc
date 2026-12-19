@@ -207,7 +207,7 @@ std::string RegistrationError(const std::string& path, LMFlowStatus status) {
     message += ": " + tls_plugin_error;
   } else {
     const char* core_error = lmflow_last_error();
-    if (core_error != nullptr && core_error[0] != '\\0') {
+    if (core_error != nullptr && core_error[0] != '\0') {
       message += ": ";
       message += core_error;
     } else {
@@ -235,6 +235,7 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
   api.register_kernel = &RegisterKernelCallback;
   api.register_type = &RegisterTypeCallback;
   api.set_error = &SetErrorCallback;
+  api.core_abi_version = &lmflow_kernel_abi_version;
 
   for (size_t i = 0; i < kPluginCount; ++i) {
     const PluginSpec& spec = kPlugins[i];
