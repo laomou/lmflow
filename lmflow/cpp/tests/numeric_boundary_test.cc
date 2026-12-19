@@ -301,6 +301,60 @@ void TestZipOverflow() {
   }
 }
 
+void RunZipPortLayout(const char* node_ports, const char* graph_ports,
+                       const char* context) {
+  const std::string yaml =
+      "nodes:\n"
+      "  - name: zip\n"
+      "    kernel: ZipKernel\n"
+      "    input_ports: [" +
+      std::string(node_ports) +
+      "]\n"
+      "    output_ports: [out]\n"
+      "input_ports: [" +
+      std::string(graph_ports) +
+      "]\n"
+      "output_ports: [out]\n";
+  lmflow::Graph graph = lmflow::Graph::from_yaml(yaml.c_str());
+  lmflow::Poller poller = graph.add_poller("out");
+  Check(graph.start().ok(), std::string(context) + " graph failed to start");
+  lmflow::Input left = graph.input("left");
+  lmflow::Input right = graph.input("right");
+  Check(left.send(lmflow::Packet::FromI64(10).At(0)).ok(),
+        std::string(context) + " left send failed");
+  Check(right.send(lmflow::Packet::FromI64(20).At(0)).ok(),
+        std::string(context) + " right send failed");
+  auto output = poller.next_timeout(5000);
+  Check(output.has_value(), std::string(context) + " produced no output");
+  int64_t value = 0;
+  Check(output->AsI64(&value), std::string(context) + " output is not I64");
+  Check(value == 30, std::string(context) + " resolved duplicate inputs: got " +
+                         std::to_string(value));
+  Check(graph.finish().ok(), std::string(context) + " graph failed to finish");
+  Check(!poller.next_timeout(0).has_value(),
+        std::string(context) + " produced more than one output");
+}
+
+void TestZipPortLayouts() {
+  struct Layout {
+    const char* node_ports;
+    const char* graph_ports;
+    const char* name;
+  };
+  const Layout cases[] = {
+      {R"("A:left", "B:right")", "left, right", "fully tagged"},
+      {R"("B:right", "A:left")", "left, right", "fully tagged reversed"},
+      {"left, right", "left, right", "fully untagged"},
+      {R"("A:left", right)", "left, right", "partial A at index 0"},
+      {R"(left, "B:right")", "left, right", "partial B at index 1"},
+      {R"("B:right", left)", "right, left", "partial B at index 0"},
+      {R"(left, "A:right")", "left, right", "partial A at index 1"},
+  };
+  for (const auto& item : cases) {
+    RunZipPortLayout(item.node_ports, item.graph_ports, item.name);
+  }
+}
+
 void TestBatchSumOverflow() {
   const std::pair<int64_t, int64_t> cases[] = {
       {std::numeric_limits<int64_t>::max(), 1},
@@ -484,6 +538,7 @@ int main() {
     TestFilterTimestampOverflow();
     TestScaleOverflow();
     TestZipOverflow();
+    TestZipPortLayouts();
     TestBatchSumOverflow();
     TestSumOverflow();
     TestRangeSourceAndSumReset();
