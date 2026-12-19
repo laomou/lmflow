@@ -337,6 +337,7 @@ Local validation after the compatibility removal:
 
 - Rust formatting, Clippy with `-D warnings`, and `git diff --check` passed for the core, CLI, and native C fixture.
 - The full offline Rust core and CLI test suites passed, including the native C v5 fixture, lifecycle/admission regressions, plugin negotiation, and documentation tests.
+- On the final v5-only head, admission and Graph-drop/Poller regressions passed 50/50 repeated runs; lifecycle, native C v5, and CLI plugin groups passed 10/10 repeated runs.
 - The C++ Release build and all 18 C++ compatibility tests passed.
 - The Python extension built and imported successfully. The unittest suite ran 167 tests: all non-skipped tests passed, with two OpenCV-extension tests and two FFmpeg-kernel tests skipped because the local extension was built without those optional kernels.
 - OpenCL and Vulkan adapter builds passed. Adapter/compatibility ctest reported 28 passed, four OpenCL device tests skipped, and zero failed tests.
