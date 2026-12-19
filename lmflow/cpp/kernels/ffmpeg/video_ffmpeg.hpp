@@ -225,6 +225,9 @@ class VideoDecoder {
  private:
   bool OpenCodec(std::string* error,
                  AVCodecID expected_codec = AV_CODEC_ID_NONE) {
+    eof_ = false;
+    scaler_.reset();
+    input_format_ = -1;
     stream_index_ = av_find_best_stream(format_.get(), AVMEDIA_TYPE_VIDEO, -1, -1,
                                         nullptr, 0);
     if (stream_index_ < 0) {

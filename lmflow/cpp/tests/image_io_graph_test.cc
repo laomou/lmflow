@@ -590,6 +590,26 @@ void TestImageSequenceRoundTrip(const fs::path &dir) {
   Require(!fs::exists(output_dir / "out_0016.png"),
           "sequence writer produced an unexpected third frame");
 
+  const std::vector<uint8_t> third{21, 22, 23, 24, 25, 26};
+  const std::vector<uint8_t> fourth{31, 32, 33, 34, 35, 36};
+  Require(WritePng(input_dir / "frame_000.png", 1, 2, 3, third) &&
+              WritePng(input_dir / "frame_002.png", 1, 2, 3, fourth),
+          "rewrite second-session sequence fixtures failed");
+  Require(graph.reset().ok(),
+          std::string("sequence graph reset failed: ") + graph.last_error());
+  Require(graph.start().ok(),
+          std::string("second sequence start failed: ") + graph.last_error());
+  Require(graph.finish().ok(),
+          std::string("second sequence finish failed: ") + graph.last_error());
+  Require(ReadImage(output_dir / "out_0010.png", &width, &height, &channels,
+                    &decoded) &&
+              width == 1 && height == 2 && channels == 3 && decoded == third,
+          "second sequence run retained the first-session first frame");
+  Require(ReadImage(output_dir / "out_0013.png", &width, &height, &channels,
+                    &decoded) &&
+              width == 1 && height == 2 && channels == 3 && decoded == fourth,
+          "second sequence run retained the first-session second frame");
+
   const std::string auto_yaml = std::string(R"(
     nodes:
       - name: read
@@ -616,6 +636,26 @@ void TestImageSequenceRoundTrip(const fs::path &dir) {
           std::string("auto-sequence finish failed: ") + auto_graph.last_error());
   Require(!poller.next_timeout(0).has_value(),
           "auto sequence did not stop at the first missing index");
+
+  Require(WritePng(input_dir / "frame_000.png", 1, 2, 3, third) &&
+              WritePng(input_dir / "frame_002.png", 1, 2, 3, fourth),
+          "rewrite auto-sequence second-session fixtures failed");
+  Require(auto_graph.reset().ok(),
+          std::string("auto-sequence reset failed: ") + auto_graph.last_error());
+  Require(auto_graph.start().ok(),
+          std::string("second auto-sequence start failed: ") +
+              auto_graph.last_error());
+  one = poller.next_timeout(5000);
+  two = poller.next_timeout(5000);
+  Require(one.has_value() && two.has_value(),
+          "second auto-sequence run did not emit both available frames");
+  CheckBuffer(*one, one->Timestamp(), 3, {2, 1, 3}, {3, 3, 1}, third);
+  CheckBuffer(*two, two->Timestamp(), 3, {2, 1, 3}, {3, 3, 1}, fourth);
+  Require(auto_graph.finish().ok(),
+          std::string("second auto-sequence finish failed: ") +
+              auto_graph.last_error());
+  Require(!poller.next_timeout(0).has_value(),
+          "second auto-sequence run did not stop at the first missing index");
 }
 
 void TestImageSequenceWriteIndexExhaustion(const fs::path &dir) {
@@ -693,6 +733,58 @@ void TestImageSequenceWriteIndexExhaustion(const fs::path &dir) {
 
   run_case("sequence-write-max", max_index, 1, 1);
   run_case("sequence-write-max-minus-step", max_index - 7, 7, 2);
+}
+
+void TestImageSequenceWriteResetAfterExhaustion(const fs::path &dir) {
+  const fs::path output_dir = dir / "sequence-write-reset-output";
+  fs::create_directories(output_dir);
+  const int64_t shape[3]{1, 1, 3};
+  const std::string yaml = std::string(R"(
+    nodes:
+      - name: write
+        kernel: ImageSequenceWrite
+        input_ports: [image]
+        output_ports: []
+        options:
+          pattern: )") + YamlQuote((output_dir / "out_%019d.png").string()) +
+                           R"(
+          start: )" + std::to_string(std::numeric_limits<int64_t>::max()) +
+                           R"(
+          step: 1
+    input_ports: [image]
+    output_ports: []
+  )";
+  lmflow::Graph graph = lmflow::Graph::from_yaml(yaml.c_str());
+  lmflow::Input input = graph.input("image");
+  const auto send_frame = [&](const std::vector<uint8_t> &pixels,
+                              const char *run_name) {
+    LMFlowBuffer buffer{};
+    lmflow::Packet packet =
+        lmflow::Packet::NewBuffer(3, shape, LMFLOW_DTYPE_U8, &buffer);
+    Require(!packet.IsEmpty(), std::string(run_name) + " allocation failed");
+    std::memcpy(buffer.data, pixels.data(), pixels.size());
+    Require(input.send(std::move(packet).At(1)).ok(),
+            std::string(run_name) + " send failed: " + graph.last_error());
+    Require(graph.finish().ok(),
+            std::string(run_name) + " finish failed: " + graph.last_error());
+  };
+
+  const std::vector<uint8_t> first{1, 2, 3};
+  const std::vector<uint8_t> second{9, 8, 7};
+  Require(graph.start().ok(), "first exhausted-writer run failed to start");
+  send_frame(first, "first exhausted-writer run");
+  Require(graph.reset().ok(), "exhausted sequence writer reset failed");
+  Require(graph.start().ok(), "second exhausted-writer run failed to start");
+  send_frame(second, "second exhausted-writer run");
+
+  int width = 0, height = 0, channels = 0;
+  std::vector<uint8_t> decoded;
+  char filename[64];
+  std::snprintf(filename, sizeof(filename), "out_%019lld.png",
+                static_cast<long long>(std::numeric_limits<int64_t>::max()));
+  Require(ReadImage(output_dir / filename, &width, &height, &channels, &decoded) &&
+              width == 1 && height == 1 && channels == 3 && decoded == second,
+          "reset sequence writer retained its exhausted state");
 }
 
 void TestImageSequencePlainPlaceholder(const fs::path &dir) {
@@ -1153,6 +1245,7 @@ int main() {
     TestGeometryBlock();
     TestImageSequenceRoundTrip(dir);
     TestImageSequenceWriteIndexExhaustion(dir);
+    TestImageSequenceWriteResetAfterExhaustion(dir);
     TestImageSequencePlainPlaceholder(dir);
     TestImageSequenceReadIndexExhaustion(dir);
     TestImageSequenceFailures(dir);

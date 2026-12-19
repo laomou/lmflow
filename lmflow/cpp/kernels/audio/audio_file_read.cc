@@ -15,6 +15,7 @@ class AudioFileReadKernel : public lmflow::Kernel {
     if (cc.RequireOption("path", &path) != LMFLOW_OK || !path || !*path)
       return cc.Fail("options.path is required for AudioFileRead");
     path_ = path;
+    emitted_ = false;
     return lmflow::Status::Ok();
   }
 

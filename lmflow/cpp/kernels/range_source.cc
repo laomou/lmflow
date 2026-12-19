@@ -13,6 +13,7 @@ class RangeSourceKernel : public lmflow::Kernel {
   }
   lmflow::Status BeginRun(lmflow::Context& cc) override {
     count_ = cc.OptionI64("count", 10);
+    next_ = 0;
     return lmflow::Status::Ok();
   }
   lmflow::Status Process(lmflow::Context& cc) override {

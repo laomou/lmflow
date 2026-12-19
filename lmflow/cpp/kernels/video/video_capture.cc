@@ -13,6 +13,8 @@ class VideoCaptureKernel : public lmflow::Kernel {
   }
 
   lmflow::Status BeginRun(lmflow::Context& cc) override {
+    captured_frames_ = 0;
+    done_ = false;
     input_format_ = cc.OptionStr("input_format", lmflow::ffmpeg::DefaultVideoInputFormat());
     const char* path = nullptr;
     if (cc.RequireOption("path", &path) != LMFLOW_OK || !path || !*path)

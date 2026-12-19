@@ -356,6 +356,49 @@ void TestAudioRoundTrip(const TempDir& dir) {
   std::printf("ffmpeg_graph_test: WAV <-> MP3 graph round-trip passed\n");
 }
 
+void TestAudioGraphResetReuse(const TempDir& dir) {
+  constexpr int kSampleRate = 8000;
+  const fs::path input = dir.path() / "reused-audio.wav";
+  const fs::path output = dir.path() / "reused-audio-out.wav";
+  const std::vector<int16_t> first(2400, 12000);
+  const std::vector<int16_t> second(1200, -9000);
+  WriteWav(input, kSampleRate, 1, first);
+
+  lmflow::Graph graph =
+      lmflow::Graph::from_yaml(AudioGraph(input, "wav", "wav", output).c_str());
+  const auto run = [&](const char* name) {
+    const lmflow::Status start = graph.start();
+    Require(start.ok(), std::string(name) + " start failed: " + graph.last_error());
+    const lmflow::Status finish = graph.finish();
+    Require(finish.ok(), std::string(name) + " finish failed: " + graph.last_error());
+  };
+  const auto data_size = [&]() {
+    const WavInfo wav = ReadWavInfo(output);
+    Require(wav.sample_rate == kSampleRate && wav.channels == 1 &&
+                wav.bits_per_sample == 16,
+            "reused audio graph produced an unexpected WAV format");
+    return wav.data_size;
+  };
+
+  run("first audio graph run");
+  Require(data_size() == first.size() * sizeof(int16_t),
+          "first audio graph run produced the wrong sample count");
+
+  WriteWav(input, kSampleRate, 1, second);
+  Require(graph.reset().ok(), "audio graph reset failed");
+  run("second audio graph run");
+  Require(data_size() == second.size() * sizeof(int16_t),
+          "second audio graph run retained prior-session audio state");
+
+  WriteWav(input, kSampleRate, 1, {});
+  Require(graph.reset().ok(), "audio graph reset before empty run failed");
+  run("empty audio graph run");
+  Require(fs::file_size(output) == 0,
+          "empty audio graph run emitted a stale encoder finalization packet");
+
+  std::printf("ffmpeg_graph_test: audio graph reset reuse passed\n");
+}
+
 lmflow::ffmpeg::FramePtr MakeSyntheticFrame(
     AVSampleFormat format, int sample_rate, uint64_t channel_mask,
     int nb_samples, int64_t timestamp_us, float sample_value) {
@@ -1205,6 +1248,66 @@ void TestVideoRoundTrip(const TempDir& dir) {
   std::printf("ffmpeg_graph_test: H.264 -> H.265 graph round-trip passed\n");
 }
 
+void TestVideoGraphResetReuse(const TempDir& dir) {
+  if (!HasEncoder("libx264") || !HasEncoder("libx265")) {
+    std::printf("ffmpeg_graph_test: skip graph reset reuse; "
+                "libx264/libx265 are unavailable\n");
+    return;
+  }
+
+  const auto encode_h264 = [](const std::vector<lmflow::ffmpeg::VideoFrame>& frames,
+                              std::vector<uint8_t>* bytes) {
+    std::string error;
+    lmflow::ffmpeg::VideoEncoder encoder(AV_CODEC_ID_H264, "mp4");
+    for (const auto& frame : frames) {
+      Require(encoder.AddFrame(frame, &error), "failed to encode H.264 fixture: " + error);
+    }
+    Require(encoder.Finish(bytes, &error), "failed to finish H.264 fixture: " + error);
+    Require(!bytes->empty(), "H.264 fixture is empty");
+  };
+  const auto decoded_frame_count = [](const std::vector<uint8_t>& bytes) {
+    std::string error;
+    lmflow::ffmpeg::VideoDecoder decoder;
+    Require(decoder.OpenMemory(bytes, &error, AV_CODEC_ID_H265),
+            "failed to open reused H.265 output: " + error);
+    int count = 0;
+    for (;;) {
+      lmflow::ffmpeg::VideoFrame frame;
+      bool eof = false;
+      Require(decoder.NextFrame(&frame, &eof, &error),
+              "failed to decode reused H.265 output: " + error);
+      if (eof) return count;
+      ++count;
+    }
+  };
+
+  const fs::path input = dir.path() / "reused-video-h264.mp4";
+  const fs::path output = dir.path() / "reused-video-h265.mp4";
+  const std::vector<lmflow::ffmpeg::VideoFrame> all_frames = MakeVideoFrames();
+  const std::vector<lmflow::ffmpeg::VideoFrame> second_frames(
+      all_frames.begin(), all_frames.begin() + 2);
+  std::vector<uint8_t> h264;
+  encode_h264(all_frames, &h264);
+  WriteFile(input, h264);
+
+  lmflow::Graph graph =
+      lmflow::Graph::from_yaml(VideoGraph(input, "h264", "h265", output).c_str());
+  Require(graph.start().ok(), "first video graph run failed to start");
+  Require(graph.finish().ok(), "first video graph run failed to finish");
+  Require(decoded_frame_count(ReadFile(output)) == 6,
+          "first video graph run changed the frame count");
+
+  encode_h264(second_frames, &h264);
+  WriteFile(input, h264);
+  Require(graph.reset().ok(), "video graph reset failed");
+  Require(graph.start().ok(), "second video graph run failed to start");
+  Require(graph.finish().ok(), "second video graph run failed to finish");
+  Require(decoded_frame_count(ReadFile(output)) == 2,
+          "second video graph run retained prior-session encoder/decoder state");
+
+  std::printf("ffmpeg_graph_test: video graph reset reuse passed\n");
+}
+
 void TestMediaMux(const TempDir& dir) {
   if (!HasEncoder("libx264")) {
     std::printf("ffmpeg_graph_test: skip MediaMux; libx264 is unavailable\n");
@@ -1318,6 +1421,219 @@ void TestMediaMux(const TempDir& dir) {
   std::printf("ffmpeg_graph_test: MediaMux audio/video graph passed\n");
 }
 
+void TestMediaMuxGraphResetReuse(const TempDir& dir) {
+  if (!HasEncoder("libx264")) {
+    std::printf("ffmpeg_graph_test: skip MediaMux reset reuse; libx264 is unavailable\n");
+    return;
+  }
+
+  const auto encode_video = [](const std::vector<lmflow::ffmpeg::VideoFrame>& frames,
+                               std::vector<uint8_t>* bytes) {
+    std::string error;
+    lmflow::ffmpeg::VideoEncoder encoder(AV_CODEC_ID_H264, "mp4");
+    for (const auto& frame : frames) {
+      Require(encoder.AddFrame(frame, &error),
+              "failed to encode reused MediaMux video fixture: " + error);
+    }
+    Require(encoder.Finish(bytes, &error),
+            "failed to finish reused MediaMux video fixture: " + error);
+  };
+  const auto encode_audio = [](size_t sample_count, float frequency,
+                               std::vector<uint8_t>* bytes) {
+    lmflow::ffmpeg::AudioFrame frame;
+    frame.sample_rate = 44100;
+    frame.channels = 1;
+    frame.samples.resize(sample_count);
+    for (size_t i = 0; i < sample_count; ++i) {
+      const double phase = 2.0 * 3.14159265358979323846 * frequency * i / 44100.0;
+      frame.samples[i] = static_cast<float>(0.25 * std::sin(phase));
+    }
+    std::string error;
+    lmflow::ffmpeg::AudioEncoder encoder(AV_CODEC_ID_MP3, "mp3");
+    Require(encoder.AddFrame(frame, &error),
+            "failed to encode reused MediaMux audio fixture: " + error);
+    Require(encoder.Finish(bytes, &error),
+            "failed to finish reused MediaMux audio fixture: " + error);
+    Require(LooksLikeMp3(*bytes), "reused MediaMux audio fixture is not MP3");
+  };
+  const auto inspect = [](const std::vector<uint8_t>& bytes, int* video_frames,
+                          int64_t* audio_samples) {
+    std::string error;
+    lmflow::ffmpeg::VideoDecoder video_decoder;
+    Require(video_decoder.OpenMemory(bytes, &error, AV_CODEC_ID_H264),
+            "failed to open reused MediaMux video output: " + error);
+    *video_frames = 0;
+    for (;;) {
+      lmflow::ffmpeg::VideoFrame frame;
+      bool eof = false;
+      Require(video_decoder.NextFrame(&frame, &eof, &error),
+              "failed to decode reused MediaMux video output: " + error);
+      if (eof) break;
+      ++*video_frames;
+    }
+
+    lmflow::ffmpeg::AudioDecoder audio_decoder;
+    Require(audio_decoder.OpenMemory(bytes, 0, 0, &error, AV_CODEC_ID_MP3),
+            "failed to open reused MediaMux audio output: " + error);
+    *audio_samples = 0;
+    for (;;) {
+      lmflow::ffmpeg::AudioFrame frame;
+      bool eof = false;
+      Require(audio_decoder.NextFrame(&frame, &eof, &error),
+              "failed to decode reused MediaMux audio output: " + error);
+      if (eof) break;
+      Require(frame.channels > 0, "reused MediaMux audio has no channels");
+      *audio_samples += static_cast<int64_t>(frame.samples.size() / frame.channels);
+    }
+    Require(*video_frames > 0 && *audio_samples > 0,
+            "reused MediaMux output is missing audio or video");
+  };
+  const auto make_yaml = [](const fs::path& video_input,
+                            const fs::path& audio_input, const fs::path& output) {
+    return std::string(R"(
+      nodes:
+        - name: video_read
+          kernel: VideoFileRead
+          output_ports: [video_bytes]
+          options: { path: )") + YamlQuote(video_input.string()) + R"( }
+        - name: audio_read
+          kernel: AudioFileRead
+          output_ports: [audio_bytes]
+          options: { path: )" + YamlQuote(audio_input.string()) + R"( }
+        - name: mux
+          kernel: MediaMux
+          input_ports: [video_bytes, audio_bytes]
+          output_ports: [muxed]
+          options: { format: mp4 }
+        - name: write
+          kernel: VideoFileWrite
+          input_ports: [muxed]
+          options: { path: )" + YamlQuote(output.string()) + R"( }
+    )";
+  };
+
+  const fs::path video_input = dir.path() / "reused-mux-input-h264.mp4";
+  const fs::path audio_input = dir.path() / "reused-mux-input.mp3";
+  const fs::path output = dir.path() / "reused-mux-output.mp4";
+  const fs::path baseline_output = dir.path() / "reused-mux-baseline.mp4";
+  const std::vector<lmflow::ffmpeg::VideoFrame> all_frames = MakeVideoFrames();
+  const std::vector<lmflow::ffmpeg::VideoFrame> second_frames(
+      all_frames.begin(), all_frames.begin() + 2);
+  std::vector<uint8_t> video_bytes;
+  std::vector<uint8_t> audio_bytes;
+  encode_video(all_frames, &video_bytes);
+  encode_audio(44100, 440.0f, &audio_bytes);
+  WriteFile(video_input, video_bytes);
+  WriteFile(audio_input, audio_bytes);
+
+  lmflow::Graph graph = lmflow::Graph::from_yaml(
+      make_yaml(video_input, audio_input, output).c_str());
+  Require(graph.start().ok(), "first MediaMux reset-reuse run failed to start");
+  Require(graph.finish().ok(), "first MediaMux reset-reuse run failed to finish");
+  int video_frames = 0;
+  int64_t audio_samples = 0;
+  inspect(ReadFile(output), &video_frames, &audio_samples);
+  Require(video_frames == 6, "first MediaMux reset-reuse run changed video frames");
+
+  encode_video(second_frames, &video_bytes);
+  encode_audio(22050, 880.0f, &audio_bytes);
+  WriteFile(video_input, video_bytes);
+  WriteFile(audio_input, audio_bytes);
+
+  lmflow::Graph baseline = lmflow::Graph::from_yaml(
+      make_yaml(video_input, audio_input, baseline_output).c_str());
+  Require(baseline.start().ok(), "fresh MediaMux baseline failed to start");
+  Require(baseline.finish().ok(), "fresh MediaMux baseline failed to finish");
+  int baseline_video_frames = 0;
+  int64_t baseline_audio_samples = 0;
+  inspect(ReadFile(baseline_output), &baseline_video_frames, &baseline_audio_samples);
+  Require(baseline_video_frames == 2,
+          "fresh MediaMux baseline changed the second-session video frame count");
+
+  Require(graph.reset().ok(), "MediaMux graph reset failed");
+  Require(graph.start().ok(), "second MediaMux reset-reuse run failed to start");
+  Require(graph.finish().ok(), "second MediaMux reset-reuse run failed to finish");
+  inspect(ReadFile(output), &video_frames, &audio_samples);
+  Require(video_frames == baseline_video_frames &&
+              audio_samples == baseline_audio_samples,
+          "second MediaMux run retained prior-session video or audio bytes");
+
+  std::printf("ffmpeg_graph_test: MediaMux graph reset reuse passed\n");
+}
+
+void TestCaptureGraphResetReuse() {
+  if (av_find_input_format("lavfi") == nullptr) {
+    std::printf("ffmpeg_graph_test: skip capture reset reuse; lavfi is unavailable\n");
+    return;
+  }
+
+  {
+    lmflow::Graph graph = lmflow::Graph::from_yaml(R"(
+      nodes:
+        - name: capture
+          kernel: VideoCapture
+          output_ports: [frame]
+          options:
+            input_format: lavfi
+            path: "testsrc=size=32x24:rate=6"
+            max_frames: 2
+      input_ports: []
+      output_ports: [frame]
+    )");
+    lmflow::Poller poller = graph.add_poller("frame");
+    for (int run = 0; run < 2; ++run) {
+      Require(graph.start().ok(),
+              std::string("VideoCapture run ") + std::to_string(run) +
+                  " failed to start: " + graph.last_error());
+      Require(poller.next_timeout(5000).has_value(),
+              "VideoCapture reset run did not emit its first frame");
+      Require(poller.next_timeout(5000).has_value(),
+              "VideoCapture reset run did not emit its second frame");
+      Require(graph.finish().ok(),
+              std::string("VideoCapture run ") + std::to_string(run) +
+                  " failed to finish: " + graph.last_error());
+      Require(!poller.next_timeout(0).has_value(),
+              "VideoCapture reset run emitted more than max_frames");
+      if (run == 0) {
+        Require(graph.reset().ok(), "VideoCapture graph reset failed");
+      }
+    }
+  }
+
+  {
+    lmflow::Graph graph = lmflow::Graph::from_yaml(R"(
+      nodes:
+        - name: capture
+          kernel: AudioCapture
+          output_ports: [pcm]
+          options:
+            input_format: lavfi
+            path: "sine=frequency=440:sample_rate=8000"
+            max_frames: 800
+      input_ports: []
+      output_ports: [pcm]
+    )");
+    lmflow::Poller poller = graph.add_poller("pcm");
+    for (int run = 0; run < 2; ++run) {
+      Require(graph.start().ok(),
+              std::string("AudioCapture run ") + std::to_string(run) +
+                  " failed to start: " + graph.last_error());
+      Require(poller.next_timeout(5000).has_value(),
+              "AudioCapture reset run did not emit any samples");
+      Require(graph.finish().ok(),
+              std::string("AudioCapture run ") + std::to_string(run) +
+                  " failed to finish: " + graph.last_error());
+      Require(!poller.next_timeout(0).has_value(),
+              "AudioCapture reset run emitted more than max_frames");
+      if (run == 0) {
+        Require(graph.reset().ok(), "AudioCapture graph reset failed");
+      }
+    }
+  }
+
+  std::printf("ffmpeg_graph_test: capture graph reset reuse passed\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1353,6 +1669,7 @@ int main(int argc, char** argv) {
     TestMemoryOutputFlushError();
     const TempDir dir;
     TestAudioRoundTrip(dir);
+    TestAudioGraphResetReuse(dir);
     TestAudioSourcePrimingAndDrainStates();
     TestAudioS64SaturationAndZeroLengthWrites();
     TestAudioDecoderResamplerTransitions();
@@ -1364,7 +1681,10 @@ int main(int argc, char** argv) {
     TestVideoEncoderRejectsInvalidTimestamps();
     TestVideoTimestampPreservation(dir);
     TestVideoRoundTrip(dir);
+    TestVideoGraphResetReuse(dir);
     TestMediaMux(dir);
+    TestMediaMuxGraphResetReuse(dir);
+    TestCaptureGraphResetReuse();
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "ffmpeg_graph_test: %s\n", error.what());
