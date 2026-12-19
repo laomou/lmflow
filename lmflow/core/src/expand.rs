@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 use crate::config::{parse_port_spec, GraphConfig, NodeConfig, PortSpec, SubgraphConfig};
 use crate::status::{Error, Result};
 
+/// Conservative recursive-expansion limit; both transforms return an actionable
+/// error before a hostile acyclic chain can exhaust the native thread stack.
+pub(crate) const MAX_INCLUDE_DEPTH: usize = 64;
+pub(crate) const MAX_SUBGRAPH_DEPTH: usize = 64;
+
 /// 把 `include` 引用的文件递归读进来,合并它们的 `subgraphs` 到 `cfg`。
 ///
 /// `main_path` 是主文件路径(用于 (a) 解析相对 include 的基准目录 =其父目录,
@@ -37,7 +42,14 @@ where
     let base = main_path.parent().unwrap_or_else(|| Path::new("."));
     let includes = std::mem::take(&mut cfg.include);
     for inc in &includes {
-        merge_include(&mut cfg.subgraphs, inc, base, &mut visited, &mut transform)?;
+        merge_include(
+            &mut cfg.subgraphs,
+            inc,
+            base,
+            &mut visited,
+            &mut transform,
+            1,
+        )?;
     }
     Ok(cfg)
 }
@@ -49,10 +61,16 @@ fn merge_include<F>(
     base: &Path,
     visited: &mut BTreeSet<PathBuf>,
     transform: &mut F,
+    depth: usize,
 ) -> Result<()>
 where
     F: FnMut(&Path, String) -> Result<String>,
 {
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(Error::InvalidArg(format!(
+            "include `{rel}`: nesting exceeds maximum depth {MAX_INCLUDE_DEPTH}"
+        )));
+    }
     let path = base.join(rel);
     let canon = path
         .canonicalize()
@@ -71,7 +89,7 @@ where
     // 被引文件自己的 include:相对它所在目录再解析。
     let inc_base = canon.parent().unwrap_or_else(|| Path::new("."));
     for sub in &inc_cfg.include {
-        merge_include(dst, sub, inc_base, visited, transform)?;
+        merge_include(dst, sub, inc_base, visited, transform, depth + 1)?;
     }
 
     for (name, sg) in inc_cfg.subgraphs {
@@ -231,6 +249,12 @@ fn inline(
                     "{node_path}.type: subgraph `{}` is recursive (expansion cycle: {} -> {})",
                     n.r#type,
                     stack.join(" -> "),
+                    n.r#type
+                )));
+            }
+            if stack.len() >= MAX_SUBGRAPH_DEPTH {
+                return Err(Error::InvalidArg(format!(
+                    "{node_path}.type: subgraph `{}` nesting exceeds maximum depth {MAX_SUBGRAPH_DEPTH}",
                     n.r#type
                 )));
             }
@@ -673,5 +697,64 @@ output_ports: [b]
             .insert("Denoise".into(), sg(&["sin"], &["sout"], vec![]));
         let err = expand(cfg).unwrap_err();
         assert!(format!("{err:?}").contains("both"));
+    }
+
+    #[test]
+    fn long_acyclic_subgraph_chain_is_bounded() {
+        let build = |depth: usize| {
+            let mut cfg = GraphConfig {
+                nodes: vec![instance("root", "S0", &["in"], &["out"])],
+                input_ports: vec!["in".into()],
+                output_ports: vec!["out".into()],
+                ..Default::default()
+            };
+            for i in 0..depth {
+                let nodes = if i + 1 == depth {
+                    Vec::new()
+                } else {
+                    vec![instance("child", &format!("S{}", i + 1), &["in"], &["out"])]
+                };
+                cfg.subgraphs
+                    .insert(format!("S{i}"), sg(&["in"], &["out"], nodes));
+            }
+            cfg
+        };
+        assert!(expand(build(32)).is_ok());
+        let error = expand(build(MAX_SUBGRAPH_DEPTH + 1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("nesting exceeds maximum depth 64"),
+            "{error}"
+        );
+        assert!(error.contains("nodes[0].type"), "{error}");
+    }
+
+    #[test]
+    fn long_acyclic_include_chain_is_bounded() {
+        let nonce = std::process::id();
+        let dir = std::env::temp_dir().join(format!("lmflow-include-depth-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..=MAX_INCLUDE_DEPTH {
+            let include = if i == MAX_INCLUDE_DEPTH {
+                String::new()
+            } else {
+                format!("include: [\"{}.yaml\"]\n", i + 1)
+            };
+            std::fs::write(dir.join(format!("{i}.yaml")), include).unwrap();
+        }
+        let cfg = GraphConfig {
+            include: vec!["0.yaml".into()],
+            ..Default::default()
+        };
+        let result =
+            resolve_includes_with_transform(cfg, &dir.join("main.yaml"), |_, text| Ok(text));
+        let cleanup = std::fs::remove_dir_all(&dir);
+        let error = result.unwrap_err().to_string();
+        cleanup.unwrap();
+        assert!(
+            error.contains("nesting exceeds maximum depth 64"),
+            "{error}"
+        );
     }
 }

@@ -10,7 +10,7 @@ impl Kernel for EmitAndBound {
     }
     fn process(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
         c.forward(0, 0)?;
-        c.set_next_bound(0, Timestamp(10));
+        c.set_next_bound(0, Timestamp(10)).unwrap();
         Ok(())
     }
 }

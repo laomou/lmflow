@@ -146,7 +146,7 @@ impl KernelCtx<'_> {
     }
     /// Advance the downstream timestamp bound when producing nothing — otherwise consumers keep
     /// waiting for a packet that will never arrive.
-    pub fn set_next_bound(&mut self, out_idx: usize, bound: Timestamp) {
+    pub fn set_next_bound(&mut self, out_idx: usize, bound: Timestamp) -> Result<()> {
         self.inner.set_next_bound(out_idx, bound)
     }
     /// For a source kernel (no inputs): report that it has produced everything, so the engine

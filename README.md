@@ -274,7 +274,9 @@ cmake --build build
 ```
 
 The JSON output is suitable for CI tooling. An editor schema is available at
-[`docs/lmflow-config.schema.json`](docs/lmflow-config.schema.json).
+[`docs/lmflow-config.schema.json`](docs/lmflow-config.schema.json). The schema checks
+local syntax and cardinality; graph-wide port collisions, tag/index semantics,
+and dynamic subgraph names remain authoritative in the runtime preflight.
 
 ## Native SDK (C / C++ / mobile)
 

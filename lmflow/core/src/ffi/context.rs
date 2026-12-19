@@ -251,7 +251,13 @@ pub unsafe extern "C" fn lmflow_ctx_set_next_ts_bound(
 ) {
     guard_val((), || {
         if let Some(x) = ctx_mut(c) {
-            x.set_next_bound(out_idx, Timestamp(bound));
+            if let Err(e) = x.set_next_bound(out_idx, Timestamp(bound)) {
+                if !x.output_failed {
+                    x.set_error(&e.to_string());
+                }
+                x.output_failed = true;
+                last_error::set(&e.to_string());
+            }
         }
     });
 }
@@ -482,6 +488,31 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    #[test]
+    fn invalid_set_next_bound_marks_invocation_failed() {
+        let config: crate::config::GraphConfig = serde_yaml::from_str("{}").unwrap();
+        let ports = Arc::new(crate::kernel::PortTable::default());
+        let mut ctx = crate::context::Context::new(
+            "node".into(),
+            "kernel".into(),
+            ports.clone(),
+            ports,
+            Arc::new(crate::context::Options::new(serde_yaml::Value::Null)),
+            Arc::new(BTreeMap::new()),
+            Arc::new(crate::runtime::GraphShared::new(config)),
+        );
+        let c = &mut ctx as *mut crate::context::Context as *mut LMFlowContext;
+        unsafe {
+            lmflow_ctx_set_next_ts_bound(c, 0, 10);
+        }
+        assert!(ctx.output_failed);
+        assert!(ctx
+            .error_msg
+            .as_deref()
+            .unwrap()
+            .contains("set_next_bound output port 0 is out of range"));
+    }
 
     #[test]
     fn option_array_length_queries_do_not_allocate_from_cap() {
