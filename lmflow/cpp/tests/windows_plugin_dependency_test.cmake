@@ -42,7 +42,6 @@ nodes:
     kernel: FileSink
     input_ports: [value]
     options: {path: private.txt}
-output_ports: [value]
 ]=])
 execute_process(
   COMMAND "${_bin}/${_cli_name}" run "${_work}/private.yaml" --json
