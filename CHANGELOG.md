@@ -10,13 +10,16 @@ to each GitHub Release.
 
 ## [Unreleased]
 
-### Added
+### Changed
 
-- **Explicit v5 kernel lifecycle and C ABI.** Added independent v5 kernel registration symbols and
-  `LMFlowKernelV5Table` with `initialize/begin_run/process/end_run/shutdown/destroy`, immutable run
-  termination, separate JSON cleanup reports, and matching Graph/KernelRunner lifecycle APIs. Core
-  ABI v4 remains frozen; plugin ABI v3 extends the v2 prefix for mixed atomic v4/v5 registration.
-  `lmflow --kernel-abi-v5` requires v5-capable plugins; the built-in Rust file kernels use the v5 lifecycle in all modes.
+- **V5-only kernel lifecycle and C ABI.** `LMFlowKernelVTable` now contains only
+  `create/get_contract/initialize/begin_run/process/end_run/shutdown/destroy`. Core ABI is 5 and
+  plugin ABI 3 is the sole supported plugin version. The previous C ABI v4, plugin ABI v2,
+  Rust Open/Close adapters, and dual-mode CLI path are removed. C++, Python, Graph, KernelRunner,
+  manual Block, and bundled kernels use the same explicit instance/run lifecycle.
+- **Lifecycle reporting.** Run termination is immutable; EndRun/Shutdown failures are available
+  separately through JSON cleanup reports. Owning Graph destruction performs deterministic Shutdown
+  even when caller-owned Input/Poller handles remain alive.
 
 ### Fixed
 

@@ -60,7 +60,7 @@ lm-flow/
 |---|---|
 | `Graph` | A computation graph described in YAML; handles init, start, input-close and termination |
 | `Node` | A node in the graph, holding one kernel instance |
-| `Kernel` | User-written compute logic implementing `Open/Process/Close` |
+| `Kernel` | User-written compute logic implementing `Initialize/BeginRun/Process/EndRun/Shutdown` |
 | `Edge/Port` | Edges and ports connect producers to consumers by name; an edge carries a queue of timestamped packets |
 | `Packet` | A packet = an immutable shared payload + a timestamp |
 | `Contract` | Port type contract, declared by the kernel in `GetContract` |
@@ -99,15 +99,18 @@ component and are never compiled by the core crate.
 
 To unit-test a single kernel, use `KernelRunner` from Rust,
 `lmflow::KernelRunner` from C++, or `lmflow.KernelRunner` from Python. It directly
-drives `get_contract`/`open`/`process`/`close` without parsing graph YAML or starting
+drives `get_contract`/`initialize`/`begin_run`/`process`/`end_run`/`shutdown` without parsing graph YAML or starting
 graph executors:
 
 ```python
 runner = lmflow.KernelRunner("MyKernel", input_ports=1, output_ports=1)
+runner.initialize()
+runner.begin_run()
 runner.add_input(0, value, ts=7)
 runner.process(7)
 result = runner.try_next(0)
-runner.close()
+runner.end_run()
+runner.shutdown()
 ```
 
 Working in this repo instead (the engine crate is `lmflow/core`):

@@ -62,7 +62,7 @@ lm-flow/
 |---|---|
 | `Graph` | 一张计算图,由 YAML 描述;负责初始化、启动、关流、终止 |
 | `Node` | 图中一个节点,持有一个算子实例 |
-| `Kernel` | 算子 —— 用户编写的计算逻辑,实现 `Open/Process/Close` |
+| `Kernel` | 算子 —— 用户编写的计算逻辑,实现 `Initialize/BeginRun/Process/EndRun/Shutdown` |
 | `Edge/Port` | 边与端口,按名字连接上下游;边上是带时间戳的包队列 |
 | `Packet` | 数据包 = 不可变共享的 payload + 时间戳 |
 | `Contract` | 端口类型契约,算子在 `GetContract` 中声明 |
@@ -100,14 +100,17 @@ core crate 永远不会编译它们。
 
 如需对单个算子做单元测试，可使用 Rust 的 `KernelRunner`、
 C++ 的 `lmflow::KernelRunner` 或 Python 的 `lmflow.KernelRunner`。它直接驱动
-`get_contract`/`open`/`process`/`close`，不解析 Graph YAML，也不启动图执行器：
+`get_contract`/`initialize`/`begin_run`/`process`/`end_run`/`shutdown`，不解析 Graph YAML，也不启动图执行器：
 
 ```python
 runner = lmflow.KernelRunner("MyKernel", input_ports=1, output_ports=1)
+runner.initialize()
+runner.begin_run()
 runner.add_input(0, value, ts=7)
 runner.process(7)
 result = runner.try_next(0)
-runner.close()
+runner.end_run()
+runner.shutdown()
 ```
 
 在本仓库里开发(引擎 crate 在 `lmflow/core`):
