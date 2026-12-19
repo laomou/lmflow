@@ -68,9 +68,12 @@ arbitrary metadata → a JSON string; config parameters → node ``options``.
 
 Passing an owned ``Packet`` to ``send``, ``emit``, or a runner transfers it once:
 the original wrapper becomes empty, and submitting it again raises ``ValueError``.
-Passing a borrowed input packet during its callback retains a separate engine
-reference, so it can be forwarded safely to several outputs. To mutate a borrowed
-input's buffer or metadata, first obtain ownership with ``Context.take_input``.
+Packets returned by ``Context.input``, ``Context.input_at``,
+``Context.side_packet``, and ``Graph.observe`` retain an engine reference and remain
+readable after the callback or graph teardown. They keep borrowed transfer semantics:
+forwarding clones a reference, while mutation still requires ``Context.take_input``.
+The ``Context`` object itself is callback-scoped; using a saved context after its
+callback returns raises ``ValueError``.
 
 Passing an ndarray to ``send`` or ``Packet.from_numpy`` is zero-copy. The supplied
 array is marked read-only while any Packet reference retains it, then its original
@@ -689,7 +692,9 @@ class Kernel:
     ``begin_run`` and ``end_run`` bracket every run, ``process`` runs once per packet,
     and ``shutdown`` runs once at final teardown.
 
-    These methods run synchronously on an engine callback thread. Do not call
+    These methods run synchronously on an engine callback thread. The ``Context``
+    passed to a callback is valid only until that callback returns; saving and using
+    it later raises ``ValueError``. Packets obtained from it remain valid. Do not call
     :meth:`Graph.close` from inside them: closing waits for the callback to return and
     would deadlock. Such calls raise ``RuntimeError`` and leave the graph open; close it
     from the owning thread after the callback has returned.
@@ -722,7 +727,8 @@ def kernel(name: str) -> Callable[[type], type]:
 
     Registration happens **when the decorator runs** (i.e. at import time), so make
     sure the import completes before :meth:`Graph.from_yaml`. Registering a duplicate
-    name raises.
+    name raises. Sequential full interpreter reinitialization is supported;
+    subinterpreters and concurrent interpreters cannot register or call these kernels.
     """
 
     def decorator(cls: type) -> type:
@@ -937,9 +943,9 @@ class Graph:
         registered — it lives as long as the graph.
 
         The callback runs on **the thread that dispatched the packet**, with no buffering in
-        between, so a slow callback holds up that worker; and the packet is borrowed, becoming
-        invalid the moment the callback returns (deep-copy anything you keep). Do not call this
-        graph's lifecycle methods from inside it; same-graph ``close()`` raises ``RuntimeError``.
+        between, so a slow callback holds up that worker. The packet retains an engine reference
+        and remains readable after the callback returns. Do not call this graph's lifecycle
+        methods from inside it; same-graph ``close()`` raises ``RuntimeError``.
 
         Several pollers and observers may share one port — each gets its own reference to the same
         packet, with no payload copy. Prefer :meth:`add_poller` unless the callback is trivial:

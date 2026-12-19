@@ -38,6 +38,13 @@ class Contract:
     def require_side_packet(self, name: str) -> None: ...
 
 class Context:
+    """Callback-scoped native context.
+
+    The object is valid only during the kernel callback that received it. Packets
+    returned by ``input``, ``input_at``, and ``side_packet`` retain engine references
+    and remain readable after the callback returns.
+    """
+
     num_inputs: int
     num_outputs: int
     node_name: str

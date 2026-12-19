@@ -302,7 +302,14 @@ jobs:
           echo "PKG_CONFIG_PATH=/opt/lmflow-ffmpeg/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "LMFLOW_FFMPEG_LIBRARY_DIR=/opt/lmflow-ffmpeg/lib" >> "$GITHUB_ENV"
       - name: pip install(scikit-build-core → CMake → 引擎 + pybind11 扩展)
-        run: python -m pip install -v .
+        run: >-
+          python -m pip install -v .
+          --config-settings=build-dir=build/python-ci
+          --config-settings=cmake.define.LMFLOW_BUILD_TESTS=ON
+      - name: Embedded Python reinitialization regression
+        run: |
+          cmake --build build/python-ci --target python_embedded_reinitialize_test -j
+          ctest --test-dir build/python-ci -R '^python_embedded_reinitialize$' --output-on-failure
       - name: Verify optional FFmpeg plugin loading
         run: |
           python - <<'PY'
