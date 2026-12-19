@@ -736,6 +736,10 @@ pub unsafe extern "C" fn lmflow_packet_new_buffer_uninit(
     out: *mut LMFlowBuffer,
 ) -> LMFlowPacket {
     guard_val(LMFlowPacket::default(), || {
+        if out.is_null() {
+            last_error::set("lmflow_packet_new_buffer_uninit: out is null");
+            return LMFlowPacket::default();
+        }
         let Some(dims) = parse_buffer_dims("lmflow_packet_new_buffer_uninit", ndim, shape) else {
             return LMFlowPacket::default();
         };
@@ -783,7 +787,7 @@ pub unsafe extern "C" fn lmflow_packet_new_buffer_uninit(
         );
         if packet.owner.is_null() {
             release_uninitialized_allocation(user_data);
-        } else if !out.is_null() {
+        } else {
             std::ptr::write(out, source);
         }
         packet

@@ -1895,6 +1895,46 @@ fn uninitialized_buffer_preserves_caller_writes() {
 }
 
 #[test]
+fn uninitialized_buffer_rejects_null_output_without_publishing_storage() {
+    unsafe {
+        let shape = [4i64];
+        let mut rejected = lmflow_packet_new_buffer_uninit(
+            1,
+            shape.as_ptr(),
+            0, /*U8*/
+            7,
+            std::ptr::null_mut(),
+        );
+        assert!(
+            rejected.owner.is_null(),
+            "null out must not return an owned uninitialized packet"
+        );
+        assert!(rejected.payload.is_null());
+        assert!(rejected.drop_fn.is_none());
+        assert!(last_error().contains("lmflow_packet_new_buffer_uninit: out is null"));
+        lmflow_packet_drop(&mut rejected);
+
+        // The rejection must not poison the normal full-overwrite path.
+        let mut buffer = LMFlowBuffer::default();
+        let mut packet =
+            lmflow_packet_new_buffer_uninit(1, shape.as_ptr(), 0 /*U8*/, 11, &mut buffer);
+        assert!(
+            !packet.owner.is_null(),
+            "allocation failed after null-out rejection: {}",
+            last_error()
+        );
+        std::ptr::write_bytes(buffer.data as *mut u8, 0x5a, shape[0] as usize);
+        let mut view = LMFlowBuffer::default();
+        assert!(lmflow_packet_as_buffer(&packet, &mut view));
+        assert_eq!(
+            std::slice::from_raw_parts(view.data as *const u8, shape[0] as usize),
+            &[0x5a; 4]
+        );
+        lmflow_packet_drop(&mut packet);
+    }
+}
+
+#[test]
 fn graph_buffer_pool_reuses_storage_and_new_buffer_zeroes_it() {
     register_test_kernels();
     BUFFER_POOL_PROBE.store(0, Ordering::SeqCst);

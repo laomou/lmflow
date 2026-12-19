@@ -23,6 +23,9 @@ to each GitHub Release.
 
 ### Fixed
 
+- **Uninitialized buffer C ABI output validation.** `lmflow_packet_new_buffer_uninit` now
+  rejects a null output descriptor before allocating or publishing storage, returns an empty
+  Packet, and records `lmflow_last_error`.
 - **Graph reset and host-operation admission.** Reset now drains generation-scoped Input, Poller,
   input-close, and wait-operation leases before clearing run state, so blocked Run-N operations cannot
   submit to or consume from Run N+1. Live waiter counters are no longer zeroed during reset, and
