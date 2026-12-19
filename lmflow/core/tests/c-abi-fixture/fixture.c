@@ -159,10 +159,13 @@ LMFlowStatus lmflow_c_fixture_self_test(void) {
   CHECK(kind == LMFLOW_TERMINATION_ERROR);
 
   CHECK(lmflow_kernel_runner_begin_run(runner) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_termination(runner, &kind, &error) == LMFLOW_ERR_WOULD_BLOCK);
   CHECK(lmflow_kernel_runner_try_next(runner, 0, &packet) == LMFLOW_OK);
   CHECK(lmflow_packet_as_i64(&packet, &value) && value == 12);
   lmflow_packet_drop(&packet);
   CHECK(lmflow_kernel_runner_end_run(runner, LMFLOW_TERMINATION_CANCELLED, NULL) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_termination(runner, &kind, &error) == LMFLOW_OK);
+  CHECK(kind == LMFLOW_TERMINATION_CANCELLED);
   CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_ERR_KERNEL);
   CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_ERR_KERNEL);
   report = lmflow_kernel_runner_cleanup_report_json(runner);

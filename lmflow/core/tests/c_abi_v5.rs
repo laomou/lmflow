@@ -2,13 +2,16 @@
 //! as C and calls only the public headers; it never reconstructs a Rust vtable.
 
 use lmflow::ffi::{
-    lmflow_ctx_source_done, lmflow_kernel_abi_version, lmflow_register_kernel, LMFlowContext,
-    LMFlowKernelRegistration, LMFlowKernelVTable,
+    lmflow_ctx_set_error, lmflow_ctx_source_done, lmflow_kernel_abi_version,
+    lmflow_register_kernel, LMFlowContext, LMFlowKernelRegistration, LMFlowKernelVTable,
 };
 use lmflow::{Graph, KernelRunner, Packet, State, Timestamp};
 use lmflow_c_abi_fixture as fixture;
-use std::ffi::{c_void, CString};
-use std::sync::Mutex;
+use std::ffi::{c_void, CStr, CString};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -293,5 +296,121 @@ nodes:
     assert_eq!(
         unsafe { fixture::failure_events() },
         vec![1, 2, 3, 11, 12, 22, 21, 33, 32, 31]
+    );
+}
+
+static RUNNER_BEGIN_RESOURCE: AtomicBool = AtomicBool::new(false);
+static RUNNER_BEGIN_EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+unsafe extern "C" fn runner_begin_fail_initialize(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
+    RUNNER_BEGIN_EVENTS.lock().unwrap().push("initialize");
+    0
+}
+
+unsafe extern "C" fn runner_begin_fail_begin_run(_: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
+    RUNNER_BEGIN_RESOURCE.store(true, Ordering::SeqCst);
+    RUNNER_BEGIN_EVENTS.lock().unwrap().push("begin_run");
+    unsafe { lmflow_ctx_set_error(ctx, c"C runner begin failed".as_ptr()) };
+    3
+}
+
+unsafe extern "C" fn runner_begin_fail_process(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
+    0
+}
+
+unsafe extern "C" fn runner_begin_fail_end_run(
+    _: *mut c_void,
+    ctx: *mut LMFlowContext,
+    kind: u32,
+    error: *const std::ffi::c_char,
+) -> i32 {
+    RUNNER_BEGIN_RESOURCE.store(false, Ordering::SeqCst);
+    RUNNER_BEGIN_EVENTS.lock().unwrap().push("end_run");
+    if kind != 1
+        || error.is_null()
+        || !unsafe { CStr::from_ptr(error) }
+            .to_string_lossy()
+            .contains("C runner begin failed")
+    {
+        return 3;
+    }
+    unsafe { lmflow_ctx_set_error(ctx, c"C runner end cleanup failed".as_ptr()) };
+    3
+}
+
+unsafe extern "C" fn runner_begin_fail_shutdown(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
+    RUNNER_BEGIN_EVENTS
+        .lock()
+        .unwrap()
+        .push(if RUNNER_BEGIN_RESOURCE.load(Ordering::SeqCst) {
+            "shutdown_held_resource"
+        } else {
+            "shutdown_released_resource"
+        });
+    0
+}
+
+#[test]
+fn native_c_kernel_runner_failed_begin_run_cleans_up_once() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    RUNNER_BEGIN_RESOURCE.store(false, Ordering::SeqCst);
+    RUNNER_BEGIN_EVENTS.lock().unwrap().clear();
+    let vtable = LMFlowKernelVTable {
+        create: None,
+        get_contract: None,
+        initialize: Some(runner_begin_fail_initialize),
+        begin_run: Some(runner_begin_fail_begin_run),
+        process: Some(runner_begin_fail_process),
+        end_run: Some(runner_begin_fail_end_run),
+        shutdown: Some(runner_begin_fail_shutdown),
+        destroy: None,
+    };
+    let name = CString::new("c-runner-begin-failure-regression").unwrap();
+    assert_eq!(
+        unsafe { lmflow_register_kernel(name.as_ptr(), &vtable, std::ptr::null_mut()) },
+        0
+    );
+
+    let mut runner = KernelRunner::new("c-runner-begin-failure-regression", 0, 0).unwrap();
+    let primary = runner.begin_run().unwrap_err().to_string();
+    assert!(
+        primary.contains("C runner begin failed"),
+        "primary: {primary}"
+    );
+    assert!(matches!(
+        runner.termination(),
+        Some(lmflow::RunTermination::Error(error)) if error.to_string().contains("C runner begin failed")
+    ));
+    let cleanup = runner.cleanup_report();
+    assert_eq!(cleanup.failures.len(), 1);
+    assert_eq!(cleanup.failures[0].phase, lmflow::CleanupPhase::EndRun);
+    assert!(cleanup.failures[0]
+        .error
+        .to_string()
+        .contains("C runner end cleanup failed"));
+    assert_eq!(
+        *RUNNER_BEGIN_EVENTS.lock().unwrap(),
+        vec![
+            "initialize",
+            "begin_run",
+            "end_run",
+            "shutdown_released_resource"
+        ]
+    );
+
+    assert_eq!(runner.begin_run().unwrap_err().to_string(), primary);
+    runner.end_run(lmflow::RunTermination::Normal).unwrap();
+    runner.shutdown().unwrap();
+    drop(runner);
+    assert_eq!(
+        *RUNNER_BEGIN_EVENTS.lock().unwrap(),
+        vec![
+            "initialize",
+            "begin_run",
+            "end_run",
+            "shutdown_released_resource"
+        ]
     );
 }
