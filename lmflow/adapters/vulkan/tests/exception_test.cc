@@ -532,19 +532,21 @@ int TestAllocateLockedFailure(
       context->ProgramFor(kScaleSpv, words, entry, sizeof(ScaleParams));
   VkCommandBuffer command_buffer = VK_NULL_HANDLE;
   VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+  VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
   {
     std::lock_guard<std::mutex> lock(context->submit_mutex());
     ResetCounts();
     g_fail = FailPoint::kDescriptorSet;
     const bool threw = Throws([&] {
-      context->AllocateLocked(program.set_layout, &command_buffer,
-                              &descriptor_set);
+      context->AllocateLocked(program.set_layout, &command_buffer, &descriptor_set,
+                              &descriptor_pool);
     });
     g_fail = FailPoint::kNone;
     CHECK(threw);
   }
   CHECK(command_buffer == VK_NULL_HANDLE);
   CHECK(descriptor_set == VK_NULL_HANDLE);
+  CHECK(descriptor_pool == VK_NULL_HANDLE);
   CHECK(g_counts.command_alloc == 1);
   CHECK(g_counts.command_free == 1);
   CHECK(g_counts.descriptor_alloc == 0);
