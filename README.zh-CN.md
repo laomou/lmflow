@@ -263,7 +263,7 @@ cmake --build build
   run lmflow/examples/cli/task.yaml --json
 ```
 
-编辑器 schema 见 [`docs/lmflow-config.schema.json`](docs/lmflow-config.schema.json)。
+编辑器 schema 见 [`docs/lmflow-config.schema.json`](docs/lmflow-config.schema.json)。schema 负责局部的语法与数量约束；跨节点端口冲突、tag/index 语义以及动态子图名仍以运行时 preflight 为准。
 
 ## 原生 SDK(C / C++ / 移动端)
 

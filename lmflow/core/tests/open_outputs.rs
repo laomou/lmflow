@@ -13,7 +13,7 @@ impl Kernel for InitialOutput {
     fn initialize(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
         c.counter_add("opens", 1);
         if c.option_bool("bound_only", false) {
-            c.set_next_bound(0, Timestamp(1));
+            c.set_next_bound(0, Timestamp(1)).unwrap();
             return Ok(());
         }
         if c.option_bool("wrong_type", false) {

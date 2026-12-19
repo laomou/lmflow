@@ -10,7 +10,7 @@ struct DropWithExplicitBound;
 
 impl Kernel for DropWithExplicitBound {
     fn process(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
-        context.set_next_bound(0, Timestamp(10));
+        context.set_next_bound(0, Timestamp(10)).unwrap();
         Ok(())
     }
 }

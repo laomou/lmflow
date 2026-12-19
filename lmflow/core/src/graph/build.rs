@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
 
-use crate::config::{diagnostic_node_path, GraphConfig, GraphPlan, StatsLevel};
+use crate::config::{diagnostic_node_path, planned_node_name, GraphConfig, GraphPlan, StatsLevel};
 use crate::context::{Context, Options};
 use crate::executor::{DelegatingExecutor, Executor, ThreadPool, DEFAULT_EXECUTOR_NAME};
 use crate::kernel::{Contract, KernelInstance, PortTable};
@@ -359,9 +359,5 @@ fn check_edge_type_compatibility(
 }
 
 fn node_label(n: &crate::config::NodeConfig, idx: usize) -> String {
-    if n.name.is_empty() {
-        format!("{}#{}", n.kernel, idx)
-    } else {
-        n.name.clone()
-    }
+    planned_node_name(n, idx)
 }

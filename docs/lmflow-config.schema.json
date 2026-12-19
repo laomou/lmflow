@@ -17,46 +17,149 @@
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/subgraph" }
     },
-    "input_ports": { "type": "array", "items": { "type": "string" } },
-    "output_ports": { "type": "array", "items": { "type": "string" } },
+    "input_ports": { "type": "array", "items": { "$ref": "#/$defs/portSpec" } },
+    "output_ports": { "type": "array", "items": { "$ref": "#/$defs/portSpec" } },
     "max_queue_size": { "type": "integer", "minimum": 0 },
     "max_queued_packets": { "type": "integer", "minimum": 0 },
     "watchdog_ms": { "type": "integer", "minimum": 0 },
     "buffer_pool_max_bytes": { "type": "integer", "minimum": 0 },
-    "stats": { "enum": ["off", "basic", "full"] },
-    "stats_timing": { "type": "boolean" },
+    "stats": { "type": ["string", "null"], "enum": ["off", "basic", "full", null] },
+    "stats_timing": { "type": ["boolean", "null"] },
     "trace_capacity": { "type": "integer", "minimum": 0 }
   },
+  "allOf": [
+    {
+      "if": {
+        "required": ["stats"],
+        "properties": { "stats": { "type": "string" } }
+      },
+      "then": {
+        "not": {
+          "required": ["stats_timing"],
+          "properties": { "stats_timing": { "type": "boolean" } }
+        }
+      }
+    }
+  ],
   "$defs": {
+    "portSpec": {
+      "type": "string",
+      "pattern": "^([^:]+|[^:]*:[^:]+|[^:]*:[0-9]+:[^:]+)$"
+    },
+    "metadataValue": {
+      "type": ["boolean", "integer", "number", "string"]
+    },
+    "metadataCondition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["metadata", "op"],
+      "properties": {
+        "metadata": { "type": "string", "minLength": 1 },
+        "op": { "enum": ["eq", "ne", "gt", "gte", "lt", "lte", "exists", "contains"] },
+        "value": { "$ref": "#/$defs/metadataValue" }
+      },
+      "oneOf": [
+        {
+          "properties": { "op": { "const": "exists" } },
+          "not": { "required": ["value"] }
+        },
+        {
+          "required": ["value"],
+          "properties": {
+            "op": { "const": "contains" },
+            "value": { "type": "string" }
+          }
+        },
+        {
+          "required": ["value"],
+          "properties": { "op": { "enum": ["eq", "ne", "gt", "gte", "lt", "lte"] } }
+        }
+      ]
+    },
+    "timestampComparison": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "value"],
+      "properties": {
+        "op": { "enum": ["eq", "ne", "gt", "gte", "lt", "lte"] },
+        "value": { "type": "integer" }
+      }
+    },
+    "metadataPredicate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["all"],
+          "properties": {
+            "all": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/metadataPredicate" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["any"],
+          "properties": {
+            "any": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/metadataPredicate" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["not"],
+          "properties": {
+            "not": { "$ref": "#/$defs/metadataPredicate" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["timestamp"],
+          "properties": {
+            "timestamp": { "$ref": "#/$defs/timestampComparison" }
+          }
+        },
+        { "$ref": "#/$defs/metadataCondition" }
+      ]
+    },
+    "routeRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["to"],
+      "properties": {
+        "to": { "type": "string", "minLength": 1 },
+        "when": { "$ref": "#/$defs/metadataPredicate" },
+        "default": { "type": "boolean" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["default"],
+            "properties": { "default": { "const": true } }
+          },
+          "then": { "not": { "required": ["when"] } },
+          "else": { "required": ["when"] }
+        }
+      ]
+    },
     "executor": {
       "type": "object",
       "additionalProperties": false,
+      "required": ["name"],
       "properties": {
-        "name": { "type": "string" },
+        "name": { "type": "string", "minLength": 1 },
         "type": { "enum": ["", "ThreadPoolExecutor", "DelegatingExecutor"] },
         "num_threads": { "type": "integer", "minimum": 0 },
         "affinity": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
         "priority": { "type": "integer", "minimum": 0, "maximum": 99 }
-      }
-    },
-    "node": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "name": { "type": "string" },
-        "kernel": { "type": "string" },
-        "block": { "type": "array", "items": { "$ref": "#/$defs/node" }, "minItems": 1 },
-        "type": { "type": "string" },
-        "input_ports": { "type": "array", "items": { "type": "string" } },
-        "output_ports": { "type": "array", "items": { "type": "string" } },
-        "executor": { "type": "string" },
-        "max_in_flight": { "type": "integer", "minimum": 0 },
-        "options": {},
-        "input_policy": { "$ref": "#/$defs/inputPolicy" },
-        "input_queues": { "$ref": "#/$defs/inputQueues" },
-        "back_edges": { "type": "array", "items": { "type": "string" } },
-        "on_error": { "enum": ["", "abort", "skip"] },
-        "rate": { "type": "number", "minimum": 0 }
       }
     },
     "inputPolicy": {
@@ -75,7 +178,29 @@
             "minItems": 1
           }
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["type"],
+            "properties": { "type": { "enum": ["fixed_size", "batch"] } }
+          },
+          "then": {
+            "required": ["capacity"],
+            "properties": { "capacity": { "minimum": 1 } }
+          }
+        },
+        {
+          "if": {
+            "required": ["type"],
+            "properties": { "type": { "const": "sync_set" } }
+          },
+          "then": {
+            "required": ["sets"],
+            "properties": { "sets": { "minItems": 1 } }
+          }
+        }
+      ]
     },
     "inputQueues": {
       "type": "object",
@@ -88,19 +213,198 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
-              "packets": { "type": "integer", "minimum": 0 }
+              "packets": { "type": ["integer", "null"], "minimum": 0 }
             }
           }
         }
       }
+    },
+    "blockInputPolicy": {
+      "allOf": [
+        { "$ref": "#/$defs/inputPolicy" },
+        {
+          "properties": {
+            "type": { "const": "sync" },
+            "capacity": { "const": 0 },
+            "sets": { "maxItems": 0 }
+          }
+        }
+      ]
+    },
+    "blockInputQueues": {
+      "allOf": [
+        { "$ref": "#/$defs/inputQueues" },
+        {
+          "properties": {
+            "packets": { "const": 0 },
+            "ports": { "maxProperties": 0 }
+          }
+        }
+      ]
+    },
+    "blockStage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kernel", "input_ports", "output_ports"],
+      "properties": {
+        "name": { "type": "string" },
+        "kernel": { "type": "string", "minLength": 1 },
+        "input_ports": { "type": "array", "minItems": 1, "maxItems": 1, "items": { "$ref": "#/$defs/portSpec" } },
+        "output_ports": { "type": "array", "minItems": 1, "maxItems": 1, "items": { "$ref": "#/$defs/portSpec" } },
+        "options": {},
+        "executor": { "const": "" },
+        "max_in_flight": { "const": 0 },
+        "input_policy": { "$ref": "#/$defs/blockInputPolicy" },
+        "input_queues": { "$ref": "#/$defs/blockInputQueues" },
+        "back_edges": { "type": "array", "maxItems": 0 },
+        "on_error": { "const": "" },
+        "rate": { "const": 0 },
+        "mode": { "const": "first" },
+        "unmatched": { "const": "drop" },
+        "routes": { "type": "array", "maxItems": 0 }
+      }
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "kernel": { "type": "string" },
+        "block": { "type": ["array", "null"], "minItems": 1, "items": { "$ref": "#/$defs/blockStage" } },
+        "type": { "type": "string" },
+        "input_ports": { "type": "array", "items": { "$ref": "#/$defs/portSpec" } },
+        "output_ports": { "type": "array", "items": { "$ref": "#/$defs/portSpec" } },
+        "executor": { "type": "string" },
+        "max_in_flight": { "type": "integer", "minimum": 0 },
+        "options": {},
+        "input_policy": { "$ref": "#/$defs/inputPolicy" },
+        "input_queues": { "$ref": "#/$defs/inputQueues" },
+        "back_edges": { "type": "array", "items": { "type": "string" } },
+        "on_error": { "enum": ["", "abort", "skip"] },
+        "rate": { "type": "number", "minimum": 0 },
+        "mode": { "enum": ["first", "all"] },
+        "unmatched": { "type": "string", "minLength": 1 },
+        "routes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/routeRule" },
+          "contains": {
+            "required": ["default"],
+            "properties": { "default": { "const": true } }
+          },
+          "minContains": 0,
+          "maxContains": 1
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["kernel"],
+          "properties": { "kernel": { "minLength": 1 } },
+          "not": {
+            "anyOf": [
+              {
+                "required": ["type"],
+                "properties": { "type": { "minLength": 1 } }
+              },
+              {
+                "required": ["block"],
+                "properties": { "block": { "type": "array" } }
+              }
+            ]
+          }
+        },
+        {
+          "required": ["block"],
+          "properties": {
+            "block": { "type": "array", "minItems": 1 },
+            "input_ports": { "minItems": 1, "maxItems": 1 },
+            "output_ports": { "minItems": 1, "maxItems": 1 },
+            "max_in_flight": { "maximum": 1 },
+            "options": {
+              "anyOf": [
+                { "type": "null" },
+                { "type": "object", "maxProperties": 0 }
+              ]
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": ["kernel"],
+                "properties": { "kernel": { "minLength": 1 } }
+              },
+              {
+                "required": ["type"],
+                "properties": { "type": { "minLength": 1 } }
+              }
+            ]
+          }
+        },
+        {
+          "required": ["type"],
+          "properties": { "type": { "minLength": 1 } },
+          "not": {
+            "anyOf": [
+              {
+                "required": ["kernel"],
+                "properties": { "kernel": { "minLength": 1 } }
+              },
+              {
+                "required": ["block"],
+                "properties": { "block": { "type": "array" } }
+              }
+            ]
+          }
+        }
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": ["type"],
+            "properties": { "type": { "const": "route" } }
+          },
+          "then": {
+            "required": ["input_ports", "output_ports"],
+            "properties": {
+              "input_ports": { "minItems": 1, "maxItems": 1 },
+              "output_ports": { "minItems": 1 }
+            },
+            "anyOf": [
+              {
+                "required": ["unmatched"],
+                "properties": { "unmatched": { "not": { "const": "drop" } } }
+              },
+              {
+                "required": ["routes"],
+                "properties": { "routes": { "minItems": 1 } }
+              }
+            ]
+          },
+          "else": {
+            "if": {
+              "anyOf": [
+                { "required": ["mode"] },
+                { "required": ["unmatched"] },
+                { "required": ["routes"] }
+              ]
+            },
+            "then": {
+              "properties": {
+                "mode": { "const": "first" },
+                "unmatched": { "const": "drop" },
+                "routes": { "maxItems": 0 }
+              }
+            }
+          }
+        }
+      ]
     },
     "subgraph": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "nodes": { "type": "array", "items": { "$ref": "#/$defs/node" } },
-        "input_ports": { "type": "array", "items": { "type": "string" } },
-        "output_ports": { "type": "array", "items": { "type": "string" } }
+        "input_ports": { "type": "array", "items": { "$ref": "#/$defs/portSpec" } },
+        "output_ports": { "type": "array", "items": { "$ref": "#/$defs/portSpec" } }
       }
     }
   }

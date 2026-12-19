@@ -883,11 +883,41 @@ fn validate_manual_blocks(config: &GraphConfig) -> Result<()> {
     Ok(())
 }
 
+/// Effective runtime name used by both the plan and the graph builder.
+pub(crate) fn planned_node_name(node: &NodeConfig, index: usize) -> String {
+    if !node.name.is_empty() {
+        node.name.clone()
+    } else {
+        let kind = if node.r#type == "route" {
+            "route"
+        } else {
+            node.kernel.as_str()
+        };
+        format!("{kind}#{index}")
+    }
+}
+
+fn validate_node_names(config: &GraphConfig) -> Result<()> {
+    let mut names = BTreeMap::<String, String>::new();
+    for (index, node) in config.nodes.iter().enumerate() {
+        let path = diagnostic_node_path(node, index);
+        let name = planned_node_name(node, index);
+        if let Some(previous) = names.insert(name.clone(), path.clone()) {
+            return Err(Error::InvalidArg(format!(
+                "{path}: duplicate node name `{name}` after expansion (already used by {previous}); \
+                 node names must be unique"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl GraphPlan {
     pub fn build(config: GraphConfig) -> Result<Self> {
         // YAML entry points validate before returning, but Rust callers may construct
         // GraphConfig directly. Keep the same invariants at the common build boundary.
         config.check_supported()?;
+        validate_node_names(&config)?;
         validate_manual_blocks(&config)?;
         config.validate_preflight()?;
         let mut known_edges = BTreeSet::new();
@@ -1026,16 +1056,7 @@ impl GraphPlan {
             };
             nodes.push(GraphPlanNode {
                 index,
-                name: if node.name.is_empty() {
-                    let kind = if node.r#type == "route" {
-                        "route"
-                    } else {
-                        node.kernel.as_str()
-                    };
-                    format!("{kind}#{index}")
-                } else {
-                    node.name.clone()
-                },
+                name: planned_node_name(node, index),
                 kernel: node.kernel.clone(),
                 executor: executor.into(),
                 inputs,
@@ -1278,6 +1299,12 @@ fn validate_preflight_executors(config: &GraphConfig) -> Result<()> {
                 executor.name
             )));
         }
+        if !(0..=99).contains(&executor.priority) {
+            return Err(Error::InvalidArg(format!(
+                "executors[{index}].priority: priority must be in the range 0..=99, got {}",
+                executor.priority
+            )));
+        }
         if !matches!(
             executor.r#type.as_str(),
             "" | "ThreadPoolExecutor" | "DelegatingExecutor"
@@ -1447,11 +1474,7 @@ fn check_preflight_acyclic(adjacency: &[Vec<usize>], config: &GraphConfig) -> Re
 }
 
 fn preflight_node_label(node: &NodeConfig, index: usize) -> String {
-    if node.name.is_empty() {
-        format!("{}#{index}", node.kernel)
-    } else {
-        node.name.clone()
-    }
+    planned_node_name(node, index)
 }
 
 /// 端口声明的解析结果:`"TAG:index:name"` / `"TAG:name"` / `"name"`。
@@ -1738,6 +1761,136 @@ output_ports: [out]
         // 关闭时不得越权提升:默认仍是 basic。
         let off = GraphConfig::from_yaml("nodes: []\ntrace_capacity: 0").unwrap();
         assert_eq!(off.effective_stats_level(), StatsLevel::Basic);
+    }
+
+    #[test]
+    fn rejects_duplicate_effective_node_names_with_both_paths() {
+        let direct = GraphConfig::from_yaml(
+            r#"
+            nodes:
+              - { name: same, kernel: First, input_ports: [a], output_ports: [b] }
+              - { name: same, kernel: Second, input_ports: [c], output_ports: [d] }
+            "#,
+        )
+        .unwrap();
+        let error = GraphPlan::build(direct).unwrap_err().to_string();
+        assert!(error.contains("duplicate node name `same`"), "{error}");
+        assert!(error.contains("nodes[0]"), "{error}");
+        assert!(error.contains("nodes[1]"), "{error}");
+
+        let nested = GraphConfig::from_yaml(
+            r#"
+            subgraphs:
+              Child:
+                input_ports: [a]
+                output_ports: [b]
+                nodes:
+                  - { name: same, kernel: Inner, input_ports: [a], output_ports: [b] }
+            nodes:
+              - { name: instance, type: Child, input_ports: [x], output_ports: [y] }
+              - { name: instance/same, kernel: Outer, input_ports: [x], output_ports: [z] }
+            input_ports: [x]
+            output_ports: [y, z]
+            "#,
+        )
+        .unwrap();
+        let error = GraphPlan::build(nested).unwrap_err().to_string();
+        assert!(
+            error.contains("duplicate node name `instance/same`"),
+            "{error}"
+        );
+        assert!(error.contains("subgraphs.Child.nodes[0]"), "{error}");
+        assert!(error.contains("nodes[1]"), "{error}");
+    }
+
+    #[test]
+    fn unnamed_route_plan_name_matches_runtime_introspection() {
+        let config = GraphConfig::from_yaml(
+            r#"
+            nodes:
+              - type: route
+                input_ports: [a]
+                output_ports: [b, c]
+                mode: first
+                unmatched: drop
+                routes: [{ to: b, default: true }]
+            input_ports: [a]
+            output_ports: [b, c]
+            "#,
+        )
+        .unwrap();
+        let plan = GraphPlan::build(config.clone()).unwrap();
+        assert_eq!(plan.nodes[0].name, "route#0");
+        let graph = crate::graph::Graph::from_config(plan.config).unwrap();
+        assert_eq!(graph.node_stats(0).unwrap().node_name, "route#0");
+    }
+
+    #[test]
+    fn rejects_executor_priority_outside_supported_range() {
+        for priority in [-1, 100] {
+            let config = GraphConfig::from_yaml(&format!(
+                "executors:\n  - {{ name: cpu, type: ThreadPoolExecutor, num_threads: 1, priority: {priority} }}\nnodes: []\n"
+            ))
+            .unwrap();
+            let error = GraphPlan::build(config).unwrap_err().to_string();
+            assert!(error.contains("executors[0].priority"), "{error}");
+            assert!(error.contains("0..=99"), "{error}");
+        }
+        for priority in [0, 1, 99] {
+            let config = GraphConfig::from_yaml(&format!(
+                "executors:\n  - {{ name: cpu, type: ThreadPoolExecutor, num_threads: 1, priority: {priority} }}\nnodes: []\n"
+            ))
+            .unwrap();
+            assert!(GraphPlan::build(config).is_ok());
+        }
+    }
+
+    #[test]
+    fn schema_exposes_nested_runtime_constraints() {
+        let schema: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../../docs/lmflow-config.schema.json")).unwrap();
+        let defs = schema.get("$defs").unwrap().as_mapping().unwrap();
+        let node = defs.get("node").unwrap();
+        assert_eq!(node.get("oneOf").unwrap().as_sequence().unwrap().len(), 3);
+        assert!(defs.contains_key("blockStage"));
+        assert!(defs.contains_key("metadataPredicate"));
+        assert!(defs.contains_key("routeRule"));
+        assert!(defs.contains_key("portSpec"));
+        let executor = defs.get("executor").unwrap();
+        assert!(executor
+            .get("required")
+            .unwrap()
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("name")));
+        let queue_packets = defs["inputQueues"]["properties"]["ports"]["additionalProperties"]
+            ["properties"]["packets"]["type"]
+            .as_sequence()
+            .unwrap();
+        assert!(queue_packets.iter().any(|v| v.as_str() == Some("integer")));
+        assert!(queue_packets.iter().any(|v| v.as_str() == Some("null")));
+        let block_type = defs["node"]["properties"]["block"]["type"]
+            .as_sequence()
+            .unwrap();
+        assert!(block_type.iter().any(|v| v.as_str() == Some("array")));
+        assert!(block_type.iter().any(|v| v.as_str() == Some("null")));
+        for field in ["stats", "stats_timing"] {
+            let field_type = schema["properties"][field]["type"].as_sequence().unwrap();
+            assert!(field_type.iter().any(|v| v.as_str() == Some("null")));
+        }
+        let stage = defs.get("blockStage").unwrap();
+        assert_eq!(
+            stage
+                .get("required")
+                .unwrap()
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .filter(|v| v.as_str() == Some("kernel"))
+                .count(),
+            1
+        );
     }
 
     /// `docs/lmflow-config.schema.json` 与 `GraphConfig` 必须逐字段对齐。schema 顶层是

@@ -321,10 +321,16 @@ impl Context {
         self.emit(out_idx, pkt)
     }
 
-    pub fn set_next_bound(&mut self, out_idx: usize, bound: Timestamp) {
-        if let Some(slot) = self.next_bounds.get_mut(out_idx) {
-            *slot = Some(bound);
-        }
+    pub fn set_next_bound(&mut self, out_idx: usize, bound: Timestamp) -> Result<()> {
+        let output_count = self.next_bounds.len();
+        let slot = self.next_bounds.get_mut(out_idx).ok_or_else(|| {
+            Error::InvalidArg(format!(
+                "node `{}`: set_next_bound output port {out_idx} is out of range (kernel has {output_count} outputs)",
+                self.node_name,
+            ))
+        })?;
+        *slot = Some(bound);
+        Ok(())
     }
 
     pub fn log(&self, level: i32, msg: &str) {
@@ -517,13 +523,13 @@ mod tests {
         let mut c = ctx("{}");
         c.input_ts = Timestamp(0);
         c.emit(0, Packet::new(1i32)).unwrap();
-        c.set_next_bound(1, Timestamp(3));
+        c.set_next_bound(2, Timestamp(3)).unwrap_err();
         c.discard_staging();
         assert!(
             c.staging[0].is_empty(),
             "must not propagate half-finished output on failure"
         );
-        assert!(c.next_bounds[1].is_none());
+        assert!(c.next_bounds.get(2).is_none());
     }
 
     #[test]

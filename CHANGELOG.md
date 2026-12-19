@@ -41,6 +41,11 @@ to each GitHub Release.
   and input/side/observer packets retain engine references without changing borrowed
   forwarding semantics. Sequential interpreter reinitialization can re-register the same
   kernel names; subinterpreters and concurrent interpreters are rejected explicitly.
+- **Configuration preflight and editor schema parity.** Duplicate effective node names, invalid
+  executor priorities, and out-of-range `set_next_bound` output indices now fail deterministically;
+  include/subgraph expansion is depth-bounded. The schema now covers route predicates, port syntax,
+  manual Block stages, executor names, input-policy limits, explicit null Option fields, and the
+  documented local-validation boundary.
 
 ## [0.5.0] — 2026-12-18
 
