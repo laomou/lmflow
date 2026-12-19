@@ -1,4 +1,5 @@
 find_package(OpenCL REQUIRED)
+find_package(Threads REQUIRED)
 
 add_library(lmflow_opencl_support INTERFACE)
 target_include_directories(lmflow_opencl_support INTERFACE
@@ -69,7 +70,7 @@ if(LMFLOW_BUILD_OPENCL_ADAPTER AND LMFLOW_BUILD_TESTS
   # so it runs even when no GPU or ICD is installed.
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(lmflow_opencl_failure_test tests/failure_test.cc)
-    target_link_libraries(lmflow_opencl_failure_test PRIVATE lmflow::opencl)
+    target_link_libraries(lmflow_opencl_failure_test PRIVATE lmflow::opencl Threads::Threads)
     add_dependencies(lmflow_opencl_failure_test flow_engine)
     target_link_options(
       lmflow_opencl_failure_test PRIVATE

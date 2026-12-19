@@ -2,14 +2,18 @@
 
 #include <lmflow/opencl.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iostream>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -41,30 +45,30 @@ FakeQueue g_queue;
 alignas(64) unsigned char g_mapped[256]{};
 
 struct FakeState {
-  int fail_queue_creation = 0;
-  bool fail_unmap = false;
-  bool arm_after_build = false;
-  bool arm_after_kernel = false;
-  bool arm_after_map = false;
-  int fail_next_allocation = 0;
-  int contexts_created = 0;
-  int contexts_released = 0;
-  int queues_created = 0;
-  int queues_released = 0;
-  int mems_created = 0;
-  int mems_released = 0;
-  int programs_created = 0;
-  int programs_released = 0;
-  int kernels_created = 0;
-  int kernels_released = 0;
-  int events_released = 0;
-  int maps = 0;
-  int unmaps = 0;
-  int enqueues = 0;
-  int finish_calls = 0;
-  int kernels_released_at_finish = -1;
-  int programs_released_at_finish = -1;
-  bool fail_finish = false;
+  std::atomic<int> fail_queue_creation{0};
+  std::atomic<bool> fail_unmap{false};
+  std::atomic<bool> arm_after_build{false};
+  std::atomic<bool> arm_after_kernel{false};
+  std::atomic<bool> arm_after_map{false};
+  std::atomic<int> fail_next_allocation{0};
+  std::atomic<int> contexts_created{0};
+  std::atomic<int> contexts_released{0};
+  std::atomic<int> queues_created{0};
+  std::atomic<int> queues_released{0};
+  std::atomic<int> mems_created{0};
+  std::atomic<int> mems_released{0};
+  std::atomic<int> programs_created{0};
+  std::atomic<int> programs_released{0};
+  std::atomic<int> kernels_created{0};
+  std::atomic<int> kernels_released{0};
+  std::atomic<int> events_released{0};
+  std::atomic<int> maps{0};
+  std::atomic<int> unmaps{0};
+  std::atomic<int> enqueues{0};
+  std::atomic<int> finish_calls{0};
+  std::atomic<int> kernels_released_at_finish{-1};
+  std::atomic<int> programs_released_at_finish{-1};
+  std::atomic<bool> fail_finish{false};
 };
 
 FakeState g;
@@ -305,6 +309,70 @@ void TestKernelCacheClearWaitsForQueueAndCanRecover() {
   CHECK(context->kernel_cache_stats().programs == 0);
 }
 
+void TestKernelCacheEnqueueClearHostRace() {
+  const auto &context = lmflow::ocl::Context::Shared();
+  static_cast<void>(context->ClearKernelCache());
+  const int64_t shape[] = {4};
+  auto input =
+      lmflow::ocl::Image::Allocate(context, LMFLOW_DTYPE_U8, 1, shape);
+  const std::string source = "__kernel void cache_race() {}";
+  const std::string entry = "cache_race";
+
+  constexpr int kIterations = 128;
+  std::atomic<int> enqueue_started{0};
+  std::atomic<int> clear_finished{0};
+  std::atomic<bool> stop{false};
+  std::exception_ptr error;
+  std::mutex error_mutex;
+  auto record_error = [&]() {
+    std::lock_guard<std::mutex> guard(error_mutex);
+    if (!error) error = std::current_exception();
+    stop.store(true, std::memory_order_release);
+  };
+
+  std::thread enqueue_thread([&] {
+    try {
+      for (int i = 0; i < kIterations && !stop.load(std::memory_order_acquire);
+           ++i) {
+        enqueue_started.fetch_add(1, std::memory_order_release);
+        auto output = lmflow::ocl::Enqueue(input, lmflow::ocl::DispatchSpec{},
+                                           source, entry, [](cl_kernel) {});
+        CHECK(output.valid());
+        while (clear_finished.load(std::memory_order_acquire) < i + 1 &&
+               !stop.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+      }
+    } catch (...) {
+      record_error();
+    }
+  });
+  std::thread clear_thread([&] {
+    try {
+      for (int i = 0; i < kIterations; ++i) {
+        while (enqueue_started.load(std::memory_order_acquire) < i + 1 &&
+               !stop.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        if (stop.load(std::memory_order_acquire)) break;
+        static_cast<void>(context->ClearKernelCache());
+        clear_finished.fetch_add(1, std::memory_order_release);
+      }
+    } catch (...) {
+      record_error();
+    }
+  });
+  enqueue_thread.join();
+  clear_thread.join();
+  if (error) std::rethrow_exception(error);
+
+  CHECK(enqueue_started.load() == kIterations);
+  CHECK(clear_finished.load() == kIterations);
+  auto output = lmflow::ocl::Enqueue(input, lmflow::ocl::DispatchSpec{}, source,
+                                     entry, [](cl_kernel) {});
+  CHECK(output.valid());
+}
+
 void TestKernelCacheAllocationFailureReleasesHandles() {
   const auto &context = lmflow::ocl::Context::Shared();
   const std::string source = "__kernel void cache_failure_entry() {}";
@@ -532,8 +600,8 @@ cl_int CL_API_CALL __wrap_clEnqueueNDRangeKernel(cl_command_queue, cl_kernel,
 
 cl_int CL_API_CALL __wrap_clFinish(cl_command_queue) {
   ++g.finish_calls;
-  g.kernels_released_at_finish = g.kernels_released;
-  g.programs_released_at_finish = g.programs_released;
+  g.kernels_released_at_finish = g.kernels_released.load();
+  g.programs_released_at_finish = g.programs_released.load();
   return g.fail_finish ? CL_OUT_OF_RESOURCES : CL_SUCCESS;
 }
 
@@ -577,6 +645,7 @@ int main() {
     TestMappedHandoffAllocationFailureUnmaps();
     TestMappedHandoffUnmapFailureBypassesPool();
     TestKernelCacheClearWaitsForQueueAndCanRecover();
+    TestKernelCacheEnqueueClearHostRace();
     TestKernelCacheAllocationFailureReleasesHandles();
     std::cout << "all lmflow OpenCL failure-injection tests passed\n";
     return 0;
