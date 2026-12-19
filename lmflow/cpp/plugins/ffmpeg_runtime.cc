@@ -1,11 +1,24 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #ifndef LMFLOW_FFMPEG_RUNTIME_NO_ALIASES
 #define LMFLOW_FFMPEG_RUNTIME_NO_ALIASES
 #endif
 #include "ffmpeg_runtime.hpp"
+#include "ffmpeg_runtime_elf.h"
 
 #include <dlfcn.h>
 
+#if defined(__GLIBC__)
+#include <link.h>
+#include <unistd.h>
+#endif
+
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -37,11 +50,10 @@ thread_local std::string tls_error;
 
 std::string LibraryName(const LibrarySpec& spec) {
 #if defined(__APPLE__)
-  return std::string(spec.stem) + "." +
-         std::to_string(spec.expected_major) + ".dylib";
+  return std::string(spec.stem) + "." + std::to_string(spec.expected_major) +
+         ".dylib";
 #else
-  return std::string(spec.stem) + ".so." +
-         std::to_string(spec.expected_major);
+  return std::string(spec.stem) + ".so." + std::to_string(spec.expected_major);
 #endif
 }
 
@@ -54,9 +66,22 @@ std::vector<std::string> SearchDirectories() {
       if (!item.empty()) dirs.push_back(item);
     }
   }
+#if defined(__linux__)
+  if (const char* env = std::getenv("LD_LIBRARY_PATH")) {
+    std::istringstream stream(env);
+    std::string item;
+    while (std::getline(stream, item, ':')) {
+      if (!item.empty()) dirs.push_back(item);
+    }
+  }
+#endif
   const char* common_dirs[] = {
       "/usr/local/lib",
+      "/usr/local/lib64",
       "/usr/lib",
+      "/usr/lib64",
+      "/lib",
+      "/lib64",
       "/usr/lib/x86_64-linux-gnu",
       "/lib/x86_64-linux-gnu",
       "/usr/lib/aarch64-linux-gnu",
@@ -70,12 +95,99 @@ std::vector<std::string> SearchDirectories() {
   return dirs;
 }
 
-void* OpenLibrary(const LibrarySpec& spec, std::string* attempted) {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || \
+    defined(__SANITIZE_MEMORY__)
+#define LMFLOW_FFMPEG_COMPILED_WITH_SANITIZER 1
+#endif
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(memory_sanitizer) ||                                     \
+    __has_feature(undefined_behavior_sanitizer)
+#define LMFLOW_FFMPEG_COMPILED_WITH_SANITIZER 1
+#endif
+#endif
+
+bool SanitizerRuntimeActive() {
+#ifdef LMFLOW_FFMPEG_COMPILED_WITH_SANITIZER
+  return true;
+#else
+  // The plugin may be loaded into a sanitizer-built host even when the plugin
+  // itself was compiled without sanitizer instrumentation.
+  const char* symbols[] = {"__asan_init", "__tsan_init", "__msan_init",
+                           "__ubsan_handle_type_mismatch_v1"};
+  for (const char* name : symbols) {
+    dlerror();
+    if (dlsym(RTLD_DEFAULT, name) != nullptr) {
+      (void)dlerror();
+      return true;
+    }
+    (void)dlerror();
+  }
+  return false;
+#endif
+}
+
+bool AllocatorInterposed() {
+#if defined(__GLIBC__)
+  struct SymbolVersion {
+    const char* name;
+    const char* version;
+  };
+  const SymbolVersion symbols[] = {
+      {"malloc", "GLIBC_2.2.5"},         {"free", "GLIBC_2.2.5"},
+      {"calloc", "GLIBC_2.2.5"},         {"realloc", "GLIBC_2.2.5"},
+      {"posix_memalign", "GLIBC_2.2.5"}, {"aligned_alloc", "GLIBC_2.16"},
+      {"memalign", "GLIBC_2.2.5"},
+  };
+  for (const auto& symbol : symbols) {
+    dlerror();
+    void* current = dlsym(RTLD_DEFAULT, symbol.name);
+    const char* current_error = dlerror();
+    if (current_error || current == nullptr) continue;
+
+    dlerror();
+    void* libc_symbol = dlvsym(RTLD_DEFAULT, symbol.name, symbol.version);
+    const char* libc_error = dlerror();
+    if (libc_error || libc_symbol == nullptr) continue;
+    if (current != libc_symbol) return true;
+  }
+#endif
+  return false;
+}
+
+int LibraryOpenFlags() {
+  int flags = RTLD_NOW | RTLD_LOCAL;
+#if defined(__GLIBC__) && defined(RTLD_DEEPBIND)
+  // RTLD_LOCAL prevents publication into the process-wide scope, but glibc
+  // still gives already-global symbols precedence over this dependency group.
+  // Deep binding keeps FFmpeg's internal references on the exact libraries
+  // selected above instead of a host application's other FFmpeg ABI.
+  //
+  // RTLD_DEEPBIND also bypasses allocator and sanitizer interposition. Preserve
+  // those contracts when present; pre-load ELF validation then rejects host
+  // FFmpeg ABI collisions before relocations or constructors can use them.
+  if (!SanitizerRuntimeActive() && !AllocatorInterposed()) {
+    flags |= RTLD_DEEPBIND;
+  }
+#endif
+  return flags;
+}
+
+bool ShouldValidateHostSymbols(int flags) {
+#if defined(__GLIBC__) && defined(RTLD_DEEPBIND)
+  return (flags & RTLD_DEEPBIND) == 0;
+#else
+  // macOS uses a two-level namespace, for which RTLD_LOCAL is sufficient.
+  return false;
+#endif
+}
+
+void* OpenLibrary(const LibrarySpec& spec, int flags, std::string* attempted) {
   const std::string name = LibraryName(spec);
   for (const auto& dir : SearchDirectories()) {
     const std::string path = dir + "/" + name;
     dlerror();
-    if (void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+    if (void* handle = dlopen(path.c_str(), flags)) {
       return handle;
     }
     if (attempted) {
@@ -89,7 +201,7 @@ void* OpenLibrary(const LibrarySpec& spec, std::string* attempted) {
     }
   }
   dlerror();
-  void* handle = dlopen(name.c_str(), RTLD_NOW | RTLD_GLOBAL);
+  void* handle = dlopen(name.c_str(), flags);
   if (attempted) {
     *attempted += name;
     if (const char* error = dlerror()) {
@@ -100,6 +212,68 @@ void* OpenLibrary(const LibrarySpec& spec, std::string* attempted) {
   }
   return handle;
 }
+
+#if defined(__GLIBC__)
+std::string FindLibraryFile(const LibrarySpec& spec, std::string* attempted) {
+  const std::string name = LibraryName(spec);
+  for (const auto& dir : SearchDirectories()) {
+    const std::string path = dir + "/" + name;
+    if (::access(path.c_str(), R_OK) == 0) return path;
+    if (attempted != nullptr) *attempted += path + "; ";
+  }
+
+  // A library that is already loaded is safe to inspect through its link_map:
+  // RTLD_NOLOAD cannot run relocations or constructors. This also covers
+  // installations that are discoverable only through the system loader cache.
+  dlerror();
+  void* handle = dlopen(name.c_str(), RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL);
+  if (handle != nullptr) {
+    link_map* map = nullptr;
+    if (dlinfo(handle, RTLD_DI_LINKMAP, &map) == 0 && map != nullptr &&
+        map->l_name != nullptr && map->l_name[0] != '\0' &&
+        ::access(map->l_name, R_OK) == 0) {
+      std::string path = map->l_name;
+      dlclose(handle);
+      return path;
+    }
+    dlclose(handle);
+  }
+  (void)dlerror();
+  return {};
+}
+
+bool PreflightLibraries(std::vector<std::string>* paths, std::string* error) {
+  paths->assign(kLibraryCount, {});
+  std::string missing;
+  for (size_t i = 0; i < kLibraryCount; ++i) {
+    std::string attempted;
+    (*paths)[i] = FindLibraryFile(kLibraries[i], &attempted);
+    if ((*paths)[i].empty()) {
+      missing += LibraryName(kLibraries[i]) + " (tried " + attempted +
+                 "loader cache); ";
+    }
+  }
+
+  // Validate every selected file before the first real dlopen. In particular,
+  // a later library may be an automatic DT_NEEDED dependency of an earlier one.
+  for (size_t i = 0; i < kLibraryCount; ++i) {
+    if ((*paths)[i].empty()) continue;
+    if (!lmflow::ffmpeg_runtime::detail::ValidateElfLibrary(
+            (*paths)[i], LibraryName(kLibraries[i]), error)) {
+      *error = LibraryName(kLibraries[i]) + ": " + *error;
+      return false;
+    }
+  }
+  if (!missing.empty()) {
+    *error =
+        "could not locate FFmpeg runtime libraries for pre-load "
+        "validation: " +
+        missing + "; set LMFLOW_FFMPEG_LIBRARY_DIR to the FFmpeg lib dir";
+    return false;
+  }
+  return true;
+}
+#endif
 
 template <typename Function>
 bool ResolveSymbol(void* handle, const char* name, Function* target,
@@ -130,21 +304,42 @@ void CloseLibraries() {
 
 bool LoadLocked() {
   tls_error.clear();
+  const int open_flags = LibraryOpenFlags();
+  const bool validate_host_symbols = ShouldValidateHostSymbols(open_flags);
+#if defined(__GLIBC__)
+  std::vector<std::string> preflight_paths;
+  if (validate_host_symbols &&
+      !PreflightLibraries(&preflight_paths, &tls_error)) {
+    return false;
+  }
+#endif
   for (size_t i = 0; i < kLibraryCount; ++i) {
     const LibrarySpec& spec = kLibraries[i];
     std::string attempted;
-    void* handle = OpenLibrary(spec, &attempted);
+    void* handle = nullptr;
+#if defined(__GLIBC__)
+    if (validate_host_symbols) {
+      attempted = preflight_paths[i];
+      dlerror();
+      handle = dlopen(preflight_paths[i].c_str(), open_flags);
+    } else
+#endif
+    {
+      handle = OpenLibrary(spec, open_flags, &attempted);
+    }
     if (handle == nullptr) {
+      if (const char* error = dlerror())
+        attempted += " (" + std::string(error) + ")";
       tls_error = "FFmpeg runtime library " + LibraryName(spec) +
                   " could not be loaded; tried: " + attempted;
       return false;
     }
     g_handles[i] = handle;
 
-#define LMFLOW_FFMPEG_RUNTIME_RESOLVE(name)                    \
-  if (!ResolveSymbol(handle, #name, &name, &tls_error)) {       \
+#define LMFLOW_FFMPEG_RUNTIME_RESOLVE(name)               \
+  if (!ResolveSymbol(handle, #name, &name, &tls_error)) { \
     tls_error = LibraryName(spec) + ": " + tls_error;     \
-    return false;                                              \
+    return false;                                         \
   }
 
     switch (i) {
@@ -245,8 +440,8 @@ bool LoadLocked() {
     const unsigned found_major = version() >> 16;
     if (found_major != static_cast<unsigned>(spec.expected_major)) {
       tls_error = LibraryName(spec) + " reports FFmpeg major " +
-                  std::to_string(found_major) + ", but this kernel plugin was " +
-                  "built for FFmpeg " +
+                  std::to_string(found_major) +
+                  ", but this kernel plugin was " + "built for FFmpeg " +
                   std::to_string(LIBAVCODEC_VERSION_MAJOR) + ".x (major " +
                   std::to_string(spec.expected_major) + ")";
       return false;

@@ -310,6 +310,15 @@ jobs:
         run: |
           cmake --build build/python-ci --target python_embedded_reinitialize_test -j
           ctest --test-dir build/python-ci -R '^python_embedded_reinitialize$' --output-on-failure
+      - name: FFmpeg runtime loader regressions
+        run: |
+          cmake --build build/python-ci --target \
+            ffmpeg_runtime_isolation_test ffmpeg_runtime_allocator_test \
+            ffmpeg_runtime_asan_test ffmpeg_runtime_constructor_test \
+            ffmpeg_runtime_elf_test -j
+          ctest --test-dir build/python-ci \
+            -R '^ffmpeg_runtime_(isolation|allocator_host_conflict|allocator_cross_free|allocator_internal_conflict|constructor_conflict|elf_metadata|asan_cross_free)$' \
+            --output-on-failure
       - name: Verify optional FFmpeg plugin loading
         run: |
           python - <<'PY'
@@ -527,6 +536,36 @@ jobs:
             -DLMFLOW_BUILD_SHARED_LIBS=OFF \
             -DLMFLOW_BUILD_TESTS=OFF -DLMFLOW_RUST_TARGET=aarch64-apple-ios
           cmake --build /tmp/lmflow-ios --parallel
+
+  python-ffmpeg-macos:
+    name: bindings · macOS FFmpeg runtime isolation
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: recursive }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Install Python build dependencies
+        run: python -m pip install numpy
+      - name: Build FFmpeg 7.x runtime for loader tests
+        run: |
+          bash .github/scripts/build_ffmpeg_for_wheels.sh
+          echo "PKG_CONFIG_PATH=$HOME/.lmflow-ffmpeg/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LMFLOW_FFMPEG_LIBRARY_DIR=$HOME/.lmflow-ffmpeg/lib" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=$HOME/.lmflow-ffmpeg/lib" >> "$GITHUB_ENV"
+      - name: Configure macOS FFmpeg loader regression
+        run: |
+          cmake -S . -B /tmp/lmflow-macos-ffmpeg -DCMAKE_BUILD_TYPE=Release \
+            -DLMFLOW_BUILD_SHARED_LIBS=ON \
+            -DLMFLOW_BUILD_TESTS=ON -DLMFLOW_BUILD_PYTHON=ON \
+            -DLMFLOW_BUILD_FFMPEG_PLUGINS=ON \
+            -DPython_EXECUTABLE="$(command -v python)"
+      - name: Run macOS FFmpeg runtime isolation regression
+        run: |
+          cmake --build /tmp/lmflow-macos-ffmpeg --target ffmpeg_runtime_isolation_test --parallel
+          ctest --test-dir /tmp/lmflow-macos-ffmpeg -R '^ffmpeg_runtime_isolation$' --output-on-failure
 
   # ================================ integration (OpenCV) ================================
 
