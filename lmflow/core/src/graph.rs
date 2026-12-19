@@ -14,6 +14,7 @@ use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{GraphConfig, StatsLevel};
@@ -119,6 +120,13 @@ impl HostCallbacks {
         Some(HostCallbackGuard(self))
     }
 
+    fn disable_admission(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .disabled = true;
+    }
+
     fn disable(&self) {
         let mut state = self
             .state
@@ -152,6 +160,10 @@ struct HostSignal {
 impl HostSignal {
     fn enter(&self) -> Option<HostCallbackGuard<'_>> {
         self.callbacks.enter()
+    }
+
+    fn disable_admission(&self) {
+        self.callbacks.disable_admission();
     }
 
     fn disable_and_take_wakeup(&self) -> Option<WakeupCallback> {
@@ -453,18 +465,19 @@ impl GraphInner {
 /// drain ([`wait_done`](Graph::wait_done)).
 ///
 /// Every method takes `&self`. Internal FFI snapshots share the graph lifetime; the owning handle
-/// remains responsible for shutting the graph down and joining worker threads. After termination, [`reset`](Graph::reset) puts the graph back to
-/// a startable state while keeping already-initialized kernel instances alive, so an expensive
-/// one-off such as loading a model is not repeated.
+/// remains responsible for shutting the graph down and joining worker threads. Dropping the final
+/// `Arc<Graph>` from inside a graph callback closes callback admission immediately and defers the
+/// remaining teardown to a helper thread, so it never waits for its own callback or worker. An owner
+/// dropped on any other thread still shuts down synchronously. After termination,
+/// [`reset`](Graph::reset) puts the graph back to a startable state while keeping
+/// already-initialized kernel instances alive, so an expensive one-off such as loading a model is
+/// not repeated.
 struct GraphOwner {
     inner: Arc<GraphInner>,
 }
 
-impl Drop for GraphOwner {
-    fn drop(&mut self) {
-        // The owning Graph handle is responsible for shutdown. Internal snapshots do not
-        // clone this owner, so their final drop cannot defer or duplicate shutdown.
-        let inner = &self.inner;
+impl GraphOwner {
+    fn teardown(inner: &GraphInner) {
         let needs_shutdown = {
             let state = inner.state.lock().expect("state lock poisoned");
             if *state != State::Terminated {
@@ -490,6 +503,41 @@ impl Drop for GraphOwner {
         // Instance teardown belongs to the owner, not to the last incidental Arc:
         // otherwise Shutdown could be deferred indefinitely by a retained handle.
         let _ = inner.shutdown_instances();
+    }
+}
+
+impl Drop for GraphOwner {
+    fn drop(&mut self) {
+        // The owning Graph handle is responsible for shutdown. Internal snapshots do not
+        // clone this owner, so their final drop cannot defer or duplicate shutdown.
+        let inner = self.inner.clone();
+        if runtime::is_graph_callback(inner.shared.graph_id()) {
+            // The callback that drops the final Graph Arc is itself part of the graph's
+            // callback/scheduler stack. Waiting here for callbacks or worker completion
+            // would deadlock on this very thread, so hand teardown to a helper thread.
+            // Close admission immediately so no new host callback can start while the
+            // helper is being scheduled.
+            inner.host_signal.disable_admission();
+            let teardown_inner = inner.clone();
+            match thread::Builder::new()
+                .name(format!("lmflow-owner-drop-{}", inner.shared.graph_id()))
+                .spawn(move || GraphOwner::teardown(&teardown_inner))
+            {
+                Ok(_) => {}
+                Err(error) => {
+                    // There is no safe synchronous fallback from inside a callback. Keep
+                    // the engine alive rather than freeing state still in use; admission is
+                    // already closed, so no new host callback can observe the retained state.
+                    runtime::log_warn(&format!(
+                        "could not spawn deferred graph owner teardown for graph {}: {error}",
+                        inner.shared.graph_id()
+                    ));
+                    std::mem::forget(inner);
+                }
+            }
+            return;
+        }
+        GraphOwner::teardown(&inner);
     }
 }
 

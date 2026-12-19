@@ -978,6 +978,7 @@ Graphviz 生成 SVG 的完整循环。
 | payload 析构与队列锁/GIL 成环 | 丢弃/清空先移除并解锁,再 drop Packet;回归见 `tests/payload_destructor_reentry.rs` |
 | Rust observer panic 穿透调度器 | 回调边界捕获并记录致命错误,正常走完 slot/预留/`in_flight` 清理;回归见 `tests/observer_panic.rs` |
 | 日志回调与引擎形成锁序环 | 回调时保证不持引擎锁 |
+| 回调内 drop 最后一个 `Arc<Graph>` 自死锁 | 立即关闭新回调准入,把 quiesce/取消/join/Shutdown 交给辅助线程;普通跨线程 drop 仍同步等待 |
 
 ### 7.9 执行器与线程归属
 
@@ -1084,6 +1085,10 @@ lmflow_input_send(阻塞等待空位时)
   **每张图只有一个回调槽,再装是替换而非追加**;通知也是全图的(只说"某处有进展",
   不说哪个端口)。所以一个宿主里若有多处要被唤醒,须自己建一层分发:一个持有者装回调、
   广播给各等待者,各自重查条件。第二次安装会静默冲掉前一个,症状是图停止推进、无错无日志。回调执行期间重入关闭本图或再次替换本图 wakeup 回调会被拒绝；Python 绑定在进入原生调用前释放 GIL,并串行化 wakeup 槽的替换/撤销,避免回调锁与 GIL 形成死锁。
+  Rust 侧若 observer / wakeup / kernel 回调释放最后一个 `Arc<Graph>`,owner 析构不能在该线程
+  等待当前回调或当前 worker。引擎会立即禁止新的 host callback 准入,再由辅助线程完成回调
+  quiesce、取消、等待与实例 Shutdown;普通线程 drop owning Graph 仍同步完成。辅助线程创建
+  失败时只能关闭准入并保留引擎状态,绝不能释放仍被回调使用的资源。
 - 反之,这些接口在等待期间一律抽取并执行委托任务,故不会因此死锁。
 - 源节点(0 输入)**不能**挂委托执行器:用户 `process` 仍可能阻塞并独占宿主线程、
   拖垮全图(建图期报错)。线程池上的 Source 应使用 `source_yield` / `rate` 协作等待；
