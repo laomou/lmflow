@@ -3,7 +3,11 @@
 # (scikit-build-core 出 wheel 时会开这个开关)。
 
 set(PYBIND11_FINDPYTHON ON)  # 让 pybind11 用现代 FindPython
-find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
+set(_lmflow_python_components Interpreter Development.Module)
+if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
+  list(APPEND _lmflow_python_components Development)
+endif()
+find_package(Python REQUIRED COMPONENTS ${_lmflow_python_components})
 
 # pybind11:vendored git submodule(仓库根 third_party/pybind11),不从 pip 抓。
 add_subdirectory("${LMFLOW_ROOT}/third_party/pybind11" pybind11)
@@ -41,6 +45,17 @@ if(LMFLOW_WITH_CV_TEST)
   target_compile_definitions(_lmflow PRIVATE LMFLOW_WITH_CV_TEST)
   target_include_directories(_lmflow PRIVATE "${LMFLOW_SRC}/cpp/tests")
   target_link_libraries(_lmflow PRIVATE lmflow_opencv_support)
+endif()
+
+if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
+  add_executable(python_embedded_reinitialize_test tests/embedded_reinitialize.cc)
+  target_link_libraries(python_embedded_reinitialize_test PRIVATE Python::Python)
+  add_dependencies(python_embedded_reinitialize_test _lmflow)
+  add_test(NAME python_embedded_reinitialize
+    COMMAND python_embedded_reinitialize_test)
+  set_tests_properties(python_embedded_reinitialize PROPERTIES
+    LABELS "python;lifecycle"
+    ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:_lmflow>")
 endif()
 
 # 装进 wheel 的 lmflow 包:scikit-build-core 把 install 产物打进 wheel 的 lmflow/。

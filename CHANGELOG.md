@@ -36,6 +36,11 @@ to each GitHub Release.
   allocate from caller capacity, C++ packets reject untyped or mismatched access, and C++ kernel destructor
   exceptions cannot cross the C ABI. Batch readiness now uses a consistent queue/bound snapshot, and
   multi-output flushes preflight every output before publishing any sibling packet.
+- **Python callback and interpreter lifetimes.** Failed Python kernel registrations no
+  longer retain class objects, saved ``Context`` objects reject access after their callback,
+  and input/side/observer packets retain engine references without changing borrowed
+  forwarding semantics. Sequential interpreter reinitialization can re-register the same
+  kernel names; subinterpreters and concurrent interpreters are rejected explicitly.
 
 ## [0.5.0] — 2026-12-18
 

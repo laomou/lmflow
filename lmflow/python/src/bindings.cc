@@ -17,7 +17,8 @@
  *
  *  3. **解释器生命周期**
  *     图必须在解释器开始销毁之前停掉。Graph 提供上下文管理器与显式 close();
- *     析构里兜底,但不保证时机 —— 文档强调用 with。
+ *     析构里兜底,但不保证时机 —— 文档强调用 with。Python 内核注册支持完整
+ *     解释器的顺序 reinitialize,但不支持子解释器或并发解释器。
  *
  * 数据类型:遵循「Python 算子只收发内建类型」(见 flow.h 的说明)。
  * 大块数值数据走 LMFlowBuffer,与 numpy 零拷贝互通。
@@ -218,7 +219,7 @@ namespace lmflow_python {
 
 /// Python packet wrappers distinguish borrowed, owned, and transferred references.
 class Packet {
-  enum class Ownership { Borrowed, Owned, Transferred };
+  enum class Ownership { Borrowed, Owned, BorrowedRetained, Transferred };
 
  public:
   Packet() { raw_ = LMFlowPacket{nullptr, 0, LMFLOW_TS_UNSET, nullptr, nullptr}; }
@@ -231,9 +232,24 @@ class Packet {
   ~Packet() { release(); }
 
   void release() {
-    if (ownership_ == Ownership::Owned) lmflow_packet_drop(&raw_);
+    if (ownership_ == Ownership::Owned || ownership_ == Ownership::BorrowedRetained) {
+      lmflow_packet_drop(&raw_);
+    }
     raw_ = LMFlowPacket{nullptr, 0, LMFLOW_TS_UNSET, nullptr, nullptr};
     ownership_ = Ownership::Transferred;
+  }
+
+  /// Retain an engine-owned reference for a packet exposed to Python. This keeps
+  /// callback-borrowed input/side/observer packets valid after the callback returns.
+  static Packet* clone_borrowed(LMFlowPacket raw) {
+    if (!raw.owner) return new Packet(raw, /*owned=*/false);
+    LMFlowPacket retained = lmflow_packet_clone(&raw);
+    if (!retained.owner) {
+      throw std::runtime_error(std::string("Packet clone failed: ") + lmflow_last_error());
+    }
+    auto* packet = new Packet(retained, /*owned=*/true);
+    packet->ownership_ = Ownership::BorrowedRetained;
+    return packet;
   }
 
   /// Move owned packets once; borrow-based forwarding needs a separate engine reference.
@@ -241,7 +257,7 @@ class Packet {
     if (ownership_ == Ownership::Transferred) {
       throw py::value_error("Packet ownership has already been transferred");
     }
-    if (ownership_ == Ownership::Borrowed) {
+    if (ownership_ == Ownership::Borrowed || ownership_ == Ownership::BorrowedRetained) {
       if (!raw_.owner) return raw_;  // An empty borrowed packet owns no reference.
       LMFlowPacket retained = lmflow_packet_clone(&raw_);
       if (!retained.owner) {
@@ -522,9 +538,14 @@ class Contract {
 
 // ---------------------------------------------------------------- Context
 
+struct CallbackLifetime {
+  std::atomic<bool> active{true};
+};
+
 class Context {
  public:
-  explicit Context(LMFlowContext* c) : c_(c) {}
+  explicit Context(LMFlowContext* c, std::shared_ptr<CallbackLifetime> lifetime)
+      : c_{c, std::move(lifetime)} {}
 
   size_t num_inputs() const { return lmflow_ctx_num_inputs(c_); }
   size_t num_outputs() const { return lmflow_ctx_num_outputs(c_); }
@@ -546,14 +567,14 @@ class Context {
   bool input_is_done(size_t i) const { return lmflow_ctx_input_is_done(c_, i); }
   int64_t input_timestamp() const { return lmflow_ctx_input_timestamp(c_); }
 
-  /// 借用输入包 —— 回调返回后失效,不要留存。
-  Packet* input(size_t i) const { return new Packet(lmflow_ctx_input(c_, i), /*owned=*/false); }
+  /// 返回保留引用的输入包;回调返回后仍可安全读取。
+  Packet* input(size_t i) const { return Packet::clone_borrowed(lmflow_ctx_input(c_, i)); }
 
   /// 本次某输入口的包数(单包策略恒 0/1;`batch` 策略为该批大小)。
   size_t input_count(size_t i) const { return lmflow_ctx_input_count(c_, i); }
-  /// 借用某输入口的第 k 个包(`batch` 策略下配合 input_count 遍历一批)。
+  /// 返回保留引用的第 k 个输入包(`batch` 策略下配合 input_count 遍历一批)。
   Packet* input_at(size_t i, size_t k) const {
-    return new Packet(lmflow_ctx_input_at(c_, i, k), /*owned=*/false);
+    return Packet::clone_borrowed(lmflow_ctx_input_at(c_, i, k));
   }
 
   /// 取走输入包(所有权移交)。写时复制省拷贝的第一步。
@@ -624,7 +645,7 @@ class Context {
     return lmflow_ctx_has_side_packet(c_, n.c_str());
   }
   Packet* side_packet(const std::string& n) const {
-    return new Packet(lmflow_ctx_side_packet(c_, n.c_str()), false);
+    return Packet::clone_borrowed(lmflow_ctx_side_packet(c_, n.c_str()));
   }
   void log(int level, const std::string& msg) const {
     lmflow_ctx_log(c_, static_cast<LMFlowLogLevel>(level), msg.c_str());
@@ -647,7 +668,21 @@ class Context {
   }
 
  private:
-  LMFlowContext* c_;
+  // Every C ABI call goes through this conversion, so all Context methods reject
+  // expired callback contexts before touching the native pointer.
+  struct GuardedPointer {
+    LMFlowContext* pointer;
+    std::shared_ptr<CallbackLifetime> lifetime;
+
+    operator LMFlowContext*() const {
+      if (!lifetime || !lifetime->active.load(std::memory_order_acquire)) {
+        throw py::value_error("Context is only valid during its kernel callback");
+      }
+      return pointer;
+    }
+  };
+
+  GuardedPointer c_;
 };
 
 // ---------------------------------------------------------------- Python 算子蹦床
@@ -657,20 +692,100 @@ namespace {
 struct PyKernelReg {
   py::object cls;
   std::string name;
+  int64_t interpreter_id;
+  uint64_t generation;
 };
 
-/// 所有注册过的 Python 算子。**故意泄漏**:注册表要活到进程结束,
-/// 而在解释器销毁后再释放 py::object 是未定义行为。
-std::vector<PyKernelReg*>& py_registry() {
-  static std::vector<PyKernelReg*> v;
-  return v;
+// The native registry is process-lifetime, so it must never retain a pointer to a
+// short-lived PyKernelReg directly. A stable slot is registered once; the current
+// interpreter's record can then be replaced after sequential reinitialization.
+struct PyKernelSlot {
+  std::atomic<PyKernelReg*> current{nullptr};
+};
+
+struct PyKernelRegistry {
+  std::mutex mutex;
+  std::unordered_map<std::string, std::unique_ptr<PyKernelSlot>> slots;
+  int64_t owner_interpreter = 0;
+  bool has_owner = false;
+  uint64_t owner_generation = 0;
+};
+
+PyKernelRegistry& py_registry() {
+  static PyKernelRegistry registry;
+  return registry;
+}
+
+// CPython may reuse an interpreter ID after finalization. The Python atexit hook
+// runs before module teardown and advances a process generation without touching
+// any old py::object; those records remain intentionally leaked.
+std::atomic<uint64_t> interpreter_generation{0};
+
+void cleanup_python_registry() {
+  interpreter_generation.fetch_add(1, std::memory_order_acq_rel);
+  auto& registry = py_registry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  for (auto& entry : registry.slots) {
+    entry.second->current.store(nullptr, std::memory_order_release);
+  }
+  registry.has_owner = false;
+}
+
+int64_t current_python_interpreter_id() {
+  PyThreadState* state = PyThreadState_Get();
+  if (!state || !state->interp) {
+    throw std::runtime_error("Python interpreter state is unavailable");
+  }
+  return PyInterpreterState_GetID(state->interp);
+}
+
+void prepare_python_registry_locked(PyKernelRegistry& registry) {
+  const int64_t current = current_python_interpreter_id();
+  const uint64_t generation =
+      interpreter_generation.load(std::memory_order_acquire);
+  if (!registry.has_owner) {
+    registry.has_owner = true;
+    registry.owner_interpreter = current;
+    registry.owner_generation = generation;
+    return;
+  }
+  if (registry.owner_interpreter == current &&
+      registry.owner_generation == generation) {
+    return;
+  }
+  if (registry.owner_generation == generation) {
+    throw std::runtime_error(
+        "LMFlow Python kernels support one interpreter per process generation; "
+        "finalize and reinitialize Python before using another interpreter");
+  }
+  registry.owner_interpreter = current;
+  registry.owner_generation = generation;
+  for (auto& entry : registry.slots) {
+    entry.second->current.store(nullptr, std::memory_order_release);
+  }
+}
+
+PyKernelReg* current_python_registration(void* factory) {
+  auto* slot = static_cast<PyKernelSlot*>(factory);
+  if (!slot) return nullptr;
+  auto* reg = slot->current.load(std::memory_order_acquire);
+  if (!reg || reg->interpreter_id != current_python_interpreter_id() ||
+      reg->generation !=
+          interpreter_generation.load(std::memory_order_acquire)) {
+    return nullptr;
+  }
+  return reg;
 }
 
 void* py_create(void* factory) noexcept {
   return callback::run_value(
       "create", "lmflow: Python kernel construction failed",
       [&]() -> void* {
-        auto* reg = static_cast<PyKernelReg*>(factory);
+        auto* reg = current_python_registration(factory);
+        if (!reg) {
+          throw std::runtime_error(
+              "Python kernel is unavailable in this interpreter; register it again");
+        }
         return new py::object(callback::invoke(reg->cls));
       },
       static_cast<void*>(nullptr));
@@ -695,7 +810,12 @@ LMFlowStatus py_invoke(void* self, LMFlowContext* ctx, const char* method) {
   return callback::run_status(method, ctx, [&]() -> LMFlowStatus {
     auto* obj = static_cast<py::object*>(self);
     if (!py::hasattr(*obj, method)) return LMFLOW_OK;
-    Context pc(ctx);
+    auto lifetime = std::make_shared<CallbackLifetime>();
+    Context pc(ctx, lifetime);
+    struct Expire {
+      std::shared_ptr<CallbackLifetime> lifetime;
+      ~Expire() { lifetime->active.store(false, std::memory_order_release); }
+    } expire{std::move(lifetime)};
     callback::invoke(obj->attr(method),
                              py::cast(pc, py::return_value_policy::move));
     return LMFLOW_OK;
@@ -725,7 +845,11 @@ LMFlowStatus py_shutdown(void* self, LMFlowContext* c) noexcept {
 
 void py_get_contract(void* factory, LMFlowContract* out) noexcept {
   callback::run_contract("contract", out, [&] {
-    auto* reg = static_cast<PyKernelReg*>(factory);
+    auto* reg = current_python_registration(factory);
+    if (!reg) {
+      throw std::runtime_error(
+          "Python kernel is unavailable in this interpreter; register it again");
+    }
     if (!py::hasattr(reg->cls, "get_contract")) return;
     Contract pc(out);
     callback::invoke(reg->cls.attr("get_contract"),
@@ -737,11 +861,40 @@ const LMFlowKernelVTable kPyVTable = {&py_create, &py_get_contract, &py_initiali
                                     &py_process, &py_end_run, &py_shutdown, &py_destroy};
 
 void register_python_kernel(const std::string& name, const py::object& cls) {
-  auto* reg = new PyKernelReg{cls, name};
-  py_registry().push_back(reg);
-  check(lmflow_register_kernel_with_language(name.c_str(), &kPyVTable, reg,
-                                             LMFLOW_KERNEL_LANGUAGE_PYTHON),
-        "register_kernel");
+  auto& registry = py_registry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  prepare_python_registry_locked(registry);
+
+  auto reg = std::make_unique<PyKernelReg>(
+      PyKernelReg{cls, name, current_python_interpreter_id(),
+                  interpreter_generation.load(std::memory_order_acquire)});
+  auto found = registry.slots.find(name);
+  if (found != registry.slots.end()) {
+    auto* slot = found->second.get();
+    if (slot->current.load(std::memory_order_acquire)) {
+      // Let the native registry produce the canonical duplicate-name error. The
+      // temporary record is destroyed on failure, so no class reference leaks.
+      check(lmflow_register_kernel_with_language(name.c_str(), &kPyVTable, slot,
+                                                 LMFLOW_KERNEL_LANGUAGE_PYTHON),
+            "register_kernel");
+      return;
+    }
+    // Sequential interpreter reinitialization: the native name is already
+    // registered, so only refresh the stable slot's current Python record.
+    slot->current.store(reg.release(), std::memory_order_release);
+    return;
+  }
+
+  auto slot = std::make_unique<PyKernelSlot>();
+  auto inserted = registry.slots.emplace(name, std::move(slot));
+  auto* stable_slot = inserted.first->second.get();
+  const LMFlowStatus status = lmflow_register_kernel_with_language(
+      name.c_str(), &kPyVTable, stable_slot, LMFLOW_KERNEL_LANGUAGE_PYTHON);
+  if (status != LMFLOW_OK) {
+    registry.slots.erase(inserted.first);
+    check(status, "register_kernel");
+  }
+  stable_slot->current.store(reg.release(), std::memory_order_release);
 }
 
 }  // namespace
@@ -1432,7 +1585,7 @@ class Graph {
     callback::run_void(
         "observer", "lmflow: observer callback raised an exception", [&] {
           auto* fn = static_cast<py::function*>(user);
-          auto* p = new Packet(pkt, /*owned=*/false);
+          auto* p = Packet::clone_borrowed(pkt);
           callback::invoke(*fn,
                                    py::cast(p, py::return_value_policy::take_ownership));
         });
@@ -1568,7 +1721,43 @@ void cleanup_log_callback() {
 
 using namespace lmflow_python;
 
-PYBIND11_MODULE(_lmflow, m) {
+namespace {
+
+// pybind11 keeps process-static internals, including a TLS thread-state cache.
+// A full Py_FinalizeEx/Py_Initialize cycle invalidates both. Reset the internals
+// pointer at the next module import, before PYBIND11_ENSURE_INTERNALS_READY can
+// reuse the previous interpreter's objects. Normal reimports in one interpreter
+// keep the existing internals.
+void prepare_python_module_internals() {
+  static std::atomic<uint64_t> module_generation{
+      std::numeric_limits<uint64_t>::max()};
+  const uint64_t generation =
+      interpreter_generation.load(std::memory_order_acquire);
+  if (module_generation.exchange(generation, std::memory_order_acq_rel) !=
+      generation) {
+    pybind11::detail::get_internals_pp() = nullptr;
+  }
+}
+
+}  // namespace
+
+static void pybind11_init__lmflow(py::module_ &m);
+static py::module_::module_def pybind11_module_def__lmflow;
+
+PYBIND11_PLUGIN_IMPL(_lmflow) {
+  PYBIND11_CHECK_PYTHON_VERSION
+  prepare_python_module_internals();
+  PYBIND11_ENSURE_INTERNALS_READY
+  auto m = py::module_::create_extension_module(
+      "_lmflow", nullptr, &pybind11_module_def__lmflow);
+  try {
+    pybind11_init__lmflow(m);
+    return m.ptr();
+  }
+  PYBIND11_CATCH_INIT_EXCEPTIONS
+}
+
+static void pybind11_init__lmflow(py::module_ &m) {
   m.doc() = "Python bindings for the lmflow engine (pybind11)";
 
   // A subinterpreter can reinitialize this extension after a previous interpreter
@@ -1577,6 +1766,8 @@ PYBIND11_MODULE(_lmflow, m) {
   g_log_cb = nullptr;
   g_log_callback_disabled.store(false, std::memory_order_release);
   py::module_::import("atexit").attr("register")(py::cpp_function(&cleanup_log_callback));
+  py::module_::import("atexit").attr("register")(
+      py::cpp_function(&cleanup_python_registry));
 
   // 算子失败(LMFLOW_ERR_KERNEL)有自己的异常类,好让宿主把「算子炸了」与 cancel / 状态错误
   // 区分开 —— 从前它们一律塌成裸 RuntimeError。基类取 RuntimeError,故旧代码不受影响。
@@ -1704,11 +1895,11 @@ PYBIND11_MODULE(_lmflow, m) {
       .def("output_name", &Context::output_name)
       .def("input_is_empty", &Context::input_is_empty, "Whether this input port has no packet this round.")
       .def("input_is_done", &Context::input_is_done, "Whether this input port is closed and drained.")
-      .def("input", &Context::input, py::arg("index"), "Borrow the input packet at index (does not take it).")
+      .def("input", &Context::input, py::arg("index"), "Return a retained input packet at index (does not take it).")
       .def("input_count", &Context::input_count, py::arg("index"),
            "Number of packets at this input port this call (1 normally; the batch size under the `batch` policy).")
       .def("input_at", &Context::input_at, py::arg("index"), py::arg("k"),
-           "Borrow the k-th packet at this input port (iterate a batch together with input_count).")
+           "Return a retained k-th packet at this input port (iterate a batch together with input_count).")
       .def("take_input", &Context::take_input, py::arg("index"),
            "Take the input packet at index (enables zero-copy in-place rewrite).")
       .def("emit", &Context::emit, py::arg("index"), py::arg("value"), py::arg("ts") = std::nullopt,
@@ -1734,7 +1925,7 @@ PYBIND11_MODULE(_lmflow, m) {
       .def("require_option_float", &Context::require_option_float)
       .def("require_option_str", &Context::require_option_str)
       .def("has_side_packet", &Context::has_side_packet)
-      .def("side_packet", &Context::side_packet, "Get a side packet (constant input).")
+      .def("side_packet", &Context::side_packet, "Get a retained side packet (constant input).")
       .def("log", &Context::log, py::arg("level"), py::arg("msg"), "Write an engine log line.")
       .def("set_error", &Context::set_error, "Mark this invocation as failed, with a reason.")
       .def("source_done", &Context::source_done,
@@ -1826,7 +2017,7 @@ PYBIND11_MODULE(_lmflow, m) {
            "output, use Graph.observe(), which already supports several subscribers per port and "
            "is a separate mechanism that does not touch this slot. The trade is its own "
            "constraints -- register before start(), cannot be removed afterwards, and the callback "
-           "runs inline on the dispatching worker thread with a borrowed packet. Reserve this slot "
+           "runs inline on the dispatching worker thread with a retained packet. Reserve this slot "
            "for what has no dedicated subscription API: waiting for the run to finish, or for an "
            "input queue to drain.")
       .def("new_buffer", &Graph::new_buffer, py::arg("shape"), py::arg("dtype"))
