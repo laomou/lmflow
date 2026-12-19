@@ -10,7 +10,7 @@ class FilterKernel : public lmflow::Kernel {
     c.InputSetBuiltin(0, LMFLOW_TYPE_I64);
     c.OutputSetBuiltin(0, LMFLOW_TYPE_I64);
   }
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
     threshold_ = cc.OptionI64("threshold", 0);
     return lmflow::Status::Ok();
   }

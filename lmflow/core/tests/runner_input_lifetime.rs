@@ -29,13 +29,17 @@ impl Kernel for Forward {
 #[derive(Default)]
 struct LifecycleOutput;
 impl Kernel for LifecycleOutput {
-    fn open(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+    fn initialize(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
         c.emit(0, Packet::from_i64(1).at(Timestamp(0)))
     }
     fn process(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
         c.forward(0, 0)
     }
-    fn close(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        c: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         c.emit(0, Packet::from_i64(3).at(Timestamp(2)))
     }
 }
@@ -113,7 +117,7 @@ fn queue_only_forwarding_is_exclusive_for_direct_and_pending_inputs() {
             "queue-only forwarding must not copy"
         );
         bytes[0] = 9;
-        runner.close().unwrap();
+        runner.end_run(lmflow::RunTermination::Normal).unwrap();
     }
 }
 
@@ -124,8 +128,8 @@ fn queue_only_outputs_cover_open_process_and_close_in_order() {
     runner
         .process(vec![Some(Packet::from_i64(2))], Timestamp(1))
         .unwrap();
-    runner.close().unwrap();
-    runner.close().unwrap();
+    runner.end_run(lmflow::RunTermination::Normal).unwrap();
+    runner.end_run(lmflow::RunTermination::Normal).unwrap();
     for value in 1..=3 {
         let packet = runner.try_output(0).unwrap().unwrap();
         assert_eq!(packet.as_i64(), Some(value));

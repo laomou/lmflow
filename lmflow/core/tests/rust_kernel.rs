@@ -14,7 +14,7 @@ impl Kernel for RustDouble {
         c.input_type(0, lmflow::packet::type_id::I64);
         c.output_type(0, lmflow::packet::type_id::I64);
     }
-    fn open(&mut self, cc: &mut KernelCtx) -> lmflow::Result<()> {
+    fn begin_run(&mut self, cc: &mut KernelCtx) -> lmflow::Result<()> {
         self.factor = cc.option_i64("factor", 2);
         Ok(())
     }

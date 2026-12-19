@@ -67,9 +67,9 @@ impl BackpressureStats {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum BlockedFlush {
-    Open,
+    Initialize,
     Invocation { slot: usize, ok: bool },
-    Close,
+    EndRun,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -316,14 +316,14 @@ impl GraphInner {
                 }
             };
             match blocked {
-                Some(BlockedFlush::Open) => {
+                Some(BlockedFlush::Initialize) => {
                     self.resume_blocked_open(node_id);
                 }
                 Some(BlockedFlush::Invocation { .. }) => {
                     self.drive_invocation_flushes(node_id, None);
                     self.finish(node_id);
                 }
-                Some(BlockedFlush::Close) => {
+                Some(BlockedFlush::EndRun) => {
                     self.resume_blocked_close(node_id);
                 }
                 None => {}
@@ -331,7 +331,7 @@ impl GraphInner {
         }
     }
 
-    /// Keep slot 0 and the Open marker reserved until initialization output is
+    /// Keep slot 0 and the Initialize marker reserved until initialization output is
     /// published, so even other slots cannot process ahead of this flush.
     fn resume_blocked_open(&self, n: NodeId) {
         let node = &self.nodes[n];

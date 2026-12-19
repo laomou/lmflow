@@ -37,6 +37,8 @@ int main() {
   buffer.strides[0] = 1; buffer.dtype = LMFLOW_DTYPE_U8;
   {
     lmflow::KernelRunner runner("TransferFanout", 1, 2);
+    require(runner.initialize().ok());
+    require(runner.begin_run().ok());
     auto input = lmflow::Packet::AdoptBuffer(buffer, [](void* p) { ++*static_cast<int*>(p); }, &releases);
     require(input.SetMetadata("key", int64_t{7}) == LMFLOW_OK);
     require(runner.add_input(0, std::move(input).At(5)).ok());
@@ -44,7 +46,8 @@ int main() {
     require(runner.process(5).ok());
     auto first = runner.try_next(0);
     auto second = runner.try_next(1);
-    require(runner.close().ok());
+    require(runner.end_run().ok());
+    require(runner.shutdown().ok());
     require(releases == 0 && first && second);
     require(first->Timestamp() == 5 && second->Timestamp() == 8);
     int64_t metadata = 0;

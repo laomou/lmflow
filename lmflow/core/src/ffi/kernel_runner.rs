@@ -37,16 +37,6 @@ pub unsafe extern "C" fn lmflow_kernel_runner_free(p: *mut LMFlowKernelRunner) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lmflow_kernel_runner_start(p: *mut LMFlowKernelRunner) -> i32 {
-    guard(|| {
-        let Some(handle) = runner_ref(p) else {
-            return fail(Error::InvalidArg("kernel runner handle is null".into()));
-        };
-        to_status(handle.runner.open())
-    })
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn lmflow_kernel_runner_set_options_json(
     p: *mut LMFlowKernelRunner,
     json: *const c_char,
@@ -140,10 +130,9 @@ pub unsafe extern "C" fn lmflow_kernel_runner_try_next(
     })
 }
 
-// Explicit v5 lifecycle. The legacy start/process/close functions remain available and
-// adapt v4 registrations; v5 callers opt into separate instance and run phases.
+// Explicit instance/run lifecycle matching Graph and the v5 C ABI.
 #[no_mangle]
-pub unsafe extern "C" fn lmflow_kernel_runner_initialize_v5(p: *mut LMFlowKernelRunner) -> i32 {
+pub unsafe extern "C" fn lmflow_kernel_runner_initialize(p: *mut LMFlowKernelRunner) -> i32 {
     guard(|| {
         let Some(handle) = runner_ref(p) else {
             return fail(Error::InvalidArg("kernel runner handle is null".into()));
@@ -153,7 +142,7 @@ pub unsafe extern "C" fn lmflow_kernel_runner_initialize_v5(p: *mut LMFlowKernel
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lmflow_kernel_runner_begin_run_v5(p: *mut LMFlowKernelRunner) -> i32 {
+pub unsafe extern "C" fn lmflow_kernel_runner_begin_run(p: *mut LMFlowKernelRunner) -> i32 {
     guard(|| {
         let Some(handle) = runner_ref(p) else {
             return fail(Error::InvalidArg("kernel runner handle is null".into()));
@@ -163,7 +152,7 @@ pub unsafe extern "C" fn lmflow_kernel_runner_begin_run_v5(p: *mut LMFlowKernelR
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lmflow_kernel_runner_end_run_v5(
+pub unsafe extern "C" fn lmflow_kernel_runner_end_run(
     p: *mut LMFlowKernelRunner,
     kind: u32,
     error: *const c_char,
@@ -194,7 +183,7 @@ pub unsafe extern "C" fn lmflow_kernel_runner_end_run_v5(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lmflow_kernel_runner_shutdown_v5(p: *mut LMFlowKernelRunner) -> i32 {
+pub unsafe extern "C" fn lmflow_kernel_runner_shutdown(p: *mut LMFlowKernelRunner) -> i32 {
     guard(|| {
         let Some(handle) = runner_ref(p) else {
             return fail(Error::InvalidArg("kernel runner handle is null".into()));
@@ -210,7 +199,7 @@ pub unsafe extern "C" fn lmflow_kernel_runner_shutdown_v5(p: *mut LMFlowKernelRu
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lmflow_kernel_runner_cleanup_report_json_v5(
+pub unsafe extern "C" fn lmflow_kernel_runner_cleanup_report_json(
     p: *mut LMFlowKernelRunner,
 ) -> *const c_char {
     guard_val(c"".as_ptr(), || {
@@ -223,7 +212,7 @@ pub unsafe extern "C" fn lmflow_kernel_runner_cleanup_report_json_v5(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lmflow_kernel_runner_termination_v5(
+pub unsafe extern "C" fn lmflow_kernel_runner_termination(
     p: *mut LMFlowKernelRunner,
     kind_out: *mut u32,
     error_out: *mut *const c_char,
@@ -248,18 +237,5 @@ pub unsafe extern "C" fn lmflow_kernel_runner_termination_v5(
         let text = termination.message().unwrap_or_default();
         *error_out = store_thread_string(text);
         code::OK
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lmflow_kernel_runner_close(p: *mut LMFlowKernelRunner) -> i32 {
-    guard(|| {
-        let Some(handle) = runner_ref(p) else {
-            return fail(Error::InvalidArg("kernel runner handle is null".into()));
-        };
-        match handle.runner.close() {
-            Ok(_) => code::OK,
-            Err(error) => fail(error),
-        }
     })
 }

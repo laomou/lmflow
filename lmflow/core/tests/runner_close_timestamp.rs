@@ -6,7 +6,11 @@ impl Kernel for Probe {
     fn process(&mut self, _: &mut KernelCtx) -> lmflow::Result<()> {
         Ok(())
     }
-    fn close(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        c: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         if let Some(packet) = c.side_packet("timestamps") {
             packet
                 .get::<Arc<Mutex<Vec<Timestamp>>>>()
@@ -37,7 +41,7 @@ fn runner_close_matches_graph_close_and_flushes_tail_output() {
     let mut runner = KernelRunner::new("RunnerCloseTimestampProbe", 1, 1).unwrap();
     for _ in 0..2 {
         runner.process(vec![None], Timestamp(7)).unwrap();
-        runner.close().unwrap();
+        runner.end_run(lmflow::RunTermination::Normal).unwrap();
         let output = runner.try_output(0).unwrap().unwrap();
         assert_eq!(output.as_i64(), expected.as_i64());
         assert_eq!(output.timestamp(), expected.timestamp());
@@ -45,7 +49,7 @@ fn runner_close_matches_graph_close_and_flushes_tail_output() {
     }
 }
 #[test]
-fn explicit_and_drop_close_without_process_both_see_done() {
+fn explicit_and_drop_end_run_without_process_both_see_done() {
     register();
     for explicit in [false, true] {
         let timestamps = Arc::new(Mutex::new(Vec::<Timestamp>::new()));
@@ -54,9 +58,10 @@ fn explicit_and_drop_close_without_process_both_see_done() {
             runner
                 .set_side_packet("timestamps", Packet::new(timestamps.clone()))
                 .unwrap();
-            runner.open().unwrap();
+            runner.initialize().unwrap();
+            runner.begin_run().unwrap();
             if explicit {
-                runner.close().unwrap();
+                runner.end_run(lmflow::RunTermination::Normal).unwrap();
             }
         }
         assert_eq!(*timestamps.lock().unwrap(), vec![Timestamp::done()]);

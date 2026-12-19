@@ -53,7 +53,7 @@ class ScaleKernel : public lmflow::Kernel {
     c.OutputSet<lmflow::vk::Image>(0);
   }
 
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status Initialize(lmflow::Context& cc) override {
     factor_ = static_cast<float>(cc.OptionF64("factor", 1.0));
     return lmflow::Status::Ok();
   }

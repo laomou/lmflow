@@ -2,7 +2,8 @@
 //! as C and calls only the public headers; it never reconstructs a Rust vtable.
 
 use lmflow::ffi::{
-    lmflow_ctx_source_done, lmflow_register_kernel, LMFlowContext, LMFlowKernelVTable,
+    lmflow_ctx_source_done, lmflow_kernel_abi_version, lmflow_register_kernel, LMFlowContext,
+    LMFlowKernelRegistration, LMFlowKernelVTable,
 };
 use lmflow::{Graph, KernelRunner, Packet, State, Timestamp};
 use lmflow_c_abi_fixture as fixture;
@@ -13,24 +14,23 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn native_c_layout_matches_rust_v5_abi() {
-    assert_eq!(lmflow::ffi::ABI_VERSION, 4, "v4 must stay frozen");
-    assert_eq!(lmflow::ffi::ABI_VERSION_V5, 5);
-    assert_eq!(unsafe { fixture::abi_version_v5() }, 5);
+    assert_eq!(lmflow::ffi::ABI_VERSION, 5);
+    assert_eq!(lmflow_kernel_abi_version(), 5);
     assert_eq!(
-        unsafe { fixture::v5_table_size() } as usize,
-        std::mem::size_of::<lmflow::ffi::LMFlowKernelV5Table>(),
+        unsafe { fixture::table_size() } as usize,
+        std::mem::size_of::<lmflow::ffi::LMFlowKernelVTable>(),
     );
     assert_eq!(
-        unsafe { fixture::v5_registration_size() } as usize,
-        std::mem::size_of_val(&lmflow::ffi::LMFlowKernelV5Registration {
+        unsafe { fixture::registration_size() } as usize,
+        std::mem::size_of_val(&LMFlowKernelRegistration {
             name: std::ptr::null(),
             vtable: std::ptr::null(),
             factory: std::ptr::null_mut(),
             language: lmflow::kernel::KernelLanguage::C as u32,
         }),
     );
-    assert_eq!(unsafe { fixture::v3_api_size() } as usize, 48);
-    assert_eq!(std::mem::size_of::<lmflow::ffi::LMFlowKernelVTable>(), 48);
+    assert_eq!(unsafe { fixture::api_size() } as usize, 40);
+    assert_eq!(std::mem::size_of::<lmflow::ffi::LMFlowKernelVTable>(), 64);
 }
 
 #[test]
@@ -94,38 +94,53 @@ output_ports: ["out"]
     );
 }
 
-static V4_EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
-unsafe extern "C" fn v4_open(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
-    V4_EVENTS.lock().unwrap().push("open");
+static RUN_EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+unsafe extern "C" fn record_initialize(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
+    RUN_EVENTS.lock().unwrap().push("initialize");
     0
 }
-unsafe extern "C" fn v4_process(_: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
-    V4_EVENTS.lock().unwrap().push("process");
+unsafe extern "C" fn record_begin_run(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
+    RUN_EVENTS.lock().unwrap().push("begin_run");
+    0
+}
+unsafe extern "C" fn record_process(_: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
+    RUN_EVENTS.lock().unwrap().push("process");
     unsafe {
         lmflow_ctx_source_done(ctx);
     }
     0
 }
-unsafe extern "C" fn v4_close(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
-    V4_EVENTS.lock().unwrap().push("close");
+unsafe extern "C" fn record_end_run(
+    _: *mut c_void,
+    _: *mut LMFlowContext,
+    _: u32,
+    _: *const std::ffi::c_char,
+) -> i32 {
+    RUN_EVENTS.lock().unwrap().push("end_run");
+    0
+}
+unsafe extern "C" fn record_shutdown(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
+    RUN_EVENTS.lock().unwrap().push("shutdown");
     0
 }
 
 #[test]
-fn frozen_v4_callbacks_keep_their_per_run_open_close_cadence() {
+fn native_c_callbacks_keep_the_instance_run_cadence() {
     let _guard = TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    V4_EVENTS.lock().unwrap().clear();
+    RUN_EVENTS.lock().unwrap().clear();
     let vtable = LMFlowKernelVTable {
         create: None,
         get_contract: None,
-        open: Some(v4_open),
-        process: Some(v4_process),
-        close: Some(v4_close),
+        initialize: Some(record_initialize),
+        begin_run: Some(record_begin_run),
+        process: Some(record_process),
+        end_run: Some(record_end_run),
+        shutdown: Some(record_shutdown),
         destroy: None,
     };
-    let name = CString::new("c-v4-cadence-regression").unwrap();
+    let name = CString::new("c-run-cadence-regression").unwrap();
     assert_eq!(
         unsafe { lmflow_register_kernel(name.as_ptr(), &vtable, std::ptr::null_mut()) },
         0
@@ -134,7 +149,7 @@ fn frozen_v4_callbacks_keep_their_per_run_open_close_cadence() {
     let graph = Graph::from_yaml(
         r#"
 nodes:
-  - { name: source, kernel: c-v4-cadence-regression, output_ports: [out] }
+  - { name: source, kernel: c-run-cadence-regression, output_ports: [out] }
 output_ports: [out]
 "#,
     )
@@ -146,22 +161,43 @@ output_ports: [out]
     }
     drop(graph);
     assert_eq!(
-        *V4_EVENTS.lock().unwrap(),
-        vec!["open", "process", "close", "open", "process", "close"]
+        *RUN_EVENTS.lock().unwrap(),
+        vec![
+            "initialize",
+            "begin_run",
+            "process",
+            "end_run",
+            "begin_run",
+            "process",
+            "end_run",
+            "shutdown"
+        ]
     );
 
-    V4_EVENTS.lock().unwrap().clear();
-    let mut runner = KernelRunner::new("c-v4-cadence-regression", 0, 1).unwrap();
+    RUN_EVENTS.lock().unwrap().clear();
+    let mut runner = KernelRunner::new("c-run-cadence-regression", 0, 1).unwrap();
+    runner.initialize().unwrap();
     for _ in 0..2 {
-        runner.open().unwrap();
+        runner.begin_run().unwrap();
         runner
             .process(Vec::<Option<Packet>>::new(), Timestamp::min())
             .unwrap();
-        runner.close().unwrap();
+        runner.end_run(lmflow::RunTermination::Normal).unwrap();
     }
+    runner.shutdown().unwrap();
+    drop(runner);
     assert_eq!(
-        *V4_EVENTS.lock().unwrap(),
-        vec!["open", "process", "close", "open", "process", "close"]
+        *RUN_EVENTS.lock().unwrap(),
+        vec![
+            "initialize",
+            "begin_run",
+            "process",
+            "end_run",
+            "begin_run",
+            "process",
+            "end_run",
+            "shutdown"
+        ]
     );
 }
 

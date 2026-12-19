@@ -28,7 +28,7 @@ extern "C" {
  * 动态链接时 header 与 .so 版本不一致会导致结构体布局错乱。
  * 宿主启动时应校验 lmflow_abi_version() == LMFLOW_ABI_VERSION;
  * lmflow_graph_new 内部亦会校验,不匹配返回 NULL 并置错误。 */
-#define LMFLOW_ABI_VERSION 4u
+#define LMFLOW_ABI_VERSION 5u
 uint32_t lmflow_abi_version(void);
 
 /* ---------- 状态码 ---------- */
@@ -368,16 +368,26 @@ LMFlowStatus lmflow_mat_make_mutable_buffer(LMFlowMat* mat, LMFlowBuffer* out);
  * mat 为 NULL 时返回空包并设置 lmflow_last_error。 */
 LMFlowPacket lmflow_mat_to_packet(LMFlowMat* mat);
 
-/* ---------- 算子 vtable(C++ 提供,Rust 调用)----------
- * 除 process 外均可为 NULL。回调内不得让异常/panic 穿越边界。 */
+/* ---------- 算子 vtable(C/C++ 提供,Rust 调用)----------
+ * 除 process 外均可为 NULL。回调内不得让异常/panic 穿越边界。
+ * Initialize 每个实例一次;BeginRun/EndRun 每个 run 一次;Shutdown 在最终销毁前一次。
+ * Initialize、BeginRun、EndRun 可 emit;Shutdown 的输出被丢弃。 */
 typedef struct {
   void* (*create)(void* factory);
   void (*get_contract)(void* factory, LMFlowContract* out);
-  LMFlowStatus (*open)(void* self, LMFlowContext* ctx);
+  LMFlowStatus (*initialize)(void* self, LMFlowContext* ctx);
+  LMFlowStatus (*begin_run)(void* self, LMFlowContext* ctx);
   LMFlowStatus (*process)(void* self, LMFlowContext* ctx);
-  LMFlowStatus (*close)(void* self, LMFlowContext* ctx);
+  LMFlowStatus (*end_run)(void* self, LMFlowContext* ctx, uint32_t kind, const char* error);
+  LMFlowStatus (*shutdown)(void* self, LMFlowContext* ctx);
   void (*destroy)(void* self);
 } LMFlowKernelVTable;
+
+/* 与 LMFLOW_ABI_VERSION 相同的核心生命周期 ABI 标记。 */
+uint32_t lmflow_kernel_abi_version(void);
+#define LMFLOW_TERMINATION_NORMAL 0u
+#define LMFLOW_TERMINATION_ERROR 1u
+#define LMFLOW_TERMINATION_CANCELLED 2u
 
 typedef enum {
   LMFLOW_KERNEL_LANGUAGE_UNKNOWN = 0,
@@ -406,6 +416,17 @@ typedef struct {
   size_t align;
 } LMFlowTypeRegistration;
 
+/* 生命周期契约:仅 process 必填。Initialize 每个 Graph/KernelRunner 实例一次;BeginRun/EndRun
+ * 每个 run 一次;Shutdown 在最终销毁前一次。Initialize、BeginRun、EndRun 可 emit;Shutdown 的
+ * 输出被丢弃。宿主按尝试顺序逆序调用 Shutdown,包括 Initialize 失败的节点。BeginRun 失败
+ * 后,所有已尝试 BeginRun 的节点先收到 EndRun,再进入 Shutdown。EndRun 失败不会替换不可变
+ * 的主终止原因,而是保留在 CleanupReport JSON 中。
+ *
+ * create/get_contract/initialize/begin_run/process/shutdown 的 Context 仅在回调期间有效。
+ * factory 是进程生命周期存储。end_run 接收不可变 kind(0 正常,1 错误,2 取消)以及 kind 1
+ * 时借用的 NUL 结尾 UTF-8 错误文本,其余情况 error 为 NULL;文本仅在回调期间有效。异常或
+ * panic 不得穿越 C 边界。回调不得销毁自身的 Graph 或 KernelRunner。 */
+
 /* 注册算子。同名重复注册返回 LMFLOW_ERR_INVALID_ARG。
  * 生命周期:引擎在本调用内**按值拷贝** *vt 的内容,返回后不再引用该指针 ——
  *   故 vt 可以是**栈上临时量**,无需静态存储。
@@ -418,58 +439,6 @@ LMFlowStatus lmflow_register_kernel_with_language(
     LMFlowKernelLanguage language);
 LMFlowStatus lmflow_register_plugin_batch(
     const LMFlowKernelRegistration* kernels, size_t kernel_count,
-    const LMFlowTypeRegistration* types, size_t type_count);
-
-/* ---------- Explicit v5 instance/run lifecycle (independent of frozen v4) ----------
- * v4 types and functions above retain their layout and open/close semantics. A kernel is
- * registered either as v4 or v5 under one name; the two registries reject duplicate names.
- * Only process is required. Initialize runs once per Graph/KernelRunner instance; BeginRun and
- * EndRun run once per generation; Shutdown runs once at final teardown. Initialize, BeginRun and
- * EndRun may emit output; Shutdown output is discarded. The host invokes Shutdown for every
- * attempted Initialize, including the failing node, in reverse attempt order. Failed BeginRun
- * receives EndRun for all attempted BeginRun nodes before Shutdown. EndRun failures never replace
- * the immutable primary termination and are retained in CleanupReport JSON.
- *
- * create/get_contract/initialize/begin_run/process/shutdown receive callback-scoped Context.
- * factory is process-lifetime storage. end_run receives an immutable kind (0 normal, 1 error,
- * 2 cancelled) and borrowed NUL-terminated UTF-8 error text for kind 1, NULL otherwise. The text
- * is valid only during the callback. No exception or panic may cross the C boundary. Callbacks
- * must not destroy their own Graph or KernelRunner; the host rejects reentrant destruction. */
-typedef struct {
-  void* (*create)(void* factory);
-  void (*get_contract)(void* factory, LMFlowContract* out);
-  LMFlowStatus (*initialize)(void* self, LMFlowContext* ctx);
-  LMFlowStatus (*begin_run)(void* self, LMFlowContext* ctx);
-  LMFlowStatus (*process)(void* self, LMFlowContext* ctx);
-  LMFlowStatus (*end_run)(void* self, LMFlowContext* ctx, uint32_t kind, const char* error);
-  LMFlowStatus (*shutdown)(void* self, LMFlowContext* ctx);
-  void (*destroy)(void* self);
-} LMFlowKernelV5Table;
-
-#define LMFLOW_KERNEL_ABI_VERSION_V5 5u
-#define LMFLOW_TERMINATION_NORMAL 0u
-#define LMFLOW_TERMINATION_ERROR 1u
-#define LMFLOW_TERMINATION_CANCELLED 2u
-
-uint32_t lmflow_kernel_abi_version_v5(void);
-LMFlowStatus lmflow_register_kernel_v5(
-    const char* name, const LMFlowKernelV5Table* vt, void* factory);
-LMFlowStatus lmflow_register_kernel_v5_with_language(
-    const char* name, const LMFlowKernelV5Table* vt, void* factory,
-    LMFlowKernelLanguage language);
-
-typedef struct {
-  const char* name;
-  const LMFlowKernelV5Table* vtable;
-  void* factory;
-  uint32_t language;
-} LMFlowKernelV5Registration;
-
-/* Arrays/names/vtables are borrowed only during this call; callback code and factory storage
- * must remain alive while registry entries can be called. Publication is atomic across the
- * complete kernel/type batch and rejects names already present in either ABI registry. */
-LMFlowStatus lmflow_register_plugin_batch_v5(
-    const LMFlowKernelV5Registration* kernels, size_t kernel_count,
     const LMFlowTypeRegistration* types, size_t type_count);
 
 /* ---------- Contract:在 get_contract 里声明端口类型约束 ----------
@@ -493,7 +462,7 @@ void lmflow_contract_output_set_type(LMFlowContract*, size_t idx, uint64_t type_
 void lmflow_contract_set_error(LMFlowContract*, const char* message);
 
 /* 声明本算子**必需**的 side packet。宿主若未注入,init 阶段即报错并指出缺哪个名字 ——
- * 而不是留到 open 里由算子自己查、或运行时才发现拿到空包。 */
+ * 而不是留到 initialize 里由算子自己查、或运行时才发现拿到空包。 */
 void lmflow_contract_require_side_packet(LMFlowContract*, const char* name);
 
 /* ---------- 端口的命名与定位 ----------
@@ -528,7 +497,7 @@ void lmflow_contract_require_side_packet(LMFlowContract*, const char* name);
  *     直接用序号 0,1,2…                    最省事,但依赖声明顺序
  * 查不到时返回 LMFLOW_INVALID_ID。 */
 
-/* ---------- Context:算子在 open/process/close 内读写 ---------- */
+/* ---------- Context:算子在 initialize/begin_run/process/end_run/shutdown 内读写 ---------- */
 size_t lmflow_ctx_num_inputs(const LMFlowContext*);
 size_t lmflow_ctx_num_outputs(const LMFlowContext*);
 /* 按 tag 取序号,避免依赖 YAML 书写顺序;无则 LMFLOW_INVALID_ID */
@@ -558,10 +527,10 @@ int64_t lmflow_ctx_input_timestamp(const LMFlowContext*);
  * 取走后须 emit/send 或 lmflow_packet_drop。对空槽调用返回空包。 */
 LMFlowPacket lmflow_ctx_take_input(LMFlowContext*, size_t in_idx);
 
-/* emit/forward 失败会使本次 open/process/close 调用失败，即使回调返回 OK；
+/* emit/forward 失败会使本次 initialize/begin_run/process/end_run 调用失败，即使回调返回 OK；
  * 本次暂存的输出将被丢弃；process 失败按节点错误策略处理。 */
 /* Unset timestamps inherit the activation timestamp. The result must be a legal
- * stream timestamp; Close outputs require an explicit timestamp (activation is Done).
+ * stream timestamp; EndRun outputs require an explicit timestamp (activation is Done).
  * Invalid output timestamps fail the callback, even if it returns OK. */
 void lmflow_ctx_emit(LMFlowContext*, size_t out_idx, LMFlowPacket pkt);   /* 移交所有权 */
 void lmflow_ctx_forward(LMFlowContext*, size_t in_idx, size_t out_idx); /* 直通,复用同一 payload */
@@ -578,7 +547,7 @@ const char* lmflow_ctx_kernel_name(const LMFlowContext*);
 /* 算子打日志 —— 走引擎的日志回调,不抢 stdout。引擎会自动加上节点名前缀。 */
 void lmflow_ctx_log(const LMFlowContext*, LMFlowLogLevel level, const char* msg);
 
-/* 设置本次失败的原因文本,然后从 open/process/close 返回非 0 状态码。
+/* 设置本次失败的原因文本,然后从 initialize/begin_run/process/end_run/shutdown 返回非 0 状态码。
  * 引擎会把它并入图级错误(可由宿主的 lmflow_graph_last_error 读到),并自动加节点名前缀。
  * 不调用本函数也能失败,但宿主就只剩一个错误码、无从诊断。 */
 void lmflow_ctx_set_error(const LMFlowContext*, const char* msg);
@@ -593,14 +562,14 @@ void lmflow_ctx_source_done(const LMFlowContext*);
 /* 源算子协作式让出 worker，并在 delay_ms 后再次触发 process。 */
 void lmflow_ctx_source_yield(const LMFlowContext*, uint64_t delay_ms);
 
-/* ---------- 关闭原因 ----------
- * 算子在 close 里据此决定是否写出结果 / 提交事务 / 落盘。 */
+/* ---------- 终止种类 ----------
+ * 算子在 end_run/shutdown 里据此决定是否写出结果 / 提交事务 / 落盘。 */
 typedef enum {
-  LMFLOW_CLOSE_NORMAL = 0,    /* 所有输入正常关闭并已排空 */
-  LMFLOW_CLOSE_ERROR = 1,     /* 图内发生了错误 */
-  LMFLOW_CLOSE_CANCELLED = 2, /* 图被 cancel */
-} LMFlowCloseReason;
-LMFlowCloseReason lmflow_ctx_close_reason(const LMFlowContext*);
+  LMFLOW_TERMINATION_KIND_NORMAL = 0,
+  LMFLOW_TERMINATION_KIND_ERROR = 1,
+  LMFLOW_TERMINATION_KIND_CANCELLED = 2,
+} LMFlowTerminationKind;
+LMFlowTerminationKind lmflow_ctx_termination_kind(const LMFlowContext*);
 
 /* ---------- 算子参数(node options)----------
  * YAML:
@@ -622,7 +591,7 @@ LMFlowCloseReason lmflow_ctx_close_reason(const LMFlowContext*);
  * 带 def 的 accessor 在「key 不存在」或「类型不符」时返回 def(不报错)。
  * ⚠ 这意味着**把 key 名字拼错会静默走默认值**,配置错误被掩盖。因此对算子而言
  *   必不可少的参数,请用下面的 lmflow_ctx_require_* —— 缺失或类型不符即返回错误,
- *   算子在 open 里直接失败,配置问题当场暴露而不是留到跑歪。 */
+ *   算子在 initialize 里直接失败,配置问题当场暴露而不是留到跑歪。 */
 bool lmflow_ctx_has_option(const LMFlowContext*, const char* key);
 
 int64_t lmflow_ctx_option_i64(const LMFlowContext*, const char* key, int64_t def);
@@ -838,9 +807,8 @@ uint64_t lmflow_poller_dropped_count(LMFlowPoller*);
 void lmflow_poller_free(LMFlowPoller*);
 
 /* ---------- 单算子测试驱动 ----------
- * 不解析 Graph YAML、不启动 executor。旧 start/process/close 接口保留:v4 kernel
- * 保持每 run Open/Process/Close;v5 kernel 的 start 执行 Initialize,process 首次调用
- * 会 BeginRun,close 结束当前 run。新代码应优先使用下面的显式 v5 生命周期接口。 */
+ * 不解析 Graph YAML、不启动 executor。显式生命周期与 Graph 相同:initialize 每实例一次,
+ * begin_run/end_run 每 run 一次,shutdown 在最终销毁前一次。 */
 LMFlowKernelRunner* lmflow_kernel_runner_new(
     const char* kernel, size_t input_ports, size_t output_ports);
 void lmflow_kernel_runner_free(LMFlowKernelRunner*);
@@ -849,7 +817,8 @@ LMFlowStatus lmflow_kernel_runner_set_options_json(
 /* 调用即消费 packet 所有权，无论返回成功或错误（包括 runner 为 NULL 或 name 无效）。 */
 LMFlowStatus lmflow_kernel_runner_set_side_packet(
     LMFlowKernelRunner*, const char* name, LMFlowPacket packet);
-LMFlowStatus lmflow_kernel_runner_start(LMFlowKernelRunner*);
+LMFlowStatus lmflow_kernel_runner_initialize(LMFlowKernelRunner*);
+LMFlowStatus lmflow_kernel_runner_begin_run(LMFlowKernelRunner*);
 /* 调用即消费 packet 所有权，无论返回成功或错误。 */
 LMFlowStatus lmflow_kernel_runner_add_input(
     LMFlowKernelRunner*, size_t port, LMFlowPacket packet);
@@ -859,25 +828,21 @@ LMFlowStatus lmflow_kernel_runner_process(LMFlowKernelRunner*, int64_t timestamp
  * out 为 NULL 时返回 LMFLOW_ERR_INVALID_ARG,且不消费 packet。 */
 LMFlowStatus lmflow_kernel_runner_try_next(
     LMFlowKernelRunner*, size_t port, LMFlowPacket* out);
-LMFlowStatus lmflow_kernel_runner_close(LMFlowKernelRunner*);
-
-/* Explicit v5 runner lifecycle. Legacy start/process/close remain the v4-compatible path.
- * initialize and begin_run are idempotent while their phase is active; end_run is idempotent
- * after a run has ended; shutdown is idempotent and is also performed by free/drop. */
-LMFlowStatus lmflow_kernel_runner_initialize_v5(LMFlowKernelRunner*);
-LMFlowStatus lmflow_kernel_runner_begin_run_v5(LMFlowKernelRunner*);
-LMFlowStatus lmflow_kernel_runner_end_run_v5(
+LMFlowStatus lmflow_kernel_runner_end_run(
     LMFlowKernelRunner*, uint32_t kind, const char* error);
-/* Returns KERNEL when cleanup failed; inspect JSON for every failure. Never overwrites the
- * primary termination. Output staged by Shutdown is discarded. */
-LMFlowStatus lmflow_kernel_runner_shutdown_v5(LMFlowKernelRunner*);
+LMFlowStatus lmflow_kernel_runner_shutdown(LMFlowKernelRunner*);
+
+/* initialize and begin_run are idempotent while their phase is active; end_run is idempotent
+ * after a run has ended; shutdown is idempotent and is also performed by free/drop.
+ * shutdown returns KERNEL when cleanup failed; inspect JSON for every failure. It never
+ * overwrites the primary termination, and output staged by Shutdown is discarded. */
 /* Stable JSON: {"failures":[{"phase","node","kernel","code","error"}]}. The returned string
  * is thread-local and valid until the next response-string call on this thread; copy if needed. */
-const char* lmflow_kernel_runner_cleanup_report_json_v5(LMFlowKernelRunner*);
+const char* lmflow_kernel_runner_cleanup_report_json(LMFlowKernelRunner*);
 /* Writes kind/error and returns OK; WOULD_BLOCK means no termination has been claimed.
  * Both output pointers must be non-NULL. error is thread-local, borrowed, and empty unless
  * kind is LMFLOW_TERMINATION_ERROR. */
-LMFlowStatus lmflow_kernel_runner_termination_v5(
+LMFlowStatus lmflow_kernel_runner_termination(
     LMFlowKernelRunner*, uint32_t* kind_out, const char** error_out);
 /* 同一端口上可以同时挂多个 poller 与多个 observer,各自**独立收到一份**
  * (引擎按订阅者数递增引用计数,不复制 payload)。poller_free 可移除 poller;
@@ -890,14 +855,14 @@ LMFlowStatus lmflow_graph_observe(LMFlowGraph*, const char* port, void (*cb)(voi
 LMFlowStatus lmflow_graph_observe_ex(LMFlowGraph*, const char* port, bool observe_timestamp_bounds,
                                  void (*cb)(void* user, LMFlowPacket pkt), void* user);
 
-/* Explicit v5 graph teardown and reporting. Shutdown cancels/drains the active run, invokes
- * EndRun obligations, then Shutdown once per attempted Initialize in reverse order. Concurrent
- * use/free of the same raw handle is caller misuse; Input/Poller handles retain Graph resources. */
-LMFlowStatus lmflow_graph_shutdown_v5(LMFlowGraph*);
+/* Shutdown cancels/drains the active run, invokes EndRun obligations, then Shutdown once per
+ * attempted Initialize in reverse order. Concurrent use/free of the same raw handle is caller
+ * misuse; Input/Poller handles retain Graph resources. */
+LMFlowStatus lmflow_graph_shutdown(LMFlowGraph*);
 /* Same thread-local JSON ownership rule as the runner report. */
-const char* lmflow_graph_cleanup_report_json_v5(LMFlowGraph*);
-/* Same output/ownership rules as lmflow_kernel_runner_termination_v5. */
-LMFlowStatus lmflow_graph_termination_v5(
+const char* lmflow_graph_cleanup_report_json(LMFlowGraph*);
+/* Same output/ownership rules as lmflow_kernel_runner_termination. */
+LMFlowStatus lmflow_graph_termination(
     LMFlowGraph*, uint32_t* kind_out, const char** error_out);
 
 /* ---------- 终止 ----------
@@ -920,7 +885,7 @@ LMFlowStatus lmflow_graph_wait_until_idle(LMFlowGraph*);
 LMFlowStatus lmflow_graph_wait_until_idle_timeout(LMFlowGraph*, int64_t timeout_ms);
 
 /* 在当前宿主线程执行至多一个 DelegatingExecutor 宿主回调,或推进一次关流。
- * 宿主回调是一个 Process 或一次 Close 尝试;两者共用图级串行令牌。
+ * 宿主回调是一个 Process 或一次 EndRun 尝试;两者共用图级串行令牌。
  * 事件循环型宿主可反复调用它主动推进委托节点,而不必进入阻塞接口。
  * 有实际进展返回 true;当前无事可做返回 false。同一张图的委托回调始终串行执行。 */
 bool lmflow_graph_pump_step(LMFlowGraph*);
@@ -1018,7 +983,7 @@ const char* lmflow_graph_node_input_port_name(
  *
  * 若要逐次调用的**时间线**(而非上面这些聚合值),在 YAML 顶层配:
  *     trace_capacity: 4096  # 有界事件环容量(条数, 0 = 关闭)
- * 开启后每次 Open/Process/Close 记一条 span,经 lmflow_graph_to_chrome_trace() 导出成
+ * 开启后每次 Initialize/BeginRun/Process/EndRun/Shutdown 记一条 span,经 lmflow_graph_to_chrome_trace() 导出成
  * chrome://tracing / perfetto 可读的 JSON。开启会强制统计为 full,故不宜在稳态生产长开。
  *
  * struct_size 约定:调用方**必须**填 sizeof(LMFlowNodeStats)。引擎写出完整结构体,
@@ -1094,7 +1059,7 @@ const char* lmflow_graph_to_dot_view(LMFlowGraph*, LMFlowDotView view);
 /* 逐次调用 trace 的导出:Chrome Trace Event Format 的 JSON(chrome://tracing / perfetto
  * 可直接打开),从而看到「哪个节点在什么时刻、在哪个线程上跑了多久」的时间线。
  *
- * 需在 YAML 顶层配 `trace_capacity: N`(条数, 0 = 关闭)开启:开启时每次 Open/Process/Close
+ * 需在 YAML 顶层配 `trace_capacity: N`(条数, 0 = 关闭)开启:开启时每次 Initialize/BeginRun/Process/EndRun/Shutdown
  * 回调记一条 span 进有界环(满了丢最旧),并**强制**统计提升为 full(需每次回调计时);
  * 未开启时返回一个合法的空 trace(`{"traceEvents":[],...}`)。
  * 返回值同 dump:存放于线程局部缓冲,生命周期至本线程下次调用本函数,调用方不得 free。 */

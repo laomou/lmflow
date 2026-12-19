@@ -23,7 +23,7 @@ output_ports: [out]
   try {
     {
       lmflow::KernelRunner runner("PassThroughKernel");
-      if (!runner.start().ok() ||
+      if (!runner.initialize().ok() || !runner.begin_run().ok() ||
           !runner.add_input(0, lmflow::Packet::FromI64(17).At(9)).ok() ||
           !runner.process(9).ok()) {
         std::fprintf(stderr, "kernel runner failed: %s\n", lmflow_last_error());
@@ -35,7 +35,7 @@ output_ports: [out]
         std::fprintf(stderr, "unexpected kernel runner output\n");
         return 2;
       }
-      if (!runner.close().ok()) return 3;
+      if (!runner.end_run().ok() || !runner.shutdown().ok()) return 3;
     }
 
     lmflow::Graph graph = lmflow::Graph::from_yaml(yaml);

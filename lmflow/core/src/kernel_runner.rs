@@ -2,7 +2,6 @@
 //!
 //! The runner drives the same instance/run lifecycle as Graph: Initialize once, BeginRun before
 //! each session, EndRun with one immutable termination reason, and Shutdown at final teardown.
-//! Legacy `open`/`close` remain compatibility aliases.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -121,6 +120,11 @@ impl KernelRunner {
         if let Some(error) = &self.lifecycle_error {
             return Err(error.clone());
         }
+        if self.shutdown {
+            return Err(Error::State(
+                "kernel runner is shut down; build a new runner".into(),
+            ));
+        }
         if self.initialized {
             return Ok(());
         }
@@ -133,12 +137,6 @@ impl KernelRunner {
         }
         self.context.reset();
         self.context.input_ts = Timestamp::min();
-        if !self.kernel.is_v5() {
-            // Frozen-v4 has no Initialize callback. Its unchanged Open callback
-            // belongs to each BeginRun, exactly as in the legacy runner.
-            self.initialized = true;
-            return Ok(());
-        }
         let status = unsafe {
             self.kernel
                 .initialize(&mut self.context as *mut _ as *mut c_void)
@@ -270,7 +268,7 @@ impl KernelRunner {
             return Ok(());
         }
         self.context.reset();
-        self.context.close_reason = termination.close_reason();
+        self.context.termination_kind = termination.termination_kind();
         self.context.input_ts = Timestamp::done();
         let status = unsafe {
             self.kernel
@@ -322,34 +320,6 @@ impl KernelRunner {
         // Shutdown ends the instance, not a run: its output cannot be published.
         self.context.discard_staging();
         Ok(self.cleanup_report())
-    }
-
-    /// Compatibility alias for [Self::initialize].
-    pub fn open(&mut self) -> Result<()> {
-        if self.kernel.is_v5() {
-            self.initialize()
-        } else {
-            self.begin_run()
-        }
-    }
-
-    /// Compatibility alias for ending the current run normally.
-    pub fn close(&mut self) -> Result<()> {
-        let termination = self
-            .lifecycle_error
-            .clone()
-            .map(RunTermination::Error)
-            .unwrap_or(RunTermination::Normal);
-        let was_active = self.run_active;
-        let result = self.end_run(termination);
-        // Closing an instance that never began a run is idempotent. A retained
-        // Initialize failure remains observable through initialize/process and
-        // the cleanup report rather than being re-raised by Close itself.
-        if was_active {
-            result
-        } else {
-            Ok(())
-        }
     }
 
     fn enqueue_staging(&mut self) {

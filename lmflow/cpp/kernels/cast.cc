@@ -10,7 +10,7 @@ class CastKernel : public lmflow::Kernel {
     c.InputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
     out_dt_ = lmflow_bufutil::dtype_from_name(cc.OptionStr("dtype", "f32"));
     LMFLOW_RET_CHECK_MSG(cc, out_dt_ >= 0,
                          "options.dtype unknown/unsupported (u8/i8/u16/i16/i32/i64/f16/f32/f64)");

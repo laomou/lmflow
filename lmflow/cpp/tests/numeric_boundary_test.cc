@@ -112,7 +112,8 @@ void TestCheckedArithmetic() {
 
 void TestStringifyKernel() {
   lmflow::KernelRunner runner("StringifyKernel");
-  Check(runner.start().ok(), "StringifyKernel failed to start");
+  Check(runner.initialize().ok() && runner.begin_run().ok(),
+        "StringifyKernel failed to initialize");
   Check(runner.add_input(0, lmflow::Packet::FromI64(-42)).ok(),
         "StringifyKernel input failed");
   Check(runner.process(0).ok(), "StringifyKernel process failed");
@@ -121,6 +122,8 @@ void TestStringifyKernel() {
   const char* text = nullptr;
   Check(output->AsStr(&text) && text && std::strcmp(text, "-42") == 0,
         "StringifyKernel returned the wrong string");
+  Check(runner.end_run().ok() && runner.shutdown().ok(),
+        "StringifyKernel cleanup failed");
 }
 
 void ExpectOverflow(lmflow::Graph& graph, const std::string& context) {
@@ -141,7 +144,8 @@ void TestFilterTimestampOverflow() {
   lmflow::KernelRunner runner("FilterKernel");
   Check(runner.set_options_json(R"({"threshold":0})").ok(),
         "FilterKernel options failed");
-  Check(runner.start().ok(), "FilterKernel failed to start");
+  Check(runner.initialize().ok() && runner.begin_run().ok(),
+        "FilterKernel failed to initialize");
   Check(runner.add_input(0, lmflow::Packet::FromI64(-1)).ok(),
         "FilterKernel input failed");
   const lmflow::Status status =
@@ -154,6 +158,8 @@ void TestFilterTimestampOverflow() {
   const char* error = lmflow_last_error();
   Check(error && std::strstr(error, "overflow"),
         "FilterKernel missing timestamp bound overflow diagnostic");
+  Check(runner.end_run().ok() && runner.shutdown().ok(),
+        "FilterKernel cleanup failed");
 }
 
 void TestScaleOverflow() {
@@ -295,7 +301,8 @@ void TestCastIntegerBoundaries() {
   lmflow::KernelRunner runner("CastKernel");
   Check(runner.set_options_json(R"({"dtype":"i64"})").ok(),
         "CastKernel options failed");
-  Check(runner.start().ok(), "CastKernel failed to start");
+  Check(runner.initialize().ok() && runner.begin_run().ok(),
+        "CastKernel failed to initialize");
   Check(runner
             .add_input(0, MakeF64({nan, inf, -inf, two_to_63, -two_to_63,
                                    std::nextafter(two_to_63, 0.0), 1.5}))
@@ -311,12 +318,15 @@ void TestCastIntegerBoundaries() {
   for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
     Check(actual[i] == expected[i],
           "CastKernel returned the wrong integer boundary");
+  Check(runner.end_run().ok() && runner.shutdown().ok(),
+        "CastKernel cleanup failed");
   }
 }
 
 void TestClampPreservesI64Endpoints() {
   lmflow::KernelRunner runner("ClampKernel");
-  Check(runner.start().ok(), "ClampKernel failed to start");
+  Check(runner.initialize().ok() && runner.begin_run().ok(),
+        "ClampKernel failed to initialize");
   Check(runner
             .add_input(0, MakeI64({std::numeric_limits<int64_t>::max(),
                                    std::numeric_limits<int64_t>::min()}))
@@ -334,6 +344,8 @@ void TestClampPreservesI64Endpoints() {
         "ClampKernel changed INT64_MAX");
   Check(actual[1] == std::numeric_limits<int64_t>::min(),
         "ClampKernel changed INT64_MIN");
+  Check(runner.end_run().ok() && runner.shutdown().ok(),
+        "ClampKernel cleanup failed");
 }
 
 }  // namespace

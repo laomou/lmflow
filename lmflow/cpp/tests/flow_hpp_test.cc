@@ -2,7 +2,7 @@
 //
 // 守卫的核心不变量:C++ 算子的任何异常都**不得穿越 extern "C" 回到 Rust 引擎**
 // (那是 UB;Rust 的 catch_unwind 接不住 C++ 异常),且 create 失败(返回 nullptr)
-// 后 open/process/close 必须安全返回错误而不是 null 解引用。
+// 后各生命周期回调必须安全返回错误而不是 null 解引用。
 //
 //   g++ -std=c++17 -Wall -Wextra -Werror -Iinclude cpp/flow_hpp_test.cc -o flow_hpp_test
 
@@ -303,12 +303,15 @@ int main() {
     assert(self == nullptr && "create must return nullptr when the constructor throws");
   }
 
-  // 2) create 失败后 self==nullptr:open/process/close 必须安全返回错误(不 null 解引用)。
+  // 2) create 失败后 self==nullptr:所有生命周期回调必须安全返回错误(不 null 解引用)。
   {
     const LMFlowKernelVTable* vt = lmflow::KernelAdapter<OkKernel>::vtable();
-    assert(vt->open(nullptr, nullptr) == LMFLOW_ERR_KERNEL);
+    assert(vt->initialize(nullptr, nullptr) == LMFLOW_ERR_KERNEL);
+    assert(vt->begin_run(nullptr, nullptr) == LMFLOW_ERR_KERNEL);
     assert(vt->process(nullptr, nullptr) == LMFLOW_ERR_KERNEL);
-    assert(vt->close(nullptr, nullptr) == LMFLOW_ERR_KERNEL);
+    assert(vt->end_run(nullptr, nullptr, LMFLOW_TERMINATION_KIND_NORMAL, nullptr) ==
+           LMFLOW_ERR_KERNEL);
+    assert(vt->shutdown(nullptr, nullptr) == LMFLOW_ERR_KERNEL);
   }
 
   // 3) Process 抛异常:process 转成 LMFLOW_ERR_KERNEL。

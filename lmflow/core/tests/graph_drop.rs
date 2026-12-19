@@ -68,7 +68,11 @@ impl Kernel for CloseProbe {
     fn process(&mut self, _: &mut KernelCtx) -> lmflow::Result<()> {
         Ok(())
     }
-    fn close(&mut self, _: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        _: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         CLOSES.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

@@ -13,7 +13,7 @@ impl Kernel for RunnerScale {
         contract.require_side_packet("bias");
     }
 
-    fn open(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn begin_run(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
         self.factor = context.option_i64("factor", 1);
         Ok(())
     }
@@ -48,14 +48,14 @@ fn directly_drives_rust_kernel_lifecycle() {
     assert_eq!(output.as_i64(), Some(23));
     assert_eq!(output.timestamp(), Timestamp(11));
     assert!(runner.try_output(0).unwrap().is_none());
-    runner.close().unwrap();
+    runner.end_run(lmflow::RunTermination::Normal).unwrap();
 }
 
 #[test]
 fn required_side_packet_is_checked_without_a_graph() {
     register();
     let mut runner = KernelRunner::new("RunnerScale", 1, 1).unwrap();
-    let error = runner.open().unwrap_err().to_string();
+    let error = runner.initialize().unwrap_err().to_string();
     assert!(error.contains("bias"), "{error}");
 }
 
@@ -80,7 +80,11 @@ impl Kernel for RepeatedRunner {
         context.emit(1, Packet::from_i64(2))
     }
 
-    fn close(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        context: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         context.emit(1, Packet::from_i64(99).at(Timestamp::post_stream()))
     }
 }
@@ -102,10 +106,10 @@ fn output_ports_survive_processing_close_and_reopen() {
             assert_eq!(runner.try_output(0).unwrap().unwrap().as_i64(), Some(value));
             assert_eq!(runner.try_output(1).unwrap().unwrap().as_i64(), Some(2));
         }
-        runner.close().unwrap();
+        runner.end_run(lmflow::RunTermination::Normal).unwrap();
         assert!(runner.try_output(0).unwrap().is_none());
         assert_eq!(runner.try_output(1).unwrap().unwrap().as_i64(), Some(99));
-        runner.close().unwrap();
+        runner.end_run(lmflow::RunTermination::Normal).unwrap();
         assert!(runner.try_output(0).unwrap().is_none());
         assert!(runner.try_output(1).unwrap().is_none());
     }

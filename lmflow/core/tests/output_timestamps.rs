@@ -19,7 +19,11 @@ impl Kernel for EmitTimestamp {
             Self::emit(c)
         }
     }
-    fn close(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        c: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         if c.option_bool("on_close", false) {
             Self::emit(c)
         } else {

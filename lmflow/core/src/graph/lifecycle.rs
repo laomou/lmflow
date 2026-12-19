@@ -74,7 +74,7 @@ impl GraphInner {
         {
             let ctx = unsafe { node.ctx_slot(0) };
             ctx.reset();
-            ctx.close_reason = self.shared.close_reason();
+            ctx.termination_kind = self.shared.termination_kind();
             ctx.input_ts = Timestamp::done();
         }
         let rc = self.call_kernel(n, 0, KernelPhase::EndRun);
@@ -108,7 +108,7 @@ impl GraphInner {
         {
             let ctx = unsafe { node.ctx_slot(0) };
             ctx.reset();
-            ctx.close_reason = self.shared.close_reason();
+            ctx.termination_kind = self.shared.termination_kind();
             ctx.input_ts = Timestamp::done();
         }
         let rc = self.call_kernel(n, 0, KernelPhase::Shutdown);
@@ -231,7 +231,7 @@ impl GraphInner {
         {
             let ctx = unsafe { node.ctx_slot(0) };
             ctx.reset();
-            ctx.close_reason = self.shared.close_reason();
+            ctx.termination_kind = self.shared.termination_kind();
             ctx.input_ts = Timestamp::done();
         }
         let rc = self.call_kernel(n, 0, KernelPhase::EndRun);
@@ -252,7 +252,7 @@ impl GraphInner {
                 Ok(false) => {
                     let mut sched = node.sched.lock().expect("scheduler lock poisoned");
                     sched.flushing = false;
-                    self.set_blocked_flush(n, &mut sched, BlockedFlush::Close);
+                    self.set_blocked_flush(n, &mut sched, BlockedFlush::EndRun);
                     return CloseAdvance::Blocked;
                 }
                 Err(error) => {
@@ -592,7 +592,7 @@ impl GraphInner {
             let mut sched = self.nodes[i].sched.lock().expect("scheduler lock poisoned");
             sched.free_slots.retain(|&slot| slot != 0);
             sched.in_flight += 1;
-            self.set_blocked_flush(i, &mut sched, BlockedFlush::Open);
+            self.set_blocked_flush(i, &mut sched, BlockedFlush::Initialize);
         }
 
         // Inputs may already be closed and drained before start. Register close
@@ -616,7 +616,7 @@ impl GraphInner {
                 let node = &self.nodes[i];
                 unsafe { node.ctx_slot(0) }.discard_staging();
                 let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-                if matches!(sched.blocked_flush, Some(BlockedFlush::Open)) {
+                if matches!(sched.blocked_flush, Some(BlockedFlush::Initialize)) {
                     self.clear_blocked_flush(i, &mut sched);
                     sched.in_flight -= 1;
                     if !sched.free_slots.contains(&0) {

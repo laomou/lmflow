@@ -28,7 +28,7 @@ struct TxValidState {
 
 void *TxValidCreate(void * /*factory*/) { return new TxValidState(); }
 
-LMFlowStatus TxValidOpen(void *self, LMFlowContext * /*ctx*/) {
+LMFlowStatus TxValidInitialize(void *self, LMFlowContext * /*ctx*/) {
   auto *state = static_cast<TxValidState *>(self);
   return (state && state->magic == 0x54585641u) ? LMFLOW_OK : LMFLOW_ERR_KERNEL;
 }
@@ -41,7 +41,7 @@ LMFlowStatus TxValidProcess(void *self, LMFlowContext * /*ctx*/) {
   return LMFLOW_OK;
 }
 
-LMFlowStatus TxValidClose(void *self, LMFlowContext * /*ctx*/) {
+LMFlowStatus TxValidEndRun(void *self, LMFlowContext * /*ctx*/, uint32_t, const char *) {
   auto *state = static_cast<TxValidState *>(self);
   return (state && state->magic == 0x54585641u && state->calls > 0)
              ? LMFLOW_OK
@@ -50,9 +50,9 @@ LMFlowStatus TxValidClose(void *self, LMFlowContext * /*ctx*/) {
 
 void TxValidDestroy(void *self) { delete static_cast<TxValidState *>(self); }
 
-constexpr LMFlowKernelVTable kTxValidVTable = {TxValidCreate, nullptr,
-                                               TxValidOpen,   TxValidProcess,
-                                               TxValidClose,  TxValidDestroy};
+constexpr LMFlowKernelVTable kTxValidVTable = {
+    TxValidCreate, nullptr, TxValidInitialize, nullptr,
+    TxValidProcess, TxValidEndRun, nullptr, TxValidDestroy};
 
 } // namespace
 

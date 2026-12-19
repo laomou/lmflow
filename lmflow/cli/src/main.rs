@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use lmflow::config::StatsLevel;
 use lmflow::config::{GraphConfig, GraphPlan};
-use lmflow::kernel::{lookup, lookup_v5, registered_names};
+use lmflow::kernel::{lookup, registered_names};
 use lmflow::packet::type_id;
 use lmflow::runtime::{set_log_callback, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_WARN};
 use lmflow::{
@@ -52,7 +52,6 @@ fn help() -> &'static str {
        -V, --version    Show the version\n  \
        --json           Emit machine-readable JSON on stdout\n  \
        --dot            Emit Graphviz DOT (check-config only)\n      \
-        --kernel-abi-v5 Require lifecycle-v5-capable kernel plugins
 \n  \
        --               Separate LMFlow options from task key=value parameters
 \n  \
@@ -82,21 +81,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let require_v5_plugins = option_args.iter().any(|arg| arg == "--kernel-abi-v5");
-    let args: Vec<String> = args
-        .into_iter()
-        .filter(|arg| arg != "--kernel-abi-v5")
-        .collect();
-
     if !matches!(args[0].as_str(), "check-config" | "run" | "kernels") {
         eprintln!("{}", usage());
         return ExitCode::from(2);
     }
-    let _plugins = match if require_v5_plugins {
-        plugin::load_kernel_plugins_v5()
-    } else {
-        plugin::load_kernel_plugins()
-    } {
+    let _plugins = match plugin::load_kernel_plugins() {
         Ok(plugins) => plugins,
         Err(error) => {
             eprintln!("lmflow: {error}");
@@ -600,9 +589,6 @@ fn list_kernels(args: &[String]) -> ExitCode {
         .map(|name| {
             let language = lookup(&name)
                 .map(|registration| registration.language.label().to_string())
-                .or_else(|| {
-                    lookup_v5(&name).map(|registration| registration.language.label().to_string())
-                })
                 .unwrap_or_else(|| "unknown".to_string());
             json!({ "name": name, "language": language })
         })

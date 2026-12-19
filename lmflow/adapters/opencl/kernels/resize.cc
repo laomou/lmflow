@@ -69,7 +69,7 @@ __kernel void resize_bilinear_f32(__global const float* src, __global float* dst
 
 /// 双线性 resize:ocl::Image -> ocl::Image。注册名 "OclResize"。
 ///
-/// 必需 option:`out_h`、`out_w`(缺失即在 Open 期失败,不静默走默认值)。
+/// 必需 option:`out_h`、`out_w`(缺失即在 Initialize 期失败,不静默走默认值)。
 class OclResizeKernel : public lmflow::Kernel {
  public:
   static void GetContract(lmflow::Contract& c) {
@@ -77,7 +77,7 @@ class OclResizeKernel : public lmflow::Kernel {
     c.OutputSet<lmflow::ocl::Image>(0);
   }
 
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status Initialize(lmflow::Context& cc) override {
     if (cc.RequireOption("out_h", &out_h_) != LMFLOW_OK ||
         cc.RequireOption("out_w", &out_w_) != LMFLOW_OK) {
       return cc.Fail("OclResize requires integer options out_h and out_w");

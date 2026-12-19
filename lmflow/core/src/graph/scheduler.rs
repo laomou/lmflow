@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// RAII token shared by delegated `Process` and `Close` callbacks. The graph-wide
+/// RAII token shared by delegated `Process` and `EndRun` callbacks. The graph-wide
 /// atomic is what makes a DelegatingExecutor genuinely serial even when several
 /// host threads enter blocking APIs or call `pump_step` concurrently.
 pub(super) struct DelegatedRunningGuard<'a>(&'a AtomicBool);
@@ -771,7 +771,7 @@ impl GraphInner {
 
     /// 算子暂存输出的类型校验。必须在离开回调后、派发前统一做,因为 C/C++/Python 的
     /// `emit` ABI 是 `void`:不能依赖算子检查返回值。放在这里也能覆盖源节点、图输出、
-    /// `close` 产出以及所有语言的算子。
+    /// `end_run` 产出以及所有语言的算子。
     pub(super) fn finish_callback(&self, n: NodeId, slot: usize, status: i32) -> Result<()> {
         let node = &self.nodes[n];
         crate::invocation::finish(unsafe { node.ctx_slot(slot) }, &node.output_types, status)
@@ -864,7 +864,7 @@ impl GraphInner {
         if self.shared.trace_enabled() {
             let start_us = t0.saturating_duration_since(self.epoch).as_micros() as i64;
             // input_ts = 本次激活的对齐时间戳。回调只读它、且本槽此刻独占,故安全读;
-            // Open/Close 阶段可能是 UNSET 哨兵。
+            // Initialize/BeginRun/EndRun/Shutdown 阶段可能是 UNSET 哨兵。
             let input_ts = unsafe { (*ctx_cell).input_ts.0 };
             let tphase = match phase {
                 KernelPhase::Initialize => crate::trace::TracePhase::Initialize,

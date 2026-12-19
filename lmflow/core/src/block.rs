@@ -39,7 +39,6 @@ struct BlockStage {
     contract: Contract,
     context: Context,
     initialize_attempted: bool,
-    initialized: bool,
     run_attempted: bool,
     run_active: bool,
     run_ended: bool,
@@ -114,7 +113,6 @@ impl BlockRuntime {
                 contract,
                 context,
                 initialize_attempted: false,
-                initialized: false,
                 run_attempted: false,
                 run_active: false,
                 run_ended: false,
@@ -156,9 +154,6 @@ impl BlockRuntime {
                 let result = invoke_initialize(stage, outer);
                 match result {
                     Ok(outputs) => {
-                        // A successful callback creates an instance-cleanup obligation
-                        // even if its staged output subsequently fails validation.
-                        stage.initialized = true;
                         state.initialize_outputs.push(outputs);
                     }
                     Err(error) => return Err(error),
@@ -171,23 +166,36 @@ impl BlockRuntime {
     pub(crate) fn begin_run(&self, outer: &mut Context) -> Result<()> {
         self.with_state(|state| {
             let mut attempted = Vec::new();
+            let mut begin_outputs = Vec::new();
             for index in 0..state.stages.len() {
                 let stage = &mut state.stages[index];
                 stage.run_attempted = true;
                 attempted.push(index);
-                if let Err(error) = invoke_begin_run(stage, outer) {
-                    end_attempted(
-                        state,
-                        &attempted,
-                        outer,
-                        RunTermination::Error(error.clone()),
-                    );
-                    return Err(error);
+                match invoke_begin_run(stage, outer) {
+                    Ok(packets) => {
+                        stage.run_active = true;
+                        begin_outputs.push(packets);
+                    }
+                    Err(error) => {
+                        end_attempted(
+                            state,
+                            &attempted,
+                            outer,
+                            RunTermination::Error(error.clone()),
+                        );
+                        return Err(error);
+                    }
                 }
-                stage.run_active = true;
             }
-            let pending = std::mem::take(&mut state.initialize_outputs);
-            for (index, packets) in pending.into_iter().enumerate() {
+            // Every stage has begun its run before any initialization or BeginRun
+            // output is processed downstream. Initialize output is one-shot;
+            // BeginRun output is produced again for each run.
+            let pending = std::mem::take(&mut state.initialize_outputs)
+                .into_iter()
+                .enumerate()
+                .chain(begin_outputs.into_iter().enumerate())
+                .collect::<Vec<_>>();
+            for (index, packets) in pending {
                 match process_from(&mut state.stages, index + 1, packets, outer) {
                     Ok(outputs) => outer.staging[0].extend(outputs),
                     Err(error) => {
@@ -212,7 +220,7 @@ impl BlockRuntime {
 
     pub(crate) fn end_run(&self, outer: &mut Context, termination: RunTermination) -> Result<()> {
         self.with_state(|state| {
-            outer.close_reason = termination.close_reason();
+            outer.termination_kind = termination.termination_kind();
             // Upstream EndRun output must flow through downstream stages before
             // those stages end, so inner EndRun follows dataflow order.
             for index in 0..state.stages.len() {
@@ -250,29 +258,16 @@ impl BlockRuntime {
                     continue;
                 }
                 stage.shutdown = true;
-                if stage.kernel.is_v5() {
-                    // The v5 contract owes Shutdown for every attempted Initialize,
-                    // including the callback that failed.
-                    if stage.initialize_attempted {
-                        if let Err(error) = invoke_shutdown(stage, outer) {
-                            record_cleanup(outer, stage, CleanupPhase::Shutdown, error);
-                        }
+                // Every attempted Initialize owes Shutdown, including the callback that failed.
+                if stage.initialize_attempted {
+                    if let Err(error) = invoke_shutdown(stage, outer) {
+                        record_cleanup(outer, stage, CleanupPhase::Shutdown, error);
                     }
                 }
-                // v4 has no Shutdown callback. Its per-run Open/Close obligations
-                // are settled by begin_run/end_run, including failed BeginRun cleanup.
             }
             state.initialize_outputs.clear();
             Ok(())
         })
-    }
-
-    pub(crate) fn open(&self, outer: &mut Context) -> Result<()> {
-        self.initialize(outer)
-    }
-
-    pub(crate) fn close(&self, outer: &mut Context) -> Result<()> {
-        self.end_run(outer, RunTermination::Normal)
     }
 
     fn with_state<R>(&self, callback: impl FnOnce(&mut BlockState) -> R) -> R {
@@ -296,7 +291,7 @@ fn check_type_compatibility(origin: &str, output: u64, input: u64) -> Result<()>
 fn prepare(stage: &mut BlockStage, outer: &Context) {
     stage.context.reset();
     stage.context.side_packets = outer.side_packets.clone();
-    stage.context.close_reason = outer.close_reason;
+    stage.context.termination_kind = outer.termination_kind;
 }
 
 fn invoke_initialize(stage: &mut BlockStage, outer: &Context) -> Result<Vec<Packet>> {
@@ -307,8 +302,6 @@ fn invoke_initialize(stage: &mut BlockStage, outer: &Context) -> Result<Vec<Pack
             .kernel
             .initialize(&mut stage.context as *mut Context as *mut c_void)
     };
-    // A successful callback owes teardown even when output validation fails.
-    stage.initialized = status == 0;
     crate::invocation::finish(&mut stage.context, &stage.contract.output_types, status)?;
     Ok(std::mem::take(&mut stage.context.staging[0]))
 }
@@ -362,7 +355,7 @@ fn invoke_end_run(
     termination: RunTermination,
 ) -> Result<Vec<Packet>> {
     prepare(stage, outer);
-    stage.context.close_reason = termination.close_reason();
+    stage.context.termination_kind = termination.termination_kind();
     // SAFETY: the enclosing node's invocation token exclusively owns this stage.
     let status = unsafe {
         stage.kernel.end_run(
@@ -382,7 +375,7 @@ fn end_attempted(
 ) {
     for &index in attempted.iter().rev() {
         let stage = &mut state.stages[index];
-        if !stage.run_active {
+        if !stage.run_attempted || stage.run_ended {
             continue;
         }
         stage.run_active = false;

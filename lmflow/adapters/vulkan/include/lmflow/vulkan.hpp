@@ -1822,7 +1822,7 @@ class UploadKernel : public Kernel {
   }
 
   /// 只做一件事:强制 staging 开着时留个声。**不做任何门禁** —— 任何设备都能上传。
-  Status Open(lmflow::Context& cc) override {
+  Status Initialize(lmflow::Context& cc) override {
     detail::WarnIfForcedStaging(cc);
     return Status::Ok();
   }
@@ -1847,10 +1847,10 @@ class DownloadKernel : public Kernel {
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
 
-  // 任何设备都能下载,故**没有** Open 期门禁:host-visible 显存直接映射回读,device-only
-  // 显存(经典独显)走 staging 回读(见 Download)。早先「device-only 无回读路径 → Open
-  // 失败」的分支已随 staging 回读落地而移除。下面这个 Open 只负责告警,不拒绝任何设备。
-  Status Open(lmflow::Context& cc) override {
+  // 任何设备都能下载,故**没有**初始化门禁:host-visible 显存直接映射回读,device-only
+  // 显存(经典独显)走 staging 回读(见 Download)。早先「device-only 无回读路径 → 初始化
+  // 失败」的分支已随 staging 回读落地而移除。下面这个 Initialize 只负责告警,不拒绝任何设备。
+  Status Initialize(lmflow::Context& cc) override {
     detail::WarnIfForcedStaging(cc);
     return Status::Ok();
   }

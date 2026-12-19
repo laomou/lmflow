@@ -18,7 +18,7 @@ class ImageSequenceWriteKernel : public lmflow::Kernel {
     c.InputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
 
-  lmflow::Status Open(lmflow::Context &cc) override {
+  lmflow::Status BeginRun(lmflow::Context &cc) override {
     const char *pattern = nullptr;
     if (cc.RequireOption("pattern", &pattern) != LMFLOW_OK || !pattern ||
         !*pattern) {

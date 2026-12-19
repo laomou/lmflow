@@ -74,7 +74,7 @@ impl Kernel for BlockingOpen {
         contract.output_any(0);
     }
 
-    fn open(&mut self, _context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn begin_run(&mut self, _context: &mut KernelCtx) -> lmflow::Result<()> {
         start_gate().enter_and_wait();
         Ok(())
     }

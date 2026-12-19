@@ -83,7 +83,7 @@ impl Probe {
     }
 }
 impl Kernel for Probe {
-    fn open(&mut self, c: &mut KernelCtx) -> Result<()> {
+    fn initialize(&mut self, c: &mut KernelCtx) -> Result<()> {
         Self::emit(c, 0)
     }
     fn process(&mut self, c: &mut KernelCtx) -> Result<()> {
@@ -93,7 +93,7 @@ impl Kernel for Probe {
             Self::emit(c, 1)
         }
     }
-    fn close(&mut self, c: &mut KernelCtx) -> Result<()> {
+    fn end_run(&mut self, c: &mut KernelCtx, _termination: lmflow::RunTermination) -> Result<()> {
         Self::emit(c, 2)
     }
 }
@@ -159,7 +159,7 @@ fn any_output_rejects_reserved_payload_in_every_phase_without_partial_output() {
         let mut runner = KernelRunner::new("ParityProbe", 1, 1).unwrap();
         runner.set_options_json(&options).unwrap();
         let error = match phase {
-            0 => runner.open().unwrap_err(),
+            0 => runner.initialize().unwrap_err(),
             1 => runner
                 .process(vec![Some(Packet::from_i64(0))], Timestamp(0))
                 .unwrap_err(),

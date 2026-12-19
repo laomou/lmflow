@@ -35,18 +35,48 @@ unsafe extern "C" fn fail_first(_: *mut c_void, ctx: *mut LMFlowContext) -> i32 
 }
 
 type Callback = unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32;
+unsafe extern "C" fn callback_instance(factory: *mut c_void) -> *mut c_void {
+    factory
+}
+unsafe extern "C" fn noop_end_run(
+    _: *mut c_void,
+    _: *mut LMFlowContext,
+    _: u32,
+    _: *const std::ffi::c_char,
+) -> i32 {
+    0
+}
+unsafe extern "C" fn end_run_proxy(
+    callback: *mut c_void,
+    ctx: *mut LMFlowContext,
+    _: u32,
+    _: *const std::ffi::c_char,
+) -> i32 {
+    let callback: Callback = unsafe { std::mem::transmute(callback) };
+    unsafe { callback(callback as *mut std::ffi::c_void, ctx) }
+}
 fn register(name: &str, phase: &str, callback: Callback) {
     let name = CString::new(name).unwrap();
     let vtable = LMFlowKernelVTable {
-        create: None,
+        create: Some(callback_instance),
         get_contract: None,
-        destroy: None,
-        open: Some(if phase == "open" { callback } else { noop }),
+        initialize: Some(if phase == "initialize" {
+            callback
+        } else {
+            noop
+        }),
+        begin_run: None,
         process: Some(if phase == "process" { callback } else { noop }),
-        close: Some(if phase == "close" { callback } else { noop }),
+        end_run: Some(if phase == "end_run" {
+            end_run_proxy
+        } else {
+            noop_end_run
+        }),
+        shutdown: None,
+        destroy: None,
     };
     assert_eq!(
-        unsafe { lmflow_register_kernel(name.as_ptr(), &vtable, std::ptr::null_mut()) },
+        unsafe { lmflow_register_kernel(name.as_ptr(), &vtable, callback as *mut c_void,) },
         0
     );
 }
@@ -66,12 +96,12 @@ fn abi_output_errors_fail_each_graph_lifecycle_phase_without_partial_output() {
             "invalid packet timestamp",
         ),
     ] {
-        for phase in ["open", "process", "close"] {
+        for phase in ["initialize", "process", "end_run"] {
             let name = format!("Bad_{operation}_{phase}");
             register(&name, phase, callback);
             let graph = graph(&name, "abort");
             let output = graph.add_poller("out").unwrap();
-            let error = if phase == "open" {
+            let error = if phase == "initialize" {
                 graph.start().unwrap_err()
             } else {
                 graph.start().unwrap();
@@ -82,7 +112,7 @@ fn abi_output_errors_fail_each_graph_lifecycle_phase_without_partial_output() {
                     .unwrap();
                 graph.close_all_inputs();
                 let _ = graph.wait_done_timeout(Duration::from_secs(2));
-                if phase == "close" {
+                if phase == "end_run" {
                     graph
                         .cleanup_report()
                         .first_error()

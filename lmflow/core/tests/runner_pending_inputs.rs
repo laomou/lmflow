@@ -6,16 +6,20 @@ impl Kernel for Probe {
     fn get_contract(c: &mut KernelContract) {
         c.output_type(0, lmflow::packet::type_id::I64);
     }
-    fn open(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+    fn initialize(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
         if c.option_bool("fail_open", false) {
-            return Err(c.fail("open failed"));
+            return Err(c.fail("initialization failed"));
         }
         Ok(())
     }
     fn process(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
         c.forward(0, 0)
     }
-    fn close(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        c: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         match c.option_i64("mode", 0) {
             1 => Err(c.fail("close failed")),
             2 => c.emit(0, Packet::from_f64(1.0).at(Timestamp::post_stream())),
@@ -39,7 +43,7 @@ fn check_close(started: bool, mode: i64) {
     let payload = Arc::new(vec![0u8; 1024]);
     let weak = Arc::downgrade(&payload);
     r.add_input(0, Packet::new(payload)).unwrap();
-    let result = r.close();
+    let result = r.end_run(lmflow::RunTermination::Normal);
     if started && mode != 0 {
         let error = result.unwrap_err().to_string();
         assert!(
@@ -88,8 +92,8 @@ fn close_after_failed_open_releases_pending_input_without_clearing_fatal_error()
     let payload = Arc::new(vec![0u8; 1024]);
     let weak = Arc::downgrade(&payload);
     r.add_input(0, Packet::new(payload)).unwrap();
-    let error = r.open().unwrap_err().to_string();
-    r.close().unwrap();
+    let error = r.initialize().unwrap_err().to_string();
+    r.end_run(lmflow::RunTermination::Normal).unwrap();
     assert!(weak.upgrade().is_none());
-    assert_eq!(r.open().unwrap_err().to_string(), error);
+    assert_eq!(r.initialize().unwrap_err().to_string(), error);
 }

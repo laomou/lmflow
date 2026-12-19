@@ -26,7 +26,8 @@ LMFlowStatus PartialProcess(void *self, LMFlowContext * /*ctx*/) {
 void PartialDestroy(void *self) { delete static_cast<int32_t *>(self); }
 
 constexpr LMFlowKernelVTable kPartialVTable = {
-    PartialCreate, nullptr, nullptr, PartialProcess, nullptr, PartialDestroy};
+    PartialCreate, nullptr, nullptr, nullptr, PartialProcess, nullptr, nullptr,
+    PartialDestroy};
 
 } // namespace
 

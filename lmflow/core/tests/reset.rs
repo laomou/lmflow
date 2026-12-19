@@ -19,7 +19,7 @@ static OPENS: AtomicUsize = AtomicUsize::new(0);
 #[derive(Default)]
 struct CountOpen;
 impl Kernel for CountOpen {
-    fn open(&mut self, _cc: &mut KernelCtx) -> lmflow::Result<()> {
+    fn initialize(&mut self, _cc: &mut KernelCtx) -> lmflow::Result<()> {
         OPENS.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

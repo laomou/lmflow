@@ -15,7 +15,7 @@ public:
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
 
-  lmflow::Status Open(lmflow::Context &cc) override {
+  lmflow::Status BeginRun(lmflow::Context &cc) override {
     LMFLOW_RET_CHECK_MSG(
         cc, cc.RequireOption("width", &width_) == LMFLOW_OK,
         "options.width missing or type mismatch (required option)");

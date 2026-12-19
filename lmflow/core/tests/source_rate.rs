@@ -16,7 +16,7 @@ struct Counter {
     next: i64,
 }
 impl Kernel for Counter {
-    fn open(&mut self, cc: &mut KernelCtx) -> lmflow::Result<()> {
+    fn initialize(&mut self, cc: &mut KernelCtx) -> lmflow::Result<()> {
         self.count = cc.option_i64("count", 10);
         Ok(())
     }

@@ -14,7 +14,7 @@ public:
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
 
-  lmflow::Status Open(lmflow::Context &cc) override {
+  lmflow::Status BeginRun(lmflow::Context &cc) override {
     const char *value = cc.OptionStr("color_order", "rgb");
     std::string error;
     if (!lmflow::detail::ParseColorOrder(value, &color_order_, &error)) {

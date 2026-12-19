@@ -15,7 +15,7 @@ public:
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
 
-  lmflow::Status Open(lmflow::Context &cc) override {
+  lmflow::Status BeginRun(lmflow::Context &cc) override {
     const std::string axis = cc.OptionStr("axis", "horizontal");
     if (axis == "horizontal") {
       horizontal_ = true;

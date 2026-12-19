@@ -27,10 +27,8 @@ use crate::kernel_runner::KernelRunner;
 use crate::runtime::last_error;
 use crate::status::{code, Error};
 
-/// Frozen compatibility marker for the original open/close C ABI.
-pub const ABI_VERSION: u32 = 4;
-/// Explicit marker for the separate instance/run lifecycle ABI. It never replaces v4.
-pub const ABI_VERSION_V5: u32 = 5;
+/// Public C ABI version for the instance/run kernel lifecycle.
+pub const ABI_VERSION: u32 = 5;
 
 pub const TERMINATION_NORMAL: u32 = 0;
 pub const TERMINATION_ERROR: u32 = 1;

@@ -152,8 +152,8 @@ pub struct Context {
     pub error_msg: Option<String>,
     /// A void C ABI output operation failed during this invocation.
     pub(crate) output_failed: bool,
-    /// 供 `lmflow_ctx_close_reason` 返回;进入 close 前由引擎写入。
-    pub close_reason: i32,
+    /// 供 `lmflow_ctx_termination_kind` 返回;进入 close 前由引擎写入。
+    pub termination_kind: i32,
     /// 源算子经 `source_done()` 自报「已产完」;引擎在 process 返回后读取。
     pub source_done: bool,
     /// 源算子协作式让出 worker，并请求引擎在指定延迟后再次调度。
@@ -189,7 +189,7 @@ impl Context {
             inputs_done: vec![false; ni],
             error_msg: None,
             output_failed: false,
-            close_reason: crate::runtime::CLOSE_NORMAL,
+            termination_kind: crate::runtime::TERMINATION_NORMAL,
             source_done: false,
             source_yield: None,
             names: CStrArena::default(),
@@ -214,10 +214,10 @@ impl Context {
         self.source_done = false;
         self.source_yield = None;
         // 下面两项在正常流程里使用前会被重写(claim 时写 inputs_done、进 close 前写
-        // close_reason),故单次调用不清也不出错;但 `reset` 要能用于「彻底静态复位」
+        // termination_kind),故单次调用不清也不出错;但 `reset` 要能用于「彻底静态复位」
         // (图 reset 重跑),所以这里一并归位,不留任何上一轮残留。
         self.inputs_done.fill(false);
-        self.close_reason = crate::runtime::CLOSE_NORMAL;
+        self.termination_kind = crate::runtime::TERMINATION_NORMAL;
     }
 
     /// 处理结束后**立即释放**本次输入的引用。

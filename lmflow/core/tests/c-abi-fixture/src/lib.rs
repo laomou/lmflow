@@ -8,10 +8,10 @@ unsafe extern "C" {
     pub fn lmflow_c_fixture_register(name: *const c_char) -> c_int;
     pub fn lmflow_c_fixture_register_failure(name: *const c_char, fail_initialize: c_int) -> c_int;
     pub fn lmflow_c_fixture_failure_events(out: *mut i64, capacity: usize, count: *mut usize);
-    pub fn lmflow_c_fixture_v5_table_size() -> c_uint;
-    pub fn lmflow_c_fixture_v5_registration_size() -> c_uint;
-    pub fn lmflow_c_fixture_v3_api_size() -> c_uint;
-    pub fn lmflow_kernel_abi_version_v5() -> c_uint;
+    pub fn lmflow_c_fixture_table_size() -> c_uint;
+    pub fn lmflow_c_fixture_registration_size() -> c_uint;
+    pub fn lmflow_c_fixture_api_size() -> c_uint;
+    pub fn lmflow_kernel_abi_version() -> c_uint;
     pub fn lmflow_c_fixture_instance_counts(
         initialized: *mut c_int,
         shutdown: *mut c_int,
@@ -44,20 +44,20 @@ pub unsafe fn self_test() -> c_int {
     unsafe { lmflow_c_fixture_self_test() }
 }
 
-pub unsafe fn v5_table_size() -> c_uint {
-    unsafe { lmflow_c_fixture_v5_table_size() }
+pub unsafe fn table_size() -> c_uint {
+    unsafe { lmflow_c_fixture_table_size() }
 }
 
-pub unsafe fn v5_registration_size() -> c_uint {
-    unsafe { lmflow_c_fixture_v5_registration_size() }
+pub unsafe fn registration_size() -> c_uint {
+    unsafe { lmflow_c_fixture_registration_size() }
 }
 
-pub unsafe fn v3_api_size() -> c_uint {
-    unsafe { lmflow_c_fixture_v3_api_size() }
+pub unsafe fn api_size() -> c_uint {
+    unsafe { lmflow_c_fixture_api_size() }
 }
 
-pub unsafe fn abi_version_v5() -> c_uint {
-    unsafe { lmflow_kernel_abi_version_v5() }
+pub unsafe fn abi_version() -> c_uint {
+    unsafe { lmflow_kernel_abi_version() }
 }
 
 pub unsafe fn instance_counts() -> (c_int, c_int, c_int) {

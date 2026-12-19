@@ -12,7 +12,7 @@ class ReduceKernel : public lmflow::Kernel {
     c.InputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
     c.OutputSetBuiltin(0, LMFLOW_TYPE_F64);
   }
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
     const char* op = cc.OptionStr("op", "mean");
     if (!std::strcmp(op, "sum")) {
       op_ = Op::Sum;

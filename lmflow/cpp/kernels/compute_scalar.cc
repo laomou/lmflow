@@ -44,7 +44,7 @@ class ScalarKernel : public lmflow::Kernel {
 public:
   explicit ScalarKernel(ScalarOperation operation) : operation_(operation) {}
 
-  lmflow::Status Open(lmflow::Context &context) override {
+  lmflow::Status BeginRun(lmflow::Context &context) override {
     LMFLOW_RET_CHECK_MSG(context,
                          context.RequireOption("scalar", &scalar_) == LMFLOW_OK,
                          "options.scalar is required and must be numeric");

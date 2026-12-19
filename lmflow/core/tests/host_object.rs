@@ -67,7 +67,11 @@ impl Kernel for HostObjectOnClose {
         Ok(())
     }
 
-    fn close(&mut self, cc: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        cc: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         let ptr = Box::into_raw(Box::new(1i64)) as *mut std::ffi::c_void;
         unsafe extern "C" fn drop_i64(p: *mut std::ffi::c_void) {
             drop(unsafe { Box::from_raw(p as *mut i64) });

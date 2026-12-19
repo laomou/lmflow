@@ -14,11 +14,11 @@ pub enum RunTermination {
 }
 
 impl RunTermination {
-    pub fn close_reason(&self) -> i32 {
+    pub fn termination_kind(&self) -> i32 {
         match self {
-            Self::Normal => crate::runtime::CLOSE_NORMAL,
-            Self::Error(_) => crate::runtime::CLOSE_ERROR,
-            Self::Cancelled => crate::runtime::CLOSE_CANCELLED,
+            Self::Normal => crate::runtime::TERMINATION_NORMAL,
+            Self::Error(_) => crate::runtime::TERMINATION_ERROR,
+            Self::Cancelled => crate::runtime::TERMINATION_CANCELLED,
         }
     }
 

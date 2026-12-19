@@ -12,7 +12,7 @@ class VideoEncodeKernel : public lmflow::Kernel {
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BYTES);
   }
 
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
     const char* format = nullptr;
     if (cc.RequireOption("format", &format) != LMFLOW_OK || !format || !*format)
       return cc.Fail("VideoEncode requires option format");
@@ -41,8 +41,8 @@ class VideoEncodeKernel : public lmflow::Kernel {
     return lmflow::Status::Ok();
   }
 
-  lmflow::Status Close(lmflow::Context& cc) override {
-    if (cc.CloseReason() != LMFLOW_CLOSE_NORMAL || !encoder_)
+  lmflow::Status EndRun(lmflow::Context& cc) override {
+    if (cc.TerminationKind() != LMFLOW_TERMINATION_KIND_NORMAL || !encoder_)
       return lmflow::Status::Ok();
     std::vector<uint8_t> bytes;
     std::string error;

@@ -10,7 +10,7 @@ impl Kernel for InitialOutput {
     fn get_contract(c: &mut KernelContract) {
         c.output_type(0, lmflow::packet::type_id::I64);
     }
-    fn open(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+    fn initialize(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
         c.counter_add("opens", 1);
         if c.option_bool("bound_only", false) {
             c.set_next_bound(0, Timestamp(1));
@@ -58,7 +58,7 @@ mod parallel_initial_output {
         factory
     }
 
-    unsafe extern "C" fn open(factory: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
+    unsafe extern "C" fn initialize(factory: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
         let timestamp = unsafe { *(factory as *const i64) };
         let packet = lmflow_packet_from_i64(42, timestamp);
         unsafe { lmflow_ctx_emit(ctx, 0, packet) };
@@ -76,9 +76,11 @@ mod parallel_initial_output {
             let vt = LMFlowKernelVTable {
                 create: Some(create),
                 get_contract: None,
-                open: Some(open),
+                initialize: Some(initialize),
+                begin_run: None,
                 process: Some(process),
-                close: None,
+                end_run: None,
+                shutdown: None,
                 destroy: None,
             };
             for (name, factory) in [
@@ -225,8 +227,8 @@ fn runner_collects_explicit_and_implicit_open_once_and_validates_types() {
     for explicit in [false, true] {
         let mut r = KernelRunner::new("InitialOutput", 1, 1).unwrap();
         if explicit {
-            r.open().unwrap();
-            r.open().unwrap();
+            r.initialize().unwrap();
+            r.initialize().unwrap();
             assert_eq!(r.try_output(0).unwrap().unwrap().as_i64(), Some(42));
             assert!(r.try_output(0).unwrap().is_none());
         }
@@ -241,7 +243,7 @@ fn runner_collects_explicit_and_implicit_open_once_and_validates_types() {
     for options in [r#"{"wrong_type": true}"#, r#"{"fail": true}"#] {
         let mut r = KernelRunner::new("InitialOutput", 1, 1).unwrap();
         r.set_options_json(options).unwrap();
-        assert!(r.open().is_err());
+        assert!(r.initialize().is_err());
         assert!(r.try_output(0).unwrap().is_none());
     }
 }

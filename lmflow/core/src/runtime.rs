@@ -255,10 +255,10 @@ pub(crate) fn is_graph_callback(graph_id: GraphId) -> bool {
     CALLBACK_GRAPH_IDS.with(|stack| stack.borrow().contains(&graph_id))
 }
 
-/// 关闭原因,与 `LMFlowCloseReason` 一致。
-pub const CLOSE_NORMAL: i32 = 0;
-pub const CLOSE_ERROR: i32 = 1;
-pub const CLOSE_CANCELLED: i32 = 2;
+/// 关闭原因,与 `LMFlowTerminationKind` 一致。
+pub const TERMINATION_NORMAL: i32 = 0;
+pub const TERMINATION_ERROR: i32 = 1;
+pub const TERMINATION_CANCELLED: i32 = 2;
 
 pub struct GraphShared {
     pub config: GraphConfig,
@@ -446,16 +446,16 @@ impl GraphShared {
     }
 
     /// 算子 close 时应告知的原因,供其决定是否提交结果。
-    pub fn close_reason(&self) -> i32 {
+    pub fn termination_kind(&self) -> i32 {
         if let Some(termination) = self.termination() {
-            return termination.close_reason();
+            return termination.termination_kind();
         }
         if self.is_cancelled() {
-            CLOSE_CANCELLED
+            TERMINATION_CANCELLED
         } else if self.has_error() {
-            CLOSE_ERROR
+            TERMINATION_ERROR
         } else {
-            CLOSE_NORMAL
+            TERMINATION_NORMAL
         }
     }
 
@@ -577,22 +577,22 @@ mod tests {
     }
 
     #[test]
-    fn close_reason_uses_the_first_claimed_termination() {
+    fn termination_kind_uses_the_first_claimed_termination() {
         let s = shared();
-        assert_eq!(s.close_reason(), CLOSE_NORMAL);
+        assert_eq!(s.termination_kind(), TERMINATION_NORMAL);
         s.record_error(Error::Kernel("x".into()));
-        assert_eq!(s.close_reason(), CLOSE_ERROR);
+        assert_eq!(s.termination_kind(), TERMINATION_ERROR);
         s.cancel();
         assert_eq!(
-            s.close_reason(),
-            CLOSE_ERROR,
+            s.termination_kind(),
+            TERMINATION_ERROR,
             "late cancellation must not rewrite an already claimed error"
         );
 
         let cancelled = shared();
         cancelled.cancel();
         cancelled.record_error(Error::Kernel("later".into()));
-        assert_eq!(cancelled.close_reason(), CLOSE_CANCELLED);
+        assert_eq!(cancelled.termination_kind(), TERMINATION_CANCELLED);
     }
 
     #[test]

@@ -275,7 +275,7 @@ pub struct GraphConfig {
     pub stats_timing: Option<bool>,
     /// 逐次调用 trace 的有界环容量(条数,0 = 关闭)。
     ///
-    /// 大于 0 时,每次 Open/Process/Close 回调记一条 span 进有界环(满了丢最旧),可经
+    /// 大于 0 时,每次 Initialize/BeginRun/Process/EndRun/Shutdown 回调记一条 span 进有界环(满了丢最旧),可经
     /// `to_chrome_trace()` 导出成 chrome://tracing / perfetto 可读的 JSON。开启会**强制**
     /// 统计提升为 `full`(需要每次回调计时),故不要在稳态生产中长开。
     ///

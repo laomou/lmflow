@@ -9,7 +9,7 @@ class PluginExtraSource final : public lmflow::Kernel {
     cc.OutputSetBuiltin(0, LMFLOW_TYPE_I64);
   }
 
-  lmflow::Status Open(lmflow::Context&) override { return lmflow::Status::Ok(); }
+  lmflow::Status BeginRun(lmflow::Context&) override { return lmflow::Status::Ok(); }
 
   lmflow::Status Process(lmflow::Context& cc) override {
     cc.Emit(0, lmflow::Packet::FromI64(7).At(0));

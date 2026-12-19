@@ -119,7 +119,7 @@ pub unsafe extern "C" fn lmflow_graph_start(g: *mut LMFlowGraph) -> i32 {
     guard(|| with_graph(g, |gr| to_status(gr.start())))
 }
 
-/// 复位已结束的图,使其可再次 `start`,保留已 open 的算子实例(见 flow.h)。
+/// 复位已结束的图,使其可再次 `start`,保留已初始化的算子实例(见 flow.h)。
 /// 图须处于 Terminated 且静止,否则返回 LMFLOW_ERR_STATE。
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_graph_reset(g: *mut LMFlowGraph) -> i32 {
@@ -181,16 +181,16 @@ pub unsafe extern "C" fn lmflow_graph_wait_until_idle_timeout(g: *mut LMFlowGrap
     })
 }
 
-/// Explicit v5 instance teardown. Cleanup failures are reported separately.
+/// Explicit instance teardown. Cleanup failures are reported separately.
 #[no_mangle]
-pub unsafe extern "C" fn lmflow_graph_shutdown_v5(g: *mut LMFlowGraph) -> i32 {
+pub unsafe extern "C" fn lmflow_graph_shutdown(g: *mut LMFlowGraph) -> i32 {
     guard(|| {
         with_graph(g, |graph| {
             graph.shutdown().map_or(code::OK, |report| {
                 if report.is_empty() {
                     code::OK
                 } else {
-                    // The primary termination remains available through termination_v5; status
+                    // The primary termination remains available through termination; status
                     // exposes that cleanup occurred while JSON retains every failure.
                     code::KERNEL
                 }
@@ -200,7 +200,7 @@ pub unsafe extern "C" fn lmflow_graph_shutdown_v5(g: *mut LMFlowGraph) -> i32 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lmflow_graph_cleanup_report_json_v5(g: *mut LMFlowGraph) -> *const c_char {
+pub unsafe extern "C" fn lmflow_graph_cleanup_report_json(g: *mut LMFlowGraph) -> *const c_char {
     guard_val(c"".as_ptr(), || {
         let Some(graph) = graph_of(g) else {
             last_error::set("graph not yet initialized");
@@ -211,7 +211,7 @@ pub unsafe extern "C" fn lmflow_graph_cleanup_report_json_v5(g: *mut LMFlowGraph
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lmflow_graph_termination_v5(
+pub unsafe extern "C" fn lmflow_graph_termination(
     g: *mut LMFlowGraph,
     kind_out: *mut u32,
     error_out: *mut *const c_char,

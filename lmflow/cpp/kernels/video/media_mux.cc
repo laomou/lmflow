@@ -200,7 +200,7 @@ class MediaMuxKernel : public lmflow::Kernel {
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BYTES);
   }
 
-  lmflow::Status Open(lmflow::Context &cc) override {
+  lmflow::Status BeginRun(lmflow::Context &cc) override {
     const std::string format(cc.OptionStr("format", "mp4"));
     if (format != "mp4")
       return cc.Fail(("MediaMux option format must be mp4, got " + format).c_str());
@@ -225,8 +225,8 @@ class MediaMuxKernel : public lmflow::Kernel {
     return lmflow::Status::Ok();
   }
 
-  lmflow::Status Close(lmflow::Context &cc) override {
-    if (cc.CloseReason() != LMFLOW_CLOSE_NORMAL)
+  lmflow::Status EndRun(lmflow::Context &cc) override {
+    if (cc.TerminationKind() != LMFLOW_TERMINATION_KIND_NORMAL)
       return lmflow::Status::Ok();
     if (video_bytes_.empty())
       return cc.Fail("MediaMux requires a non-empty video input on port 0");

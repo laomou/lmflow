@@ -10,7 +10,7 @@
 /* This file is compiled as C, not C++. It exercises the public headers and the
  * real native callback ABI instead of reinterpreting Rust vtables in a test. */
 
-static LMFlowKernelV5Table fixture_v5;
+static LMFlowKernelVTable fixture;
 static int64_t fixture_events[64];
 static size_t fixture_event_count;
 static int fixture_initialized;
@@ -90,16 +90,16 @@ static void fixture_destroy(void *self) {
 }
 
 LMFlowStatus lmflow_c_fixture_register(const char *name) {
-  fixture_v5.create = fixture_create;
-  fixture_v5.get_contract = fixture_get_contract;
-  fixture_v5.initialize = fixture_initialize;
-  fixture_v5.begin_run = fixture_begin;
-  fixture_v5.process = fixture_process;
-  fixture_v5.end_run = fixture_end;
-  fixture_v5.shutdown = fixture_shutdown_cb;
-  fixture_v5.destroy = fixture_destroy;
-  return lmflow_register_kernel_v5_with_language(
-      name, &fixture_v5, NULL, LMFLOW_KERNEL_LANGUAGE_C);
+  fixture.create = fixture_create;
+  fixture.get_contract = fixture_get_contract;
+  fixture.initialize = fixture_initialize;
+  fixture.begin_run = fixture_begin;
+  fixture.process = fixture_process;
+  fixture.end_run = fixture_end;
+  fixture.shutdown = fixture_shutdown_cb;
+  fixture.destroy = fixture_destroy;
+  return lmflow_register_kernel_with_language(
+      name, &fixture, NULL, LMFLOW_KERNEL_LANGUAGE_C);
 }
 
 void lmflow_c_fixture_events(int64_t *out, size_t capacity, size_t *count) {
@@ -132,10 +132,10 @@ LMFlowStatus lmflow_c_fixture_self_test(void) {
   CHECK(lmflow_c_fixture_register("c-fixture-self-test") == LMFLOW_OK);
   runner = lmflow_kernel_runner_new("c-fixture-self-test", 0, 1);
   CHECK(runner != NULL);
-  CHECK(lmflow_kernel_runner_initialize_v5(runner) == LMFLOW_OK);
-  CHECK(lmflow_kernel_runner_initialize_v5(runner) == LMFLOW_OK);
-  CHECK(lmflow_kernel_runner_begin_run_v5(runner) == LMFLOW_OK);
-  CHECK(lmflow_kernel_runner_begin_run_v5(runner) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_initialize(runner) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_initialize(runner) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_begin_run(runner) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_begin_run(runner) == LMFLOW_OK);
   CHECK(lmflow_kernel_runner_process(runner, 0) == LMFLOW_OK);
 
   CHECK(lmflow_kernel_runner_try_next(runner, 0, &packet) == LMFLOW_OK);
@@ -148,24 +148,24 @@ LMFlowStatus lmflow_c_fixture_self_test(void) {
   CHECK(lmflow_packet_as_i64(&packet, &value) && value == 13);
   lmflow_packet_drop(&packet);
 
-  CHECK(lmflow_kernel_runner_end_run_v5(
+  CHECK(lmflow_kernel_runner_end_run(
             runner, LMFLOW_TERMINATION_ERROR, "primary failure") == LMFLOW_OK);
-  CHECK(lmflow_kernel_runner_termination_v5(runner, &kind, &error) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_termination(runner, &kind, &error) == LMFLOW_OK);
   CHECK(kind == LMFLOW_TERMINATION_ERROR);
   CHECK(error != NULL && strcmp(error, "primary failure") == 0);
   /* A later attempt cannot rewrite the immutable termination. */
-  CHECK(lmflow_kernel_runner_end_run_v5(runner, LMFLOW_TERMINATION_NORMAL, NULL) == LMFLOW_OK);
-  CHECK(lmflow_kernel_runner_termination_v5(runner, &kind, &error) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_end_run(runner, LMFLOW_TERMINATION_NORMAL, NULL) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_termination(runner, &kind, &error) == LMFLOW_OK);
   CHECK(kind == LMFLOW_TERMINATION_ERROR);
 
-  CHECK(lmflow_kernel_runner_begin_run_v5(runner) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_begin_run(runner) == LMFLOW_OK);
   CHECK(lmflow_kernel_runner_try_next(runner, 0, &packet) == LMFLOW_OK);
   CHECK(lmflow_packet_as_i64(&packet, &value) && value == 12);
   lmflow_packet_drop(&packet);
-  CHECK(lmflow_kernel_runner_end_run_v5(runner, LMFLOW_TERMINATION_CANCELLED, NULL) == LMFLOW_OK);
-  CHECK(lmflow_kernel_runner_shutdown_v5(runner) == LMFLOW_ERR_KERNEL);
-  CHECK(lmflow_kernel_runner_shutdown_v5(runner) == LMFLOW_ERR_KERNEL);
-  report = lmflow_kernel_runner_cleanup_report_json_v5(runner);
+  CHECK(lmflow_kernel_runner_end_run(runner, LMFLOW_TERMINATION_CANCELLED, NULL) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_ERR_KERNEL);
+  CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_ERR_KERNEL);
+  report = lmflow_kernel_runner_cleanup_report_json(runner);
   CHECK(report != NULL && strstr(report, "\"phase\":\"shutdown\"") != NULL);
   CHECK(strstr(report, "shutdown failed") != NULL);
   CHECK(lmflow_kernel_runner_try_next(runner, 0, &packet) == LMFLOW_ERR_WOULD_BLOCK);
@@ -261,10 +261,10 @@ static void failure_destroy(void *self) { free(self); }
 
 LMFlowStatus lmflow_c_fixture_register_failure(const char *name, int fail_initialize) {
   failure_fail_initialize = fail_initialize;
-  LMFlowKernelV5Table table = {
+  LMFlowKernelVTable table = {
       failure_create, failure_get_contract, failure_initialize, failure_begin,
       failure_process, failure_end, failure_shutdown, failure_destroy};
-  return lmflow_register_kernel_v5_with_language(
+  return lmflow_register_kernel_with_language(
       name, &table, NULL, LMFLOW_KERNEL_LANGUAGE_C);
 }
 
@@ -274,9 +274,9 @@ void lmflow_c_fixture_failure_events(int64_t *out, size_t capacity, size_t *coun
   *count = n;
 }
 
-uint32_t lmflow_c_fixture_v5_table_size(void) { return (uint32_t)sizeof(LMFlowKernelV5Table); }
-uint32_t lmflow_c_fixture_v5_registration_size(void) { return (uint32_t)sizeof(LMFlowKernelV5Registration); }
-uint32_t lmflow_c_fixture_v3_api_size(void) { return (uint32_t)sizeof(LMFlowKernelPluginApiV3); }
+uint32_t lmflow_c_fixture_table_size(void) { return (uint32_t)sizeof(LMFlowKernelVTable); }
+uint32_t lmflow_c_fixture_registration_size(void) { return (uint32_t)sizeof(LMFlowKernelRegistration); }
+uint32_t lmflow_c_fixture_api_size(void) { return (uint32_t)sizeof(LMFlowKernelPluginApi); }
 
 static LMFlowStatus fixture_noop_process(void *self, LMFlowContext *ctx) {
   (void)self;
@@ -284,28 +284,23 @@ static LMFlowStatus fixture_noop_process(void *self, LMFlowContext *ctx) {
   return LMFLOW_OK;
 }
 
-/* A real mixed v2-prefix/v5 plugin: both staged registrations must become visible. */
-static LMFlowKernelVTable fixture_v4 = {
-    NULL, NULL, NULL, fixture_noop_process, NULL, NULL};
-static LMFlowKernelV5Table fixture_plugin_v5 = {
+/* A real ABI-3 plugin: both staged registrations must become visible atomically. */
+static LMFlowKernelVTable fixture_plugin = {
     NULL, NULL, NULL, NULL, fixture_noop_process, NULL, NULL, NULL};
 
-uint32_t lmflow_kernel_plugin_abi_version(void) { return LMFLOW_KERNEL_PLUGIN_ABI_VERSION_V5; }
+uint32_t lmflow_kernel_plugin_abi_version(void) { return LMFLOW_KERNEL_PLUGIN_ABI_VERSION; }
 
-LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *legacy_api) {
-  /* ABI 3 deliberately preserves the v2 declaration/prefix. The loader has
-   * negotiated version 3 before casting to the extended view. */
-  const LMFlowKernelPluginApiV3 *api = (const LMFlowKernelPluginApiV3 *)legacy_api;
-  if (api == NULL || api->struct_size < sizeof(LMFlowKernelPluginApiV3) ||
-      api->abi_version != LMFLOW_KERNEL_PLUGIN_ABI_VERSION_V5 ||
-      api->register_kernel == NULL || api->register_kernel_v5 == NULL ||
-      api->core_abi_v5 == NULL || api->core_abi_v5() != LMFLOW_KERNEL_ABI_VERSION_V5) {
+LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {
+  if (api == NULL || api->struct_size < sizeof(LMFlowKernelPluginApi) ||
+      api->abi_version != LMFLOW_KERNEL_PLUGIN_ABI_VERSION ||
+      api->register_kernel == NULL || api->core_abi_version == NULL ||
+      api->core_abi_version() != LMFLOW_ABI_VERSION) {
     if (api != NULL && api->set_error != NULL) api->set_error("C fixture: incompatible host API");
     return LMFLOW_ERR_UNSUPPORTED;
   }
-  if (api->register_kernel("c-fixture-plugin-v4", &fixture_v4, NULL,
+  if (api->register_kernel("c-fixture-plugin-a", &fixture_plugin, NULL,
                            LMFLOW_KERNEL_LANGUAGE_C) != LMFLOW_OK) return LMFLOW_ERR_INVALID_ARG;
-  if (api->register_kernel_v5("c-fixture-plugin-v5", &fixture_plugin_v5, NULL,
-                              LMFLOW_KERNEL_LANGUAGE_C) != LMFLOW_OK) return LMFLOW_ERR_INVALID_ARG;
+  if (api->register_kernel("c-fixture-plugin-b", &fixture_plugin, NULL,
+                           LMFLOW_KERNEL_LANGUAGE_C) != LMFLOW_OK) return LMFLOW_ERR_INVALID_ARG;
   return LMFLOW_OK;
 }

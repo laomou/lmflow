@@ -273,11 +273,11 @@ pub(crate) struct GraphInner {
     in_flight: AtomicUsize,
     /// 委托任务抽取游标。多个 DelegatingExecutor 之间轮询，避免前面的队列长期饿死后面的。
     delegated_cursor: AtomicUsize,
-    /// 同一时刻只允许一个宿主线程执行委托 Process/Close，兑现 DelegatingExecutor 的零并发语义。
+    /// 同一时刻只允许一个宿主线程执行委托 Process/EndRun，兑现 DelegatingExecutor 的零并发语义。
     delegated_running: AtomicBool,
     /// 关流扫描游标。每次 pump 最多关闭一个节点,从上次位置继续避免饥饿。
     closing_cursor: AtomicUsize,
-    /// 已满足关闭前置条件、等待 pump 推进的节点数。避免只要有委托 Process 就跳过 Close。
+    /// 已满足关闭前置条件、等待 pump 推进的节点数。避免只要有委托 Process 就跳过 EndRun。
     close_ready_count: AtomicUsize,
     /// 有任何进展时唤醒阻塞中的宿主线程(取到输出、节点关闭、出错、任务入队)
     activity: (Mutex<Activity>, Condvar),
@@ -486,6 +486,10 @@ impl Drop for GraphOwner {
         // remains the idempotent fallback for snapshots that outlive this owner.
         let _ = inner.close_admission_final();
         inner.shutdown_executors();
+        // Input/Poller handles may retain GraphInner after the owning handle is gone.
+        // Instance teardown belongs to the owner, not to the last incidental Arc:
+        // otherwise Shutdown could be deferred indefinitely by a retained handle.
+        let _ = inner.shutdown_instances();
     }
 }
 
@@ -621,7 +625,7 @@ impl Graph {
         };
         // Only resume blocked flushes once start() has published Running. If cancel()
         // raced with an in-flight start() that is still Initialized, start() owns the
-        // BlockedFlush::Open reservations and will roll them back without invoking Close.
+        // BlockedFlush::Initialize reservations and will roll them back without invoking EndRun.
         self.inner.cancel_active_work(started);
     }
 
@@ -662,7 +666,7 @@ impl Graph {
 
     /// 在当前宿主线程上执行至多一个委托宿主回调，或推进一次关流。
     ///
-    /// 委托回调包括一个 Process 或一次 Close 尝试，两者共用图级串行令牌。
+    /// 委托回调包括一个 Process 或一次 EndRun 尝试，两者共用图级串行令牌。
     /// 事件循环型宿主可反复调用它主动推进 DelegatingExecutor，而不必进入阻塞接口。
     pub fn pump_step(&self) -> bool {
         self.inner.pump_step_with_wakeup()

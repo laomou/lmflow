@@ -42,7 +42,7 @@ class VkAffineKernel : public lmflow::Kernel {
     c.OutputSet<lmflow::vk::Image>(0);
   }
 
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status Initialize(lmflow::Context& cc) override {
     scale_ = static_cast<float>(cc.OptionF64("scale", 1.0));
     shift_ = static_cast<float>(cc.OptionF64("shift", 0.0));
     return lmflow::Status::Ok();
