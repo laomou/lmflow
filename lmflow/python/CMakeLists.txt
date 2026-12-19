@@ -89,6 +89,68 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
         "$<TARGET_FILE:lmflow_ffmpeg_runtime_consumer>")
     set_tests_properties(ffmpeg_runtime_isolation PROPERTIES
       LABELS "python;ffmpeg;loader")
+
+    # Exercise the allocator/sanitizer contract without linking FFmpeg. Keep
+    # the loader itself uninstrumented so the ASan test covers a plugin loaded
+    # into an ASan host, not only a loader compiled with ASan.
+    add_library(ffmpeg_runtime_loader OBJECT
+      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime.cc")
+    target_include_directories(ffmpeg_runtime_loader
+      PUBLIC "${LMFLOW_SRC}" ${FFMPEG_INCLUDE_DIRS})
+    target_compile_options(ffmpeg_runtime_loader PUBLIC ${FFMPEG_CFLAGS_OTHER})
+    add_executable(ffmpeg_runtime_allocator_test
+      tests/ffmpeg_runtime_allocator_test.cc)
+    target_link_libraries(ffmpeg_runtime_allocator_test
+      PRIVATE ffmpeg_runtime_loader Threads::Threads ${CMAKE_DL_LIBS})
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_library(lmflow_ffmpeg_runtime_allocator MODULE
+        tests/fixtures/ffmpeg_runtime_allocator.cc)
+      add_dependencies(ffmpeg_runtime_isolation_test
+        lmflow_ffmpeg_runtime_allocator)
+
+      # Interposition requires RTLD_LOCAL, which is safe only when no host
+      # FFmpeg ABI is visible. This case must fail before calling that ABI.
+      add_test(NAME ffmpeg_runtime_allocator_host_conflict
+        COMMAND ffmpeg_runtime_isolation_test
+          "$<TARGET_FILE_DIR:lmflow_python_cpp_plugin>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_conflict>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_consumer>"
+          --expect-load-failure)
+      set_tests_properties(ffmpeg_runtime_allocator_host_conflict PROPERTIES
+        LABELS "python;ffmpeg;loader;allocator"
+        ENVIRONMENT
+          "LD_PRELOAD=$<TARGET_FILE:lmflow_ffmpeg_runtime_allocator>")
+
+      add_test(NAME ffmpeg_runtime_allocator_cross_free
+        COMMAND ffmpeg_runtime_allocator_test --check-allocator)
+      set_tests_properties(ffmpeg_runtime_allocator_cross_free PROPERTIES
+        LABELS "python;ffmpeg;loader;allocator"
+        ENVIRONMENT
+          "LD_PRELOAD=$<TARGET_FILE:lmflow_ffmpeg_runtime_allocator>")
+    endif()
+
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_FLAGS "-fsanitize=address")
+    set(CMAKE_REQUIRED_LINK_OPTIONS "-fsanitize=address")
+    check_cxx_source_compiles("int main() { return 0; }" LMFLOW_HAVE_ASAN_FLAG)
+    unset(CMAKE_REQUIRED_FLAGS)
+    unset(CMAKE_REQUIRED_LINK_OPTIONS)
+    if(LMFLOW_HAVE_ASAN_FLAG)
+      add_executable(ffmpeg_runtime_asan_test
+        tests/ffmpeg_runtime_allocator_test.cc)
+      target_compile_options(ffmpeg_runtime_asan_test
+        PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+      target_link_libraries(ffmpeg_runtime_asan_test
+        PRIVATE ffmpeg_runtime_loader Threads::Threads ${CMAKE_DL_LIBS})
+      target_link_options(ffmpeg_runtime_asan_test PRIVATE -fsanitize=address)
+
+      add_test(NAME ffmpeg_runtime_asan_cross_free
+        COMMAND ffmpeg_runtime_asan_test --asan)
+      set_tests_properties(ffmpeg_runtime_asan_cross_free PROPERTIES
+        LABELS "python;ffmpeg;loader;asan"
+        ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
+    endif()
   endif()
 endif()
 

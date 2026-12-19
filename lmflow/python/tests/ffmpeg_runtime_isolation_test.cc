@@ -186,10 +186,12 @@ void RunGraph(const std::string& yaml, const std::string& name) {
 
 int main(int argc, char** argv) {
   try {
-    Require(argc == 4,
+    Require(argc == 4 ||
+                (argc == 5 && std::string(argv[4]) == "--expect-load-failure"),
             "usage: ffmpeg_runtime_isolation_test <plugin-dir> <conflict-dso> "
-            "<consumer-dso>");
+            "<consumer-dso> [--expect-load-failure]");
     const std::string plugin_directory = argv[1];
+    const bool expect_load_failure = argc == 5;
 
     void* conflict = OpenLibrary(argv[2], RTLD_NOW | RTLD_GLOBAL);
     void* consumer = OpenLibrary(argv[3], RTLD_LAZY | RTLD_LOCAL);
@@ -213,6 +215,23 @@ int main(int argc, char** argv) {
             "conflict fixture was called before LMFlow loaded FFmpeg");
 
     lmflow::LoadKernelPlugins(plugin_directory, true);
+    if (expect_load_failure) {
+      const std::string load_error = lmflow::FfmpegKernelLoadError();
+      Require(!lmflow::HasFfmpegKernels(),
+              "FFmpeg kernels loaded despite an unsafe host ABI conflict");
+      Require(load_error.find("cannot safely disable RTLD_DEEPBIND") !=
+                  std::string::npos,
+              "missing actionable host ABI conflict diagnostic: " + load_error);
+      Require(frame_alloc_calls() == 0 && av_malloc_calls() == 0,
+              "FFmpeg called the conflicting host ABI before failing");
+      Require(ResolveSymbol(RTLD_DEFAULT, "av_frame_alloc") == host_frame_alloc &&
+                  ResolveSymbol(RTLD_DEFAULT, "av_malloc") == host_av_malloc,
+              "failed FFmpeg load replaced process-wide symbols");
+      dlclose(consumer);
+      dlclose(conflict);
+      std::cout << "ffmpeg_runtime_isolation_test: expected load failure\n";
+      return 0;
+    }
     Require(lmflow::HasFfmpegKernels(),
             "FFmpeg kernels did not load: " + lmflow::FfmpegKernelLoadError());
     Require(lmflow::FfmpegKernelLoadError().empty(),

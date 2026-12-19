@@ -87,6 +87,15 @@ lifetime. `lmflow.has_ffmpeg_kernels()` reports whether either plugin loaded;
 `LMFLOW_FFMPEG_LIBRARY_DIR` adds a nonstandard runtime search directory, while
 `LMFLOW_DISABLE_FFMPEG_KERNELS=1` skips loading entirely.
 
+On glibc, the loader uses `RTLD_DEEPBIND` only when no sanitizer runtime or allocator
+interposition is active. The support contract for AddressSanitizer and allocators preloaded
+through `LD_PRELOAD` (for example jemalloc or tcmalloc) requires ordinary symbol interposition
+across the host/FFmpeg allocation boundary **and no conflicting globally visible host FFmpeg
+symbols**. When interposition is active, the loader switches to `RTLD_LOCAL` and validates
+resolved symbols against the process-wide scope. A conflicting host FFmpeg definition causes an
+explicit plugin-load error rather than silently binding through the wrong library; remove the
+conflicting host FFmpeg symbols when using an interposed allocator or sanitizer.
+
 If FFmpeg 7.x development files are not found during configuration, CMake warns and disables this
 option, producing a base extension without the media plugins.
 

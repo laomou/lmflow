@@ -74,22 +74,94 @@ std::vector<std::string> SearchDirectories() {
   return dirs;
 }
 
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || \
+    defined(__SANITIZE_MEMORY__)
+#define LMFLOW_FFMPEG_COMPILED_WITH_SANITIZER 1
+#endif
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(memory_sanitizer) || __has_feature(undefined_behavior_sanitizer)
+#define LMFLOW_FFMPEG_COMPILED_WITH_SANITIZER 1
+#endif
+#endif
+
+bool SanitizerRuntimeActive() {
+#ifdef LMFLOW_FFMPEG_COMPILED_WITH_SANITIZER
+  return true;
+#else
+  // The plugin may be loaded into a sanitizer-built host even when the plugin
+  // itself was compiled without sanitizer instrumentation.
+  const char* symbols[] = {"__asan_init", "__tsan_init", "__msan_init",
+                           "__ubsan_handle_type_mismatch_v1"};
+  for (const char* name : symbols) {
+    dlerror();
+    if (dlsym(RTLD_DEFAULT, name) != nullptr) {
+      (void)dlerror();
+      return true;
+    }
+    (void)dlerror();
+  }
+  return false;
+#endif
+}
+
+bool AllocatorInterposed() {
+#if defined(__GLIBC__)
+  struct SymbolVersion {
+    const char* name;
+    const char* version;
+  };
+  const SymbolVersion symbols[] = {
+      {"malloc", "GLIBC_2.2.5"},       {"free", "GLIBC_2.2.5"},
+      {"calloc", "GLIBC_2.2.5"},       {"realloc", "GLIBC_2.2.5"},
+      {"posix_memalign", "GLIBC_2.2.5"}, {"aligned_alloc", "GLIBC_2.16"},
+      {"memalign", "GLIBC_2.2.5"},
+  };
+  for (const auto& symbol : symbols) {
+    dlerror();
+    void* current = dlsym(RTLD_DEFAULT, symbol.name);
+    const char* current_error = dlerror();
+    if (current_error || current == nullptr) continue;
+
+    dlerror();
+    void* libc_symbol = dlvsym(RTLD_DEFAULT, symbol.name, symbol.version);
+    const char* libc_error = dlerror();
+    if (libc_error || libc_symbol == nullptr) continue;
+    if (current != libc_symbol) return true;
+  }
+#endif
+  return false;
+}
+
 int LibraryOpenFlags() {
   int flags = RTLD_NOW | RTLD_LOCAL;
 #if defined(__GLIBC__) && defined(RTLD_DEEPBIND)
   // RTLD_LOCAL prevents publication into the process-wide scope, but glibc
   // still gives already-global symbols precedence over this dependency group.
   // Deep binding keeps FFmpeg's internal references on the exact libraries
-  // selected above instead of a host application's other FFmpeg ABI. macOS
-  // uses a two-level namespace, so RTLD_LOCAL is sufficient there.
-  flags |= RTLD_DEEPBIND;
+  // selected above instead of a host application's other FFmpeg ABI.
+  //
+  // RTLD_DEEPBIND also bypasses allocator and sanitizer interposition. Preserve
+  // those contracts when present; ResolveSymbol() then rejects host FFmpeg ABI
+  // collisions instead of silently binding through the wrong library.
+  if (!SanitizerRuntimeActive() && !AllocatorInterposed()) {
+    flags |= RTLD_DEEPBIND;
+  }
 #endif
   return flags;
 }
 
-void* OpenLibrary(const LibrarySpec& spec, std::string* attempted) {
+bool ShouldValidateHostSymbols(int flags) {
+#if defined(__GLIBC__) && defined(RTLD_DEEPBIND)
+  return (flags & RTLD_DEEPBIND) == 0;
+#else
+  // macOS uses a two-level namespace, for which RTLD_LOCAL is sufficient.
+  return false;
+#endif
+}
+
+void* OpenLibrary(const LibrarySpec& spec, int flags, std::string* attempted) {
   const std::string name = LibraryName(spec);
-  const int flags = LibraryOpenFlags();
   for (const auto& dir : SearchDirectories()) {
     const std::string path = dir + "/" + name;
     dlerror();
@@ -121,7 +193,7 @@ void* OpenLibrary(const LibrarySpec& spec, std::string* attempted) {
 
 template <typename Function>
 bool ResolveSymbol(void* handle, const char* name, Function* target,
-                   std::string* error) {
+                   bool validate_host_symbol, std::string* error) {
   dlerror();
   void* symbol = dlsym(handle, name);
   const char* dl_error = dlerror();
@@ -133,6 +205,28 @@ bool ResolveSymbol(void* handle, const char* name, Function* target,
     }
     return false;
   }
+
+  if (validate_host_symbol) {
+    // Without RTLD_DEEPBIND, glibc may bind FFmpeg's transitive references to
+    // an already-global host symbol before the selected dependency group.
+    // dlsym(handle) still returns the selected definition, so compare it with
+    // the process-wide definition and fail before any media operation runs.
+    dlerror();
+    void* host_symbol = dlsym(RTLD_DEFAULT, name);
+    const char* host_error = dlerror();
+    if (!host_error && host_symbol != nullptr && host_symbol != symbol) {
+      Dl_info host_info{};
+      dladdr(host_symbol, &host_info);
+      *error = std::string("host FFmpeg symbol '") + name +
+               "' conflicts with the selected runtime library (" +
+               (host_info.dli_fname != nullptr ? host_info.dli_fname
+                                               : "unknown host object") +
+               "); cannot safely disable RTLD_DEEPBIND while allocator or "
+               "sanitizer interposition is active";
+      return false;
+    }
+  }
+
   *target = reinterpret_cast<Function>(symbol);
   return true;
 }
@@ -148,10 +242,12 @@ void CloseLibraries() {
 
 bool LoadLocked() {
   tls_error.clear();
+  const int open_flags = LibraryOpenFlags();
+  const bool validate_host_symbols = ShouldValidateHostSymbols(open_flags);
   for (size_t i = 0; i < kLibraryCount; ++i) {
     const LibrarySpec& spec = kLibraries[i];
     std::string attempted;
-    void* handle = OpenLibrary(spec, &attempted);
+    void* handle = OpenLibrary(spec, open_flags, &attempted);
     if (handle == nullptr) {
       tls_error = "FFmpeg runtime library " + LibraryName(spec) +
                   " could not be loaded; tried: " + attempted;
@@ -159,10 +255,11 @@ bool LoadLocked() {
     }
     g_handles[i] = handle;
 
-#define LMFLOW_FFMPEG_RUNTIME_RESOLVE(name)                    \
-  if (!ResolveSymbol(handle, #name, &name, &tls_error)) {       \
-    tls_error = LibraryName(spec) + ": " + tls_error;     \
-    return false;                                              \
+#define LMFLOW_FFMPEG_RUNTIME_RESOLVE(name)                              \
+  if (!ResolveSymbol(handle, #name, &name, validate_host_symbols,             \
+                     &tls_error)) {                                          \
+    tls_error = LibraryName(spec) + ": " + tls_error;                       \
+    return false;                                                            \
   }
 
     switch (i) {
@@ -256,7 +353,7 @@ bool LoadLocked() {
     VersionFunction version = nullptr;
     if (!ResolveSymbol(handle, spec.version_symbol,
                        reinterpret_cast<VersionFunction*>(&version),
-                       &tls_error)) {
+                       validate_host_symbols, &tls_error)) {
       tls_error = LibraryName(spec) + ": " + tls_error;
       return false;
     }
