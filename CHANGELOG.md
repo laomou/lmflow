@@ -23,6 +23,10 @@ to each GitHub Release.
 
 ### Fixed
 
+- **OpenCV CvView read-only contract.** `CvView` is explicitly documented as a zero-copy view that is
+  read-only by caller discipline: `const cv::Mat` does not make pixel storage immutable, and writes
+  through `data`, `const_cast`, or other mutable aliases can bypass copy-on-write. Writes must use
+  `CvMutable`, which preserves shared packet storage.
 - **ZipKernel partial-tag input resolution.** When only one of the A/B tags is present,
   the other operand now uses the unoccupied declaration-order index instead of falling
   back to the same port. Fully tagged, fully untagged, and reversed declarations retain
