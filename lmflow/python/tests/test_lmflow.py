@@ -2473,6 +2473,133 @@ for _ in range(40):
             msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
         )
 
+    def test_wakeup_callback_can_destroy_last_graph_reference(self):
+        script = r'''
+import gc
+import weakref
+import lmflow
+
+YAML = """
+nodes:
+  - { name: n, kernel: PassThroughKernel, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+"""
+
+g = lmflow.Graph.from_yaml(YAML)
+holder = [g]
+ref = weakref.ref(g)
+native = g._g
+calls = []
+errors = []
+
+def wakeup():
+    calls.append(1)
+    graph = ref()
+    if graph is None:
+        return
+    try:
+        graph.close()
+    except RuntimeError as error:
+        errors.append(str(error))
+    graph = None
+    holder.clear()
+    gc.collect()
+
+native.set_wakeup_callback(wakeup)
+del g
+gc.collect()
+assert ref() is not None
+native.cancel()
+assert ref() is None
+assert len(calls) == 1, calls
+assert len(errors) == 1, errors
+assert "Graph.close() cannot be called" in errors[0]
+
+# The native graph and callback adapter intentionally survive reentrant destruction.
+# A later callback must still find valid storage rather than a dangling pointer.
+native.set_wakeup_callback(wakeup)
+assert len(calls) == 2, calls
+'''
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+        )
+
+    def test_observer_callback_can_destroy_last_graph_reference(self):
+        script = r'''
+import gc
+import threading
+import time
+import weakref
+import lmflow
+
+YAML = """
+executors:
+  - { name: cpu, type: ThreadPoolExecutor, num_threads: 1 }
+nodes:
+  - { name: n, kernel: PassThroughKernel, executor: cpu, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+"""
+
+g = lmflow.Graph.from_yaml(YAML)
+holder = [g]
+ref = weakref.ref(g)
+inp = g.input("in")
+calls = []
+errors = []
+first_done = threading.Event()
+
+def observer(packet):
+    calls.append(packet.as_int())
+    graph = ref()
+    if graph is not None:
+        try:
+            graph.close()
+        except RuntimeError as error:
+            errors.append(str(error))
+        graph = None
+        holder.clear()
+        gc.collect()
+        first_done.set()
+
+g.observe("out", observer)
+g.start()
+del g
+gc.collect()
+assert ref() is not None
+inp.send(1, ts=0)
+assert first_done.wait(timeout=5.0), "first observer callback did not finish"
+assert ref() is None
+
+inp.send(2, ts=1)
+deadline = time.monotonic() + 5.0
+while len(calls) < 2 and time.monotonic() < deadline:
+    time.sleep(0.01)
+assert calls == [1, 2], calls
+assert len(errors) == 1, errors
+assert "Graph.close() cannot be called" in errors[0]
+'''
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+        )
+
     def test_set_wakeup_callback_rejects_non_callable(self):
         called = []
         with graph(one_node("TDouble")) as g:

@@ -414,6 +414,45 @@ impl GraphInner {
             };
             reservations
         };
+        // Preflight every output before publishing any sibling. Validation must not
+        // mutate last_sent: a later invalid output would otherwise leave earlier outputs
+        // with committed history even though none of this invocation was dispatched.
+        #[cfg(any(debug_assertions, test))]
+        {
+            let validation = (|| -> std::result::Result<Vec<(EdgeId, Timestamp)>, String> {
+                let ctx = unsafe { node.ctx_slot(slot) };
+                let mut validated = Vec::new();
+                for (edge, packets) in node.outputs.iter().zip(ctx.staging.iter()) {
+                    if let Some(timestamp) = self.edges[*edge]
+                        .subscription
+                        .validate_output_monotonic(&self.edges[*edge], packets)?
+                    {
+                        validated.push((*edge, timestamp));
+                    }
+                }
+                Ok(validated)
+            })();
+            match validation {
+                Ok(validated) => {
+                    for (edge, timestamp) in validated {
+                        self.edges[edge]
+                            .subscription
+                            .commit_output_monotonic(&self.edges[edge], timestamp);
+                    }
+                }
+                Err(message) => {
+                    unsafe { node.ctx_slot(slot) }.discard_staging();
+                    self.shared.record_error(Error::Kernel(format!(
+                        "node `{}`: {}",
+                        self.nodes[n].name, message
+                    )));
+                    self.notify_activity();
+                    self.release_internal_reservations(&reservations);
+                    self.resume_blocked_flushes();
+                    return Ok(true);
+                }
+            }
+        }
         // 逐口处理,不再先 `collect` 成一个临时 `Vec<OutputBatch>`(perf 显示那个临时
         // Vec 连带 malloc/free 可观)。仍然**不在调用 `dispatch` 时持有 `&mut Context`** ——
         // 那是本函数原有的安全性质(避免与回调期交出的 `*mut Context` 形成别名),保留。
@@ -614,7 +653,7 @@ impl GraphInner {
         details
     }
 
-    /// `flush_staging` 的单个输出口分支(拆出来只为让上面的循环短一点,逻辑未变)。
+    /// `flush_staging` 的单个输出口分支;调用前已完成所有输出口的时间戳预检。
     pub(super) fn flush_one(
         &self,
         n: NodeId,
@@ -624,18 +663,6 @@ impl GraphInner {
         input_ts: Timestamp,
     ) -> bool {
         if !packets.is_empty() {
-            #[cfg(debug_assertions)]
-            if let Err(message) = self.edges[edge]
-                .subscription
-                .check_output_monotonic(&self.edges[edge], packets)
-            {
-                self.shared.record_error(Error::Kernel(format!(
-                    "node `{}`: {}",
-                    self.nodes[n].name, message
-                )));
-                self.notify_activity();
-                return false;
-            }
             if self.basic_stats() {
                 self.nodes[n]
                     .stats

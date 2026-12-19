@@ -49,6 +49,14 @@ struct ThrowingContractKernel : lmflow::Kernel {
   lmflow::Status Process(lmflow::Context&) override { return lmflow::Status::Ok(); }
 };
 
+// A destructor is allowed to be noexcept(false); destroy() must still contain it.
+struct ThrowingDestructorKernel : lmflow::Kernel {
+  ~ThrowingDestructorKernel() noexcept(false) override {
+    throw std::runtime_error("destructor boom");
+  }
+  lmflow::Status Process(lmflow::Context&) override { return lmflow::Status::Ok(); }
+};
+
 // 正常算子:Process 不碰 Context,便于纯头文件测试(无需引擎符号)。
 struct OkKernel : lmflow::Kernel {
   lmflow::Status Process(lmflow::Context&) override { return lmflow::Status::Ok(); }
@@ -254,6 +262,15 @@ void test_type_id() {
   assert(lmflow::TypeId<double>() == 12638183902020757363ULL);
 #endif
 }
+void test_untyped_packet_rejects_typed_access() {
+  PlainType value{42};
+  LMFlowPacket raw{&value, 0, LMFLOW_TS_UNSET, nullptr, nullptr};
+  const lmflow::Packet packet = lmflow::Packet::Borrow(raw);
+  assert(packet.TryGet<PlainType>() == nullptr);
+  assert(!packet.Is<PlainType>());
+  assert(!packet.Is<int>());
+}
+
 void test_buffer_layout_helpers() {
   uint8_t storage[6]{};
   LMFlowBuffer buffer{};
@@ -340,7 +357,16 @@ int main() {
     assert(std::strstr(g_contract_error, "contract boom") != nullptr);
   }
 
+  // 6) A throwing C++ destructor must never unwind through the C ABI.
+  {
+    const LMFlowKernelVTable* vt = lmflow::KernelAdapter<ThrowingDestructorKernel>::vtable();
+    void* self = vt->create(nullptr);
+    assert(self != nullptr);
+    vt->destroy(self);  // must return normally instead of terminating
+  }
+
   test_type_id();
+  test_untyped_packet_rejects_typed_access();
   test_buffer_layout_helpers();
   test_adopt_buffer_raii();
 

@@ -1,6 +1,7 @@
 // End-to-end coverage for the flow.hpp C++ RAII host API.
 #include <cstdio>
 #include <optional>
+#include <stdexcept>
 #include <type_traits>
 
 #include "lmflow/flow.hpp"
@@ -12,6 +13,18 @@ static_assert(std::is_move_constructible<lmflow::Input>::value);
 static_assert(!std::is_copy_constructible<lmflow::Poller>::value);
 static_assert(std::is_move_constructible<lmflow::Poller>::value);
 
+namespace {
+int g_throwing_destructor_calls = 0;
+
+struct ThrowingDestructorKernel : lmflow::Kernel {
+  ~ThrowingDestructorKernel() noexcept(false) override {
+    ++g_throwing_destructor_calls;
+    throw std::runtime_error("host RAII destructor boom");
+  }
+  lmflow::Status Process(lmflow::Context&) override { return lmflow::Status::Ok(); }
+};
+}  // namespace
+
 int main() {
   const char* yaml = R"(
 nodes:
@@ -21,6 +34,13 @@ output_ports: [out]
 )";
 
   try {
+    if (lmflow::RegisterKernel<ThrowingDestructorKernel>(
+            "HostRaiiThrowingDestructor") != LMFLOW_OK) {
+      std::fprintf(stderr, "throwing-destructor kernel registration failed: %s\n",
+                   lmflow_last_error());
+      return 9;
+    }
+
     {
       lmflow::KernelRunner runner("PassThroughKernel");
       if (!runner.initialize().ok() || !runner.begin_run().ok() ||
@@ -75,6 +95,28 @@ output_ports: [out]
     if (!cancelled.start().ok() || !cancelled.stop().ok()) {
       std::fprintf(stderr, "stop failed: %s\n", cancelled.last_error());
       return 7;
+    }
+
+    // Graph teardown reaches the vtable destroy callback. A noexcept(false)
+    // kernel destructor must be contained there rather than unwinding into Rust.
+    const char* throwing_yaml = R"(
+nodes:
+  - { name: throwing, kernel: HostRaiiThrowingDestructor, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+)";
+    {
+      lmflow::Graph throwing = lmflow::Graph::from_yaml(throwing_yaml);
+      if (!throwing.start().ok() || !throwing.finish().ok()) {
+        std::fprintf(stderr, "throwing-destructor graph failed: %s\n",
+                     throwing.last_error());
+        return 10;
+      }
+    }
+    if (g_throwing_destructor_calls != 1) {
+      std::fprintf(stderr, "throwing kernel destructor ran %d times\n",
+                   g_throwing_destructor_calls);
+      return 11;
     }
   } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
