@@ -243,9 +243,17 @@ class Context {
     }
   }
 
+  struct KernelCacheStats {
+    size_t programs = 0;
+    size_t kernels = 0;
+    size_t program_key_bytes = 0;
+    size_t kernel_key_bytes = 0;
+  };
+
   /// 取一个编译好的 kernel;按 (源码, 入口名) 缓存。
   ///
   /// 缓存在进程级上下文里,所以图重建会命中,不会重复 clBuildProgram(毫秒级)。
+  /// 返回的 cl_kernel 由缓存拥有;调用 ClearKernelCache 后不得再使用先前取得的句柄。
   cl_kernel KernelFor(const std::string& source, const std::string& entry) {
     std::lock_guard<std::mutex> guard(cache_mutex_);
     const std::string key = entry + '\0' + source;
@@ -281,7 +289,43 @@ class Context {
     return kernel;
   }
 
+  /// 返回进程级编译缓存的当前规模。字节数是程序/kernel 缓存键的主机副本,不是设备显存估算。
+  KernelCacheStats kernel_cache_stats() const {
+    std::lock_guard<std::mutex> guard(cache_mutex_);
+    KernelCacheStats stats;
+    stats.programs = programs_.size();
+    stats.kernels = kernels_.size();
+    for (const auto& entry : programs_) stats.program_key_bytes += entry.first.size();
+    for (const auto& entry : kernels_) stats.kernel_key_bytes += entry.first.size();
+    return stats;
+  }
+
+  /// 释放全部编译缓存,供长生命周期宿主在可同步点回收资源。
+  ///
+  /// 先阻止 adapter 的新 dispatch,并 clFinish 等待在途命令完成,再销毁 kernel/program;
+  /// 因此 adapter 自己的 Enqueue 可以安全地与 Clear 并发。Clear 返回后,所有先前由
+  /// KernelFor 返回的句柄均失效。直接使用这些句柄或 context()->queue() 的外部调用方
+  /// 必须在 Clear 前自行完成并同步;不得从持有 enqueue_mutex_ 的 dispatch 回调里调用。
+  KernelCacheStats ClearKernelCache() {
+    std::lock_guard<std::mutex> enqueue_guard(enqueue_mutex_);
+    Check(clFinish(queue_), "clFinish");
+    std::lock_guard<std::mutex> cache_guard(cache_mutex_);
+    return ClearKernelCacheLocked();
+  }
+
  private:
+  KernelCacheStats ClearKernelCacheLocked() noexcept {
+    KernelCacheStats stats;
+    stats.programs = programs_.size();
+    stats.kernels = kernels_.size();
+    for (const auto& entry : programs_) stats.program_key_bytes += entry.first.size();
+    for (const auto& entry : kernels_) stats.kernel_key_bytes += entry.first.size();
+    for (auto& entry : kernels_) clReleaseKernel(entry.second);
+    kernels_.clear();
+    for (auto& entry : programs_) clReleaseProgram(entry.second);
+    programs_.clear();
+    return stats;
+  }
   Context() {
     auto cleanup = detail::MakeScopeGuard([this]() { Destroy(); });
     cl_uint platform_count = 0;
@@ -329,10 +373,7 @@ class Context {
   }
 
   void Destroy() noexcept {
-    for (auto& entry : kernels_) clReleaseKernel(entry.second);
-    kernels_.clear();
-    for (auto& entry : programs_) clReleaseProgram(entry.second);
-    programs_.clear();
+    (void)ClearKernelCacheLocked();
     for (const ImageSlot& slot : image_pool_) {
       if (slot.mem) clReleaseMemObject(slot.mem);
     }
@@ -370,7 +411,7 @@ class Context {
   size_t pool_bytes_ = 0;
   uint64_t pool_allocations_ = 0;
   uint64_t pool_reuses_ = 0;
-  std::mutex cache_mutex_;
+  mutable std::mutex cache_mutex_;
   std::unordered_map<std::string, cl_program> programs_;
   std::unordered_map<std::string, cl_kernel> kernels_;
 };
@@ -815,7 +856,6 @@ inline Image Enqueue(const Image& input, const DispatchSpec& spec, const std::st
   Image output = Image::Allocate(context, spec.dtype != 0 ? spec.dtype : input.dtype(), out_ndim,
                                  shape);
 
-  cl_kernel kernel = context->KernelFor(source, entry);
   // 默认按**输出**的元素数铺 —— 写的是输出,输入可能更大或更小(resize 两种都会遇到)。
   const size_t count = output.element_count();
   const int work_dim = spec.work_dim != 0 ? spec.work_dim : 1;
@@ -828,6 +868,7 @@ inline Image Enqueue(const Image& input, const DispatchSpec& spec, const std::st
   {
     // clSetKernelArg 对同一 cl_kernel 非线程安全,故设参与入队同锁保护。
     std::lock_guard<std::mutex> guard(context->enqueue_mutex());
+    cl_kernel kernel = context->KernelFor(source, entry);
     cl_mem in_mem = input.mem();
     cl_mem out_mem = output.mem();
     Check(clSetKernelArg(kernel, 0, sizeof in_mem, &in_mem), "clSetKernelArg(0)");

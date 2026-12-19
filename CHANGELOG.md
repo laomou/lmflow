@@ -67,6 +67,10 @@ to each GitHub Release.
   context, numeric kernels accept valid zero-element CPU buffers, and SumKernel emits its aggregate only
   on normal termination. NumPy zero-copy alias responsibility and ambient floating-point rounding behavior
   are documented explicitly.
+- **GPU shader cache lifecycle controls.** OpenCL and Vulkan now expose cache statistics and explicit
+  clear operations for long-lived hosts. Clearing serializes adapter dispatch, waits for queued work to
+  finish, and only then releases compiled kernels/programs; failed waits preserve the cache for retry.
+  Previously returned raw handles and program references become invalid after a successful clear.
 
 ## [0.5.0] — 2026-12-18
 

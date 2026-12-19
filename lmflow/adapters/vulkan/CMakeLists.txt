@@ -1,4 +1,5 @@
 find_package(Vulkan REQUIRED)
+find_package(Threads REQUIRED)
 
 add_library(lmflow_vulkan_support INTERFACE)
 target_include_directories(lmflow_vulkan_support INTERFACE
@@ -39,7 +40,7 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
    AND NOT LMFLOW_BUILD_PYTHON
    AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
   add_executable(lmflow_vulkan_test tests/vulkan_test.cc)
-  target_link_libraries(lmflow_vulkan_test PRIVATE lmflow::vulkan)
+  target_link_libraries(lmflow_vulkan_test PRIVATE lmflow::vulkan Threads::Threads)
   add_dependencies(lmflow_vulkan_test flow_engine)
   add_test(NAME lmflow_vulkan_test COMMAND lmflow_vulkan_test)
 
@@ -125,7 +126,15 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
       "LINKER:--wrap=vkCreateCommandPool"
       "LINKER:--wrap=vkDestroyCommandPool"
       "LINKER:--wrap=vkCreateDescriptorPool"
-      "LINKER:--wrap=vkDestroyDescriptorPool")
+      "LINKER:--wrap=vkDestroyDescriptorPool"
+      "LINKER:--wrap=vkCreateShaderModule"
+      "LINKER:--wrap=vkDestroyShaderModule"
+      "LINKER:--wrap=vkCreateDescriptorSetLayout"
+      "LINKER:--wrap=vkDestroyDescriptorSetLayout"
+      "LINKER:--wrap=vkCreatePipelineLayout"
+      "LINKER:--wrap=vkDestroyPipelineLayout"
+      "LINKER:--wrap=vkCreateComputePipelines"
+      "LINKER:--wrap=vkDestroyPipeline")
     add_test(NAME lmflow_vulkan_construction_failure_test
       COMMAND lmflow_vulkan_construction_failure_test)
 

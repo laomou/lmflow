@@ -13,13 +13,17 @@
 //   4. pipeline 缓存命中,图重建不重建 pipeline;
 //   5. 两个后端的 payload 类型互不相通 —— 一张图不可能混用(仅在同时编入 OpenCL 时验)。
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "lmflow/vulkan.hpp"
@@ -432,6 +436,114 @@ int main() {
         context->ProgramFor(kScaleSpv, words, "main", sizeof(ScaleParams));
     CHECK(first.pipeline == again.pipeline);
     CHECK(first.pipeline != VK_NULL_HANDLE);
+  }
+
+  // 5) Clear 必须等待在途 dispatch,再销毁 pipeline;随后同键可重新创建复用。
+  {
+    const std::shared_ptr<lmflow::vk::Context>& context = lmflow::vk::Context::Shared();
+    LMFlowBuffer source{};
+    source.data = host.data();
+    source.ndim = 1;
+    source.dtype = LMFLOW_DTYPE_F32;
+    source.shape[0] = kCount;
+    source.strides[0] = sizeof(float);
+    auto input = lmflow::vk::Upload(context, source);
+    const size_t words = sizeof kScaleSpv / sizeof kScaleSpv[0];
+    ScaleParams params{2.0f, static_cast<uint32_t>(kCount)};
+    auto scale = [&](const lmflow::vk::Image& image) {
+      return lmflow::vk::EnqueueUnary(image, kScaleSpv, words, "main", &params,
+                                      sizeof params);
+    };
+
+    auto output = scale(input);
+    const auto cleared = context->ClearProgramCache();
+    CHECK(cleared.programs > 0 && cleared.key_bytes > 0);
+    CHECK(context->program_cache_stats().programs == 0);
+    auto packet = lmflow::vk::Download(output);
+    LMFlowBuffer result{};
+    CHECK(packet.AsBuffer(&result));
+    CHECK(result.ndim == 1 && result.shape[0] == kCount);
+    const float* values = static_cast<const float*>(result.data);
+    for (int64_t i = 0; i < kCount; ++i) {
+      CHECK(values[i] == static_cast<float>(i) * 2.0f);
+    }
+
+    auto again = scale(input);
+    auto packet_again = lmflow::vk::Download(again);
+    LMFlowBuffer result_again{};
+    CHECK(packet_again.AsBuffer(&result_again));
+    const float* values_again = static_cast<const float*>(result_again.data);
+    for (int64_t i = 0; i < kCount; ++i) {
+      CHECK(values_again[i] == static_cast<float>(i) * 2.0f);
+    }
+    CHECK(context->program_cache_stats().programs == 1);
+  }
+
+  // Host-side Enqueue/Submit 与 Clear 并发:用原子握手保证每轮都重叠,不靠 sleep。
+  {
+    const std::shared_ptr<lmflow::vk::Context>& context = lmflow::vk::Context::Shared();
+    LMFlowBuffer source{};
+    source.data = host.data();
+    source.ndim = 1;
+    source.dtype = LMFLOW_DTYPE_F32;
+    source.shape[0] = kCount;
+    source.strides[0] = sizeof(float);
+    auto input = lmflow::vk::Upload(context, source);
+    const size_t words = sizeof kScaleSpv / sizeof kScaleSpv[0];
+    ScaleParams params{2.0f, static_cast<uint32_t>(kCount)};
+
+    constexpr int kIterations = 128;
+    std::atomic<int> enqueue_started{0};
+    std::atomic<int> clear_finished{0};
+    std::atomic<bool> stop{false};
+    std::exception_ptr error;
+    std::mutex error_mutex;
+    auto record_error = [&]() {
+      std::lock_guard<std::mutex> guard(error_mutex);
+      if (!error) error = std::current_exception();
+      stop.store(true, std::memory_order_release);
+    };
+
+    std::thread enqueue_thread([&] {
+      try {
+        for (int i = 0; i < kIterations && !stop.load(std::memory_order_acquire);
+             ++i) {
+          enqueue_started.fetch_add(1, std::memory_order_release);
+          auto output = lmflow::vk::EnqueueUnary(input, kScaleSpv, words, "main",
+                                                 &params, sizeof params);
+          if (!output.valid()) throw std::runtime_error("EnqueueUnary returned invalid image");
+          while (clear_finished.load(std::memory_order_acquire) < i + 1 &&
+                 !stop.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+          }
+        }
+      } catch (...) {
+        record_error();
+      }
+    });
+    std::thread clear_thread([&] {
+      try {
+        for (int i = 0; i < kIterations; ++i) {
+          while (enqueue_started.load(std::memory_order_acquire) < i + 1 &&
+                 !stop.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+          }
+          if (stop.load(std::memory_order_acquire)) break;
+          static_cast<void>(context->ClearProgramCache());
+          clear_finished.fetch_add(1, std::memory_order_release);
+        }
+      } catch (...) {
+        record_error();
+      }
+    });
+    enqueue_thread.join();
+    clear_thread.join();
+    if (error) std::rethrow_exception(error);
+    CHECK(enqueue_started.load() == kIterations);
+    CHECK(clear_finished.load() == kIterations);
+    auto output = lmflow::vk::EnqueueUnary(input, kScaleSpv, words, "main",
+                                           &params, sizeof params);
+    CHECK(output.valid());
   }
 
   // 5) 统一内存路径被真正走到(ARM 与软件实现都是如此);独显则应走 staging。

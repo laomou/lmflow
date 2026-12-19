@@ -34,6 +34,7 @@ enum class FailPoint {
   kCreateDescriptorPool,
   kMissingCounterValueEntryPoint,
   kMissingWaitSemaphoresEntryPoint,
+  kDeviceWaitIdle,
 };
 
 enum class Event {
@@ -48,6 +49,14 @@ enum class Event {
   kDestroyCommandPool,
   kCreateDescriptorPool,
   kDestroyDescriptorPool,
+  kCreateShaderModule,
+  kDestroyShaderModule,
+  kCreateDescriptorSetLayout,
+  kDestroyDescriptorSetLayout,
+  kCreatePipelineLayout,
+  kDestroyPipelineLayout,
+  kCreatePipeline,
+  kDestroyPipeline,
 };
 
 struct Counts {
@@ -66,6 +75,14 @@ struct Counts {
   int descriptor_pool_create_calls = 0;
   int descriptor_pool_create = 0;
   int descriptor_pool_destroy = 0;
+  int shader_module_create = 0;
+  int shader_module_destroy = 0;
+  int descriptor_set_layout_create = 0;
+  int descriptor_set_layout_destroy = 0;
+  int pipeline_layout_create = 0;
+  int pipeline_layout_destroy = 0;
+  int pipeline_create = 0;
+  int pipeline_destroy = 0;
   int proc_addr_calls = 0;
 };
 
@@ -81,6 +98,14 @@ constexpr uintptr_t kFakeSemaphore = 5;
 constexpr uintptr_t kFakeCommandPool = 6;
 constexpr uintptr_t kFakeDescriptorPool = 7;
 constexpr uintptr_t kFakeProcAddr = 8;
+uintptr_t g_next_shader_module = 100;
+uintptr_t g_next_descriptor_set_layout = 200;
+uintptr_t g_next_pipeline_layout = 300;
+uintptr_t g_next_pipeline = 400;
+
+template <typename T> T FakeHandle(uintptr_t &next) {
+  return reinterpret_cast<T>(new uintptr_t(next++));
+}
 
 VkInstance FakeInstance() { return reinterpret_cast<VkInstance>(kFakeInstance); }
 VkPhysicalDevice FakePhysicalDevice() {
@@ -96,6 +121,18 @@ VkCommandPool FakeCommandPool() {
 }
 VkDescriptorPool FakeDescriptorPool() {
   return reinterpret_cast<VkDescriptorPool>(kFakeDescriptorPool);
+}
+VkShaderModule FakeShaderModule() {
+  return FakeHandle<VkShaderModule>(g_next_shader_module);
+}
+VkDescriptorSetLayout FakeDescriptorSetLayout() {
+  return FakeHandle<VkDescriptorSetLayout>(g_next_descriptor_set_layout);
+}
+VkPipelineLayout FakePipelineLayout() {
+  return FakeHandle<VkPipelineLayout>(g_next_pipeline_layout);
+}
+VkPipeline FakePipeline() {
+  return FakeHandle<VkPipeline>(g_next_pipeline);
 }
 
 void Record(Event event) {
@@ -134,6 +171,30 @@ void Record(Event event) {
     case Event::kDestroyDescriptorPool:
       ++g_counts.descriptor_pool_destroy;
       break;
+    case Event::kCreateShaderModule:
+      ++g_counts.shader_module_create;
+      break;
+    case Event::kDestroyShaderModule:
+      ++g_counts.shader_module_destroy;
+      break;
+    case Event::kCreateDescriptorSetLayout:
+      ++g_counts.descriptor_set_layout_create;
+      break;
+    case Event::kDestroyDescriptorSetLayout:
+      ++g_counts.descriptor_set_layout_destroy;
+      break;
+    case Event::kCreatePipelineLayout:
+      ++g_counts.pipeline_layout_create;
+      break;
+    case Event::kDestroyPipelineLayout:
+      ++g_counts.pipeline_layout_destroy;
+      break;
+    case Event::kCreatePipeline:
+      ++g_counts.pipeline_create;
+      break;
+    case Event::kDestroyPipeline:
+      ++g_counts.pipeline_destroy;
+      break;
   }
 }
 
@@ -166,6 +227,22 @@ const char *EventName(Event event) {
       return "vkCreateDescriptorPool";
     case Event::kDestroyDescriptorPool:
       return "vkDestroyDescriptorPool";
+    case Event::kCreateShaderModule:
+      return "vkCreateShaderModule";
+    case Event::kDestroyShaderModule:
+      return "vkDestroyShaderModule";
+    case Event::kCreateDescriptorSetLayout:
+      return "vkCreateDescriptorSetLayout";
+    case Event::kDestroyDescriptorSetLayout:
+      return "vkDestroyDescriptorSetLayout";
+    case Event::kCreatePipelineLayout:
+      return "vkCreatePipelineLayout";
+    case Event::kDestroyPipelineLayout:
+      return "vkDestroyPipelineLayout";
+    case Event::kCreatePipeline:
+      return "vkCreateComputePipelines";
+    case Event::kDestroyPipeline:
+      return "vkDestroyPipeline";
   }
   return "unknown";
 }
@@ -324,7 +401,7 @@ VKAPI_ATTR VkResult VKAPI_CALL
 __wrap_vkDeviceWaitIdle(VkDevice device) {
   (void)device;
   Record(Event::kDeviceWaitIdle);
-  return VK_SUCCESS;
+  return g_fail == FailPoint::kDeviceWaitIdle ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -400,6 +477,72 @@ __wrap_vkDestroyDescriptorPool(VkDevice device,
   (void)descriptor_pool;
   (void)allocator;
   Record(Event::kDestroyDescriptorPool);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+__wrap_vkCreateShaderModule(VkDevice, const VkShaderModuleCreateInfo *,
+                            const VkAllocationCallbacks *,
+                            VkShaderModule *shader_module) {
+  *shader_module = FakeShaderModule();
+  Record(Event::kCreateShaderModule);
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+__wrap_vkDestroyShaderModule(VkDevice, VkShaderModule shader_module,
+                             const VkAllocationCallbacks *) {
+  delete reinterpret_cast<uintptr_t *>(shader_module);
+  Record(Event::kDestroyShaderModule);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+__wrap_vkCreateDescriptorSetLayout(VkDevice,
+                                   const VkDescriptorSetLayoutCreateInfo *,
+                                   const VkAllocationCallbacks *,
+                                   VkDescriptorSetLayout *set_layout) {
+  *set_layout = FakeDescriptorSetLayout();
+  Record(Event::kCreateDescriptorSetLayout);
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+__wrap_vkDestroyDescriptorSetLayout(VkDevice, VkDescriptorSetLayout set_layout,
+                                    const VkAllocationCallbacks *) {
+  delete reinterpret_cast<uintptr_t *>(set_layout);
+  Record(Event::kDestroyDescriptorSetLayout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+__wrap_vkCreatePipelineLayout(VkDevice, const VkPipelineLayoutCreateInfo *,
+                              const VkAllocationCallbacks *,
+                              VkPipelineLayout *pipeline_layout) {
+  *pipeline_layout = FakePipelineLayout();
+  Record(Event::kCreatePipelineLayout);
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+__wrap_vkDestroyPipelineLayout(VkDevice, VkPipelineLayout pipeline_layout,
+                               const VkAllocationCallbacks *) {
+  delete reinterpret_cast<uintptr_t *>(pipeline_layout);
+  Record(Event::kDestroyPipelineLayout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+__wrap_vkCreateComputePipelines(VkDevice, VkPipelineCache, uint32_t,
+                                const VkComputePipelineCreateInfo *,
+                                const VkAllocationCallbacks *,
+                                VkPipeline *pipeline) {
+  *pipeline = FakePipeline();
+  Record(Event::kCreatePipeline);
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+__wrap_vkDestroyPipeline(VkDevice, VkPipeline pipeline,
+                         const VkAllocationCallbacks *) {
+  delete reinterpret_cast<uintptr_t *>(pipeline);
+  Record(Event::kDestroyPipeline);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -509,6 +652,91 @@ int TestCreateDescriptorPoolFailure() {
   return EXIT_SUCCESS;
 }
 
+int TestProgramCacheClearWaitsForDeviceAndCanRecover() {
+  Reset();
+  g_fail = FailPoint::kNone;
+  const auto &context = lmflow::vk::Context::Shared();
+  Reset();
+
+  const uint32_t spirv[] = {0x07230203, 0x00010000, 0};
+  constexpr int kPrograms = 24;
+  for (int i = 0; i < kPrograms; ++i) {
+    char entry[32];
+    std::snprintf(entry, sizeof entry, "cache_clear_%d", i);
+    static_cast<void>(context->ProgramFor(spirv, 3, entry, 0));
+  }
+  const auto before = context->program_cache_stats();
+  CHECK(before.programs == kPrograms);
+  CHECK(before.key_bytes > 0);
+
+  char first_entry[32];
+  std::snprintf(first_entry, sizeof first_entry, "cache_clear_%d", 0);
+  const VkPipeline first_pipeline =
+      context->ProgramFor(spirv, 3, first_entry, 0).pipeline;
+  const int creates_before_lookup = g_counts.pipeline_create;
+  CHECK(context->ProgramFor(spirv, 3, first_entry, 0).pipeline ==
+        first_pipeline);
+  CHECK(g_counts.pipeline_create == creates_before_lookup);
+
+  Reset();
+  const auto cleared = context->ClearProgramCache();
+  CHECK(cleared.programs == kPrograms);
+  CHECK(cleared.key_bytes == before.key_bytes);
+  CHECK(context->program_cache_stats().programs == 0);
+  CHECK(context->program_cache_stats().key_bytes == 0);
+  CHECK(g_counts.device_wait_idle == 1);
+  CHECK(g_counts.pipeline_destroy == kPrograms);
+  CHECK(g_counts.pipeline_layout_destroy == kPrograms);
+  CHECK(g_counts.descriptor_set_layout_destroy == kPrograms);
+  CHECK(g_counts.shader_module_destroy == kPrograms);
+  CHECK(!g_events.empty());
+  CHECK(g_events.front() == Event::kDeviceWaitIdle);
+  for (size_t i = 1; i < g_events.size(); ++i) {
+    CHECK(g_events[i] == Event::kDestroyPipeline ||
+          g_events[i] == Event::kDestroyPipelineLayout ||
+          g_events[i] == Event::kDestroyDescriptorSetLayout ||
+          g_events[i] == Event::kDestroyShaderModule);
+  }
+
+  // A failed device wait preserves the cache and permits a later retry.
+  static_cast<void>(context->ProgramFor(spirv, 3, "cache_clear_retry", 0));
+  const auto retained = context->program_cache_stats();
+  Reset();
+  g_fail = FailPoint::kDeviceWaitIdle;
+  const bool threw = Throws([&] { static_cast<void>(context->ClearProgramCache()); });
+  g_fail = FailPoint::kNone;
+  CHECK(threw);
+  CHECK(context->program_cache_stats().programs == retained.programs);
+  CHECK(context->program_cache_stats().key_bytes == retained.key_bytes);
+  CHECK(g_counts.device_wait_idle == 1);
+  CHECK(g_counts.pipeline_destroy == 0);
+  CHECK(g_counts.pipeline_layout_destroy == 0);
+  CHECK(g_counts.descriptor_set_layout_destroy == 0);
+  CHECK(g_counts.shader_module_destroy == 0);
+  CHECK(ExpectEvents({Event::kDeviceWaitIdle}) == EXIT_SUCCESS);
+
+  Reset();
+  const auto retried = context->ClearProgramCache();
+  CHECK(retried.programs == 1 && retried.key_bytes > 0);
+  CHECK(g_counts.device_wait_idle == 1);
+  CHECK(g_counts.pipeline_destroy == 1);
+  CHECK(g_counts.pipeline_layout_destroy == 1);
+  CHECK(g_counts.descriptor_set_layout_destroy == 1);
+  CHECK(g_counts.shader_module_destroy == 1);
+
+  Reset();
+  const VkPipeline replacement =
+      context->ProgramFor(spirv, 3, "cache_clear_retry", 0).pipeline;
+  CHECK(replacement != VK_NULL_HANDLE);
+  CHECK(g_counts.shader_module_create == 1);
+  CHECK(g_counts.descriptor_set_layout_create == 1);
+  CHECK(g_counts.pipeline_layout_create == 1);
+  CHECK(g_counts.pipeline_create == 1);
+  static_cast<void>(context->ClearProgramCache());
+  std::puts("program cache clear waits for device and recovers: ok");
+  return EXIT_SUCCESS;
+}
+
 int TestMissingTimelineEntryPoint(FailPoint fail, const char *name,
                                   int expected_proc_addr_calls) {
   Reset();
@@ -545,6 +773,7 @@ int main() {
   CHECK(TestMissingTimelineEntryPoint(FailPoint::kMissingWaitSemaphoresEntryPoint,
                                       "missing vkWaitSemaphores", 2) ==
         EXIT_SUCCESS);
-  std::puts("vulkan partial construction failure cleanup: ok");
+  CHECK(TestProgramCacheClearWaitsForDeviceAndCanRecover() == EXIT_SUCCESS);
+  std::puts("vulkan construction and program cache cleanup: ok");
   return EXIT_SUCCESS;
 }
