@@ -293,6 +293,51 @@ int main() {
     CHECK(first == again);
   }
 
+  // 6) Clear 必须等待在途 dispatch,再释放 kernel/program;随后同键可重新编译复用。
+  {
+    const std::shared_ptr<lmflow::ocl::Context>& context = lmflow::ocl::Context::Shared();
+    LMFlowBuffer source{};
+    source.data = host.data();
+    source.ndim = 1;
+    source.dtype = LMFLOW_DTYPE_F32;
+    source.shape[0] = kCount;
+    source.strides[0] = sizeof(float);
+    auto input = lmflow::ocl::Upload(context, source);
+    auto scale = [](const lmflow::ocl::Image& image) {
+      return lmflow::ocl::EnqueueUnary(
+          image, kScaleSource, "scale", [](cl_kernel kernel) {
+            const float factor = 2.0f;
+            lmflow::ocl::Check(clSetKernelArg(kernel, 2, sizeof factor, &factor),
+                               "clSetKernelArg(2)");
+          });
+    };
+
+    auto output = scale(input);
+    const auto cleared = context->ClearKernelCache();
+    CHECK(cleared.programs > 0 && cleared.kernels > 0);
+    CHECK(context->kernel_cache_stats().programs == 0);
+    CHECK(context->kernel_cache_stats().kernels == 0);
+    auto packet = lmflow::ocl::Download(output);
+    LMFlowBuffer result{};
+    CHECK(packet.AsBuffer(&result));
+    CHECK(result.ndim == 1 && result.shape[0] == kCount);
+    const float* values = static_cast<const float*>(result.data);
+    for (int64_t i = 0; i < kCount; ++i) {
+      CHECK(values[i] == static_cast<float>(i) * 2.0f);
+    }
+
+    auto again = scale(input);
+    auto packet_again = lmflow::ocl::Download(again);
+    LMFlowBuffer result_again{};
+    CHECK(packet_again.AsBuffer(&result_again));
+    const float* values_again = static_cast<const float*>(result_again.data);
+    for (int64_t i = 0; i < kCount; ++i) {
+      CHECK(values_again[i] == static_cast<float>(i) * 2.0f);
+    }
+    CHECK(context->kernel_cache_stats().programs == 1);
+    CHECK(context->kernel_cache_stats().kernels == 1);
+  }
+
   std::fprintf(stderr, "lmflow_opencl_test: all checks passed\n");
   return EXIT_SUCCESS;
 }

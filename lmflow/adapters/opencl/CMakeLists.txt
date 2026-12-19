@@ -91,6 +91,7 @@ if(LMFLOW_BUILD_OPENCL_ADAPTER AND LMFLOW_BUILD_TESTS
       "LINKER:--wrap=clReleaseKernel"
       "LINKER:--wrap=clSetKernelArg"
       "LINKER:--wrap=clEnqueueNDRangeKernel"
+      "LINKER:--wrap=clFinish"
       "LINKER:--wrap=clReleaseEvent"
       "LINKER:--wrap=clEnqueueMapBuffer"
       "LINKER:--wrap=clEnqueueUnmapMemObject")

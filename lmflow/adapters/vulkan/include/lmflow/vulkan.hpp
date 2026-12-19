@@ -586,9 +586,15 @@ class Context {
     VkPipeline pipeline = VK_NULL_HANDLE;
   };
 
+  struct ProgramCacheStats {
+    size_t programs = 0;
+    size_t key_bytes = 0;
+  };
+
   /// 取一个编译好的 compute pipeline;按 (SPIR-V, entry, push 常量大小) 缓存。
   ///
   /// 缓存在进程级上下文里,所以图重建会命中,不会重复建 pipeline(毫秒级)。
+  /// 返回的 Program 引用由缓存拥有;调用 ClearProgramCache 后不得再使用先前取得的引用。
   const Program& ProgramFor(const uint32_t* spirv, size_t spirv_words, const std::string& entry,
                            uint32_t push_constant_bytes) {
     std::lock_guard<std::mutex> guard(cache_mutex_);
@@ -657,6 +663,28 @@ class Context {
     return inserted.first->second;
   }
 
+  /// 返回进程级 pipeline 缓存的当前规模。key_bytes 是 SPIR-V/入口名等主机副本,不是设备显存估算。
+  ProgramCacheStats program_cache_stats() const {
+    std::lock_guard<std::mutex> guard(cache_mutex_);
+    ProgramCacheStats stats;
+    stats.programs = programs_.size();
+    for (const auto& entry : programs_) stats.key_bytes += entry.first.size();
+    return stats;
+  }
+
+  /// 释放全部 pipeline 缓存,供长生命周期宿主在可同步点回收资源。
+  ///
+  /// 先阻止 adapter 的新 submit,并 vkDeviceWaitIdle 等待在途工作完成,再销毁 pipeline;
+  /// 因此 adapter 自己的 Enqueue 可以安全地与 Clear 并发。Clear 返回后,所有先前由
+  /// ProgramFor 返回的引用均失效。直接使用这些引用或 queue 的外部调用方必须在 Clear 前
+  /// 自行完成并同步;不得从持有 submit_mutex_ 的 submit/dispatch 回调里调用。
+  ProgramCacheStats ClearProgramCache() {
+    std::lock_guard<std::mutex> submit_guard(submit_mutex_);
+    Check(vkDeviceWaitIdle(device_), "vkDeviceWaitIdle");
+    std::lock_guard<std::mutex> cache_guard(cache_mutex_);
+    return ClearProgramCacheLocked();
+  }
+
   /// 只分配命令缓冲(拷贝类提交不需要 descriptor set)。调用方须持有 submit_mutex()。
   void AllocateCommandLocked(VkCommandBuffer* command_buffer) {
     *command_buffer = VK_NULL_HANDLE;
@@ -672,6 +700,15 @@ class Context {
   }
 
  private:
+  ProgramCacheStats ClearProgramCacheLocked() noexcept {
+    ProgramCacheStats stats;
+    stats.programs = programs_.size();
+    for (const auto& entry : programs_) stats.key_bytes += entry.first.size();
+    for (auto& entry : programs_) DestroyProgram(entry.second);
+    programs_.clear();
+    return stats;
+  }
+
   size_t FindAvailableDescriptorPoolLocked() const {
     for (size_t i = 0; i < descriptor_pools_.size(); ++i) {
       if (!descriptor_pools_[i].retired &&
@@ -857,6 +894,7 @@ class Context {
   void Destroy() noexcept {
     if (device_) {
       vkDeviceWaitIdle(device_);
+      (void)ClearProgramCacheLocked();
       ReclaimUpTo(UINT64_MAX);
       // ReclaimUpTo 刚把所有过期 buffer 归还了两个池;设备已 idle,这里把池清空销毁。
       for (const BufferSlot& slot : staging_pool_.slots) DestroySlot(slot);
@@ -868,13 +906,6 @@ class Context {
       // 正常路径上映射已随对应显存释放;这里兜底清理构造失败或宿主泄漏留下的映射,
       // 保证 vkDestroyDevice 之前没有仍处于 mapped 状态的 VkDeviceMemory。
       while (!mapped_memory_.empty()) UnmapMemory(mapped_memory_.begin()->first);
-      for (auto& entry : programs_) {
-        vkDestroyPipeline(device_, entry.second.pipeline, nullptr);
-        vkDestroyPipelineLayout(device_, entry.second.pipeline_layout, nullptr);
-        vkDestroyDescriptorSetLayout(device_, entry.second.set_layout, nullptr);
-        vkDestroyShaderModule(device_, entry.second.module, nullptr);
-      }
-      programs_.clear();
       for (const auto& pool : descriptor_pools_) {
         if (pool.handle) vkDestroyDescriptorPool(device_, pool.handle, nullptr);
       }
@@ -1112,7 +1143,7 @@ class Context {
     return {pool.allocations, pool.reuses, pool.slots.size(), pool.bytes};
   }
   std::mutex submit_mutex_;
-  std::mutex cache_mutex_;
+  mutable std::mutex cache_mutex_;
   /// 受 mapping_mutex_ 保护;与 submit_mutex_ 的锁序固定为 mapping_mutex_ -> mapped.mutex,
   /// 反向路径不存在,因此 DestroySlot 在 submit_mutex_ 内解除映射不会形成环。
   std::mutex mapping_mutex_;
@@ -1911,15 +1942,14 @@ inline Image Enqueue(const Image& input, const DispatchSpec& spec, const uint32_
   detail::ValidateStorageBufferRange(static_cast<VkDeviceSize>(output.byte_size()), storage_limit,
                                      "Enqueue output");
 
-  const Context::Program& program =
-      context->ProgramFor(spirv, spirv_words, entry, push_constant_bytes);
-
   uint64_t signalled = 0;
   VkCommandBuffer command_buffer = VK_NULL_HANDLE;
   VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
   VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
   {
     std::lock_guard<std::mutex> guard(context->submit_mutex());
+    const Context::Program& program =
+        context->ProgramFor(spirv, spirv_words, entry, push_constant_bytes);
     context->ReclaimCompletedLocked();
     context->AllocateLocked(program.set_layout, &command_buffer, &descriptor_set, &descriptor_pool);
     auto dispatch_cleanup = detail::MakeScopeGuard(

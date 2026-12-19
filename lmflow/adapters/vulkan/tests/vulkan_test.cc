@@ -434,6 +434,47 @@ int main() {
     CHECK(first.pipeline != VK_NULL_HANDLE);
   }
 
+  // 5) Clear 必须等待在途 dispatch,再销毁 pipeline;随后同键可重新创建复用。
+  {
+    const std::shared_ptr<lmflow::vk::Context>& context = lmflow::vk::Context::Shared();
+    LMFlowBuffer source{};
+    source.data = host.data();
+    source.ndim = 1;
+    source.dtype = LMFLOW_DTYPE_F32;
+    source.shape[0] = kCount;
+    source.strides[0] = sizeof(float);
+    auto input = lmflow::vk::Upload(context, source);
+    const size_t words = sizeof kScaleSpv / sizeof kScaleSpv[0];
+    ScaleParams params{2.0f, static_cast<uint32_t>(kCount)};
+    auto scale = [&](const lmflow::vk::Image& image) {
+      return lmflow::vk::EnqueueUnary(image, kScaleSpv, words, "main", &params,
+                                      sizeof params);
+    };
+
+    auto output = scale(input);
+    const auto cleared = context->ClearProgramCache();
+    CHECK(cleared.programs > 0 && cleared.key_bytes > 0);
+    CHECK(context->program_cache_stats().programs == 0);
+    auto packet = lmflow::vk::Download(output);
+    LMFlowBuffer result{};
+    CHECK(packet.AsBuffer(&result));
+    CHECK(result.ndim == 1 && result.shape[0] == kCount);
+    const float* values = static_cast<const float*>(result.data);
+    for (int64_t i = 0; i < kCount; ++i) {
+      CHECK(values[i] == static_cast<float>(i) * 2.0f);
+    }
+
+    auto again = scale(input);
+    auto packet_again = lmflow::vk::Download(again);
+    LMFlowBuffer result_again{};
+    CHECK(packet_again.AsBuffer(&result_again));
+    const float* values_again = static_cast<const float*>(result_again.data);
+    for (int64_t i = 0; i < kCount; ++i) {
+      CHECK(values_again[i] == static_cast<float>(i) * 2.0f);
+    }
+    CHECK(context->program_cache_stats().programs == 1);
+  }
+
   // 5) 统一内存路径被真正走到(ARM 与软件实现都是如此);独显则应走 staging。
   {
     const std::shared_ptr<lmflow::vk::Context>& context = lmflow::vk::Context::Shared();

@@ -125,7 +125,15 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
       "LINKER:--wrap=vkCreateCommandPool"
       "LINKER:--wrap=vkDestroyCommandPool"
       "LINKER:--wrap=vkCreateDescriptorPool"
-      "LINKER:--wrap=vkDestroyDescriptorPool")
+      "LINKER:--wrap=vkDestroyDescriptorPool"
+      "LINKER:--wrap=vkCreateShaderModule"
+      "LINKER:--wrap=vkDestroyShaderModule"
+      "LINKER:--wrap=vkCreateDescriptorSetLayout"
+      "LINKER:--wrap=vkDestroyDescriptorSetLayout"
+      "LINKER:--wrap=vkCreatePipelineLayout"
+      "LINKER:--wrap=vkDestroyPipelineLayout"
+      "LINKER:--wrap=vkCreateComputePipelines"
+      "LINKER:--wrap=vkDestroyPipeline")
     add_test(NAME lmflow_vulkan_construction_failure_test
       COMMAND lmflow_vulkan_construction_failure_test)
 
