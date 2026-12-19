@@ -78,12 +78,12 @@
 | 34 | **运行统计分级**(`stats: off/basic/full`,默认 `basic`);`watchdog_ms > 0` 或 `trace_capacity > 0` 时强制 `full` | `basic` 保留状态、错误、吞吐、队列与背压等低成本诊断；`full` 再启用每次回调计时、百分位、CoW 和执行器耗时；`off` 仅保留调度正确性必需状态。这样默认不再为每次 `process` 支付两次 `Instant::now()`，又不制造 Cargo feature / ABI 变体。旧 `stats_timing: true/false` 分别兼容为 `full/basic`。watchdog 与逐次调用 trace 都依赖单次耗时，故都会强制 `full` 并说明是哪一个触发的。 |
 | 35 | **`max_in_flight == 1`(默认)时跳过按序重排的 BTreeMap;`flush_staging` 不再为整批产出建临时 `Vec`** | perf 采样(非估算)显示:`pending_flush: BTreeMap` 的每次调用插入+删除、以及 `flush_staging` 的临时 `Vec<OutputBatch>`,连带 malloc/free 共占约 13.5%。而 `max_in_flight == 1` 时同一时刻只有一次调用在飞,`seq` 必然等于 `next_flush_seq` —— 重排缓冲纯属白做,可直接接手。`dispatch` 只读 packets,故签名改 `&[Packet]`:图输入口的 `send` 不再为单包 `vec![pkt]` 分配,`staging` 的缓冲清空后放回、容量复用(不再 `finish_grow`)。实测每跳边际 279 → **236 ns**;`remove_leaf_kv` / `SpecFromIterNested` / `finish_grow` 三项从 2.96% / 1.93% / 1.13% 归零,malloc/free 总量 13.5% → 7.5% |
 | 36 | **`try_claim` 每个输入口只拿一次队列锁** | 原先每口把**同一把**队列锁拿 3 次:`front_ts`(读队首 ts)、`pop_front`、`queue_len`(算 `inputs_done`)。合成一个临界区。安全性来自 ADR #30:**只有 `try_claim` 与 fixed_size/反馈队列的 destructive dispatch 会 pop,且两者全程持 `sched`**;dispatch 遵循 consumer `sched` → `queue`,与认领互斥,故队首稳定。其余队列只 push(追加尾部、不动队首);`inputs_done` 那处也无差别 —— 它要求 `input_closed`,而关流后不再有 push、长度已稳定。实测每跳边际 236 → **213 ns**(pool1 -7%)。三个分支(正向口 / 反馈口 / 批处理)都合了。`readiness()` 里还有一次(它要跨口算就绪),没并 —— 要把观察值带出来会引入耦合、收益仅 ~20 ns,不值 |
-| 37 | **节点级 `on_error: abort\|skip`**,默认 `abort` | 长跑实时管线里一帧坏数据不该杀掉整条流水线,而原先任何一次算子失败都终止全图。`skip` 只丢那一个包并**推进下游边界**(不推进就把一帧错误升级成整图卡死);复用「无产出也要推进边界」那条既有路径,不新写机制。有损行为绝不静默:计入 `errors` + WARN(指数退避)。**只有两个值**——不设单独的 `log`,因为 `skip` 本身一定计数并打日志。定位:能在算子内处理的就在算子内处理(返回成功不产出),`skip` 专治**管不到**的失败(契约校验、panic / C++ 异常、第三方算子)。**只管逐包失败**:`Open` / `Close` 的一次性生命周期失败不受此策略影响(打不开就该让 `start()` 失败,而非空转着每帧报错) |
+| 37 | **节点级 `on_error: abort\|skip`**,默认 `abort` | 长跑实时管线里一帧坏数据不该杀掉整条流水线,而原先任何一次算子失败都终止全图。`skip` 只丢那一个包并**推进下游边界**(不推进就把一帧错误升级成整图卡死);复用「无产出也要推进边界」那条既有路径,不新写机制。有损行为绝不静默:计入 `errors` + WARN(指数退避)。**只有两个值**——不设单独的 `log`,因为 `skip` 本身一定计数并打日志。定位:能在算子内处理的就在算子内处理(返回成功不产出),`skip` 专治**管不到**的失败(契约校验、panic / C++ 异常、第三方算子)。**只管逐包失败**:`Initialize` / `BeginRun` 的一次性启动失败不受此策略影响(初始化失败就该让 `start()` 失败,而非空转着每帧报错);`EndRun` / `Shutdown` 属于清理,失败进入独立 cleanup report |
 | 38 | **声明式源定速 `rate: N`(Hz)** | 源本要么内核自己写 sleep、要么灌爆下游。`rate` 让定速变成一行 YAML。当前实现把下一次 Source 调用放入执行器的延迟队列，worker 用同一 `Condvar` 定时唤醒，不为每次等待创建线程，也不在 worker 内 sleep。按本次实际开始时刻计算剩余周期，避免累积漂移 |
-| 39 | **`reset` 保留算子实例的复位重跑** | 每会话重建图 + 重跑 `open`(重载模型)是实打实的开销。reset 复用已 open 的算子跑下一轮。安全靠「静止相」:要求 `Terminated + is_idle`(与 Drop/start 同依据),故 `&self` + 内部可变即可无并发复位 —— **不用 `Arc::get_mut`**(Poller 也持 `Arc<GraphInner>`,宿主留着 poller 时拿不到独占)。不碰线程池(worker 随图存活、park 着复用)。`epoch` 不 reset(只是诊断基准)。最易漏:`Edge::last_sent`(单调性)、`GraphShared` 的 error(无现成清除路径)、`input_bounds` 回 `pre_stream` 而非 `done` |
+| 39 | **`reset` 保留算子实例的复位重跑**(v5 生命周期) | 每会话重建图 + 重跑 `Initialize`(重载模型)是实打实的开销。reset 复用已初始化的实例,只重跑 `BeginRun` / `EndRun`;安全靠静止相和 Run Admission 先关闭旧代数入口、排空租约,再复位运行期状态。不碰线程池。最易漏:`Edge::last_sent`、首个主错误/终止原因/cleanup report、`input_bounds` 回 `pre_stream`、存活 waiter 计数 |
 | 40 | **F16 用自写的软件转换**,不用 `_Float16`、不用 F16C / NEON 内建 | F16 是移动端推理的标准张量 dtype,而张量前处理组此前遇 F16 直接报错 —— 在最相关的场景里用不了。选软件转换的理由:`_Float16` 不是所有目标编译器都有(**MSVC 没有可移植的 half 类型**),内建指令要按架构分派 + 运行期探测;而前处理不在最内层推理热路径上,这点成本换来「任意编译器 / 架构上逐位一致」是值得的 —— 且正因不依赖编译器,舍入行为才**能被测试钉死**。舍入取 IEEE 默认(就近、平局取偶);`double → half` **直接从 double 位模式做、不经 float 中转**,否则会双重舍入(极少数入参偏 1 ulp)。见 §5.3 |
 | 41 | **`batch` 多输入口 = `capacity` 个「对齐元组」**,而非「各口各自数够 `capacity` 个」 | 后者实现最省事,但会把 0 号口的第 k 个与 1 号口的第 k 个配成一对,而它们未必是同一帧 —— 图像批与掩码批就此错位,**且不报任何错**。静默的错误配对是本项目明确拒绝的失败模式,故一批 = 把 `sync` 的对齐连续跑 `capacity` 轮,**各口取数允许不同**(`input_count(i)` 本就按口计数,算子侧零改动)。不足一批只在**所有正向口都关闭**后才刷(否则是过早切批)。实现上就绪期快照时间戳前缀 + 算好每口取数,认领期照计划弹出 —— **每口仍只拿一次队列锁**,ADR #36 未破。见 §7.10 |
-| 42 | **类型契约做两级校验:静态可证的建图期拒绝,ANY 边保留运行期检查;算子输出也必须兑现契约** | producer output 与 consumer input 都声明具体类型且不同,无需等首包即可判错,故建图失败;任一侧为 ANY 时真实类型仍由包决定,继续逐包检查。输出契约不能只拿来推导下游:否则直接连 graph output 的错误包无人检查,故 process / close 的 staging 在 dispatch 前统一验证。Rust 自定义跨语言类型用 unsafe trait `InteropType` 把 ABI 承诺集中到实现处;任意 id 的 `new_interop` 降为 unsafe 且禁止伪装成内建类型 |
+| 42 | **类型契约做两级校验:静态可证的建图期拒绝,ANY 边保留运行期检查;算子输出也必须兑现契约** | producer output 与 consumer input 都声明具体类型且不同,无需等首包即可判错,故建图失败;任一侧为 ANY 时真实类型仍由包决定,继续逐包检查。输出契约不能只拿来推导下游:否则直接连 graph output 的错误包无人检查,故 process / end_run 等所有可能产出阶段的 staging 在 dispatch 前统一验证。Rust 自定义跨语言类型用 unsafe trait `InteropType` 把 ABI 承诺集中到实现处;任意 id 的 `new_interop` 降为 unsafe 且禁止伪装成内建类型 |
 | 43 | **自定义类型身份从裸 `type_id` 收紧为 `(稳定名,size,align)` 描述符** | 仅比较 64 位哈希无法发现碰撞,也无法发现两侧用同一稳定名却声明了不同布局。`lmflow_register_type_descriptor` 对完全相同的重复注册幂等,但同 id 异名、同名异 id、同名同 id 异布局都立即失败；三期进一步删除 name-only 注册，并强制 `id == lmflow_type_id(稳定名)`，不再允许名字与数值身份各自声明。C++ `Packet::Make<T>` / `Contract::InputSet<T>` / `OutputSet<T>` 自动注册,Rust `InteropType` 自动注册。已注册固定布局的 Foreign payload 会按 `size` 纳入字节水位;这是对象本体的浅尺寸,不包含 `std::vector` 等对象内部另行分配的堆内存 |
 | 44 | **外部 `LMFlowBuffer` 在解引用前做完整描述符校验，且本版本只接受 CPU 内存** | `device`/`flags`/`reserved` 若静默忽略，会把 GPU 指针或未来布局当 CPU 地址读；`ndim > 8` 会在切片时越界，任意 strides 的乘加也可能溢出。故 `lmflow_packet_from_buffer` 先统一验证维数、dtype、尾部零值、零 stride、数据指针和整个可寻址偏移范围，再进行连续快拷或 N 维逐元素拷贝。负 stride/非连续 CPU 视图继续支持；无法从裸指针证明真实分配大小，调用方仍须保证描述的地址范围确实可读 |
 | 45 | **外部 CPU buffer 可显式零拷贝移交所有权，释放回调绑定 owner 而非 data 指针** | 解码器、相机和张量运行时常已拥有分配，强制 `from_buffer` 再复制会造成隐性带宽成本。`lmflow_packet_adopt_buffer` 按值保存描述符，并在最后一个 Packet 引用释放时调用 `release_fn(user_data)`；单独的 `user_data` 能表达基址、池句柄或带引用计数的 owner，即使 `data` 指向负步长视图中部也可正确释放。非空描述符的基址与有效步长必须满足 dtype 自然对齐，失败不转移所有权；回调必须可在任意工作线程执行。可写且独占时 CoW 原地返回外部 strides，READONLY 或共享时复制为对齐的引擎连续缓冲 |
@@ -311,7 +311,7 @@ bool       lmflow_ctx_has_side_packet(const LMFlowContext*, const char* name);
 | Side packet | `lmflow_graph_set_side_packet` `lmflow_ctx_side_packet` `lmflow_ctx_has_side_packet` |
 | 类型描述符 | `lmflow_type_id` `lmflow_register_type_descriptor` `lmflow_type_name` `lmflow_type_size` `lmflow_type_align` |
 | 空闲 / 暂停 | `lmflow_graph_wait_until_idle` `…_timeout` `lmflow_graph_pause` `lmflow_graph_resume` |
-| 算子自我信息 | `lmflow_ctx_node_name` `…_kernel_name` `lmflow_ctx_log` `lmflow_ctx_set_error` `lmflow_ctx_close_reason` `lmflow_ctx_counter_add` |
+| 算子自我信息 | `lmflow_ctx_node_name` `…_kernel_name` `lmflow_ctx_log` `lmflow_ctx_set_error` `lmflow_ctx_termination_kind` `lmflow_ctx_counter_add` |
 | 参数(增强) | 点号路径嵌套、`lmflow_ctx_require_option_*`(必需参数)、`lmflow_ctx_option_*_array`(数组) |
 | 全局水位 | `lmflow_graph_total_queued` `…_total_queued_bytes`;YAML `max_queued_packets/bytes` |
 | 统计 | `lmflow_graph_node_stats`(`LMFlowNodeStats`,**全原子无锁**采集)、`lmflow_graph_counter_value`;YAML `watchdog_ms` |
@@ -425,7 +425,7 @@ class PyDouble(lmflow.Kernel):
     @staticmethod
     def get_contract(c):
         c.input_set_any(0); c.output_set_any(0)
-    def open(self, cc):    self.factor = cc.option_int("factor", 2)
+    def initialize(self, cc): self.factor = cc.option_int("factor", 2)
     def process(self, cc): cc.emit(0, cc.input(0).as_int() * self.factor)
 ```
 
@@ -434,7 +434,7 @@ class PyDouble(lmflow.Kernel):
 
 ### 5.2b Rust 算子(`trait Kernel`,已实现)
 
-Rust 也能一等公民地写算子:实现 `lmflow::Kernel`(`get_contract`/`open`/`process`/`close`)+
+Rust 也能一等公民地写算子:实现 `lmflow::Kernel`(`get_contract`/`initialize`/`begin_run`/`process`/`end_run`/`shutdown`)+
 运行期 `register_kernel::<T>("Name")`,YAML 用 `kernel: Name` 引用。安全的 `KernelCtx`/
 `KernelContract` 包装内部 `Context`/`Contract`(不裸调 C ABI);panic / `Err` 都被 `catch_unwind`
 兜成图错误、不穿越边界。这是**C ABI vtable 之上的糖**(和 `flow.hpp` 的 `KernelAdapter<T>` 对 C++
@@ -456,7 +456,7 @@ Rust 也能一等公民地写算子:实现 `lmflow::Kernel`(`get_contract`/`open
 |---|---|---|
 | `PassThrough` | 零拷贝直通 | `Forward` |
 | `Scale` | 参数化数值变换 | `OptionI64`、类型声明 |
-| `Sum` | 有状态累加,`Close` 输出总和 | 跨包状态、`PostStream` |
+| `Sum` | 有状态累加,`EndRun` 输出总和 | 跨包状态、`PostStream` |
 | `Split` | 1 进 2 出(扇出) | 多输出 |
 | `Zip` | 2 进 1 出 | `InputId(tag)` 按标签定位端口 |
 | `Filter` | 条件过滤 | 不 `Emit` + `SetNextTimestampBound` |
@@ -557,7 +557,7 @@ pub struct Graph {
 | `Terminated` | `wait_done*`(立即返回)、`last_error`、`dump`、`reset`、`free` |
 
 - 其它组合返回 **`LMFLOW_ERR_STATE`**(如 `start` 两次、未 `start` 就 `send`)。
-- `start` / `reset` 在**整个操作期间**(包括 `open` 等用户回调)持有图级生命周期互斥令牌。并发或重入的 `start` / `reset`,以及在 `start` 进行期间调用 `set_side_packet` / `add_poller` / `observe`,都立即返回 `LMFLOW_ERR_STATE`,不会阻塞等待。生命周期令牌独立于状态锁与调度锁,只负责生命周期互斥,不改变各 API内部的锁顺序。
+- `start` / `reset` 在**整个操作期间**(包括 `initialize` / `begin_run` 等用户回调)持有图级生命周期互斥令牌。并发或重入的 `start` / `reset`,以及在 `start` 进行期间调用 `set_side_packet` / `add_poller` / `observe`,都立即返回 `LMFLOW_ERR_STATE`,不会阻塞等待。生命周期令牌独立于状态锁与调度锁,只负责生命周期互斥,不改变各 API内部的锁顺序。
 - **`add_poller` / `observe` 必须在 `start` 之前**,否则可能丢失已产出的包。
 - **重跑已支持**(§7.13):`Terminated` 后可 `reset` 复位重跑(保留算子实例);或 `free` 释放。
 
@@ -641,7 +641,7 @@ cc.Input(0)               //        直接序号,最省事但依赖声明顺序
 
 ```rust
 struct NodeSched {
-    opened: bool, closed: bool,
+    initialized: bool, run_active: bool, close_started: bool, closed: bool,
     running: bool,   // 已有任务在跑(独占令牌,R3)
     rescan: bool,    // 运行期间又来了包 —— 跑完必须重扫,否则丢唤醒
 }
@@ -650,7 +650,7 @@ struct NodeSched {
 ```rust
 fn try_claim(node) -> bool {
     let mut s = nodes[node].sched.lock();            // R2:先 node
-    if !s.opened || s.closed { return false; }
+    if !s.initialized || !s.run_active || s.close_started || s.closed { return false; }
     if s.running { s.rescan = true; return false; }  // 合并唤醒,不重复入队
     if !inputs_ready(node) { return false; }         // 内部按需短暂锁 edge
     s.running = true; true                            // 拿到独占令牌
@@ -906,7 +906,7 @@ Graphviz 生成 SVG 的完整循环。
 
 - `close_all_inputs` → 所有图输入边标 `closed`,并唤醒其消费者(触发排空)。
 - **节点可关条件**:所有输入边 `closed` 且队列空 且 `!running`。
-  → 调算子 `close`(零锁,R1)→ 标 `closed` → 关自己所有输出边 → 递归下游。
+  → 调算子 `end_run`(零锁,R1,携带不可变终止原因)→ 标 `closed` → 关自己所有输出边 → 递归下游。最终图销毁时,所有尝试过 Initialize 的节点按逆尝试顺序各调用一次 `shutdown`。
 - 检查点:`finish(node)` 末尾 **和** 上游关流事件 —— 两处都要查,否则末尾节点可能永不关闭。
 - **终止判定**:`GraphState{ open_nodes, err }` + `Condvar`;节点关闭时 `open_nodes -= 1`,
   归零则 `notify_all`。`wait_done` 等这个条件。
@@ -948,8 +948,8 @@ Graphviz 生成 SVG 的完整循环。
 
 | 阶段 | 行为 | 为什么不适用 |
 |---|---|---|
-| `Open` 失败 | 一律 `record_error`,**`start()` 直接返回错误** | 算子连打开都没成功(如模型加载失败),它一个包也处理不了 —— `skip` 等于让图空转着每帧报错。这类**一次性生命周期失败**应当场让 `start()` 失败 |
-| `Close` 失败 | 一律 `record_error` | 那时已在关流,没有「下一个包」可跳 |
+| `Initialize` / `BeginRun` 失败 | 记录首个主错误,**`start()` 直接返回错误**;随后执行 best-effort EndRun/Shutdown | 启动失败时算子还不能可靠处理数据,不能让 `skip` 把图变成空转。清理失败不能覆盖主错误 |
+| `EndRun` / `Shutdown` 失败 | 记录到独立 `CleanupReport`,继续其余清理 | 关流或销毁时没有「下一个包」可跳;必须完成所有清理并单独报告失败 |
 
 一句话:`on_error` 管的是**逐包**失败(这一帧坏、下一帧可能好),不管**一次性的生命周期失败**
 (打不开就是打不开)。
@@ -1058,13 +1058,13 @@ nodes:
 任务由实际进入引擎阻塞接口或调用 `pump_step()` 的宿主线程执行；通常由 Python
 主线程负责推进时，Python 算子就在主线程运行，且同一张图内不会互相争抢 GIL(§8.2)。
 多个宿主线程同时进入也不会把委托任务跑并发；多个委托执行器则按轮询顺序抽取，
-避免前一个队列持续繁忙时饿死后面的队列。委托节点的 Close 与 Process 共用同一张图的
-串行令牌，因此不同委托节点也不会并发执行 Close。pump_step() 每次至多执行一个委托宿主
-回调(一个 Process 或一次 Close 尝试)；pump_steps(n) 限制的是该宿主回调数，不是墙钟
-时间，也不能抢占已经在线程池上运行的算子。Close 输出因下游容量不足而阻塞时，该次尝试
+避免前一个队列持续繁忙时饿死后面的队列。委托节点的 EndRun 与 Process 共用同一张图的
+串行令牌，因此不同委托节点也不会并发执行 EndRun。pump_step() 每次至多执行一个委托宿主
+回调(一个 Process 或一次 EndRun 尝试)；pump_steps(n) 限制的是该宿主回调数，不是墙钟
+时间，也不能抢占已经在线程池上运行的算子。EndRun 输出因下游容量不足而阻塞时，该次尝试
 仍计入一步，后续由背压恢复路径完成关闭。try_advance_closing 使用游标扫描，每次最多执行
 一个成功的关闭尝试，避免逐个关闭节点时重复全图扫描。try_advance_closing 对线程池节点仍
-可直接调用 Close(线程池允许并行)，因此纯线程池图也依赖它推进关流并进入 Terminated。
+可直接调用 EndRun(线程池允许并行)，因此纯线程池图也依赖它推进关流并进入 Terminated。
 
 ⚠ **委托任务的执行时机** —— 引擎不能凭空占用宿主线程,只能在宿主**进入引擎**时借用它。
 因此挂在 `DelegatingExecutor` 上的节点,其任务在宿主调用下列**阻塞接口**期间被抽取执行:
@@ -1255,31 +1255,27 @@ output_ports: [out]
 
 ### 7.13 重跑(reset)—— 保留算子实例的复位
 
-`Terminated` 后 `reset` 可把图复位为可再次 `start`,**保留已 open 的算子实例** —— 省掉每会话重建图 + 重跑 `open`(如重新加载模型)的开销。处理完视频 A 再处理 B,不必重建整张图。
+`Terminated` 后 `reset` 可把图复位为可再次 `start`,**保留已 Initialize 的算子实例** —— 省掉每会话重建图 + 重载模型的开销。下一轮只执行 `BeginRun → Process* → EndRun`;处理完视频 A 再处理 B,不必重建整张图。
 
-**前提**:图须 `Terminated` 且静止(`is_idle`,没有 worker 还在算子里),否则返回 `Error::State`。宿主通常先 `wait_done()`。这条静止依据与 `Drop` / `start` 用的是同一个 —— `in_flight == 0` 且 `main_queue` 空 ⇒ 没有 worker 在 `run_node` 中途,故复位无并发。
+**前提**:图须 `Terminated` 且静止(`is_idle`,没有 worker 还在算子里),否则返回 `Error::State`。reset 先关闭 Run Admission 入口,等待旧代数的 send / Poller / wait 等租约全部退出,再推进 generation 并复位运行期状态;因此旧轮阻塞中的操作不能把数据提交或消费到新一轮。活 waiter 计数由所有者释放,reset 不把仍在等待的所有权强行清零。
 
-`reset` 与 `start` 还共享图级生命周期互斥令牌,覆盖从状态检查到复位完成的整个过程;并发或重入调用立即返回 `Error::State`,不会相互等待。令牌只负责生命周期互斥,不替代静止校验,也不改变复位内部的锁顺序。
-
-**不碰线程池**:worker 随图存活、静止时都 park 在 condvar 上、`stop` 仍为 false,下一轮 `start` 直接复用;shutdown + join 只发生在 `Drop`。这也意味着 reset 不付重建线程的代价。
-
-字段分三类:
+`reset` 与 `start` 共享图级生命周期互斥令牌。**不碰线程池**:worker 随图存活、park 后复用;shutdown + join 只发生在最终销毁。
 
 | 类 | 例 | reset 动作 |
 |---|---|---|
 | 构建期常量 | 拓扑 / 端口表 / **算子实例** / executor / `on_error` / `min_period` | **不动** |
-| 运行期状态 | 队列 / 统计 / `next_seq` / `input_bounds` / `source_done` / `last_fire` / `closed` / `has_error` | **复位** |
-| 刻意保留 | `opened`(算子不重建)· `side_packets`(宿主注入的常量,不必重灌)· poller / observer(宿主复用同一句柄取下一轮输出) | 保留 |
+| 运行期状态 | 队列 / 统计 / `next_seq` / `input_bounds` / `source_done` / `last_fire` / `closed` / `has_error` / 首个主错误 / 终止原因 / cleanup report | **复位** |
+| 刻意保留 | 已 Initialize 实例 · `side_packets` · poller / observer(宿主复用同一句柄取下一轮输出) | 保留 |
 
-**最易漏的三个**(都有专门测试钉住):
+**不变量**:
 
-1. `Edge::last_sent` 必须回 `unset()` —— 否则单调性校验会拒掉下一轮从图输入口发的第一个包(时间戳通常又从小开始)。
-2. `GraphShared::{error, has_error, cancelled}` —— `record_error` 只「首因生效、不覆盖」,**没有反向清除路径**;不清则 reset 后的图带着旧错误出生,`start` 的 `try_claim` 立刻被挡回。为此新增 `reset_run_state()`。
-3. `input_bounds` 必须回 `pre_stream()`(**不是**上一轮 `close` 推到的 `done()`)—— 否则 `readiness` / 对齐会认为每个空口「已到流尾」,语义崩坏。
+1. Initialize 每实例一次;BeginRun / EndRun 每轮各一次。Initialize 的产出只在首轮发布,BeginRun / EndRun 的产出随对应轮发布。
+2. `Edge::last_sent` 回 `unset()`;`input_bounds` 回 `pre_stream()`,不能把上一轮的流尾边界带入新一轮。
+3. side packet 在任何一次成功 Initialize 后冻结(包括 reset 前后),不再接受新增、替换或删除;缺失的必需 side packet 必须在首次 Initialize 前补齐。
+4. 启动失败会执行 best-effort EndRun/Shutdown 并保持 sticky 主错误;清理失败单独进入 `CleanupReport`,不覆盖主错误。
+5. 最终销毁时,所有尝试过 Initialize 的节点按逆尝试顺序调用 Shutdown(包括 Initialize 失败的节点),且不影响其余节点的清理。
 
-`opened` 的保留由 `start` 侧配合:`start` 见 `opened == true` 就**跳过 `open`**(只重灌 side packet + 复位槽)。这正是「不重跑 open」= 不重载模型的价值所在。
-
-C ABI:`lmflow_graph_reset`;Python:`Graph.reset()`。四层同一语义。
+C ABI:`lmflow_graph_reset` / `lmflow_graph_shutdown` / `lmflow_graph_cleanup_report_json`;Python:`Graph.reset()` 与同等清理/报告接口。Graph、KernelRunner 和三种语言绑定共享同一契约。
 
 ---
 
@@ -1301,7 +1297,7 @@ pybind11 由 `third_party/pybind11` 子模块提供)。或直接走 CMake:`cmake
 class PyOffsetKernel(lmflow.Kernel):
     @staticmethod
     def get_contract(c): c.input_set_any(0); c.output_set_any(0)
-    def open(self, cc):    self.offset = cc.option_int("offset", 0)
+    def initialize(self, cc): self.offset = cc.option_int("offset", 0)
     def process(self, cc): cc.emit(0, lmflow.Packet.from_int(cc.input(0).as_int() + self.offset))
 
 with lmflow.Graph.from_yaml(CONFIG) as graph:        # with 是硬要求,见 8.3
@@ -1592,7 +1588,7 @@ lm-flow/                          仓库根
 | `pump_step` 自锁死 —— edition 2021 里 `if let` 的临时 `MutexGuard` 活到块结束,`run_node` 内再锁同一队列 | 跑 hello_world 直接挂住 | 正是 R2 锁序规则要防的情形,却被语言的临时值规则绕过;`.lock()` 结果必须先落地到局部变量 |
 | **输入槽残留引用** —— 只在下次调用开头才清,导致上游一直持着已处理完的包 | `tests/memory.rs` 的所有权记账(恰好漏 1 个) | 后果不止延迟释放:下游 CoW 永远看到引用数 ≥ 2 而**静默退化成全量拷贝** —— 正是 §3.4 警告的那条不变量失效 |
 | CoW 测试用单节点管线,覆盖不到上一条 | 修复后回看测试设计 | 不变量测试必须覆盖「最短能触发的拓扑」而非最简拓扑 |
-| `KernelInstance::open/process/close` 是 `pub` 且解引用裸指针却未标 `unsafe` | clippy `not_unsafe_ptr_arg_deref` | |
+| `KernelInstance` 的 v5 生命周期回调解引用裸指针，必须位于 unsafe 块内并保持借用不变量 | 手工审查 + clippy | |
 | `Context` 用 `Mutex` 时,持 guard 的 `&mut` 与回调内从裸指针再造的 `&mut` 构成别名 UB | 手工审查 | 改用 `UnsafeCell` + 令牌不变量 |
 | 静态算子注册对象被链接器裁剪，宿主建图时报「算子未注册」 | 外部静态 SDK consumer 不做手动注册并实际建图 | CMake targets 跨平台传播 whole-archive / force-load |
 | 「算子未注册」的报错分两处,其中一处没列出可用算子 | e2e 测试断言报错内容 | 报错要能指导用户,不只是标明失败 |
@@ -1601,7 +1597,7 @@ lm-flow/                          仓库根
 | **丢唤醒** —— `wait_for_activity` 在判空闲之后才捕获活动代数,任务恰在此间隙全部完成就白等到轮询上限(`max_in_flight` 真并行测试里表现为 55ms 假慢) | 并行测试的耗时断言 | 等待前必须先捕获代数,再 `wait_activity_since`;这是「捕获-判定-等待」三步的经典次序 |
 | **阻塞 `send` 在线程池图上误报 `WOULD_BLOCK`** —— 它只 `pump_step()`,而那只跑主线程任务;池图上恒为 false,一撞水位就报错而非背压 | 自我发掘 + `blocking_send_applies_backpressure_on_pool…` 回归测试 | 背压等待要区分「本线程能不能推」与「别的执行器还在不在跑」:池仍在跑就等排水,全图空转才算真卡死 |
 | **句柄悬空(use-after-free)** —— `LMFlowInput*/LMFlowPoller*` 原本由图槽持有、随 `lmflow_graph_free` 一起释放;Python/C++ 宿主先销毁图、后用句柄(如 `del g` 后 `inp.send`)就读已释放内存(实测挂死) | 自我发掘 + Python `del g` 复现 + `handles_stay_safe_after_graph_free` 回归 | 改为**调用方拥有**句柄:各自持一份 `Arc<GraphInner>`,`lmflow_input_free/lmflow_poller_free` 释放;图先 free 也不失效,再用只得「已结束」错误。原先的 `alive_` shared_ptr 兜底是坏的(no-op deleter,且 Python GC 看不见 C++ 引用) |
-| **C++ 算子构造抛异常穿越 FFI** —— `flow.hpp` 的 `KernelAdapter::create` 直接 `new T()`,若 T 构造函数抛异常(如打开设备失败),C++ 异常会穿越 `extern "C"` 回到 Rust(UB;catch_unwind 接不住);且引擎把 create 返回的 null 当「无状态算子」,后续 `process` 会对 null self 解引用 | 自我发掘 + `cpp/flow_hpp_test.cc`(有 bug 版实测 abort/段错误) | create 包 try/catch 失败返回 null;open/process/close 加 self 空判返回错误 —— 与 Python 端 `py_create`/`py_invoke` 的处理对齐 |
+| **C++ 算子构造抛异常穿越 FFI** —— `flow.hpp` 的 `KernelAdapter::create` 直接 `new T()`,若 T 构造函数抛异常(如打开设备失败),C++ 异常会穿越 `extern "C"` 回到 Rust(UB;catch_unwind 接不住);且引擎把 create 返回的 null 当「无状态算子」,后续 `process` 会对 null self 解引用 | 自我发掘 + `cpp/flow_hpp_test.cc`(有 bug 版实测 abort/段错误) | create 包 try/catch 失败返回 null;initialize/begin_run/process/end_run/shutdown 加 self 空判返回错误 —— 与 Python 端 `py_create`/`py_invoke` 的处理对齐 |
 | **非连续 numpy 数组静默损坏** —— `lmflow_packet_from_buffer` 号称「逐行拷贝(源可能不连续)」,实则只认倒数第二维的 stride、假定最后一维连续,于是转置 / 步长切片 / 负步长 / 3D 非连续视图全拷错 | 自我发掘 + `a.T`/`a[:,::2]` 端到端实测输出错乱 | 改为按**完整 strides** 的 N 维里程表拷贝:最后一维连续则整行拷、否则逐元素;负步长用 `.offset()` 处理。回归:`c_abi.rs from_buffer_handles_non_contiguous_strides` + Python `test_non_contiguous_ndarray_roundtrip` |
 
 ### 13.3 原策略清单

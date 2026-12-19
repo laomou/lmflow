@@ -43,9 +43,11 @@ void RegisterBufferAllocKernel() {
   static const LMFlowKernelVTable vtable{
       .create = nullptr,
       .get_contract = BufferAllocContract,
-      .open = nullptr,
+      .initialize = nullptr,
+      .begin_run = nullptr,
       .process = BufferAllocProcess,
-      .close = nullptr,
+      .end_run = nullptr,
+      .shutdown = nullptr,
       .destroy = nullptr,
   };
   static const bool registered =

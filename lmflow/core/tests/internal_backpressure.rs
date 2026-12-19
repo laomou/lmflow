@@ -31,9 +31,11 @@ mod parallel_pass_through {
             let vt = LMFlowKernelVTable {
                 create: Some(create),
                 get_contract: None,
-                open: None,
+                initialize: None,
+                begin_run: None,
                 process: Some(process),
-                close: None,
+                end_run: None,
+                shutdown: None,
                 destroy: None,
             };
             let name = CString::new("InternalBpParallelPass").unwrap();
@@ -137,7 +139,11 @@ impl Kernel for EmitOnClose {
         context.forward(0, 0)
     }
 
-    fn close(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        context: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         context.emit(0, Packet::from_i64(99).at(Timestamp(1)))
     }
 }

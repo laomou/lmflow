@@ -8,7 +8,7 @@ class RepeatedOutputRunner(lmflow.Kernel):
     def process(self, cc):
         cc.forward(0, 0)
 
-    def close(self, cc):
+    def end_run(self, cc):
         cc.emit(0, 99, ts=99)
 
 
@@ -21,6 +21,6 @@ class TestRunnerRepeated(unittest.TestCase):
                 packet = runner.try_next()
                 self.assertIsNotNone(packet)
                 self.assertEqual(packet.as_int(), value)
-            runner.close()
+            runner.end_run()
             self.assertEqual(runner.try_next().as_int(), 99)
             self.assertIsNone(runner.try_next())

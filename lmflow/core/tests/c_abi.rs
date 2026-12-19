@@ -570,7 +570,7 @@ impl Kernel for CAbiBlockingOpen {
         contract.output_type(0, type_id::I64);
     }
 
-    fn open(&mut self, _context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn begin_run(&mut self, _context: &mut KernelCtx) -> lmflow::Result<()> {
         let mut state = CABI_OPEN_STATE.lock().unwrap();
         state.0 = true;
         CABI_OPEN_CHANGED.notify_all();
@@ -723,7 +723,11 @@ impl Kernel for CAbiReentrantFreeClose {
         context.forward(0, 0)
     }
 
-    fn close(&mut self, _context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        _context: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         let graph = CABI_REENTRANT_CLOSE_GRAPH.load(Ordering::Acquire) as *mut LMFlowGraph;
         assert!(!graph.is_null());
         unsafe {
@@ -1099,9 +1103,11 @@ fn c_get_contract_failure_rejects_graph_build() {
         let vtable = LMFlowKernelVTable {
             create: None,
             get_contract: Some(c_contract_error),
-            open: None,
+            initialize: None,
+            begin_run: None,
             process: Some(c_contract_process),
-            close: None,
+            end_run: None,
+            shutdown: None,
             destroy: None,
         };
         assert_eq!(
@@ -1124,7 +1130,7 @@ input_ports: [in]
 fn abi_version_and_handshake() {
     assert_eq!(
         lmflow_abi_version(),
-        4,
+        5,
         "matches LMFLOW_ABI_VERSION in include/flow.h"
     );
 }
@@ -1193,7 +1199,7 @@ fn kernel_runner_drives_registered_kernel_through_c_abi() {
         let name = cs("CAbiI64Pass");
         let runner = lmflow_kernel_runner_new(name.as_ptr(), 1, 1);
         assert!(!runner.is_null(), "{}", last_error());
-        assert_eq!(lmflow_kernel_runner_start(runner), 0);
+        assert_eq!(lmflow_kernel_runner_initialize(runner), 0);
         assert_eq!(
             lmflow_kernel_runner_add_input(runner, 0, lmflow_packet_from_i64(12, 9)),
             0
@@ -1209,7 +1215,10 @@ fn kernel_runner_drives_registered_kernel_through_c_abi() {
         assert_eq!(*(output.payload as *const i64), 12);
         assert_eq!(output.timestamp, 9);
         lmflow_packet_drop(&mut output);
-        assert_eq!(lmflow_kernel_runner_close(runner), 0);
+        assert_eq!(
+            lmflow_kernel_runner_end_run(runner, TERMINATION_NORMAL, std::ptr::null()),
+            0
+        );
         lmflow_kernel_runner_free(runner);
     }
 }

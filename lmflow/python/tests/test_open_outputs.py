@@ -5,7 +5,7 @@ import lmflow
 
 @lmflow.kernel("InitializationOutput")
 class InitializationOutput(lmflow.Kernel):
-    def open(self, cc):
+    def initialize(self, cc):
         cc.emit(0, 42, ts=-1)
 
     def process(self, cc):

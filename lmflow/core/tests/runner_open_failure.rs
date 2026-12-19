@@ -8,6 +8,7 @@ struct Counts {
     opens: AtomicUsize,
     processes: AtomicUsize,
     closes: AtomicUsize,
+    shutdowns: AtomicUsize,
 }
 #[derive(Default)]
 struct Probe {
@@ -18,7 +19,7 @@ impl Kernel for Probe {
         c.require_side_packet("counts");
         c.output_type(0, lmflow::packet::type_id::I64);
     }
-    fn open(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+    fn initialize(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
         let counts = c
             .side_packet("counts")
             .unwrap()
@@ -44,13 +45,25 @@ impl Kernel for Probe {
             .fetch_add(1, Ordering::SeqCst);
         c.emit(0, Packet::from_i64(2))
     }
-    fn close(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        c: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         self.counts
             .as_ref()
             .unwrap()
             .closes
             .fetch_add(1, Ordering::SeqCst);
         c.emit(0, Packet::from_i64(3).at(Timestamp(1)))
+    }
+    fn shutdown(&mut self, _: &mut KernelCtx) -> lmflow::Result<()> {
+        self.counts
+            .as_ref()
+            .unwrap()
+            .shutdowns
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 fn runner() -> KernelRunner {
@@ -59,41 +72,43 @@ fn runner() -> KernelRunner {
     KernelRunner::new("RunnerOpenFailureProbe", 0, 1).unwrap()
 }
 #[test]
-fn invalid_open_output_remains_fatal_but_close_still_cleans_up_once() {
+fn invalid_initialize_output_remains_fatal_but_shutdown_still_cleans_up_once() {
     let counts = Arc::new(Counts::default());
     let mut r = runner();
     r.set_side_packet("counts", Packet::new(counts.clone()))
         .unwrap();
     r.set_options_json(r#"{"wrong_type": true}"#).unwrap();
-    let error = r.open().unwrap_err().to_string();
+    let error = r.initialize().unwrap_err().to_string();
     assert!(error.contains("type mismatch"));
-    assert_eq!(r.open().unwrap_err().to_string(), error);
+    assert_eq!(r.initialize().unwrap_err().to_string(), error);
     assert_eq!(
         r.process(vec![], Timestamp(0)).unwrap_err().to_string(),
         error
     );
-    assert_eq!(r.close().unwrap_err().to_string(), error);
-    assert_eq!(r.open().unwrap_err().to_string(), error);
+    r.end_run(lmflow::RunTermination::Normal).unwrap();
+    assert_eq!(r.initialize().unwrap_err().to_string(), error);
     assert!(r.try_output(0).unwrap().is_none());
     drop(r);
     assert_eq!(counts.opens.load(Ordering::SeqCst), 1);
     assert_eq!(counts.processes.load(Ordering::SeqCst), 0);
-    assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.closes.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.shutdowns.load(Ordering::SeqCst), 1);
 }
 #[test]
-fn drop_cleans_up_after_open_output_validation_failure() {
+fn drop_cleans_up_after_initialize_output_validation_failure() {
     let counts = Arc::new(Counts::default());
     {
         let mut r = runner();
         r.set_side_packet("counts", Packet::new(counts.clone()))
             .unwrap();
         r.set_options_json(r#"{"wrong_type": true}"#).unwrap();
-        assert!(r.open().is_err());
+        assert!(r.initialize().is_err());
     }
-    assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.closes.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.shutdowns.load(Ordering::SeqCst), 1);
 }
 #[test]
-fn failed_open_callback_cannot_be_retried_or_processed() {
+fn failed_initialize_callback_cannot_be_retried_or_processed() {
     let counts = Arc::new(Counts::default());
     let mut r = runner();
     r.set_side_packet("counts", Packet::new(counts.clone()))
@@ -101,7 +116,7 @@ fn failed_open_callback_cannot_be_retried_or_processed() {
     r.set_options_json(r#"{"fail": true}"#).unwrap();
     let error = r.process(vec![], Timestamp(0)).unwrap_err().to_string();
     assert!(error.contains("initialization failed"));
-    assert_eq!(r.open().unwrap_err().to_string(), error);
+    assert_eq!(r.initialize().unwrap_err().to_string(), error);
     assert_eq!(
         r.process(vec![], Timestamp(0)).unwrap_err().to_string(),
         error
@@ -111,25 +126,27 @@ fn failed_open_callback_cannot_be_retried_or_processed() {
     assert_eq!(counts.processes.load(Ordering::SeqCst), 0);
 }
 #[test]
-fn missing_side_packet_is_recoverable_and_successful_close_allows_reopen() {
+fn missing_side_packet_is_recoverable_and_one_initialize_allows_multiple_runs() {
     let counts = Arc::new(Counts::default());
     let mut r = runner();
     assert!(r
-        .open()
+        .initialize()
         .unwrap_err()
         .to_string()
         .contains("missing required side packet"));
     r.set_side_packet("counts", Packet::new(counts.clone()))
         .unwrap();
-    for _ in 0..2 {
-        r.open().unwrap();
+    r.initialize().unwrap();
+    for run in 0..2 {
+        r.begin_run().unwrap();
         r.process(vec![], Timestamp(0)).unwrap();
-        r.close().unwrap();
-        for expected in [1, 2, 3] {
-            assert_eq!(r.try_output(0).unwrap().unwrap().as_i64(), Some(expected));
+        r.end_run(lmflow::RunTermination::Normal).unwrap();
+        let expected: &[i64] = if run == 0 { &[1, 2, 3] } else { &[2, 3] };
+        for expected in expected {
+            assert_eq!(r.try_output(0).unwrap().unwrap().as_i64(), Some(*expected));
         }
         assert!(r.try_output(0).unwrap().is_none());
     }
-    assert_eq!(counts.opens.load(Ordering::SeqCst), 2);
+    assert_eq!(counts.opens.load(Ordering::SeqCst), 1);
     assert_eq!(counts.closes.load(Ordering::SeqCst), 2);
 }

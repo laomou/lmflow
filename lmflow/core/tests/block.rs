@@ -18,7 +18,7 @@ impl Kernel for AddOption {
         contract.output_type(0, lmflow::packet::type_id::I64);
     }
 
-    fn open(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn begin_run(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
         self.scalar = context.option_i64("scalar", 0);
         Ok(())
     }
@@ -43,7 +43,7 @@ impl Kernel for MultiplyOption {
         contract.output_type(0, lmflow::packet::type_id::I64);
     }
 
-    fn open(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn begin_run(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
         self.scalar = context.option_i64("scalar", 1);
         Ok(())
     }
@@ -124,9 +124,11 @@ output_ports: [out]
 
 #[derive(Default)]
 struct LifecycleCounts {
-    opens: [AtomicUsize; 2],
+    initializes: [AtomicUsize; 2],
+    begins: [AtomicUsize; 2],
     processes: [AtomicUsize; 2],
-    closes: [AtomicUsize; 2],
+    end_runs: [AtomicUsize; 2],
+    shutdowns: [AtomicUsize; 2],
 }
 
 #[derive(Default)]
@@ -143,7 +145,7 @@ impl Kernel for LifecycleProbe {
         contract.require_side_packet("block_counts");
     }
 
-    fn open(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn initialize(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
         self.index = context.option_i64("index", 0) as usize;
         self.delta = context.option_i64("delta", 0);
         let counts = context
@@ -151,16 +153,30 @@ impl Kernel for LifecycleProbe {
             .and_then(|packet| packet.get::<Arc<LifecycleCounts>>())
             .cloned()
             .ok_or_else(|| context.fail("block_counts side packet has wrong type"))?;
-        counts.opens[self.index].fetch_add(1, Ordering::SeqCst);
+        counts.initializes[self.index].fetch_add(1, Ordering::SeqCst);
         self.counts = Some(counts);
-        if context.option_bool("wrong_open_type", false) {
+        if context.option_bool("wrong_initialize_type", false) {
             context.emit(0, Packet::from_f64(1.0).at(Timestamp(-1)))?;
         }
-        if context.option_bool("emit_open", false) {
+        if context.option_bool("emit_initialize", false) {
             context.emit(0, Packet::from_i64(1).at(Timestamp(-1)))?;
         }
-        if context.option_bool("fail_open", false) {
-            return Err(context.fail("Block inner Open failed"));
+        if context.option_bool("fail_initialize", false) {
+            return Err(context.fail("Block inner Initialize failed"));
+        }
+        Ok(())
+    }
+
+    fn begin_run(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+        self.counts.as_ref().unwrap().begins[self.index].fetch_add(1, Ordering::SeqCst);
+        if context.option_bool("wrong_begin_type", false) {
+            context.emit(0, Packet::from_f64(1.0).at(Timestamp(-1)))?;
+        }
+        if context.option_bool("emit_begin", false) {
+            context.emit(0, Packet::from_i64(2).at(Timestamp(-1)))?;
+        }
+        if context.option_bool("fail_begin", false) {
+            return Err(context.fail("Block inner BeginRun failed"));
         }
         Ok(())
     }
@@ -174,15 +190,24 @@ impl Kernel for LifecycleProbe {
         context.emit(0, Packet::from_i64(value + self.delta))
     }
 
-    fn close(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
-        self.counts.as_ref().unwrap().closes[self.index].fetch_add(1, Ordering::SeqCst);
-        if context.option_bool("emit_close", false) {
+    fn end_run(
+        &mut self,
+        context: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
+        self.counts.as_ref().unwrap().end_runs[self.index].fetch_add(1, Ordering::SeqCst);
+        if context.option_bool("emit_end", false) {
             context.emit(
                 0,
-                Packet::from_i64(context.option_i64("close_value", 0))
-                    .at(Timestamp(context.option_i64("close_timestamp", 100))),
+                Packet::from_i64(context.option_i64("end_value", 0))
+                    .at(Timestamp(context.option_i64("end_timestamp", 100))),
             )?;
         }
+        Ok(())
+    }
+
+    fn shutdown(&mut self, _: &mut KernelCtx) -> lmflow::Result<()> {
+        self.counts.as_ref().unwrap().shutdowns[self.index].fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -204,12 +229,12 @@ nodes:
         kernel: BlockLifecycleProbe
         input_ports: [in]
         output_ports: [tmp]
-        options: {{ index: 0, delta: 1, emit_open: true, emit_close: true, close_value: 10, close_timestamp: 100 }}
+        options: {{ index: 0, delta: 1, emit_initialize: true, emit_end: true, end_value: 10, end_timestamp: 100 }}
       - name: second
         kernel: BlockLifecycleProbe
         input_ports: [tmp]
         output_ports: [out]
-        options: {{ index: 1, delta: 1, emit_close: true, close_value: 20, close_timestamp: 101, {second_options} }}
+        options: {{ index: 1, delta: 1, emit_end: true, end_value: 20, end_timestamp: 101, {second_options} }}
 input_ports: [in]
 output_ports: [out]
 "#
@@ -218,7 +243,7 @@ output_ports: [out]
 }
 
 #[test]
-fn block_shares_side_packets_and_pipelines_open_process_and_close_outputs() {
+fn block_shares_side_packets_and_pipelines_initialize_process_and_end_outputs() {
     register_lifecycle_probe();
     let counts = Arc::new(LifecycleCounts::default());
     let graph = lifecycle_graph("");
@@ -240,37 +265,44 @@ fn block_shares_side_packets_and_pipelines_open_process_and_close_outputs() {
         values.push(packet.as_i64().unwrap());
     }
     assert_eq!(values, vec![2, 5, 11, 20]);
-    assert_eq!(counts.opens[0].load(Ordering::SeqCst), 1);
-    assert_eq!(counts.opens[1].load(Ordering::SeqCst), 1);
+    assert_eq!(counts.initializes[0].load(Ordering::SeqCst), 1);
+    assert_eq!(counts.initializes[1].load(Ordering::SeqCst), 1);
+    assert_eq!(counts.begins[0].load(Ordering::SeqCst), 1);
+    assert_eq!(counts.begins[1].load(Ordering::SeqCst), 1);
     assert_eq!(counts.processes[0].load(Ordering::SeqCst), 1);
     assert_eq!(counts.processes[1].load(Ordering::SeqCst), 3);
-    assert_eq!(counts.closes[0].load(Ordering::SeqCst), 1);
-    assert_eq!(counts.closes[1].load(Ordering::SeqCst), 1);
+    assert_eq!(counts.end_runs[0].load(Ordering::SeqCst), 1);
+    assert_eq!(counts.end_runs[1].load(Ordering::SeqCst), 1);
+    drop(graph);
+    assert_eq!(counts.shutdowns[0].load(Ordering::SeqCst), 1);
+    assert_eq!(counts.shutdowns[1].load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn failed_inner_open_rolls_back_only_previously_opened_stages() {
+fn failed_inner_initialize_shuts_down_every_attempted_stage() {
     register_lifecycle_probe();
     let counts = Arc::new(LifecycleCounts::default());
-    let graph = lifecycle_graph("fail_open: true");
+    let graph = lifecycle_graph("fail_initialize: true");
     graph
         .set_side_packet("block_counts", Packet::new(counts.clone()))
         .unwrap();
     let error = graph.start().unwrap_err().to_string();
-    assert!(error.contains("Block inner Open failed"), "{error}");
+    assert!(error.contains("Block inner Initialize failed"), "{error}");
     drop(graph);
 
-    assert_eq!(counts.opens[0].load(Ordering::SeqCst), 1);
-    assert_eq!(counts.opens[1].load(Ordering::SeqCst), 1);
-    assert_eq!(counts.closes[0].load(Ordering::SeqCst), 1);
-    assert_eq!(counts.closes[1].load(Ordering::SeqCst), 0);
+    for index in 0..2 {
+        assert_eq!(counts.initializes[index].load(Ordering::SeqCst), 1);
+        assert_eq!(counts.begins[index].load(Ordering::SeqCst), 0);
+        assert_eq!(counts.end_runs[index].load(Ordering::SeqCst), 0);
+        assert_eq!(counts.shutdowns[index].load(Ordering::SeqCst), 1);
+    }
 }
 
 #[test]
-fn successful_inner_open_is_closed_when_its_output_fails_validation() {
+fn successful_inner_initialize_output_validation_failure_still_shuts_down() {
     register_lifecycle_probe();
     let counts = Arc::new(LifecycleCounts::default());
-    let graph = lifecycle_graph("wrong_open_type: true");
+    let graph = lifecycle_graph("wrong_initialize_type: true");
     graph
         .set_side_packet("block_counts", Packet::new(counts.clone()))
         .unwrap();
@@ -278,10 +310,95 @@ fn successful_inner_open_is_closed_when_its_output_fails_validation() {
     assert!(error.contains("type mismatch"), "{error}");
     drop(graph);
 
-    assert_eq!(counts.opens[0].load(Ordering::SeqCst), 1);
-    assert_eq!(counts.opens[1].load(Ordering::SeqCst), 1);
-    assert_eq!(counts.closes[0].load(Ordering::SeqCst), 1);
-    assert_eq!(counts.closes[1].load(Ordering::SeqCst), 1);
+    for index in 0..2 {
+        assert_eq!(counts.initializes[index].load(Ordering::SeqCst), 1);
+        assert_eq!(counts.begins[index].load(Ordering::SeqCst), 0);
+        assert_eq!(counts.end_runs[index].load(Ordering::SeqCst), 0);
+        assert_eq!(counts.shutdowns[index].load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn failed_inner_begin_run_ends_every_attempted_stage_then_shuts_down() {
+    register_lifecycle_probe();
+    let counts = Arc::new(LifecycleCounts::default());
+    let graph = lifecycle_graph("fail_begin: true");
+    graph
+        .set_side_packet("block_counts", Packet::new(counts.clone()))
+        .unwrap();
+    let error = graph.start().unwrap_err().to_string();
+    assert!(error.contains("Block inner BeginRun failed"), "{error}");
+    drop(graph);
+
+    for index in 0..2 {
+        assert_eq!(counts.initializes[index].load(Ordering::SeqCst), 1);
+        assert_eq!(counts.begins[index].load(Ordering::SeqCst), 1);
+        assert_eq!(counts.end_runs[index].load(Ordering::SeqCst), 1);
+        assert_eq!(counts.shutdowns[index].load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn successful_inner_begin_run_output_validation_failure_ends_every_attempt() {
+    register_lifecycle_probe();
+    let counts = Arc::new(LifecycleCounts::default());
+    let graph = lifecycle_graph("wrong_begin_type: true");
+    graph
+        .set_side_packet("block_counts", Packet::new(counts.clone()))
+        .unwrap();
+    let error = graph.start().unwrap_err().to_string();
+    assert!(error.contains("type mismatch"), "{error}");
+    drop(graph);
+
+    for index in 0..2 {
+        assert_eq!(counts.initializes[index].load(Ordering::SeqCst), 1);
+        assert_eq!(counts.begins[index].load(Ordering::SeqCst), 1);
+        assert_eq!(counts.end_runs[index].load(Ordering::SeqCst), 1);
+        assert_eq!(counts.shutdowns[index].load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn block_begin_run_output_is_emitted_again_after_reset() {
+    register_lifecycle_probe();
+    let counts = Arc::new(LifecycleCounts::default());
+    let graph = lifecycle_graph("emit_begin: true");
+    graph
+        .set_side_packet("block_counts", Packet::new(counts.clone()))
+        .unwrap();
+    let output = graph.add_poller("out").unwrap();
+    for run in 0..2 {
+        graph.start().unwrap();
+        graph
+            .input("in")
+            .unwrap()
+            .send(Packet::from_i64(3).at(Timestamp(17)))
+            .unwrap();
+        graph.close_all_inputs();
+        graph.wait_done().unwrap();
+        let mut values = Vec::new();
+        while let Some(packet) = output.next() {
+            values.push(packet.as_i64().unwrap());
+        }
+        assert_eq!(
+            values,
+            if run == 0 {
+                vec![2, 2, 5, 11, 20]
+            } else {
+                vec![2, 5, 11, 20]
+            }
+        );
+        if run == 0 {
+            graph.reset().unwrap();
+        }
+    }
+    drop(graph);
+    for index in 0..2 {
+        assert_eq!(counts.initializes[index].load(Ordering::SeqCst), 1);
+        assert_eq!(counts.begins[index].load(Ordering::SeqCst), 2);
+        assert_eq!(counts.end_runs[index].load(Ordering::SeqCst), 2);
+        assert_eq!(counts.shutdowns[index].load(Ordering::SeqCst), 1);
+    }
 }
 
 #[test]

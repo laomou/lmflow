@@ -61,7 +61,7 @@ class TDouble(lmflow.Kernel):
         c.input_set_any(0)
         c.output_set_any(0)
 
-    def open(self, cc):
+    def initialize(self, cc):
         self.factor = cc.option_int("factor", 2)
 
     def process(self, cc):
@@ -110,7 +110,7 @@ class TBoom(lmflow.Kernel):
 
 @lmflow.kernel("TNeedsOption")
 class TNeedsOption(lmflow.Kernel):
-    def open(self, cc):
+    def initialize(self, cc):
         self.scale = cc.require_option_float("scale")
 
     def process(self, cc):
@@ -151,7 +151,7 @@ class KernelRunnerTests(unittest.TestCase):
             def get_contract(c):
                 c.require_side_packet("bias")
 
-            def open(self, cc):
+            def initialize(self, cc):
                 self.factor = cc.option_int("factor", 1)
 
             def process(self, cc):
@@ -170,7 +170,7 @@ class KernelRunnerTests(unittest.TestCase):
         self.assertEqual(packet.as_int(), 23)
         self.assertEqual(packet.timestamp, 11)
         self.assertIsNone(runner.try_next())
-        runner.close()
+        runner.end_run()
 
     def test_error_paths_and_reentrant_python_threads_keep_gil_sound(self):
         @lmflow.kernel("TRunnerFail")
@@ -220,17 +220,17 @@ class TBadContractIndex(lmflow.Kernel):
 
 @lmflow.kernel("TCollect")
 class TCollect(lmflow.Kernel):
-    """有状态 + 用计数器汇报,兼测 close_reason。"""
+    """有状态 + 用计数器汇报,兼测 termination_kind。"""
 
-    def open(self, cc):
+    def begin_run(self, cc):
         self.n = 0
 
     def process(self, cc):
         self.n += 1
         cc.counter_add("collected")
 
-    def close(self, cc):
-        if cc.close_reason == lmflow.CloseReason.NORMAL:
+    def end_run(self, cc):
+        if cc.termination_kind == lmflow.TerminationKind.NORMAL:
             cc.counter_add("closed_normally")
 
 
@@ -257,7 +257,7 @@ class PyBatchSum(lmflow.Kernel):
 
 @lmflow.kernel("TYieldSource")
 class TYieldSource(lmflow.Kernel):
-    def open(self, cc):
+    def begin_run(self, cc):
         self.calls = 0
 
     def process(self, cc):
@@ -304,8 +304,8 @@ class TCloseFromCallback(lmflow.Kernel):
         else:
             CALLBACK_CLOSE_ERRORS.append("close unexpectedly succeeded")
 
-    def open(self, cc):
-        if CALLBACK_CLOSE_PHASE == "open":
+    def initialize(self, cc):
+        if CALLBACK_CLOSE_PHASE == "initialize":
             self._attempt_graph_close()
 
     def process(self, cc):
@@ -313,8 +313,8 @@ class TCloseFromCallback(lmflow.Kernel):
             self._attempt_graph_close()
         cc.forward(0, 0)
 
-    def close(self, cc):
-        if CALLBACK_CLOSE_PHASE == "close":
+    def end_run(self, cc):
+        if CALLBACK_CLOSE_PHASE == "end_run":
             self._attempt_graph_close()
 
 
@@ -2670,7 +2670,7 @@ output_ports: [out]
 class GraphCloseConcurrencyTests(unittest.TestCase):
     def _assert_callback_close_rejected(self, executor: str) -> None:
         tests_dir = os.path.dirname(os.path.abspath(__file__))
-        for phase in ("open", "process", "close"):
+        for phase in ("initialize", "process", "end_run"):
             with self.subTest(executor=executor, phase=phase):
                 script = (
                     "import sys\n"

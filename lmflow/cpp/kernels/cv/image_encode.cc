@@ -14,7 +14,7 @@ public:
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BYTES);
   }
 
-  lmflow::Status Open(lmflow::Context &cc) override {
+  lmflow::Status BeginRun(lmflow::Context &cc) override {
     const char *format = nullptr;
     LMFLOW_RET_CHECK_MSG(
         cc, cc.RequireOption("format", &format) == LMFLOW_OK,

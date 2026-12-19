@@ -18,7 +18,7 @@ impl Kernel for Issue314Source {
         c.output_type(0, crate::packet::type_id::I64);
     }
 
-    fn open(&mut self, _c: &mut KernelCtx) -> crate::Result<()> {
+    fn begin_run(&mut self, _c: &mut KernelCtx) -> crate::Result<()> {
         OPEN_CALLS.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -35,8 +35,8 @@ impl Kernel for Issue314Source {
 struct Issue314FailingSource;
 
 impl Kernel for Issue314FailingSource {
-    fn open(&mut self, c: &mut KernelCtx) -> crate::Result<()> {
-        Err(c.fail("issue314 open failure"))
+    fn initialize(&mut self, c: &mut KernelCtx) -> crate::Result<()> {
+        Err(c.fail("initialization failed"))
     }
 
     fn process(&mut self, _c: &mut KernelCtx) -> crate::Result<()> {
@@ -187,7 +187,7 @@ output_ports: [out]
     );
 
     let error = g.start().unwrap_err().to_string();
-    assert!(error.contains("issue314 open failure"), "{error}");
+    assert!(error.contains("initialization failed"), "{error}");
     assert_eq!(g.state(), State::Initialized);
     assert_eq!(PROCESS_CALLS.load(Ordering::SeqCst), 0);
     assert_no_workers(&g);
@@ -251,7 +251,7 @@ unsafe extern "C" fn drop_tracked_open_packet(ptr: *mut std::ffi::c_void) {
 struct OpenEmitterKernel;
 
 impl Kernel for OpenEmitterKernel {
-    fn open(&mut self, c: &mut KernelCtx) -> crate::Result<()> {
+    fn begin_run(&mut self, c: &mut KernelCtx) -> crate::Result<()> {
         let ptr = Box::into_raw(Box::new(99i32)) as *mut std::ffi::c_void;
         let pkt = unsafe { Packet::from_foreign(ptr, 0, Some(drop_tracked_open_packet)) }
             .at(Timestamp(0));
@@ -263,7 +263,11 @@ impl Kernel for OpenEmitterKernel {
         c.forward(0, 0)
     }
 
-    fn close(&mut self, _c: &mut KernelCtx) -> crate::Result<()> {
+    fn end_run(
+        &mut self,
+        _c: &mut KernelCtx,
+        _termination: crate::RunTermination,
+    ) -> crate::Result<()> {
         CANCEL_START_CLOSE_CALLED.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -273,7 +277,7 @@ impl Kernel for OpenEmitterKernel {
 struct BlockingSecondOpenKernel;
 
 impl Kernel for BlockingSecondOpenKernel {
-    fn open(&mut self, _c: &mut KernelCtx) -> crate::Result<()> {
+    fn begin_run(&mut self, _c: &mut KernelCtx) -> crate::Result<()> {
         let mut gate = CANCEL_START_GATE.lock().unwrap();
         gate.0 = true;
         CANCEL_START_CV.notify_all();
@@ -289,7 +293,7 @@ impl Kernel for BlockingSecondOpenKernel {
 }
 
 #[test]
-fn cancelled_start_discards_open_staging_without_invoking_close() {
+fn cancelled_start_ends_attempted_runs_and_discards_staging() {
     let _guard = TEST_LOCK.lock().unwrap();
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -340,13 +344,17 @@ output_ports: [out]
     );
     assert_eq!(
         CANCEL_START_CLOSE_CALLED.load(Ordering::SeqCst),
-        0,
-        "cancelled start must not invoke Close before teardown"
+        1,
+        "cancelled start must end the attempted run exactly once"
     );
+    assert!(matches!(
+        g.termination(),
+        Some(crate::RunTermination::Cancelled)
+    ));
     drop(g);
     assert_eq!(
         CANCEL_START_CLOSE_CALLED.load(Ordering::SeqCst),
         1,
-        "graph drop must still close already-opened nodes"
+        "graph drop must not repeat EndRun"
     );
 }

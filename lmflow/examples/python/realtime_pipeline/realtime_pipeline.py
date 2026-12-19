@@ -25,7 +25,7 @@ import lmflow
 class Normalize(lmflow.Kernel):
     """按 gain 缩放整帧。就地写进引擎分配的新缓冲 —— 零拷贝产出。"""
 
-    def open(self, cc):
+    def initialize(self, cc):
         self.gain = cc.option_float("gain", 1.0)
 
     def process(self, cc):

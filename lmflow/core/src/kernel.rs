@@ -8,6 +8,7 @@ use std::sync::{LazyLock, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::block::BlockRuntime;
 use crate::config::{parse_port_spec, RouteConfig, RouteMode};
 use crate::context::Context;
+use crate::lifecycle::RunTermination;
 use crate::runtime;
 use crate::status::{Error, Result};
 
@@ -19,9 +20,13 @@ use crate::status::{Error, Result};
 pub struct KernelVTable {
     pub create: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     pub get_contract: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
-    pub open: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    pub initialize: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    pub begin_run: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
     pub process: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
-    pub close: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    /// Immutable termination snapshot. `error` is borrowed UTF-8 for Error, null otherwise.
+    pub end_run:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const std::ffi::c_char) -> i32>,
+    pub shutdown: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
     pub destroy: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
@@ -75,11 +80,7 @@ pub(crate) fn registry_write_guard() -> RwLockWriteGuard<'static, ()> {
 static REGISTRY: LazyLock<Mutex<BTreeMap<String, KernelReg>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-pub fn register(name: &str, vtable: KernelVTable, factory: *mut c_void) -> Result<()> {
-    register_with_language(name, vtable, factory, KernelLanguage::Unknown)
-}
-
-pub fn register_with_language(
+pub fn register_kernel(
     name: &str,
     vtable: KernelVTable,
     factory: *mut c_void,
@@ -94,13 +95,13 @@ pub fn register_with_language(
         )));
     }
     let _gate = registry_write_guard();
-    let mut reg = REGISTRY.lock().expect("registry lock poisoned");
-    if reg.contains_key(name) {
+    let mut registry = REGISTRY.lock().expect("registry lock poisoned");
+    if registry.contains_key(name) {
         return Err(Error::InvalidArg(format!(
             "kernel `{name}` already registered"
         )));
     }
-    reg.insert(
+    registry.insert(
         name.to_string(),
         KernelReg {
             vtable,
@@ -109,6 +110,19 @@ pub fn register_with_language(
         },
     );
     Ok(())
+}
+
+pub fn register(name: &str, vtable: KernelVTable, factory: *mut c_void) -> Result<()> {
+    register_kernel(name, vtable, factory, KernelLanguage::Unknown)
+}
+
+pub fn register_with_language(
+    name: &str,
+    vtable: KernelVTable,
+    factory: *mut c_void,
+    language: KernelLanguage,
+) -> Result<()> {
+    register_kernel(name, vtable, factory, language)
 }
 
 /// Atomically publish a plugin's kernel and custom-type registrations.
@@ -123,12 +137,10 @@ pub fn register_plugin_batch(
         .into_iter()
         .map(|(id, name, size, align)| (id, crate::packet::TypeDescriptor { name, size, align }))
         .collect();
-
     let _gate = registry_write_guard();
     crate::packet::register_type_descriptors_with(&descriptors, || {
         let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         let mut staged_names = std::collections::BTreeSet::new();
-
         for (name, vtable, _, _) in &kernels {
             if name.is_empty() {
                 return Err(Error::InvalidArg("kernel name must not be empty".into()));
@@ -144,7 +156,6 @@ pub fn register_plugin_batch(
                 )));
             }
         }
-
         for (name, vtable, factory, language) in kernels {
             registry.insert(
                 name,
@@ -276,14 +287,7 @@ impl KernelInstance {
             .collect();
         Self {
             self_ptr: std::ptr::null_mut(),
-            vtable: KernelVTable {
-                create: None,
-                get_contract: None,
-                open: None,
-                process: None,
-                close: None,
-                destroy: None,
-            },
+            vtable: empty_table(),
             kernel_name: "__lmflow.route".into(),
             language: KernelLanguage::Rust,
             graph_id: None,
@@ -303,14 +307,7 @@ impl KernelInstance {
     pub(crate) fn create_block(runtime: BlockRuntime) -> Self {
         Self {
             self_ptr: std::ptr::null_mut(),
-            vtable: KernelVTable {
-                create: None,
-                get_contract: None,
-                open: None,
-                process: None,
-                close: None,
-                destroy: None,
-            },
+            vtable: empty_table(),
             kernel_name: "__lmflow.block".into(),
             language: KernelLanguage::Rust,
             graph_id: None,
@@ -391,17 +388,13 @@ impl KernelInstance {
         Ok(())
     }
 
-    /// 以下三者传入的 `ctx` 是 `*mut Context` 的擦除形式。
-    /// 调用期间**不持有任何引擎锁**(docs/design.md §7.0 R1)。
-    ///
+    /// Initialise instance-owned resources once for the lifetime of this KernelInstance.
     /// # Safety
-    /// `ctx` 必须是指向存活 [`crate::context::Context`] 的有效指针,且调用方持有
-    /// 本节点的**独占令牌**(docs/design.md §7.0 R3)—— 否则算子回调可能与引擎
-    /// 对同一 Context 的访问竞争。
-    pub unsafe fn open(&self, ctx: *mut c_void) -> i32 {
+    /// The caller must hold the node's exclusive invocation token.
+    pub unsafe fn initialize(&self, ctx: *mut c_void) -> i32 {
         if let Some(InternalRuntime::Block(block)) = &self.internal {
             let context = unsafe { &mut *(ctx as *mut Context) };
-            return match block.open(context) {
+            return match block.initialize(context) {
                 Ok(()) => 0,
                 Err(error) => {
                     context.set_error(&error.to_string());
@@ -409,14 +402,114 @@ impl KernelInstance {
                 }
             };
         }
-        let status = match self.vtable.open {
+        if self.internal.is_some() {
+            return 0;
+        }
+        let status = match self.vtable.initialize {
             Some(f) => unsafe { f(self.self_ptr, ctx) },
             None => 0,
         };
         unsafe { &mut *(ctx as *mut Context) }.callback_status(status)
     }
+
+    /// Begin one run after successful instance initialization.
     /// # Safety
-    /// 同 [`Self::open`]。
+    /// The caller must hold the node's exclusive invocation token.
+    pub unsafe fn begin_run(&self, ctx: *mut c_void) -> i32 {
+        if let Some(InternalRuntime::Block(block)) = &self.internal {
+            let context = unsafe { &mut *(ctx as *mut Context) };
+            return match block.begin_run(context) {
+                Ok(()) => 0,
+                Err(error) => {
+                    context.set_error(&error.to_string());
+                    -1
+                }
+            };
+        }
+        if self.internal.is_some() {
+            return 0;
+        }
+        let status = match self.vtable.begin_run {
+            Some(f) => unsafe { f(self.self_ptr, ctx) },
+            None => 0,
+        };
+        unsafe { &mut *(ctx as *mut Context) }.callback_status(status)
+    }
+
+    /// End one run with the immutable termination snapshot.
+    /// # Safety
+    /// The caller must hold the node's exclusive invocation token.
+    pub unsafe fn end_run(&self, ctx: *mut c_void, termination: &RunTermination) -> i32 {
+        if let Some(InternalRuntime::Block(block)) = &self.internal {
+            let context = unsafe { &mut *(ctx as *mut Context) };
+            context.termination_kind = termination.termination_kind();
+            return match block.end_run(context, termination.clone()) {
+                Ok(()) => 0,
+                Err(error) => {
+                    context.set_error(&error.to_string());
+                    -1
+                }
+            };
+        }
+        if self.internal.is_some() {
+            return 0;
+        }
+        let context = unsafe { &mut *(ctx as *mut Context) };
+        context.termination_kind = termination.termination_kind();
+        let error = termination.message().map(|error| {
+            std::ffi::CString::new(error)
+                .unwrap_or_else(|_| std::ffi::CString::new("invalid error text").unwrap())
+        });
+        let kind = match termination {
+            RunTermination::Normal => 0,
+            RunTermination::Error(_) => 1,
+            RunTermination::Cancelled => 2,
+        };
+        let status = match self.vtable.end_run {
+            Some(f) => unsafe {
+                f(
+                    self.self_ptr,
+                    ctx,
+                    kind,
+                    error
+                        .as_ref()
+                        .map_or(std::ptr::null(), |text| text.as_ptr()),
+                )
+            },
+            None => 0,
+        };
+        context.callback_status(status)
+    }
+
+    /// Release instance-owned resources after every run has ended.
+    /// # Safety
+    /// The caller must hold the node's exclusive invocation token.
+    pub unsafe fn shutdown(&self, ctx: *mut c_void) -> i32 {
+        if let Some(InternalRuntime::Block(block)) = &self.internal {
+            let context = unsafe { &mut *(ctx as *mut Context) };
+            return match block.shutdown(context) {
+                Ok(()) => 0,
+                Err(error) => {
+                    context.set_error(&error.to_string());
+                    -1
+                }
+            };
+        }
+        if self.internal.is_some() {
+            return 0;
+        }
+        let status = match self.vtable.shutdown {
+            Some(f) => unsafe { f(self.self_ptr, ctx) },
+            None => 0,
+        };
+        unsafe { &mut *(ctx as *mut Context) }.callback_status(status)
+    }
+
+    /// Invoke one processing callback without holding engine locks.
+    ///
+    /// # Safety
+    /// `ctx` must point to a live [`Context`] and the caller must hold the node's exclusive
+    /// invocation token.
     pub unsafe fn process(&self, ctx: *mut c_void) -> i32 {
         if let Some(internal) = &self.internal {
             let context = unsafe { &mut *(ctx as *mut Context) };
@@ -433,25 +526,6 @@ impl KernelInstance {
             };
         }
         let status = match self.vtable.process {
-            Some(f) => unsafe { f(self.self_ptr, ctx) },
-            None => 0,
-        };
-        unsafe { &mut *(ctx as *mut Context) }.callback_status(status)
-    }
-    /// # Safety
-    /// 同 [`Self::open`]。
-    pub unsafe fn close(&self, ctx: *mut c_void) -> i32 {
-        if let Some(InternalRuntime::Block(block)) = &self.internal {
-            let context = unsafe { &mut *(ctx as *mut Context) };
-            return match block.close(context) {
-                Ok(()) => 0,
-                Err(error) => {
-                    context.set_error(&error.to_string());
-                    -1
-                }
-            };
-        }
-        let status = match self.vtable.close {
             Some(f) => unsafe { f(self.self_ptr, ctx) },
             None => 0,
         };
@@ -542,6 +616,19 @@ fn route_process(route: &RouteRuntime, context: &mut Context) -> Result<()> {
         }
     } else {
         Ok(())
+    }
+}
+
+fn empty_table() -> KernelVTable {
+    KernelVTable {
+        create: None,
+        get_contract: None,
+        initialize: None,
+        begin_run: None,
+        process: None,
+        end_run: None,
+        shutdown: None,
+        destroy: None,
     }
 }
 
@@ -759,9 +846,11 @@ mod tests {
         let vt = KernelVTable {
             create: None,
             get_contract: None,
-            open: None,
+            initialize: None,
+            begin_run: None,
             process: None,
-            close: None,
+            end_run: None,
+            shutdown: None,
             destroy: None,
         };
         let err = register("__no_process__", vt, std::ptr::null_mut()).unwrap_err();
@@ -783,9 +872,11 @@ mod tests {
         KernelVTable {
             create: None,
             get_contract: None,
-            open: None,
+            initialize: None,
+            begin_run: None,
             process: Some(batch_test_process),
-            close: None,
+            end_run: None,
+            shutdown: None,
             destroy: None,
         }
     }

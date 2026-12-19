@@ -36,7 +36,11 @@ impl Kernel for BlockingCloseSink {
         Ok(())
     }
 
-    fn close(&mut self, _context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        _context: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         let gate = BLOCKING_CLOSE_GATE
             .get()
             .expect("blocking close gate must be installed");
@@ -129,7 +133,11 @@ impl Kernel for CountingCloseSink {
         Ok(())
     }
 
-    fn close(&mut self, _context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        _context: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         COUNTING_CLOSES.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -176,7 +184,11 @@ impl Kernel for ProcessCloseSink {
         Ok(())
     }
 
-    fn close(&mut self, _context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        _context: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         PROCESS_CLOSES.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -228,7 +240,11 @@ impl Kernel for CloseStarvationSink {
         Ok(())
     }
 
-    fn close(&mut self, _context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        _context: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         STARVED_CLOSES.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

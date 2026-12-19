@@ -15,7 +15,8 @@ use lmflow::kernel::{lookup, registered_names};
 use lmflow::packet::type_id;
 use lmflow::runtime::{set_log_callback, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_WARN};
 use lmflow::{
-    register_kernel, Error, Graph, Kernel, KernelContract, KernelCtx, Packet, Result, State,
+    register_kernel, Error, Graph, Kernel, KernelContract, KernelCtx, Packet, Result,
+    RunTermination, State,
 };
 use serde_json::{json, Value};
 use serde_yaml::Value as YamlValue;
@@ -50,7 +51,7 @@ fn help() -> &'static str {
        -h, --help       Show this help\n  \
        -V, --version    Show the version\n  \
        --json           Emit machine-readable JSON on stdout\n  \
-       --dot            Emit Graphviz DOT (check-config only)
+       --dot            Emit Graphviz DOT (check-config only)\n      \
 \n  \
        --               Separate LMFlow options from task key=value parameters
 \n  \
@@ -818,18 +819,27 @@ impl Kernel for FileSourceKernel {
         contract.output_type(0, type_id::I64);
     }
 
-    fn open(&mut self, cc: &mut KernelCtx) -> Result<()> {
+    fn initialize(&mut self, cc: &mut KernelCtx) -> Result<()> {
         let path = cc.option_str("path", "");
         if path.is_empty() {
             return Err(cc.fail("FileSource requires a non-empty path option"));
         }
         self.path = PathBuf::from(path);
+        Ok(())
+    }
+
+    fn begin_run(&mut self, cc: &mut KernelCtx) -> Result<()> {
         let file = File::open(&self.path)
             .map_err(|error| cc.fail(&format!("cannot open {}: {error}", self.path.display())))?;
         self.reader = Some(BufReader::new(file));
         self.line.clear();
         self.line_number = 0;
         self.records = 0;
+        Ok(())
+    }
+
+    fn end_run(&mut self, _cc: &mut KernelCtx, _termination: RunTermination) -> Result<()> {
+        self.reader = None;
         Ok(())
     }
 
@@ -884,12 +894,16 @@ impl Kernel for FileSinkKernel {
         contract.input_type(0, type_id::I64);
     }
 
-    fn open(&mut self, cc: &mut KernelCtx) -> Result<()> {
+    fn initialize(&mut self, cc: &mut KernelCtx) -> Result<()> {
         let path = cc.option_str("path", "");
         if path.is_empty() {
             return Err(cc.fail("FileSink requires a non-empty path option"));
         }
         self.path = PathBuf::from(path);
+        Ok(())
+    }
+
+    fn begin_run(&mut self, cc: &mut KernelCtx) -> Result<()> {
         let file = File::create(&self.path)
             .map_err(|error| cc.fail(&format!("cannot create {}: {error}", self.path.display())))?;
         self.writer = Some(BufWriter::new(file));
@@ -913,7 +927,7 @@ impl Kernel for FileSinkKernel {
         Ok(())
     }
 
-    fn close(&mut self, cc: &mut KernelCtx) -> Result<()> {
+    fn end_run(&mut self, cc: &mut KernelCtx, _termination: RunTermination) -> Result<()> {
         if let Some(mut writer) = self.writer.take() {
             writer.flush().map_err(|error| {
                 cc.fail(&format!("cannot flush {}: {error}", self.path.display()))

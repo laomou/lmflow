@@ -49,7 +49,7 @@ int main() {
             "a full plugin API with a bad ABI version must be rejected");
     require(g_errors == 1, "the present set_error callback must be called exactly once");
 
-    // ABI v2 callbacks are valid only during the registration entry point.
+    // ABI v3 callbacks are valid only during the registration entry point.
     api.abi_version = LMFLOW_KERNEL_PLUGIN_ABI_VERSION;
     api.register_kernel = noop_register_kernel;
     api.register_type = noop_register_type;

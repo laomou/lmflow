@@ -76,7 +76,7 @@ trace_capacity: 4096   # bounded event-ring size in entries; 0 = off (default)
 open("trace.json", "w").write(graph.to_chrome_trace())   # open in chrome://tracing or perfetto
 ```
 
-Every Open/Process/Close callback records one span; the ring drops the oldest entry when full, so memory
+Every Initialize/BeginRun/Process/EndRun/Shutdown callback records one span; the ring drops the oldest entry when full, so memory
 stays bounded — the capacity is in *entries*, and one span is 40 bytes, so 4096 entries is about 160 KB.
 Enabling it forces `stats: full` (per-call timing is required), so it is a profiling aid,
 not a steady-state production setting. The same export is available from C

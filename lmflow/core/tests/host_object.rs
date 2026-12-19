@@ -67,7 +67,11 @@ impl Kernel for HostObjectOnClose {
         Ok(())
     }
 
-    fn close(&mut self, cc: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        cc: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         let ptr = Box::into_raw(Box::new(1i64)) as *mut std::ffi::c_void;
         unsafe extern "C" fn drop_i64(p: *mut std::ffi::c_void) {
             drop(unsafe { Box::from_raw(p as *mut i64) });
@@ -219,7 +223,12 @@ fn close_output_carrying_host_object_is_rejected_before_dispatch() {
         .unwrap();
     graph.close_all_inputs();
 
-    let msg = graph.wait_done().unwrap_err().to_string();
+    graph.wait_done().unwrap();
+    let msg = graph
+        .cleanup_report()
+        .first_error()
+        .expect("close 的非法输出必须记录为 cleanup failure")
+        .to_string();
     assert!(
         msg.contains("HOST_OBJECT") && msg.contains("output port `out`"),
         "close 产出也应在派发前被拒: {msg}"

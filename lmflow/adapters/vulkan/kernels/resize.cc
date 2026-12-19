@@ -53,7 +53,7 @@ constexpr uint32_t kLocalSize = 8;
 
 /// 双线性 resize:vk::Image -> vk::Image。注册名 "VkResize"。
 ///
-/// 必需 option:`out_h`、`out_w`(缺失即在 Open 期失败,不静默走默认值)。
+/// 必需 option:`out_h`、`out_w`(缺失即在 Initialize 期失败,不静默走默认值)。
 class VkResizeKernel : public lmflow::Kernel {
  public:
   static void GetContract(lmflow::Contract& c) {
@@ -61,7 +61,7 @@ class VkResizeKernel : public lmflow::Kernel {
     c.OutputSet<lmflow::vk::Image>(0);
   }
 
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status Initialize(lmflow::Context& cc) override {
     if (cc.RequireOption("out_h", &out_h_) != LMFLOW_OK ||
         cc.RequireOption("out_w", &out_w_) != LMFLOW_OK) {
       return cc.Fail("VkResize requires integer options out_h and out_w");

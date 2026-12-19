@@ -16,7 +16,7 @@ use lmflow::ffi::LMFlowKernelVTable;
 use lmflow::runtime::last_error;
 use lmflow::status::code;
 
-const PLUGIN_ABI_VERSION: u32 = 2;
+const PLUGIN_ABI_VERSION: u32 = 3;
 
 thread_local! {
     static PLUGIN_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -64,6 +64,7 @@ struct KernelPluginApi {
         unsafe extern "C" fn(*const c_char, *const LMFlowKernelVTable, *mut c_void, u32) -> i32,
     register_type: unsafe extern "C" fn(u64, *const c_char, usize, usize) -> i32,
     set_error: unsafe extern "C" fn(*const c_char),
+    core_abi_version: unsafe extern "C" fn() -> u32,
 }
 
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
@@ -271,6 +272,21 @@ fn load_one(path: &Path) -> Result<(), String> {
                 )
             })?
     };
+    let version =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { abi_version() }))
+            .map_err(|_| {
+                format!(
+                    "kernel plugin {} panicked while reporting its ABI version",
+                    path.display()
+                )
+            })?;
+    if version != PLUGIN_ABI_VERSION {
+        return Err(format!(
+            "kernel plugin {} has ABI version {version}, incompatible with required version {PLUGIN_ABI_VERSION}",
+            path.display()
+        ));
+    }
+
     let register = unsafe {
         *library
             .get::<RegisterFn>(b"lmflow_kernel_plugin_register\0")
@@ -282,24 +298,34 @@ fn load_one(path: &Path) -> Result<(), String> {
             })?
     };
 
-    let version = unsafe { abi_version() };
-    if version != PLUGIN_ABI_VERSION {
+    // Plugin ABI and core ABI are independent. The plugin receives a host-owned marker
+    // function; no plugin-supplied symbol or version can weaken this check.
+    if lmflow::ffi::lmflow_kernel_abi_version() != lmflow::ffi::ABI_VERSION {
         return Err(format!(
-            "kernel plugin {} has ABI version {version}, expected {PLUGIN_ABI_VERSION}",
+            "kernel plugin {} requested incompatible core ABI",
             path.display()
         ));
     }
 
     last_error::take();
     PLUGIN_ERROR.with(|slot| *slot.borrow_mut() = None);
-    let api = KernelPluginApi {
-        struct_size: std::mem::size_of::<KernelPluginApi>() as u32,
-        abi_version: PLUGIN_ABI_VERSION,
-        register_kernel,
-        register_type,
-        set_error: set_plugin_error,
-    };
-    let status = unsafe { register(&api) };
+    let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let api = KernelPluginApi {
+            struct_size: std::mem::size_of::<KernelPluginApi>() as u32,
+            abi_version: PLUGIN_ABI_VERSION,
+            register_kernel,
+            register_type,
+            set_error: set_plugin_error,
+            core_abi_version: lmflow::ffi::lmflow_kernel_abi_version,
+        };
+        unsafe { register(&api) }
+    }))
+    .map_err(|_| {
+        format!(
+            "kernel plugin {} panicked during registration",
+            path.display()
+        )
+    })?;
     if status != code::OK {
         let detail = PLUGIN_ERROR.with(|slot| slot.borrow_mut().take());
         let detail = detail.or_else(|| {
@@ -316,6 +342,8 @@ fn load_one(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Version negotiation completes before the plugin registration callback or any kernel
+/// vtable callback is invoked. Every loaded DSO is retained for process lifetime.
 pub fn load_kernel_plugins() -> Result<PluginLibraries, String> {
     let paths = discover_plugin_paths()?;
     let staging_guard = StagingGuard::begin()?;
@@ -374,9 +402,11 @@ mod tests {
         let vtable = super::LMFlowKernelVTable {
             create: None,
             get_contract: None,
-            open: None,
+            initialize: None,
+            begin_run: None,
             process: Some(process),
-            close: None,
+            end_run: None,
+            shutdown: None,
             destroy: None,
         };
 
@@ -396,5 +426,205 @@ mod tests {
         assert_eq!(staged.kernels.len(), 1);
         assert_eq!(staged.types.len(), 1);
         assert!(lookup(kernel_name.to_str().unwrap()).is_none());
+    }
+
+    #[test]
+    fn plugin_batch_is_atomic_and_rolls_back_duplicates() {
+        use super::*;
+        use lmflow::kernel::lookup;
+        use lmflow::packet::type_descriptor;
+        use std::ffi::CString;
+        use std::ptr::null_mut;
+
+        unsafe extern "C" fn process(
+            _instance: *mut std::ffi::c_void,
+            _ctx: *mut lmflow::ffi::LMFlowContext,
+        ) -> i32 {
+            0
+        }
+
+        let vtable = LMFlowKernelVTable {
+            create: None,
+            get_contract: None,
+            initialize: None,
+            begin_run: None,
+            process: Some(process),
+            end_run: None,
+            shutdown: None,
+            destroy: None,
+        };
+        let first = CString::new("__cli_atomic_first__").unwrap();
+        let second = CString::new("__cli_atomic_second__").unwrap();
+        let type_name = CString::new("lmflow.test.CliAtomicBatch").unwrap();
+        let type_id = lmflow::packet::fnv1a_type_id(type_name.to_str().unwrap());
+
+        let guard = StagingGuard::begin().unwrap();
+        for name in [&first, &second] {
+            assert_eq!(
+                unsafe { register_kernel(name.as_ptr(), &vtable, null_mut(), 4) },
+                code::OK
+            );
+        }
+        assert_eq!(
+            unsafe { register_type(type_id, type_name.as_ptr(), 8, 8) },
+            code::OK
+        );
+        assert!(lookup(first.to_str().unwrap()).is_none());
+        assert!(lookup(second.to_str().unwrap()).is_none());
+        let staged = guard.finish();
+        assert_eq!(staged.kernels.len(), 2);
+        assert_eq!(staged.types.len(), 1);
+
+        lmflow::ffi::register_plugin_batch(staged.kernels.clone(), staged.types.clone()).unwrap();
+        assert!(lookup(first.to_str().unwrap()).is_some());
+        assert!(lookup(second.to_str().unwrap()).is_some());
+        assert!(type_descriptor(type_id).is_some());
+
+        let rollback_new = CString::new("__cli_atomic_rollback_new__").unwrap();
+        let rollback_type = CString::new("lmflow.test.CliRollbackBatch").unwrap();
+        let rollback_type_id = lmflow::packet::fnv1a_type_id(rollback_type.to_str().unwrap());
+        assert!(lmflow::ffi::register_plugin_batch(
+            vec![
+                (rollback_new.to_str().unwrap().into(), vtable, null_mut(), 4),
+                (first.to_str().unwrap().into(), vtable, null_mut(), 4),
+            ],
+            vec![(
+                rollback_type_id,
+                rollback_type.to_str().unwrap().into(),
+                8,
+                8
+            )],
+        )
+        .is_err());
+        assert!(
+            lookup(first.to_str().unwrap()).is_some(),
+            "existing registration must survive rollback"
+        );
+        assert!(lookup(rollback_new.to_str().unwrap()).is_none());
+        assert!(type_descriptor(rollback_type_id).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c_abi3_plugin_loads_and_failed_load_keeps_dso() {
+        use super::*;
+        use lmflow::kernel::lookup;
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        fn compile_plugin(name: &str, source: &str) -> PathBuf {
+            let nonce =
+                std::process::id() as u64 * 1_000_003 + NEXT.fetch_add(1, Ordering::Relaxed);
+            let directory = std::env::temp_dir().join(format!("lmflow-plugin-test-{name}-{nonce}"));
+            fs::create_dir_all(&directory).unwrap();
+            let source_path = directory.join("plugin.c");
+            let output = directory.join(if cfg!(target_os = "macos") {
+                "plugin.dylib"
+            } else {
+                "plugin.so"
+            });
+            fs::write(&source_path, source).unwrap();
+            let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../include");
+            let status = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+                .arg("-shared")
+                .arg("-fPIC")
+                .arg("-std=c11")
+                .arg(source_path)
+                .arg(format!("-I{}", include.display()))
+                .arg("-o")
+                .arg(&output)
+                .status()
+                .expect("system C compiler is required for plugin ABI tests");
+            assert!(status.success(), "C plugin compilation failed");
+            assert_eq!(output.parent(), Some(directory.as_path()));
+            output
+        }
+
+        let prefix = r#"
+#include "lmflow/flow.h"
+#include "lmflow/plugin.h"
+static LMFlowStatus process(void *self, LMFlowContext *ctx) { (void)self; (void)ctx; return LMFLOW_OK; }
+static LMFlowKernelVTable v5 = { NULL, NULL, NULL, NULL, process, NULL, NULL, NULL };
+"#;
+        let success_source = format!(
+            r#"{prefix}
+uint32_t lmflow_kernel_plugin_abi_version(void) {{ return LMFLOW_KERNEL_PLUGIN_ABI_VERSION; }}
+LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {{
+  if (api == NULL || api->struct_size < sizeof(*api) || api->abi_version != 3 ||
+      api->core_abi_version == NULL || api->core_abi_version() != LMFLOW_ABI_VERSION) return LMFLOW_ERR_ABI;
+  if (api->register_kernel("c-plugin-loaded-first", &v5, NULL, LMFLOW_KERNEL_LANGUAGE_C) != LMFLOW_OK) return LMFLOW_ERR_INVALID_ARG;
+  if (api->register_kernel("c-plugin-loaded-second", &v5, NULL, LMFLOW_KERNEL_LANGUAGE_C) != LMFLOW_OK) return LMFLOW_ERR_INVALID_ARG;
+  return LMFLOW_OK;
+}}
+"#
+        );
+        let loaded = compile_plugin("success", &success_source);
+        let success_guard = StagingGuard::begin().unwrap();
+        load_one(&loaded).unwrap();
+        assert!(lookup("c-plugin-loaded-first").is_none());
+        assert!(lookup("c-plugin-loaded-second").is_none());
+        let staged = success_guard.finish();
+        lmflow::ffi::register_plugin_batch(staged.kernels, staged.types).unwrap();
+        assert!(lookup("c-plugin-loaded-first").is_some());
+        assert!(lookup("c-plugin-loaded-second").is_some());
+
+        let failed_source = format!(
+            r#"{prefix}
+uint32_t lmflow_kernel_plugin_abi_version(void) {{ return LMFLOW_KERNEL_PLUGIN_ABI_VERSION; }}
+uint32_t retained_probe(void) {{ return 417u; }}
+LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {{
+  if (api->register_kernel("c-plugin-failed-staged", &v5, NULL, LMFLOW_KERNEL_LANGUAGE_C) != LMFLOW_OK) return LMFLOW_ERR_INVALID_ARG;
+  return LMFLOW_ERR_KERNEL;
+}}
+"#
+        );
+        let failed = compile_plugin("failed", &failed_source);
+        let failed_guard = StagingGuard::begin().unwrap();
+        assert!(load_one(&failed).is_err());
+        drop(failed_guard);
+        assert!(
+            lookup("c-plugin-failed-staged").is_none(),
+            "failed batch must be invisible"
+        );
+        let libraries = PLUGIN_MANAGER.get().unwrap().lock().unwrap();
+        let library = libraries.libraries.iter().find_map(|library| unsafe {
+            library
+                .get::<unsafe extern "C" fn() -> u32>(b"retained_probe\0")
+                .ok()
+        });
+        let probe = *library.expect("failed plugin DSO must remain retained");
+        assert_eq!(unsafe { probe() }, 417);
+        drop(libraries);
+
+        let old_source = r#"
+#include "lmflow/flow.h"
+#include "lmflow/plugin.h"
+uint32_t lmflow_kernel_plugin_abi_version(void) { return 2u; }
+static int register_calls;
+int retained_register_calls(void) { return register_calls; }
+LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {
+  (void)api;
+  ++register_calls;
+  return LMFLOW_OK;
+}
+"#;
+        let old = compile_plugin("old", old_source);
+        let error = load_one(&old).unwrap_err();
+        assert!(
+            error.contains("incompatible with required version 3"),
+            "{error}"
+        );
+        let libraries = PLUGIN_MANAGER.get().unwrap().lock().unwrap();
+        let calls = libraries.libraries.iter().find_map(|library| unsafe {
+            library
+                .get::<unsafe extern "C" fn() -> i32>(b"retained_register_calls\0")
+                .ok()
+        });
+        assert_eq!(
+            unsafe { (*calls.expect("rejected DSO is retained"))() },
+            0,
+            "ABI 3 loading must reject an old plugin before its register callback"
+        );
     }
 }

@@ -145,7 +145,7 @@ fn check_outputs(ctx: &Context, types: &[u64]) -> Result<()> {
 
 /// Complete callback validation before the driver publishes any output. A
 /// callback failure takes precedence over invalid output and drops partial work.
-/// The raw status remains available to track a successful Open's Close obligation.
+/// The raw status remains available to track a successful Initialize's EndRun/Shutdown obligation.
 pub(crate) fn finish(ctx: &mut Context, types: &[u64], status: i32) -> Result<()> {
     let result = if status != 0 {
         Err(ctx.take_error(status))

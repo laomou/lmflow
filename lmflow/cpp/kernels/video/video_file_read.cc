@@ -10,7 +10,7 @@ class VideoFileReadKernel : public lmflow::Kernel {
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BYTES);
   }
 
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
     const char* path = nullptr;
     if (cc.RequireOption("path", &path) != LMFLOW_OK || !path || !*path)
       return cc.Fail("options.path is required for VideoFileRead");

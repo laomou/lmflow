@@ -30,12 +30,12 @@ class TestFfmpegKernels(unittest.TestCase):
         packet.set_metadata("audio.sample_format", "f32")
 
         encoder = lmflow.KernelRunner("AudioEncode", options={"format": "mp3"})
-        encoder.start()
+        encoder.begin_run()
         try:
             encoder.add_input(0, packet, ts=0)
             encoder.process(0)
         finally:
-            encoder.close()
+            encoder.end_run()
         encoded = encoder.try_next()
         self.assertIsNotNone(encoded)
         compressed = encoded.as_bytes()
@@ -44,12 +44,12 @@ class TestFfmpegKernels(unittest.TestCase):
                          compressed[1] & 0xE0 == 0xE0))
 
         decoder = lmflow.KernelRunner("AudioDecode", options={"format": "mp3"})
-        decoder.start()
+        decoder.begin_run()
         try:
             decoder.add_input(0, compressed, ts=0)
             decoder.process(0)
         finally:
-            decoder.close()
+            decoder.end_run()
         decoded = []
         while True:
             output = decoder.try_next()
@@ -74,7 +74,7 @@ class TestFfmpegKernels(unittest.TestCase):
         for codec in ("h264", "h265"):
             with self.subTest(codec=codec):
                 encoder = lmflow.KernelRunner("VideoEncode", options={"format": codec})
-                encoder.start()
+                encoder.begin_run()
                 try:
                     for ts, frame in enumerate(frames):
                         packet = lmflow.Packet.from_numpy(frame, ts=ts)
@@ -86,7 +86,7 @@ class TestFfmpegKernels(unittest.TestCase):
                         encoder.add_input(0, packet, ts=ts)
                         encoder.process(ts)
                 finally:
-                    encoder.close()
+                    encoder.end_run()
                 encoded = encoder.try_next()
                 self.assertIsNotNone(encoded)
                 compressed = encoded.as_bytes()
@@ -94,12 +94,12 @@ class TestFfmpegKernels(unittest.TestCase):
                 self.assertIn(b"ftyp", compressed[:32])
 
                 decoder = lmflow.KernelRunner("VideoDecode", options={"format": codec})
-                decoder.start()
+                decoder.begin_run()
                 try:
                     decoder.add_input(0, compressed, ts=0)
                     decoder.process(0)
                 finally:
-                    decoder.close()
+                    decoder.end_run()
                 decoded = []
                 while True:
                     output = decoder.try_next()

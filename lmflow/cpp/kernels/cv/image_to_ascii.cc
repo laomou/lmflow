@@ -16,7 +16,7 @@ class ImageToAsciiKernel : public lmflow::Kernel {
     c.OutputSetBuiltin(0, LMFLOW_TYPE_STR);
   }
 
-  lmflow::Status Open(lmflow::Context &cc) override {
+  lmflow::Status BeginRun(lmflow::Context &cc) override {
     width_ = cc.OptionI64("width", 80);
     if (width_ <= 0 || width_ > 512)
       return cc.Fail("ImageToAscii options.width must be in [1, 512]");

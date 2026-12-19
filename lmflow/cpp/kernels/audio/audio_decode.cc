@@ -11,7 +11,7 @@ class AudioDecodeKernel : public lmflow::Kernel {
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
 
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
     const char* format = nullptr;
     if (cc.RequireOption("format", &format) != LMFLOW_OK || !format || !*format)
       return cc.Fail("AudioDecode requires option format");

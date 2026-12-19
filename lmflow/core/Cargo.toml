@@ -27,6 +27,9 @@ serde_json = "1"
 [dev-dependencies]
 # 仅基准用(不进发布库/wheel)。
 criterion = { version = "0.5", features = ["html_reports"] }
+# Genuine C implementation of the public ABI; never linked into the staticlib.
+# Uses the system C toolchain directly so the test adds no registry dependencies.
+lmflow-c-abi-fixture = { path = "tests/c-abi-fixture" }
 
 [[bench]]
 name = "dispatch"

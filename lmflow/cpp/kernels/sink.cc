@@ -17,7 +17,7 @@ class SinkKernel : public lmflow::Kernel {
     ++count_;
     return lmflow::Status::Ok();
   }
-  lmflow::Status Close(lmflow::Context& cc) override {
+  lmflow::Status EndRun(lmflow::Context& cc) override {
     char buf[64];
     snprintf(buf, sizeof(buf), "processed %lld packets in total", static_cast<long long>(count_));
     cc.LogInfo(buf);

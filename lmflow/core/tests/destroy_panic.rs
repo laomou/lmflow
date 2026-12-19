@@ -21,7 +21,11 @@ impl Kernel for PanicDrop {
     fn process(&mut self, _: &mut KernelCtx) -> lmflow::Result<()> {
         Ok(())
     }
-    fn close(&mut self, _: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        _: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         CLOSES.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -83,7 +87,7 @@ fn rust_kernel_destructor_panic_does_not_abort_host() {
         match mode {
             0 => {
                 let mut runner = KernelRunner::new("DestroyPanicProbe", 0, 0).unwrap();
-                runner.open().unwrap();
+                runner.initialize().unwrap();
                 drop(runner);
             }
             1 => {
@@ -101,13 +105,13 @@ fn rust_kernel_destructor_panic_does_not_abort_host() {
                 let name = std::ffi::CString::new("DestroyPanicProbe").unwrap();
                 let runner = lmflow_kernel_runner_new(name.as_ptr(), 0, 0);
                 assert!(!runner.is_null());
-                assert_eq!(lmflow_kernel_runner_start(runner), 0);
+                assert_eq!(lmflow_kernel_runner_initialize(runner), 0);
                 lmflow_kernel_runner_free(runner);
             },
             _ => {
                 let result = std::panic::catch_unwind(|| {
                     let mut runner = KernelRunner::new("DestroyPanicProbe", 0, 0).unwrap();
-                    runner.open().unwrap();
+                    runner.initialize().unwrap();
                     panic!("host failure before runner destruction");
                 });
                 assert!(result.is_err());
@@ -115,7 +119,7 @@ fn rust_kernel_destructor_panic_does_not_abort_host() {
         }
         assert_eq!(DESTROYS.load(Ordering::SeqCst), mode + 1);
         assert_eq!(FIELDS.load(Ordering::SeqCst), mode + 1);
-        assert_eq!(CLOSES.load(Ordering::SeqCst), mode + 1);
+        assert_eq!(CLOSES.load(Ordering::SeqCst), usize::from(mode >= 1));
         assert_eq!(WARNINGS.load(Ordering::SeqCst), mode + 1);
     }
     lmflow::runtime::set_log_callback(None, std::ptr::null_mut());

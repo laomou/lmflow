@@ -115,17 +115,26 @@ output_ports: [out]
         // input_ts 要么是流内数值,要么是哨兵名字 —— 不能是贴着 i64::MIN/MAX 的天文数字。
         let ts = &e["args"]["input_ts"];
         if let Some(n) = ts.as_i64() {
-            assert!(
-                n > i64::MIN + 3 && n < i64::MAX - 3,
-                "流内时间戳不该是哨兵原值: {e}"
-            );
+            let phase = e["cat"].as_str().unwrap();
+            if phase == "initialize" || phase == "begin_run" {
+                assert_eq!(
+                    n,
+                    Timestamp::min().0,
+                    "生命周期阶段从首个合法流时间开始: {e}"
+                );
+            } else {
+                assert!(
+                    n > i64::MIN + 3 && n < i64::MAX - 3,
+                    "流内时间戳不该是哨兵原值: {e}"
+                );
+            }
         } else {
             assert!(ts.is_string(), "input_ts 应为数值或哨兵名: {e}");
         }
     }
 
-    // PR 声称 Open/Process/Close 三个阶段都记 —— 这里把它钉住。
-    for want in ["open", "process", "close"] {
+    // 实例初始化与每轮 BeginRun/Process/EndRun 都必须留下 trace。
+    for want in ["initialize", "begin_run", "process", "end_run"] {
         assert!(
             phases.contains(want),
             "应记到 {want} 阶段, 实际只有 {phases:?}"

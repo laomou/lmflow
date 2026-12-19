@@ -1,29 +1,7 @@
 //! Single-kernel test harness shared by Rust, C++ and Python hosts.
 //!
-//! Unlike [`crate::Graph`], this harness does not parse YAML or create an executor.
-//! It drives one registered kernel directly through its contract and lifecycle.
-//!
-//! All lifecycle methods move output into the queue without retaining another
-//! payload reference. Read Open, Process and Close output through `try_output`;
-//! `process`, `process_pending` and `close` return only `Result<()>`.
-//!
-//! Contract validation and callback-output validation match Graph, including on
-//! any-type ports. Missing side packets can be supplied before retrying Open;
-//! callback and output-validation failures in Open remain sticky.
-//!
-//! ```no_run
-//! use lmflow::{KernelRunner, Packet, Result, Timestamp};
-//!
-//! fn run_one(runner: &mut KernelRunner, input: Packet) -> Result<Vec<Packet>> {
-//!     runner.process(vec![Some(input)], Timestamp(0))?;
-//!     runner.close()?;
-//!     let mut output = Vec::new();
-//!     while let Some(packet) = runner.try_output(0)? {
-//!         output.push(packet);
-//!     }
-//!     Ok(output)
-//! }
-//! ```
+//! The runner drives the same instance/run lifecycle as Graph: Initialize once, BeginRun before
+//! each session, EndRun with one immutable termination reason, and Shutdown at final teardown.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -32,6 +10,7 @@ use std::sync::Arc;
 use crate::config::GraphConfig;
 use crate::context::{Context, Options};
 use crate::kernel::{Contract, KernelInstance, PortTable};
+use crate::lifecycle::{CleanupPhase, CleanupReport, RunTermination};
 use crate::packet::Packet;
 use crate::runtime::GraphShared;
 use crate::status::{Error, Result};
@@ -41,8 +20,10 @@ pub struct KernelRunner {
     kernel: KernelInstance,
     contract: Contract,
     context: Context,
-    opened: bool,
-    open_error: Option<Error>,
+    initialized: bool,
+    run_active: bool,
+    shutdown: bool,
+    lifecycle_error: Option<Error>,
     pending_inputs: Vec<Option<Packet>>,
     outputs: Vec<VecDeque<Packet>>,
 }
@@ -91,8 +72,10 @@ impl KernelRunner {
             kernel,
             contract,
             context,
-            opened: false,
-            open_error: None,
+            initialized: false,
+            run_active: false,
+            shutdown: false,
+            lifecycle_error: None,
             pending_inputs: (0..input_ports).map(|_| None).collect(),
             outputs: (0..output_ports).map(|_| VecDeque::new()).collect(),
         })
@@ -102,10 +85,18 @@ impl KernelRunner {
         &self.contract
     }
 
+    pub fn termination(&self) -> Option<RunTermination> {
+        self.context.shared.termination()
+    }
+
+    pub fn cleanup_report(&self) -> crate::lifecycle::CleanupReport {
+        self.context.shared.cleanup_report()
+    }
+
     pub fn set_options_json(&mut self, json: &str) -> Result<()> {
-        if self.opened {
+        if self.initialized {
             return Err(Error::State(
-                "kernel runner options must be set before open".into(),
+                "kernel runner options must be set before initialize".into(),
             ));
         }
         let value: serde_yaml::Value = serde_json::from_str(json)
@@ -115,20 +106,26 @@ impl KernelRunner {
     }
 
     pub fn set_side_packet(&mut self, name: &str, packet: Packet) -> Result<()> {
-        if self.opened {
+        if self.initialized {
             return Err(Error::State(
-                "kernel runner side packets must be set before open".into(),
+                "kernel runner side packets must be set before initialize".into(),
             ));
         }
         Arc::make_mut(&mut self.context.side_packets).insert(name.into(), packet);
         Ok(())
     }
 
-    pub fn open(&mut self) -> Result<()> {
-        if let Some(error) = &self.open_error {
+    /// Initialize instance-owned resources exactly once.
+    pub fn initialize(&mut self) -> Result<()> {
+        if let Some(error) = &self.lifecycle_error {
             return Err(error.clone());
         }
-        if self.opened {
+        if self.shutdown {
+            return Err(Error::State(
+                "kernel runner is shut down; build a new runner".into(),
+            ));
+        }
+        if self.initialized {
             return Ok(());
         }
         for name in &self.contract.required_side_packets {
@@ -139,25 +136,59 @@ impl KernelRunner {
             }
         }
         self.context.reset();
-        self.context.input_ts = Timestamp::unstarted();
-        let status = unsafe { self.kernel.open(&mut self.context as *mut _ as *mut c_void) };
-        // A successful callback still needs Close for cleanup if its outputs
-        // fail validation. Keep that obligation separate from usable Open state.
-        self.opened = status == 0;
+        self.context.input_ts = Timestamp::min();
+        let status = unsafe {
+            self.kernel
+                .initialize(&mut self.context as *mut _ as *mut c_void)
+        };
         if let Err(error) =
             crate::invocation::finish(&mut self.context, &self.contract.output_types, status)
         {
-            self.open_error = Some(error.clone());
+            self.lifecycle_error = Some(error.clone());
+            self.initialized = true;
+            self.pending_inputs.fill(None);
+            let _ = self.shutdown();
             return Err(error);
         }
+        self.initialized = true;
         self.enqueue_staging();
         Ok(())
     }
 
-    /// Process inputs and move output into the queue without retaining a second
-    /// packet reference. Read Open, Process and Close output via [Self::try_output].
+    /// Begin one run. Repeated calls while the run is active are idempotent.
+    pub fn begin_run(&mut self) -> Result<()> {
+        self.initialize()?;
+        if let Some(error) = &self.lifecycle_error {
+            return Err(error.clone());
+        }
+        if self.run_active {
+            return Ok(());
+        }
+        self.context.reset();
+        self.context.input_ts = Timestamp::min();
+        let status = unsafe {
+            self.kernel
+                .begin_run(&mut self.context as *mut _ as *mut c_void)
+        };
+        if let Err(error) =
+            crate::invocation::finish(&mut self.context, &self.contract.output_types, status)
+        {
+            self.context
+                .shared
+                .claim_termination(RunTermination::Error(error.clone()));
+            self.lifecycle_error = Some(error.clone());
+            let _ = self.end_run(RunTermination::Error(error.clone()));
+            let _ = self.shutdown();
+            return Err(error);
+        }
+        self.run_active = true;
+        self.enqueue_staging();
+        Ok(())
+    }
+
+    /// Process inputs and move output into the queue without retaining a second packet reference.
     pub fn process(&mut self, inputs: Vec<Option<Packet>>, timestamp: Timestamp) -> Result<()> {
-        self.open()?;
+        self.begin_run()?;
         if inputs.len() != self.context.inputs.len() {
             return Err(Error::InvalidArg(format!(
                 "kernel runner expected {} inputs, got {}",
@@ -183,7 +214,6 @@ impl KernelRunner {
             crate::invocation::check_inputs(&self.context, &self.contract.input_types)
         {
             self.context.clear_inputs();
-            // Host-supplied inputs remain argument errors on the runner interface.
             return Err(match error {
                 Error::Kernel(message) => Error::InvalidArg(message),
                 other => other,
@@ -193,8 +223,6 @@ impl KernelRunner {
             self.kernel
                 .process(&mut self.context as *mut _ as *mut c_void)
         };
-        // Input borrows end with the callback, including error paths. Keeping
-        // them here pins consumed payloads and forces CoW on forwarded output.
         self.context.clear_inputs();
         crate::invocation::finish(&mut self.context, &self.contract.output_types, status)?;
         self.enqueue_staging();
@@ -215,8 +243,6 @@ impl KernelRunner {
         Ok(())
     }
 
-    /// Consume pending input slots and move output into the queue only.
-    /// Pending inputs are released even when Open or Process fails.
     pub fn process_pending(&mut self, timestamp: Timestamp) -> Result<()> {
         let inputs = std::mem::take(&mut self.pending_inputs);
         let result = self.process(inputs, timestamp);
@@ -231,36 +257,69 @@ impl KernelRunner {
             .map(VecDeque::pop_front)
     }
 
-    /// Close with the same `Done` activation timestamp used by Graph, collecting
-    /// any tail output carrying an explicit legal stream timestamp.
-    /// Pending, unprocessed inputs are discarded; completed output remains readable.
-    /// Tail output is moved into the queue and read via [Self::try_output].
-    pub fn close(&mut self) -> Result<()> {
-        // Discard inputs for an invocation that never ran, including before
-        // Open and on Close errors. Preserve slots for the next session.
+    /// End the active run. Cleanup failures are retained in the report and never replace the
+    /// first termination reason.
+    pub fn end_run(&mut self, termination: RunTermination) -> Result<()> {
+        let termination = self.context.shared.claim_termination(termination);
+        // Closing discards packets that have not entered Process, even when no run
+        // ever became active (or Initialize failed).
         self.pending_inputs.fill(None);
-        if !self.opened {
+        if !self.run_active {
             return Ok(());
         }
         self.context.reset();
-        self.context.close_reason = if self.open_error.is_some() {
-            crate::runtime::CLOSE_ERROR
-        } else {
-            crate::runtime::CLOSE_NORMAL
-        };
+        self.context.termination_kind = termination.termination_kind();
+        self.context.input_ts = Timestamp::done();
         let status = unsafe {
-            self.context.input_ts = Timestamp::done();
             self.kernel
-                .close(&mut self.context as *mut _ as *mut c_void)
+                .end_run(&mut self.context as *mut _ as *mut c_void, &termination)
         };
-        self.opened = false;
-        if let Some(error) = &self.open_error {
-            self.context.discard_staging();
-            return Err(error.clone());
+        self.run_active = false;
+        if let Err(error) =
+            crate::invocation::finish(&mut self.context, &self.contract.output_types, status)
+        {
+            self.context.shared.record_cleanup(
+                CleanupPhase::EndRun,
+                Some("kernel_runner"),
+                self.kernel.kernel_name(),
+                error.clone(),
+            );
+            self.enqueue_valid_staging();
+            // EndRun failures are cleanup-only: they must not poison the next run.
+            return Err(error);
         }
-        crate::invocation::finish(&mut self.context, &self.contract.output_types, status)?;
         self.enqueue_staging();
         Ok(())
+    }
+
+    /// Release instance-owned resources. Safe to call more than once.
+    pub fn shutdown(&mut self) -> Result<CleanupReport> {
+        if self.shutdown {
+            return Ok(self.cleanup_report());
+        }
+        if self.run_active {
+            let _ = self.end_run(RunTermination::Normal);
+        }
+        self.context.reset();
+        self.context.input_ts = Timestamp::done();
+        let status = unsafe {
+            self.kernel
+                .shutdown(&mut self.context as *mut _ as *mut c_void)
+        };
+        self.shutdown = true;
+        if let Err(error) =
+            crate::invocation::finish(&mut self.context, &self.contract.output_types, status)
+        {
+            self.context.shared.record_cleanup(
+                CleanupPhase::Shutdown,
+                Some("kernel_runner"),
+                self.kernel.kernel_name(),
+                error.clone(),
+            );
+        }
+        // Shutdown ends the instance, not a run: its output cannot be published.
+        self.context.discard_staging();
+        Ok(self.cleanup_report())
     }
 
     fn enqueue_staging(&mut self) {
@@ -268,10 +327,17 @@ impl KernelRunner {
             output.extend(staged.drain(..));
         }
     }
+
+    fn enqueue_valid_staging(&mut self) {
+        // finish() has already discarded invalid staged output; retain any sibling output that was
+        // validated before the failure so teardown remains observable.
+        self.enqueue_staging();
+    }
 }
 
 impl Drop for KernelRunner {
     fn drop(&mut self) {
-        let _ = self.close();
+        let _ = self.end_run(RunTermination::Normal);
+        let _ = self.shutdown();
     }
 }

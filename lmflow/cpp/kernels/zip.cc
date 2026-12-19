@@ -11,7 +11,7 @@ class ZipKernel : public lmflow::Kernel {
     c.InputSetBuiltin(1, LMFLOW_TYPE_I64);
     c.OutputSetBuiltin(0, LMFLOW_TYPE_I64);
   }
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
     // 按 tag 定位,不依赖 YAML 书写顺序 —— 端口声明形如:
     //     input_ports: ["A:left_stream", "B:right_stream"]
     // 于是不管两者谁先写、边名叫什么,LHS 永远是 tag 为 A 的那个口。

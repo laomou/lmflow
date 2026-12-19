@@ -8,6 +8,30 @@ Three artifacts ship from one version number: the `lmflow` crate on crates.io, t
 `pylmflow` wheel on PyPI (imported as `lmflow`), and the per-platform native SDK attached
 to each GitHub Release.
 
+## [Unreleased]
+
+### Changed
+
+- **V5-only kernel lifecycle and C ABI.** `LMFlowKernelVTable` now contains only
+  `create/get_contract/initialize/begin_run/process/end_run/shutdown/destroy`. Core ABI is 5 and
+  plugin ABI 3 is the sole supported plugin version. The previous C ABI v4, plugin ABI v2,
+  Rust Open/Close adapters, and dual-mode CLI path are removed. C++, Python, Graph, KernelRunner,
+  manual Block, and bundled kernels use the same explicit instance/run lifecycle.
+- **Lifecycle reporting.** Run termination is immutable; EndRun/Shutdown failures are available
+  separately through JSON cleanup reports. Owning Graph destruction performs deterministic Shutdown
+  even when caller-owned Input/Poller handles remain alive.
+
+### Fixed
+
+- **Graph reset and host-operation admission.** Reset now drains generation-scoped Input, Poller,
+  input-close, and wait-operation leases before clearing run state, so blocked Run-N operations cannot
+  submit to or consume from Run N+1. Live waiter counters are no longer zeroed during reset, and
+  input-close wakes watermark-blocked senders.
+- **Instance/run cleanup symmetry.** Graph, KernelRunner, and manual Block now initialize once per
+  instance, begin/end each run explicitly, and shut down every attempted Initialize in reverse order.
+  Primary termination is immutable; EndRun/Shutdown failures remain observable without skipping
+  best-effort cleanup. Side packets are immutable after initialization, including across reset.
+
 ## [0.5.0] — 2026-12-18
 
 ### Breaking changes

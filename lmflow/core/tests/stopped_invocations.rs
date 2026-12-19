@@ -14,7 +14,11 @@ impl Kernel for Probe {
         c.counter_add("probe.calls", 1);
         Ok(())
     }
-    fn close(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        c: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         c.counter_add("probe.closes", 1);
         Ok(())
     }

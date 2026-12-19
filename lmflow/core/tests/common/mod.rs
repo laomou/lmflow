@@ -31,7 +31,11 @@ impl Kernel for TestSink {
         Ok(())
     }
 
-    fn close(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+    fn end_run(
+        &mut self,
+        context: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
         context.counter_add("sink.closed", 1);
         Ok(())
     }

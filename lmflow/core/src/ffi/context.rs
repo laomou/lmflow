@@ -137,8 +137,8 @@ pub unsafe extern "C" fn lmflow_ctx_source_yield(c: *const LMFlowContext, delay_
     });
 }
 #[no_mangle]
-pub unsafe extern "C" fn lmflow_ctx_close_reason(c: *const LMFlowContext) -> i32 {
-    guard_val(0, || ctx_ref(c).map_or(0, |x| x.close_reason))
+pub unsafe extern "C" fn lmflow_ctx_termination_kind(c: *const LMFlowContext) -> i32 {
+    guard_val(0, || ctx_ref(c).map_or(0, |x| x.termination_kind))
 }
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_ctx_counter_add(

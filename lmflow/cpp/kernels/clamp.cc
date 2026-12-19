@@ -12,7 +12,7 @@ class ClampKernel : public lmflow::Kernel {
     c.InputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
     min_ = cc.OptionF64("min", -std::numeric_limits<double>::infinity());
     max_ = cc.OptionF64("max", std::numeric_limits<double>::infinity());
     return lmflow::Status::Ok();

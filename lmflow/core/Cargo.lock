@@ -283,10 +283,15 @@ name = "lmflow"
 version = "0.5.0"
 dependencies = [
  "criterion",
+ "lmflow-c-abi-fixture",
  "serde",
  "serde_json",
  "serde_yaml",
 ]
+
+[[package]]
+name = "lmflow-c-abi-fixture"
+version = "0.0.0"
 
 [[package]]
 name = "memchr"

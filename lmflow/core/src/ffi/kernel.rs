@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-use crate::kernel::{KernelLanguage, KernelVTable};
+use crate::kernel::KernelLanguage;
 use crate::runtime::{self};
 use crate::status::Error;
 
@@ -14,15 +14,25 @@ use super::*;
 
 // ---------------------------------------------------------------- 算子注册
 
+/// Instance/run lifecycle table for C ABI version 5.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LMFlowKernelVTable {
     pub create: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     pub get_contract: Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContract)>,
-    pub open: Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
+    pub initialize: Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
+    pub begin_run: Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
     pub process: Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
-    pub close: Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
+    /// Immutable snapshot: kind is 0 normal, 1 error, 2 cancelled; error text is borrowed UTF-8.
+    pub end_run:
+        Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext, u32, *const c_char) -> i32>,
+    pub shutdown: Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
     pub destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+#[no_mangle]
+pub extern "C" fn lmflow_kernel_abi_version() -> u32 {
+    super::ABI_VERSION
 }
 
 #[no_mangle]
@@ -65,7 +75,7 @@ unsafe fn register_kernel_impl(
     language: KernelLanguage,
 ) -> i32 {
     guard(|| {
-        let Some(n) = cstr(name) else {
+        let Some(n) = cstr(name).filter(|name| !name.is_empty()) else {
             return fail(Error::InvalidArg(
                 "kernel name is empty or not UTF-8".into(),
             ));
@@ -73,36 +83,57 @@ unsafe fn register_kernel_impl(
         if vt.is_null() {
             return fail(Error::InvalidArg(format!("kernel `{n}` vtable is null")));
         }
-        let v = &*vt;
-        // LMFlowKernelVTable 与 KernelVTable 布局相同,只是 ctx 参数的具体类型不同
-        // LMFlowKernelVTable 与 KernelVTable 的函数指针 ABI 完全相同,仅上下文参数的
-        // 具名类型不同(LMFlowContext*/LMFlowContract* ↔ void*)。显式标注转换目标类型。
+        to_status(crate::kernel::register_kernel(
+            n,
+            convert(*vt),
+            factory,
+            language,
+        ))
+    })
+}
+
+fn convert(v: LMFlowKernelVTable) -> crate::kernel::KernelVTable {
+    // SAFETY: the public and internal repr(C) tables have identical callback ABIs.
+    unsafe {
         type CtxFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+        type EndFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const c_char) -> i32;
         type ContractFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
-        let converted = KernelVTable {
+        crate::kernel::KernelVTable {
             create: v.create,
             get_contract: std::mem::transmute::<
                 Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContract)>,
                 Option<ContractFn>,
             >(v.get_contract),
-            open: std::mem::transmute::<
+            initialize: std::mem::transmute::<
                 Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
                 Option<CtxFn>,
-            >(v.open),
+            >(v.initialize),
+            begin_run: std::mem::transmute::<
+                Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
+                Option<CtxFn>,
+            >(v.begin_run),
             process: std::mem::transmute::<
                 Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
                 Option<CtxFn>,
             >(v.process),
-            close: std::mem::transmute::<
+            end_run: std::mem::transmute::<
+                Option<
+                    unsafe extern "C" fn(
+                        *mut c_void,
+                        *mut LMFlowContext,
+                        u32,
+                        *const c_char,
+                    ) -> i32,
+                >,
+                Option<EndFn>,
+            >(v.end_run),
+            shutdown: std::mem::transmute::<
                 Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
                 Option<CtxFn>,
-            >(v.close),
+            >(v.shutdown),
             destroy: v.destroy,
-        };
-        to_status(crate::kernel::register_with_language(
-            n, converted, factory, language,
-        ))
-    })
+        }
+    }
 }
 
 /// Publish a complete plugin registration batch after the loader has staged callbacks.
@@ -113,9 +144,6 @@ pub fn register_plugin_batch(
     kernels: Vec<(String, LMFlowKernelVTable, *mut c_void, u32)>,
     types: Vec<(u64, String, usize, usize)>,
 ) -> crate::status::Result<()> {
-    type CtxFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
-    type ContractFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
-
     let mut converted = Vec::with_capacity(kernels.len());
     for (name, vtable, factory, language) in kernels {
         let language = match language {
@@ -130,33 +158,8 @@ pub fn register_plugin_batch(
                 )));
             }
         };
-        // SAFETY: LMFlowKernelVTable and KernelVTable are repr(C) layouts with identical
-        // callback ABI; the opaque context/contract pointer names are the only type difference.
-        let vtable = unsafe {
-            KernelVTable {
-                create: vtable.create,
-                get_contract: std::mem::transmute::<
-                    Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContract)>,
-                    Option<ContractFn>,
-                >(vtable.get_contract),
-                open: std::mem::transmute::<
-                    Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
-                    Option<CtxFn>,
-                >(vtable.open),
-                process: std::mem::transmute::<
-                    Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
-                    Option<CtxFn>,
-                >(vtable.process),
-                close: std::mem::transmute::<
-                    Option<unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32>,
-                    Option<CtxFn>,
-                >(vtable.close),
-                destroy: vtable.destroy,
-            }
-        };
-        converted.push((name, vtable, factory, language));
+        converted.push((name, convert(vtable), factory, language));
     }
-
     crate::kernel::register_plugin_batch(converted, types)
 }
 

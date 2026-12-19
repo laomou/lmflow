@@ -29,15 +29,13 @@ class PyOffsetKernel(lmflow.Kernel):
         c.input_set_any(0)
         c.output_set_any(0)
 
-    def open(self, cc):
+    def initialize(self, cc):
         self.offset = cc.option_int("offset", 0)
 
     def process(self, cc):
         value = cc.input(0).as_int()          # 内建类型,跨语言稳定
         cc.emit(0, value + self.offset)       # 裸 int 也可,引擎自动打包
 
-    def close(self, cc):
-        pass
 
 
 # 两个节点都未指定 executor → 都归**默认执行器**(按 CPU 核数开线程的线程池)。

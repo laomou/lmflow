@@ -342,10 +342,17 @@ impl Edge {
 /// 行为与串行路径一致。
 #[derive(Debug)]
 pub(super) struct NodeSched {
+    /// Instance domain: Initialize completed successfully and Shutdown has not run.
     pub(super) opened: bool,
-    /// 已「认领关流」—— 在锁下置位,保证并发时只有一个线程会调算子的 Close。
-    /// 必须与 `closed` 分开:`closed` 表示 Close 已跑完,终止判定看它。
+    /// Initialize was attempted. A failing callback still owes Shutdown.
+    pub(super) initialize_attempted: bool,
+    /// Run domain: BeginRun completed and EndRun has not started.
+    pub(super) run_active: bool,
+    /// 已「认领关流」—— 在锁下置位,保证并发时只有一个线程会调算子的 EndRun。
+    /// 必须与 `closed` 分开:`closed` 表示 EndRun 已跑完,终止判定看它。
     pub(super) close_started: bool,
+    /// Final instance teardown has been attempted.
+    pub(super) shutdown: bool,
     pub(super) closed: bool,
     /// 已认领但尚未刷新的调用数(= 占用中的槽数)。归零方可关闭。
     pub(super) in_flight: usize,
@@ -806,7 +813,10 @@ impl NodeSched {
     pub(super) fn new(max_in_flight: usize) -> Self {
         Self {
             opened: false,
+            initialize_attempted: false,
+            run_active: false,
             close_started: false,
+            shutdown: false,
             closed: false,
             in_flight: 0,
             free_slots: (0..max_in_flight).collect(),

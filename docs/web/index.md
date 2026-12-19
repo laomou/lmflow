@@ -34,7 +34,7 @@ scheduling model, timestamp semantics, lock ordering and the ADR log — is
 |---|---|
 | `Graph` | A computation graph described in YAML; handles init, start, input-close and termination |
 | `Node` | A node in the graph, holding one kernel instance |
-| `Kernel` | User-written compute logic implementing `Open` / `Process` / `Close` |
+| `Kernel` | User-written compute logic implementing `Initialize` / `BeginRun` / `Process` / `EndRun` / `Shutdown` |
 | `Edge` / `Port` | Edges and ports connect producers to consumers by name; an edge carries a queue of timestamped packets |
 | `Packet` | An immutable shared payload plus a timestamp; cloning bumps a refcount rather than copying |
 | `Contract` | The port type contract a kernel declares in `GetContract`, validated at graph-build time |

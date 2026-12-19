@@ -28,8 +28,10 @@
 extern "C" {
 #endif
 
-#define LMFLOW_KERNEL_PLUGIN_ABI_VERSION 2u
+#define LMFLOW_KERNEL_PLUGIN_ABI_VERSION 3u
 
+/* Plugin ABI and core ABI versions are independent. core_abi_version is a host-owned marker
+ * function, not a plugin export; plugins must call it and require LMFLOW_ABI_VERSION. */
 typedef struct LMFlowKernelPluginApi {
   /* Size of this struct in bytes. Must be at least sizeof(LMFlowKernelPluginApi). */
   uint32_t struct_size;
@@ -41,6 +43,7 @@ typedef struct LMFlowKernelPluginApi {
       uint64_t type_id, const char* name, size_t size, size_t align);
   /* Optional diagnostic callback. The host copies the message during the call. */
   void (*set_error)(const char* message);
+  uint32_t (*core_abi_version)(void);
 } LMFlowKernelPluginApi;
 
 LMFLOW_PLUGIN_EXPORT uint32_t lmflow_kernel_plugin_abi_version(void);

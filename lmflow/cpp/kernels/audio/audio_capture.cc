@@ -12,7 +12,7 @@ class AudioCaptureKernel : public lmflow::Kernel {
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
 
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
     input_format_ = cc.OptionStr("input_format", lmflow::ffmpeg::DefaultAudioInputFormat());
     const char* path = nullptr;
     if (cc.RequireOption("path", &path) != LMFLOW_OK || !path || !*path)

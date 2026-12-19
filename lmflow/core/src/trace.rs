@@ -1,6 +1,6 @@
 //! 逐次调用的执行 trace:有界事件环 + Chrome Trace 导出。
 //!
-//! 默认关闭(`config.trace_capacity == 0`)。开启时,每次算子回调(Open/Process/Close)记
+//! 默认关闭(`config.trace_capacity == 0`)。开启时,每次算子回调(Initialize/BeginRun/Process/EndRun/Shutdown)记
 //! 一条 span 进有界环 —— 环满丢最旧,故内存有界。可经 [`to_chrome_trace_json`] 导出成
 //! chrome://tracing / perfetto 可读的 "Trace Event Format"(complete `"X"` 事件:含 `ts` +
 //! `dur`),从而看到「哪个节点在什么时刻、在哪个线程上跑了多久」的时间线 —— 这是聚合统计
@@ -20,17 +20,21 @@ use crate::timestamp::Timestamp;
 /// 算子回调阶段。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TracePhase {
-    Open,
+    Initialize,
+    BeginRun,
     Process,
-    Close,
+    EndRun,
+    Shutdown,
 }
 
 impl TracePhase {
     pub fn as_str(self) -> &'static str {
         match self {
-            TracePhase::Open => "open",
+            TracePhase::Initialize => "initialize",
+            TracePhase::BeginRun => "begin_run",
             TracePhase::Process => "process",
-            TracePhase::Close => "close",
+            TracePhase::EndRun => "end_run",
+            TracePhase::Shutdown => "shutdown",
         }
     }
 }
@@ -47,7 +51,7 @@ pub struct TraceEvent {
     pub start_us: i64,
     /// 本次回调时长(微秒)。
     pub dur_us: i64,
-    /// 本次激活的对齐时间戳原值。Open 阶段是 `Unstarted`、Close 阶段是 `Done`,都不是流内
+    /// 本次激活的对齐时间戳原值。Initialize/BeginRun 阶段是 `Unstarted`、EndRun/Shutdown 阶段是 `Done`,都不是流内
     /// 值 —— 导出时按名字记(见 [`to_chrome_trace_json`]),不然会是贴着 `i64::MIN/MAX` 的数。
     pub input_ts: i64,
 }
@@ -250,7 +254,7 @@ pub fn to_chrome_trace_json(events: &[TraceEvent], labels: &[(String, String)]) 
         } else {
             // 哨兵(Unset/Unstarted/PreStream/PostStream/Done…)贴着 i64::MIN/MAX,原样导出
             // 会在查看器里显示成 -9223372036854775806 这种天文数字。用 Timestamp 既有的
-            // Display 记成名字,一眼看出是哪个哨兵 —— Open/Close 阶段拿到的就是它们。
+            // Display 记成名字,一眼看出是哪个哨兵 —— 生命周期边界阶段拿到的就是它们。
             push_json_escaped(&mut out, &ts.to_string());
         }
         out.push_str("}}");
@@ -405,7 +409,7 @@ mod tests {
     #[test]
     fn clear_resets_events_and_tids() {
         let ring = TraceRing::new(4);
-        ring.record(0, TracePhase::Open, 0, 1, 0);
+        ring.record(0, TracePhase::Initialize, 0, 1, 0);
         ring.clear();
         assert!(ring.snapshot().is_empty());
         {
@@ -474,10 +478,10 @@ mod tests {
 
     #[test]
     fn sentinel_input_ts_exports_as_a_name() {
-        // Open/Close 阶段的 input_ts 是贴着 i64::MIN/MAX 的哨兵,原样导出是天文数字。
+        // 生命周期边界阶段的 input_ts 是贴着 i64::MIN/MAX 的哨兵,原样导出是天文数字。
         let ev = |ts: Timestamp| TraceEvent {
             node: 0,
-            phase: TracePhase::Open,
+            phase: TracePhase::Initialize,
             tid: 0,
             start_us: 0,
             dur_us: 1,

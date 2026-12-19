@@ -1,0 +1,297 @@
+//! Native C conformance for the explicit v5 lifecycle. The fixture is compiled
+//! as C and calls only the public headers; it never reconstructs a Rust vtable.
+
+use lmflow::ffi::{
+    lmflow_ctx_source_done, lmflow_kernel_abi_version, lmflow_register_kernel, LMFlowContext,
+    LMFlowKernelRegistration, LMFlowKernelVTable,
+};
+use lmflow::{Graph, KernelRunner, Packet, State, Timestamp};
+use lmflow_c_abi_fixture as fixture;
+use std::ffi::{c_void, CString};
+use std::sync::Mutex;
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn native_c_layout_matches_rust_v5_abi() {
+    assert_eq!(lmflow::ffi::ABI_VERSION, 5);
+    assert_eq!(lmflow_kernel_abi_version(), 5);
+    assert_eq!(
+        unsafe { fixture::table_size() } as usize,
+        std::mem::size_of::<lmflow::ffi::LMFlowKernelVTable>(),
+    );
+    assert_eq!(
+        unsafe { fixture::registration_size() } as usize,
+        std::mem::size_of_val(&LMFlowKernelRegistration {
+            name: std::ptr::null(),
+            vtable: std::ptr::null(),
+            factory: std::ptr::null_mut(),
+            language: lmflow::kernel::KernelLanguage::C as u32,
+        }),
+    );
+    assert_eq!(unsafe { fixture::api_size() } as usize, 40);
+    assert_eq!(std::mem::size_of::<lmflow::ffi::LMFlowKernelVTable>(), 64);
+}
+
+#[test]
+fn native_c_runner_and_c_graph_follow_the_same_instance_run_contract() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(unsafe { fixture::self_test() }, 0);
+    unsafe { fixture::register(c"c-fixture-graph") };
+
+    let graph = Graph::from_yaml(
+        r#"
+nodes:
+  - { name: source, kernel: c-fixture-graph, output_ports: ["out"] }
+output_ports: ["out"]
+"#,
+    )
+    .unwrap();
+    let poller = graph.add_poller("out").unwrap();
+    for run in 0..2 {
+        graph.start().unwrap();
+        let expected = if run == 0 { 3 } else { 2 };
+        let mut values = Vec::new();
+        while values.len() < expected {
+            while let Some(packet) = poller.next() {
+                values.push(packet.as_i64().unwrap());
+            }
+            if graph.state() == State::Terminated {
+                break;
+            }
+            graph.pump_step();
+        }
+        while let Some(packet) = poller.next() {
+            values.push(packet.as_i64().unwrap());
+        }
+        assert_eq!(
+            values,
+            if run == 0 {
+                vec![11, 12, 13]
+            } else {
+                vec![12, 13]
+            }
+        );
+        graph.wait_done().unwrap();
+        if run == 0 {
+            graph.reset().unwrap();
+        }
+    }
+    let cleanup = graph.shutdown().unwrap();
+    assert_eq!(cleanup.failures.len(), 1);
+    assert_eq!(cleanup.failures[0].phase, lmflow::CleanupPhase::Shutdown);
+    // Input/Poller and internal snapshots retain GraphInner; Destroy is owed when
+    // the last such reference leaves, not merely when Shutdown completes.
+    drop(poller);
+    drop(graph);
+
+    assert_eq!(unsafe { fixture::instance_counts() }, (1, 1, 1));
+    assert_eq!(
+        unsafe { fixture::events() },
+        vec![1, 2, 3, 4, 2, 3, 4, 5, 6]
+    );
+}
+
+static RUN_EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+unsafe extern "C" fn record_initialize(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
+    RUN_EVENTS.lock().unwrap().push("initialize");
+    0
+}
+unsafe extern "C" fn record_begin_run(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
+    RUN_EVENTS.lock().unwrap().push("begin_run");
+    0
+}
+unsafe extern "C" fn record_process(_: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
+    RUN_EVENTS.lock().unwrap().push("process");
+    unsafe {
+        lmflow_ctx_source_done(ctx);
+    }
+    0
+}
+unsafe extern "C" fn record_end_run(
+    _: *mut c_void,
+    _: *mut LMFlowContext,
+    _: u32,
+    _: *const std::ffi::c_char,
+) -> i32 {
+    RUN_EVENTS.lock().unwrap().push("end_run");
+    0
+}
+unsafe extern "C" fn record_shutdown(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
+    RUN_EVENTS.lock().unwrap().push("shutdown");
+    0
+}
+
+#[test]
+fn native_c_callbacks_keep_the_instance_run_cadence() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    RUN_EVENTS.lock().unwrap().clear();
+    let vtable = LMFlowKernelVTable {
+        create: None,
+        get_contract: None,
+        initialize: Some(record_initialize),
+        begin_run: Some(record_begin_run),
+        process: Some(record_process),
+        end_run: Some(record_end_run),
+        shutdown: Some(record_shutdown),
+        destroy: None,
+    };
+    let name = CString::new("c-run-cadence-regression").unwrap();
+    assert_eq!(
+        unsafe { lmflow_register_kernel(name.as_ptr(), &vtable, std::ptr::null_mut()) },
+        0
+    );
+
+    let graph = Graph::from_yaml(
+        r#"
+nodes:
+  - { name: source, kernel: c-run-cadence-regression, output_ports: [out] }
+output_ports: [out]
+"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        graph.start().unwrap();
+        graph.wait_done().unwrap();
+        graph.reset().unwrap();
+    }
+    drop(graph);
+    assert_eq!(
+        *RUN_EVENTS.lock().unwrap(),
+        vec![
+            "initialize",
+            "begin_run",
+            "process",
+            "end_run",
+            "begin_run",
+            "process",
+            "end_run",
+            "shutdown"
+        ]
+    );
+
+    RUN_EVENTS.lock().unwrap().clear();
+    let mut runner = KernelRunner::new("c-run-cadence-regression", 0, 1).unwrap();
+    runner.initialize().unwrap();
+    for _ in 0..2 {
+        runner.begin_run().unwrap();
+        runner
+            .process(Vec::<Option<Packet>>::new(), Timestamp::min())
+            .unwrap();
+        runner.end_run(lmflow::RunTermination::Normal).unwrap();
+    }
+    runner.shutdown().unwrap();
+    drop(runner);
+    assert_eq!(
+        *RUN_EVENTS.lock().unwrap(),
+        vec![
+            "initialize",
+            "begin_run",
+            "process",
+            "end_run",
+            "begin_run",
+            "process",
+            "end_run",
+            "shutdown"
+        ]
+    );
+}
+
+#[test]
+fn native_c_partial_initialize_failure_keeps_primary_and_all_cleanup_failures() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    unsafe { fixture::register_failure(c"c-fixture-init-failure", true) };
+    let graph = Graph::from_yaml(
+        r#"
+nodes:
+  - { name: first, kernel: c-fixture-init-failure }
+  - { name: broken, kernel: c-fixture-init-failure }
+  - { name: never, kernel: c-fixture-init-failure }
+"#,
+    )
+    .unwrap();
+
+    let primary = graph.start().unwrap_err();
+    assert!(
+        primary.to_string().contains("C initialize failed"),
+        "primary: {primary}"
+    );
+    let cleanup = graph.cleanup_report();
+    assert_eq!(cleanup.failures.len(), 2);
+    assert!(cleanup.failures.iter().all(|failure| {
+        failure.phase == lmflow::CleanupPhase::Shutdown
+            && failure
+                .error
+                .to_string()
+                .contains("C shutdown cleanup failed")
+    }));
+    assert!(matches!(
+        graph.termination(),
+        Some(lmflow::RunTermination::Error(_))
+    ));
+    assert!(graph
+        .start()
+        .unwrap_err()
+        .to_string()
+        .contains("C initialize failed"));
+    drop(graph);
+
+    assert_eq!(unsafe { fixture::failure_events() }, vec![1, 2, 32, 31]);
+}
+
+#[test]
+fn native_c_failed_begin_run_cleans_every_attempt_and_retains_every_failure() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    unsafe { fixture::register_failure(c"c-fixture-begin-failure", false) };
+    let graph = Graph::from_yaml(
+        r#"
+nodes:
+  - { name: first, kernel: c-fixture-begin-failure }
+  - { name: broken, kernel: c-fixture-begin-failure }
+  - { name: never, kernel: c-fixture-begin-failure }
+"#,
+    )
+    .unwrap();
+
+    let primary = graph.start().unwrap_err();
+    assert!(
+        primary.to_string().contains("C begin failed"),
+        "primary: {primary}"
+    );
+    let cleanup = graph.cleanup_report();
+    assert_eq!(cleanup.failures.len(), 5, "report: {:?}", cleanup.failures);
+    assert_eq!(
+        cleanup
+            .failures
+            .iter()
+            .filter(|failure| failure.phase == lmflow::CleanupPhase::EndRun)
+            .count(),
+        2
+    );
+    assert_eq!(
+        cleanup
+            .failures
+            .iter()
+            .filter(|failure| failure.phase == lmflow::CleanupPhase::Shutdown)
+            .count(),
+        3
+    );
+    assert!(matches!(
+        graph.termination(),
+        Some(lmflow::RunTermination::Error(_))
+    ));
+    drop(graph);
+
+    assert_eq!(
+        unsafe { fixture::failure_events() },
+        vec![1, 2, 3, 11, 12, 22, 21, 33, 32, 31]
+    );
+}

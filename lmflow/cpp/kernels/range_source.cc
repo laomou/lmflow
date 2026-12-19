@@ -11,7 +11,7 @@ class RangeSourceKernel : public lmflow::Kernel {
   static void GetContract(lmflow::Contract& c) {
     c.OutputSetBuiltin(0, LMFLOW_TYPE_I64);  // 只有输出、无输入 = 源节点
   }
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
     count_ = cc.OptionI64("count", 10);
     return lmflow::Status::Ok();
   }

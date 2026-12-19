@@ -37,16 +37,6 @@ pub unsafe extern "C" fn lmflow_kernel_runner_free(p: *mut LMFlowKernelRunner) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lmflow_kernel_runner_start(p: *mut LMFlowKernelRunner) -> i32 {
-    guard(|| {
-        let Some(handle) = runner_ref(p) else {
-            return fail(Error::InvalidArg("kernel runner handle is null".into()));
-        };
-        to_status(handle.runner.open())
-    })
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn lmflow_kernel_runner_set_options_json(
     p: *mut LMFlowKernelRunner,
     json: *const c_char,
@@ -140,15 +130,112 @@ pub unsafe extern "C" fn lmflow_kernel_runner_try_next(
     })
 }
 
+// Explicit instance/run lifecycle matching Graph and the v5 C ABI.
 #[no_mangle]
-pub unsafe extern "C" fn lmflow_kernel_runner_close(p: *mut LMFlowKernelRunner) -> i32 {
+pub unsafe extern "C" fn lmflow_kernel_runner_initialize(p: *mut LMFlowKernelRunner) -> i32 {
     guard(|| {
         let Some(handle) = runner_ref(p) else {
             return fail(Error::InvalidArg("kernel runner handle is null".into()));
         };
-        match handle.runner.close() {
-            Ok(_) => code::OK,
-            Err(error) => fail(error),
+        to_status(handle.runner.initialize())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_kernel_runner_begin_run(p: *mut LMFlowKernelRunner) -> i32 {
+    guard(|| {
+        let Some(handle) = runner_ref(p) else {
+            return fail(Error::InvalidArg("kernel runner handle is null".into()));
+        };
+        to_status(handle.runner.begin_run())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_kernel_runner_end_run(
+    p: *mut LMFlowKernelRunner,
+    kind: u32,
+    error: *const c_char,
+) -> i32 {
+    guard(|| {
+        let Some(handle) = runner_ref(p) else {
+            return fail(Error::InvalidArg("kernel runner handle is null".into()));
+        };
+        let termination = match kind {
+            super::TERMINATION_NORMAL => crate::lifecycle::RunTermination::Normal,
+            super::TERMINATION_CANCELLED => crate::lifecycle::RunTermination::Cancelled,
+            super::TERMINATION_ERROR => {
+                let Some(message) = cstr(error).filter(|message| !message.is_empty()) else {
+                    return fail(Error::InvalidArg(
+                        "error termination requires UTF-8 error text".into(),
+                    ));
+                };
+                crate::lifecycle::RunTermination::Error(Error::Kernel(message.to_string()))
+            }
+            _ => {
+                return fail(Error::InvalidArg(format!(
+                    "unknown termination kind {kind}"
+                )))
+            }
+        };
+        to_status(handle.runner.end_run(termination))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_kernel_runner_shutdown(p: *mut LMFlowKernelRunner) -> i32 {
+    guard(|| {
+        let Some(handle) = runner_ref(p) else {
+            return fail(Error::InvalidArg("kernel runner handle is null".into()));
+        };
+        handle.runner.shutdown().map_or(code::OK, |report| {
+            if report.is_empty() {
+                code::OK
+            } else {
+                fail(report.first_error().unwrap().clone())
+            }
+        })
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_kernel_runner_cleanup_report_json(
+    p: *mut LMFlowKernelRunner,
+) -> *const c_char {
+    guard_val(c"".as_ptr(), || {
+        let Some(handle) = runner_ref(p) else {
+            last_error::set("kernel runner handle is null");
+            return c"".as_ptr();
+        };
+        store_thread_string(handle.runner.cleanup_report().to_json())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_kernel_runner_termination(
+    p: *mut LMFlowKernelRunner,
+    kind_out: *mut u32,
+    error_out: *mut *const c_char,
+) -> i32 {
+    guard(|| {
+        if kind_out.is_null() || error_out.is_null() {
+            return fail(Error::InvalidArg(
+                "termination output pointers are null".into(),
+            ));
         }
+        let Some(handle) = runner_ref(p) else {
+            return fail(Error::InvalidArg("kernel runner handle is null".into()));
+        };
+        let Some(termination) = handle.runner.termination() else {
+            return code::WOULD_BLOCK;
+        };
+        *kind_out = match &termination {
+            crate::lifecycle::RunTermination::Normal => super::TERMINATION_NORMAL,
+            crate::lifecycle::RunTermination::Error(_) => super::TERMINATION_ERROR,
+            crate::lifecycle::RunTermination::Cancelled => super::TERMINATION_CANCELLED,
+        };
+        let text = termination.message().unwrap_or_default();
+        *error_out = store_thread_string(text);
+        code::OK
     })
 }

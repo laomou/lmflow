@@ -730,9 +730,13 @@ class KernelRunner {
     ensure_handle();
     return Status(lmflow_kernel_runner_set_side_packet(handle_, name, packet.release()));
   }
-  Status start() {
+  Status initialize() {
     ensure_handle();
-    return Status(lmflow_kernel_runner_start(handle_));
+    return Status(lmflow_kernel_runner_initialize(handle_));
+  }
+  Status begin_run() {
+    ensure_handle();
+    return Status(lmflow_kernel_runner_begin_run(handle_));
   }
   Status add_input(size_t port, Packet packet) {
     ensure_handle();
@@ -750,9 +754,22 @@ class KernelRunner {
     if (status != LMFLOW_OK) throw std::runtime_error(lmflow_last_error());
     return Packet::Adopt(raw);
   }
-  Status close() {
+  Status end_run(uint32_t kind = LMFLOW_TERMINATION_NORMAL, const char* error = nullptr) {
     ensure_handle();
-    return Status(lmflow_kernel_runner_close(handle_));
+    return Status(lmflow_kernel_runner_end_run(handle_, kind, error));
+  }
+  Status shutdown() {
+    ensure_handle();
+    return Status(lmflow_kernel_runner_shutdown(handle_));
+  }
+  std::string cleanup_report_json() {
+    ensure_handle();
+    const char* report = lmflow_kernel_runner_cleanup_report_json(handle_);
+    return report ? report : "";
+  }
+  Status termination(uint32_t* kind_out, const char** error_out) {
+    ensure_handle();
+    return Status(lmflow_kernel_runner_termination(handle_, kind_out, error_out));
   }
 
  private:
@@ -878,8 +895,8 @@ class Context {
     SetError(msg);
     return Status(LMFLOW_ERR_KERNEL);
   }
-  /// close 的触发原因:正常排空 / 图内出错 / 被取消。
-  LMFlowCloseReason CloseReason() const { return lmflow_ctx_close_reason(c_); }
+  /// 当前 run 的不可变终止种类:正常排空 / 图内出错 / 被取消。
+  LMFlowTerminationKind TerminationKind() const { return lmflow_ctx_termination_kind(c_); }
   /// 源算子(0 输入)自报「已产完」:引擎停止再触发本节点、关其输出边,图随之终止。
   void SourceDone() const { lmflow_ctx_source_done(c_); }
   /// 源算子协作式让出 worker，并在 delay_ms 后再次触发。
@@ -911,7 +928,7 @@ class Context {
   /// **取走**输入包(所有权移交,输入槽变空)。CoW 省拷贝的第一步。
   Packet TakeInput(size_t i) { return Packet::Adopt(lmflow_ctx_take_input(c_, i)); }
 
-  /// Unset timestamps inherit InputTimestamp(); Close outputs need an explicit legal timestamp.
+  /// Unset timestamps inherit InputTimestamp(); EndRun outputs need an explicit legal timestamp.
   void Emit(size_t i, Packet p) { lmflow_ctx_emit(c_, i, p.release()); }
   void Forward(size_t in, size_t out) { lmflow_ctx_forward(c_, in, out); }
   void SetNextTimestampBound(size_t i, int64_t bound) { lmflow_ctx_set_next_ts_bound(c_, i, bound); }
@@ -926,7 +943,7 @@ class Context {
   }
   const char* OptionsJson() const { return lmflow_ctx_options_json(c_); }
 
-  /// 必需参数:缺失或类型不符即返回错误(算子应在 Open 里直接失败,
+  /// 必需参数:缺失或类型不符即返回错误(算子应在 Initialize/BeginRun 里直接失败,
   /// 让配置问题当场暴露,而不是静默走默认值)。
   LMFlowStatus RequireOption(const char* key, int64_t* o) const {
     return lmflow_ctx_require_option_i64(c_, key, o);
@@ -965,15 +982,17 @@ class Context {
 };
 
 /* ---------- Kernel 基类 ----------
- * 必须实现 Process。可选实现 Open/Close。
- * 可选提供静态 `static void GetContract(lmflow::Contract&)` 声明端口类型 ——
+ * 必须实现 Process。Initialize 每实例一次;BeginRun/EndRun 每 run 一次;Shutdown 在最终
+ * 销毁前一次。可选提供静态 `static void GetContract(lmflow::Contract&)` 声明端口类型 ——
  * 有则自动接线(SFINAE 检测),无则跳过。 */
 class Kernel {
  public:
   virtual ~Kernel() = default;
-  virtual Status Open(Context&) { return Status::Ok(); }
+  virtual Status Initialize(Context&) { return Status::Ok(); }
+  virtual Status BeginRun(Context&) { return Status::Ok(); }
   virtual Status Process(Context&) = 0;
-  virtual Status Close(Context&) { return Status::Ok(); }
+  virtual Status EndRun(Context&) { return Status::Ok(); }
+  virtual Status Shutdown(Context&) { return Status::Ok(); }
 };
 
 namespace internal {
@@ -994,7 +1013,7 @@ struct KernelAdapter {
   static void* create(void*) {
     // 构造函数可能抛(如打开设备失败)—— 绝不能让 C++ 异常穿越 extern "C" 回到
     // Rust 引擎(那是 UB;Rust 的 catch_unwind 也接不住 C++ 异常)。失败返回 nullptr,
-    // 随后 open/process 会因 self==nullptr 返回错误,图随即失败(与 Python 端一致)。
+    // 随后各生命周期回调会因 self==nullptr 返回错误,图随即失败(与 Python 端一致)。
     try {
       return new T();
     } catch (...) {
@@ -1017,59 +1036,50 @@ struct KernelAdapter {
     (void)c;
   }
 
-  static LMFlowStatus open(void* self, LMFlowContext* c) {
+  template <auto Method>
+  static LMFlowStatus invoke(void* self, LMFlowContext* c, const char* phase) {
     if (!self) return LMFLOW_ERR_KERNEL;  // create 失败(构造抛异常)
     try {
       Context cc(c);
-      return static_cast<T*>(self)->Open(cc).code();
+      return (static_cast<T*>(self)->*Method)(cc).code();
     } catch (const std::exception& e) {
-      // 把 what() 带给引擎:否则异常这条路只剩一个错误码、诊断信息为零
-      //(返回失败 Status 的那条路靠 cc.Fail 已有文本)。
       if (c != nullptr) Context(c).SetError(e.what());
       return LMFLOW_ERR_KERNEL;
     } catch (...) {
-      if (c != nullptr) Context(c).SetError("Open threw a non-std exception");
+      if (c != nullptr) {
+        char message[128];
+        std::snprintf(message, sizeof(message), "%s threw a non-std exception", phase);
+        Context(c).SetError(message);
+      }
       return LMFLOW_ERR_KERNEL;
     }
+  }
+
+  static LMFlowStatus initialize(void* self, LMFlowContext* c) {
+    return invoke<&T::Initialize>(self, c, "Initialize");
+  }
+  static LMFlowStatus begin_run(void* self, LMFlowContext* c) {
+    return invoke<&T::BeginRun>(self, c, "BeginRun");
   }
   static LMFlowStatus process(void* self, LMFlowContext* c) {
-    if (!self) return LMFLOW_ERR_KERNEL;
-    try {
-      Context cc(c);
-      return static_cast<T*>(self)->Process(cc).code();
-    } catch (const std::exception& e) {
-      // 把 what() 带给引擎:否则异常这条路只剩一个错误码、诊断信息为零
-      //(返回失败 Status 的那条路靠 cc.Fail 已有文本)。
-      if (c != nullptr) Context(c).SetError(e.what());
-      return LMFLOW_ERR_KERNEL;
-    } catch (...) {
-      if (c != nullptr) Context(c).SetError("Process threw a non-std exception");
-      return LMFLOW_ERR_KERNEL;
-    }
+    return invoke<&T::Process>(self, c, "Process");
   }
-  static LMFlowStatus close(void* self, LMFlowContext* c) {
-    if (!self) return LMFLOW_ERR_KERNEL;
-    try {
-      Context cc(c);
-      return static_cast<T*>(self)->Close(cc).code();
-    } catch (const std::exception& e) {
-      // 把 what() 带给引擎:否则异常这条路只剩一个错误码、诊断信息为零
-      //(返回失败 Status 的那条路靠 cc.Fail 已有文本)。
-      if (c != nullptr) Context(c).SetError(e.what());
-      return LMFLOW_ERR_KERNEL;
-    } catch (...) {
-      if (c != nullptr) Context(c).SetError("Close threw a non-std exception");
-      return LMFLOW_ERR_KERNEL;
-    }
+  static LMFlowStatus end_run(void* self, LMFlowContext* c, uint32_t, const char*) {
+    return invoke<&T::EndRun>(self, c, "EndRun");
+  }
+  static LMFlowStatus shutdown(void* self, LMFlowContext* c) {
+    return invoke<&T::Shutdown>(self, c, "Shutdown");
   }
 
   static const LMFlowKernelVTable* vtable() {
     static const LMFlowKernelVTable vt = {
         &create,
         internal::HasGetContract<T>::value ? &get_contract : nullptr,
-        &open,
+        &initialize,
+        &begin_run,
         &process,
-        &close,
+        &end_run,
+        &shutdown,
         &destroy};
     return &vt;
   }

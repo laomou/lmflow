@@ -94,7 +94,7 @@ audio/video kernels as plugins against FFmpeg development libraries installed on
 
 ```c
 #if 0 /* illustrative */
-#define LMFLOW_ABI_VERSION 4u
+#define LMFLOW_ABI_VERSION 5u
 #endif
 uint32_t lmflow_abi_version(void);
 ```
@@ -274,7 +274,7 @@ void         lmflow_graph_resume(LMFlowGraph*);
 [Observability](#observability) for how to find out which node is stuck.
 
 The C++ RAII wrapper keeps `start()` explicit: pollers, observers and side packets must be attached
-before kernel `Open()` callbacks and source scheduling begin. It also provides two unambiguous
+before kernel `Initialize()` / `BeginRun()` callbacks and source scheduling begin. It also provides two unambiguous
 convenience methods:
 
 ```cpp
@@ -282,10 +282,13 @@ graph.finish();  // normal completion: close all graph inputs, then drain and wa
 graph.stop();    // forced completion: cancel, then wait; requested cancellation counts as success
 ```
 
-If an `Open()` callback or its output validation fails, subsequent `start()` calls return the
-original fatal error without rerunning callbacks. Create a new graph after correcting the cause.
-A missing required side packet is checked before callbacks run, so it can be supplied before
-retrying `start()`. A graph cancelled before startup is also rejected before invoking `Open()`.
+If an `Initialize()` or `BeginRun()` callback or its output validation fails, the graph performs
+best-effort EndRun/Shutdown cleanup and subsequent `start()` calls return the original fatal
+error without rerunning callbacks. Create a new graph after correcting the cause. A missing
+required side packet is checked before callbacks run, so it can be supplied before retrying
+`start()`. A graph cancelled before startup is also rejected before invoking lifecycle callbacks.
+EndRun and Shutdown failures are reported separately through `cleanup_report_json()` and do not
+replace the primary run result.
 
 Use `finish()` when the input stream is complete and every queued packet must be processed. Use
 `stop()` when abandoning the run. Both may block until a currently executing kernel returns;
@@ -413,9 +416,9 @@ lmflow_graph_set_wakeup_callback(graph, [](void* user) {
 LMFlowStatus lmflow_graph_reset(LMFlowGraph*);
 ```
 
-After a graph has terminated, `reset` returns it to a startable state while **keeping already-opened
+After a graph has terminated, `reset` returns it to a startable state while **keeping initialized
 kernel instances alive** — so a one-off cost such as loading a model is not paid again on the next
-run. It requires the graph to be terminated and idle; calling it on a running graph returns
+run. The next run executes BeginRun/EndRun without rerunning Initialize. It requires the graph to be terminated and idle; calling it on a running graph returns
 `LMFLOW_ERR_STATE`.
 
 ## Packets and ownership
@@ -655,20 +658,23 @@ an empty `std::optional` on timeout or closed output and throws for other errors
 
 ## Writing a kernel with `flow.hpp`
 
-Implement `Process`; `Open` and `Close` are optional. A static `GetContract` is picked up
-automatically if you provide one.
+Implement `Process`; `Initialize`, `BeginRun`, `EndRun`, and `Shutdown` are optional. A static
+`GetContract` is picked up automatically if you provide one. Initialize runs once per Graph
+instance, BeginRun/EndRun run once per generation, and Shutdown runs once during final teardown.
 
-`Open` may emit initialization packets with explicit legal stream timestamps or set output
-timestamp bounds. The graph validates all nodes' `Open` outputs before publishing any of them;
-each node's initialization output precedes its `Process` output and obeys internal queue capacity.
-`KernelRunner` also makes `Open` packets available through its output queue, including when the
-first process call opens the kernel implicitly. Resetting a graph keeps kernels open and does
-not emit their initialization packets again.
+`Initialize` and `BeginRun` may emit packets with explicit legal stream timestamps or set output
+timestamp bounds; `EndRun` may emit final packets while downstream nodes are still active. The
+graph validates every callback's outputs before publication. Initialization output is emitted
+only once; BeginRun/EndRun output is emitted for each run and obeys internal queue capacity.
+`KernelRunner` follows the same contract, including implicit Initialize/BeginRun when needed.
+Resetting a graph keeps initialized instances and runs BeginRun/EndRun again without rerunning
+Initialize.
 
-KernelRunner retains fatal Open callback and output-validation errors: later Open/Process calls
-return the original error. Recreate the runner after correcting the cause. Close still cleans up
-a successfully opened kernel whose initialization output failed validation, without publishing
-cleanup output. Missing required side packets can be supplied before retrying Open. The C ABI function
+KernelRunner retains fatal Initialize/BeginRun callback and output-validation errors: later calls
+return the original error. Recreate the runner after correcting the cause. A failed Initialize
+still receives Shutdown after any partial resource acquisition. EndRun/Shutdown failures are
+available through `cleanup_report_json()` and never replace the primary error. Missing required
+side packets can be supplied before Initialize. The C ABI function
 `lmflow_kernel_runner_set_side_packet` consumes the supplied packet on every return path, including
 an invalid runner handle or side-packet name; callers must not drop it after the call.
 
@@ -682,7 +688,7 @@ class ScaleKernel : public lmflow::Kernel {
     c.OutputSetBuiltin(0, LMFLOW_TYPE_I64);
   }
 
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status Initialize(lmflow::Context& cc) override {
     factor_ = cc.OptionI64("factor", 2);
     LMFLOW_RET_CHECK_MSG(cc, factor_ != 0, "factor must be non-zero");
     return lmflow::Status::Ok();
@@ -770,7 +776,7 @@ any type.
 naming the key, rather than a null dereference on the first frame.
 
 **`lmflow::Kernel`** — `virtual Status Process(Context&) = 0`, plus overridable
-`Open(Context&)` and `Close(Context&)`.
+`Initialize(Context&)`, `BeginRun(Context&)`, `EndRun(Context&)`, and `Shutdown(Context&)`. Use `cc.TerminationKind()` inside EndRun to distinguish normal completion, error, and cancellation.
 
 ## The `Context` API
 
@@ -811,7 +817,7 @@ void   Log(LMFlowLogLevel, const char*) const;  void LogInfo(...) const;  void L
 void   SetError(const char* msg) const;
 Status Fail(const char* msg) const;
 void   CounterAdd(const char* name, int64_t delta = 1) const;
-LMFlowCloseReason CloseReason() const;                // normal drain / graph error / cancelled
+LMFlowTerminationKind TerminationKind() const;      // normal drain / graph error / cancelled
 const char* NodeName() const;  const char* KernelName() const;
 ```
 
@@ -851,9 +857,11 @@ If you would rather not use `flow.hpp`, fill in a vtable directly:
 typedef struct {
   void* (*create)(void* factory);
   void (*get_contract)(void* factory, LMFlowContract* out);
-  LMFlowStatus (*open)(void* self, LMFlowContext* ctx);
+  LMFlowStatus (*initialize)(void* self, LMFlowContext* ctx);
+  LMFlowStatus (*begin_run)(void* self, LMFlowContext* ctx);
   LMFlowStatus (*process)(void* self, LMFlowContext* ctx);
-  LMFlowStatus (*close)(void* self, LMFlowContext* ctx);
+  LMFlowStatus (*end_run)(void* self, LMFlowContext* ctx, uint32_t kind, const char* error);
+  LMFlowStatus (*shutdown)(void* self, LMFlowContext* ctx);
   void (*destroy)(void* self);
 } LMFlowKernelVTable;
 
@@ -862,8 +870,8 @@ LMFlowStatus lmflow_register_kernel(const char* name, const LMFlowKernelVTable* 
 
 Only `process` is required; the rest may be `NULL`. The engine copies `*vt` **by value** during
 the call, so `vt` may be a stack temporary — it does not need static storage. The `factory`
-pointer, by contrast, is retained (passed back to `create`/`get_contract` on every
-instantiation), so it must outlive the graph. No exception or panic may cross these callbacks.
+pointer, by contrast, is retained in the process-lifetime registry (passed back to
+`create`/`get_contract` on every instantiation), so it must remain valid for the process lifetime. No exception or panic may cross these callbacks.
 
 Every `Context` and `Contract` method shown above has a plain C counterpart: `lmflow_ctx_input`,
 `lmflow_ctx_emit`, `lmflow_ctx_option_i64`, `lmflow_contract_input_set_type`, and so on.
@@ -984,8 +992,8 @@ warning and `lmflow_graph_dropped_count` counts them.
 - **`on_error`** — `abort` (default) fails the whole graph on any kernel failure. `skip` discards
   just that packet, advances the downstream timestamp bound, counts it in `errors` and logs a
   warning with exponential backoff. Use it for long-running pipelines where one bad frame should not
-  be fatal. It applies to per-packet failures only: an `Open` or `Close` failure is a one-off
-  lifecycle problem and should — and does — fail `start()`.
+  be fatal. It applies to per-packet failures only: an `Initialize` or `BeginRun` failure is a
+  fatal lifecycle problem. EndRun/Shutdown failures are cleanup failures and are reported separately.
 - **`rate`** — source pacing in Hz. The engine guarantees at least `1/rate` seconds between
   `process` calls, and throttles before entering the kernel while holding no engine lock. Sources
   only; setting it on a non-source is a build-time error. Positive rates whose reciprocal periods
@@ -1180,7 +1188,7 @@ platforms `os_log` is already in libSystem.
 The rules that actually bite, in one place:
 
 1. **The engine holds no internal lock while a kernel runs.** Blocking, locking or taking the GIL
-   inside `Open` / `Process` / `Close` is safe.
+   inside `Initialize` / `BeginRun` / `Process` / `EndRun` / `Shutdown` is safe.
 2. **`LMFlowContext*` and `LMFlowContract*` live only for their callback.** Storing either, or a
    packet borrowed from one, is a dangling reference.
 3. **Observer and log callbacks run on the dispatching thread** — a pool thread if the producing node
@@ -1319,7 +1327,7 @@ kernels, nested Blocks, non-linear topology, and runtime scheduling controls on 
 rejected explicitly. Block removes internal Graph scheduling boundaries; it does not promise loop
 fusion, and each inner Kernel retains its normal contract and lifecycle callbacks.
 
-They exist to demonstrate engine semantics — reading options, emitting on close, timestamp
+They exist to demonstrate engine semantics — reading options, emitting in EndRun, timestamp
 alignment, advancing bounds, `SourceDone` — and double as worked examples; see
 [`lmflow/cpp/kernels/`](https://github.com/laomou/lm-flow/tree/main/lmflow/cpp/kernels). They are
 present in the released SDK's `liblmflow.a`, but **not** in the crate published to crates.io, since
@@ -1363,7 +1371,7 @@ sampling with terminal aspect correction, and emits one `STRING` packet per inpu
 `options.path`, it is a source that reads one image, emits it with an engine-assigned timestamp,
 and calls `SourceDone()` so the graph can terminate normally. With one `STRING` input and no
 `options.path`, it is a transform that reads the path carried by each input Packet. A source
-without `options.path`, or a transform with `options.path`, fails during `Open()`.
+without `options.path`, or a transform with `options.path`, fails during `Initialize()`.
 
 ```yaml
 nodes:

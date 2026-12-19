@@ -26,15 +26,17 @@ static_assert(offsetof(LMFlowPacket, timestamp) == 16, "LMFlowPacket::timestamp 
 static_assert(offsetof(LMFlowPacket, owner) == 24, "LMFlowPacket::owner offset changed");
 static_assert(offsetof(LMFlowPacket, drop_fn) == 32, "LMFlowPacket::drop_fn offset changed");
 
-/* LMFlowKernelVTable: 6 个函数指针 */
-static_assert(sizeof(LMFlowKernelVTable) == 48, "LMFlowKernelVTable size changed");
+/* LMFlowKernelVTable: 8 个函数指针 */
+static_assert(sizeof(LMFlowKernelVTable) == 64, "LMFlowKernelVTable size changed");
 static_assert(alignof(LMFlowKernelVTable) == 8, "LMFlowKernelVTable alignment changed");
 static_assert(offsetof(LMFlowKernelVTable, create) == 0, "vtable::create offset changed");
 static_assert(offsetof(LMFlowKernelVTable, get_contract) == 8, "vtable::get_contract offset changed");
-static_assert(offsetof(LMFlowKernelVTable, open) == 16, "vtable::open offset changed");
-static_assert(offsetof(LMFlowKernelVTable, process) == 24, "vtable::process offset changed");
-static_assert(offsetof(LMFlowKernelVTable, close) == 32, "vtable::close offset changed");
-static_assert(offsetof(LMFlowKernelVTable, destroy) == 40, "vtable::destroy offset changed");
+static_assert(offsetof(LMFlowKernelVTable, initialize) == 16, "vtable::initialize offset changed");
+static_assert(offsetof(LMFlowKernelVTable, begin_run) == 24, "vtable::begin_run offset changed");
+static_assert(offsetof(LMFlowKernelVTable, process) == 32, "vtable::process offset changed");
+static_assert(offsetof(LMFlowKernelVTable, end_run) == 40, "vtable::end_run offset changed");
+static_assert(offsetof(LMFlowKernelVTable, shutdown) == 48, "vtable::shutdown offset changed");
+static_assert(offsetof(LMFlowKernelVTable, destroy) == 56, "vtable::destroy offset changed");
 
 /* Plugin batch registration entries are additive C ABI structs. */
 static_assert(sizeof(LMFlowKernelRegistration) == 32, "LMFlowKernelRegistration size changed");
@@ -81,7 +83,7 @@ static_assert(LMFLOW_TS_MIN < LMFLOW_TS_MAX, "timestamp sentinel ordering is wro
 static_assert(LMFLOW_TS_MAX < LMFLOW_TS_POST_STREAM, "timestamp sentinel ordering is wrong");
 static_assert(LMFLOW_TS_POST_STREAM < LMFLOW_TS_ONE_OVER_POST_STREAM, "timestamp sentinel ordering is wrong");
 static_assert(LMFLOW_TS_ONE_OVER_POST_STREAM < LMFLOW_TS_DONE, "timestamp sentinel ordering is wrong");
-static_assert(LMFLOW_ABI_VERSION == 4, "C ABI version must track removed type-name registration");
+static_assert(LMFLOW_ABI_VERSION == 5, "C ABI version must track the v5 lifecycle interface");
 
 /* ---- type_id 的哈希算法:C++ 与 Rust 各有一份独立实现,必须同结果 ----
  *

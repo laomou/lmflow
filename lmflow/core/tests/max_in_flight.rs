@@ -55,9 +55,11 @@ mod reverse_sleep_kernel {
             let vt = lmflow::ffi::LMFlowKernelVTable {
                 create: Some(create),
                 get_contract: None,
-                open: None,
+                initialize: None,
+                begin_run: None,
                 process: Some(process),
-                close: None,
+                end_run: None,
+                shutdown: None,
                 destroy: None,
             };
             // 引擎在 register 内按值拷贝 vtable,返回后不再引用 —— 故栈上量即可,无需泄漏。
@@ -266,9 +268,11 @@ mod reverse_sleep2_kernel {
             let vt = lmflow::ffi::LMFlowKernelVTable {
                 create: None,
                 get_contract: None,
-                open: None,
+                initialize: None,
+                begin_run: None,
                 process: Some(process),
-                close: None,
+                end_run: None,
+                shutdown: None,
                 destroy: None,
             };
             let name = std::ffi::CString::new("ReverseSleep2").unwrap();

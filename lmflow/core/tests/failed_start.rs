@@ -13,7 +13,7 @@ impl Kernel for StartupProbe {
         c.require_side_packet("ready");
         c.output_type(0, lmflow::packet::type_id::I64);
     }
-    fn open(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+    fn initialize(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
         c.counter_add("opens", 1);
         if !self.attempted {
             self.attempted = true;

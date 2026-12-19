@@ -10,7 +10,7 @@ class AffineKernel : public lmflow::Kernel {
     c.InputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
     scale_ = cc.OptionF64("scale", 1.0);
     shift_ = cc.OptionF64("shift", 0.0);
     const char* dt = cc.OptionStr("dtype", "");

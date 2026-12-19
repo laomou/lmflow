@@ -16,7 +16,7 @@ class AudioFileWriteKernel : public lmflow::Kernel {
     c.InputSetBuiltin(0, LMFLOW_TYPE_BYTES);
   }
 
-  lmflow::Status Open(lmflow::Context& cc) override {
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
     const char* path = nullptr;
     if (cc.RequireOption("path", &path) != LMFLOW_OK || !path || !*path)
       return cc.Fail("options.path is required for AudioFileWrite");
@@ -41,7 +41,7 @@ class AudioFileWriteKernel : public lmflow::Kernel {
     return lmflow::Status::Ok();
   }
 
-  lmflow::Status Close(lmflow::Context& cc) override {
+  lmflow::Status EndRun(lmflow::Context& cc) override {
     if (output_.is_open()) {
       output_.flush();
       if (!output_) return cc.Fail("AudioFileWrite: failed to flush output file");

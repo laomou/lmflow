@@ -196,7 +196,7 @@ foreach(_empty_path "" "${_work}${_path_separator}")
 endforeach()
 
 _expect_failure("${_failure_bin}/${_cli_name}" "${_mismatch_dir}"
-                "ABI version 1, expected 2" "${_work}")
+                "ABI version 1, incompatible with required version 3" "${_work}")
 _expect_failure("${_failure_bin}/${_cli_name}" "${_missing_symbol_dir}"
                 "does not export lmflow_kernel_plugin_abi_version" "${_work}")
 _expect_failure("${_failure_bin}/${_cli_name}" "${_duplicate_dir}"
