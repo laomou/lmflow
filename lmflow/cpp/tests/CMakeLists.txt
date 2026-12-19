@@ -229,7 +229,8 @@ if(LMFLOW_BUILD_CLI)
     PREFIX ""
     OUTPUT_NAME "lmflow_plugin_missing_symbol"
     LIBRARY_OUTPUT_DIRECTORY "${_plugin_fixture_dir}"
-    RUNTIME_OUTPUT_DIRECTORY "${_plugin_fixture_dir}")
+    RUNTIME_OUTPUT_DIRECTORY "${_plugin_fixture_dir}"
+    WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
   # CMake emits .so for MODULE targets on macOS by default, but the CLI scans
   # the native dylib suffix. Keep fixture names consistent with host discovery.
