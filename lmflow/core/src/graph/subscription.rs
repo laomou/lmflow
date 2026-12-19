@@ -443,14 +443,16 @@ impl OutputSubscription {
         })
     }
 
+    /// Validate one output batch without changing its timestamp history. Multi-output
+    /// flushes use this to preflight every sibling before publishing any of them.
     #[cfg(any(debug_assertions, test))]
-    pub(super) fn check_output_monotonic(
+    pub(super) fn validate_output_monotonic(
         &self,
         edge: &Edge,
         packets: &[Packet],
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<Option<Timestamp>, String> {
         if packets.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // Keep the nested lock order consistent with advance_published_bound:
         // last_published_bound is always acquired before last_sent.
@@ -458,8 +460,8 @@ impl OutputSubscription {
             .last_published_bound
             .lock()
             .expect("published-bound lock poisoned");
-        let mut last = edge.last_sent.lock().expect("timestamp lock poisoned");
-        let mut previous = *last;
+        let last = *edge.last_sent.lock().expect("timestamp lock poisoned");
+        let mut previous = last;
         for packet in packets {
             let timestamp = packet.timestamp();
             if timestamp < published {
@@ -476,7 +478,25 @@ impl OutputSubscription {
             }
             previous = timestamp;
         }
-        *last = previous;
+        Ok(Some(previous))
+    }
+
+    /// Commit timestamp history only after every output batch in a flush has passed
+    /// preflight. The caller serializes flushes for the producing node.
+    #[cfg(any(debug_assertions, test))]
+    pub(super) fn commit_output_monotonic(&self, edge: &Edge, timestamp: Timestamp) {
+        *edge.last_sent.lock().expect("timestamp lock poisoned") = timestamp;
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_output_monotonic(
+        &self,
+        edge: &Edge,
+        packets: &[Packet],
+    ) -> std::result::Result<(), String> {
+        if let Some(timestamp) = self.validate_output_monotonic(edge, packets)? {
+            self.commit_output_monotonic(edge, timestamp);
+        }
         Ok(())
     }
 

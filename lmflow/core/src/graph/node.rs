@@ -645,9 +645,14 @@ impl InputPort {
             .map(|p| p.timestamp())
     }
 
-    pub(super) fn peek_timestamps(&self, max: usize) -> Vec<Timestamp> {
+    /// Snapshot the stable queue prefix and its matching bound under one lock order.
+    /// Batch alignment must not combine an older prefix with a newer bound: doing so
+    /// can omit a packet at the alignment timestamp and advance past it.
+    pub(super) fn batch_snapshot(&self, max: usize) -> (Vec<Timestamp>, Timestamp) {
         let q = self.queue.lock().expect("queue lock poisoned");
-        q.iter().take(max).map(|pk| pk.timestamp()).collect()
+        let prefix = q.iter().take(max).map(|pk| pk.timestamp()).collect();
+        let bound = *self.bound.lock().expect("bound lock poisoned");
+        (prefix, bound)
     }
 
     fn record_dequeued(&self, packet: &Packet, shared: &GraphShared, stats: Option<&NodeStats>) {
@@ -1072,10 +1077,11 @@ impl Node {
     /// 不足一批时**只有所有正向口都已关闭**才把余量刷出(不可能再来数据了);否则继续等 ——
     /// 提前交付就是过早切批,那也是一种静默的语义偏差。
     ///
-    /// 锁:每口**只拿一次**队列锁,把前 `size` 个时间戳快照出来,之后纯内存模拟
-    /// (ADR #36)。前缀在此期间稳定 —— `try_claim` 与 `fixed_size`/反馈队列的
+    /// 锁:每口只拿一次队列锁,并把前 `size` 个时间戳与同一时刻的 bound 一起快照,
+    /// 之后纯内存模拟(ADR #36)。前缀在此期间稳定 —— `try_claim` 与 `fixed_size`/反馈队列的
     /// destructive dispatch 都全程持 `sched`,后者按 consumer sched → queue 与
-    /// readiness+pop 互斥;其余队列只往队尾 push。每口游标每轮至多前进 1、共 `size` 轮,
+    /// readiness+pop 互斥;其余队列只往队尾 push。bound 必须与前缀同锁序快照,否则新 bound
+    /// 配旧前缀可能漏掉对齐时间戳上的包。每口游标每轮至多前进 1、共 `size` 轮,
     /// 故快照 `size` 个足够。
     pub(super) fn batch_readiness(&self, size: usize) -> Option<Ready> {
         let ports: Vec<usize> = self.forward_ports().collect();
@@ -1083,9 +1089,9 @@ impl Node {
             return None;
         }
 
-        let ts_prefix: Vec<Vec<Timestamp>> = ports
+        let snapshots: Vec<(Vec<Timestamp>, Timestamp)> = ports
             .iter()
-            .map(|&p| self.input_ports[p].peek_timestamps(size))
+            .map(|&p| self.input_ports[p].batch_snapshot(size))
             .collect();
 
         let mut take = vec![0usize; ports.len()];
@@ -1098,17 +1104,18 @@ impl Node {
             // 没包的口贡献它的 bound —— bound 不够大就说明还可能来更早的包,不能定这一轮。
             let mut min_packet = Timestamp::done();
             let mut min_bound = Timestamp::done();
-            for (pi, &p) in ports.iter().enumerate() {
-                match ts_prefix[pi].get(take[pi]) {
+            for (pi, _) in ports.iter().enumerate() {
+                let (prefix, bound) = &snapshots[pi];
+                match prefix.get(take[pi]) {
                     Some(&ts) => min_packet = min_packet.min(ts),
-                    None => min_bound = min_bound.min(self.bound(p)),
+                    None => min_bound = min_bound.min(*bound),
                 }
             }
             if min_packet == Timestamp::done() || min_bound <= min_packet {
                 break;
             }
             for (pi, _) in ports.iter().enumerate() {
-                if ts_prefix[pi].get(take[pi]) == Some(&min_packet) {
+                if snapshots[pi].0.get(take[pi]) == Some(&min_packet) {
                     take[pi] += 1;
                 }
             }
@@ -1184,6 +1191,63 @@ mod tests {
             "test",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn batch_snapshot_pairs_prefix_with_matching_bound() {
+        let port = InputPort::new(0, None, false);
+        port.queue
+            .lock()
+            .unwrap()
+            .push_back(Packet::from_i64(1).at(Timestamp(10)));
+        port.advance_bound(Timestamp(11));
+
+        let (prefix, bound) = port.batch_snapshot(2);
+        assert_eq!(prefix, vec![Timestamp(10)]);
+        assert_eq!(bound, Timestamp(11));
+    }
+
+    #[test]
+    fn batch_snapshot_takes_queue_before_bound() {
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let port = Arc::new(InputPort::new(0, None, false));
+        port.queue
+            .lock()
+            .unwrap()
+            .push_back(Packet::from_i64(1).at(Timestamp(10)));
+        let bound_guard = port.bound.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (snapshot_tx, snapshot_rx) = mpsc::channel();
+        let worker_port = Arc::clone(&port);
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            snapshot_tx.send(worker_port.batch_snapshot(1)).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        // The worker must hold the queue while waiting for the bound. A reversed
+        // lock order would leave the queue available here and deadlock once this
+        // test releases the bound only after trying to take the queue.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut queue_was_held = false;
+        while Instant::now() < deadline {
+            if port.queue.try_lock().is_err() {
+                queue_was_held = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        drop(bound_guard);
+        let snapshot = snapshot_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+
+        assert!(
+            queue_was_held,
+            "batch snapshot must lock queue before bound"
+        );
+        assert_eq!(snapshot, (vec![Timestamp(10)], Timestamp::pre_stream()));
     }
 
     #[test]

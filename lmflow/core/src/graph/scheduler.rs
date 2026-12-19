@@ -1190,6 +1190,74 @@ output_ports: [out]
         assert_eq!(graph.state(), State::Terminated);
     }
 
+    #[derive(Default)]
+    struct MultiOutputInvalidSource;
+
+    impl Kernel for MultiOutputInvalidSource {
+        fn get_contract(contract: &mut KernelContract) {
+            contract.output_type(0, crate::packet::type_id::I64);
+            contract.output_type(1, crate::packet::type_id::I64);
+        }
+
+        fn process(&mut self, context: &mut KernelCtx) -> Result<()> {
+            context
+                .emit(0, Packet::from_i64(1).at(Timestamp(10)))
+                .unwrap();
+            context
+                .emit(1, Packet::from_i64(2).at(Timestamp(11)))
+                .unwrap();
+            context
+                .emit(1, Packet::from_i64(3).at(Timestamp(9)))
+                .unwrap();
+            context.source_done();
+            Ok(())
+        }
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    #[test]
+    fn multi_output_flush_preflights_every_output_before_publishing() {
+        use crate::graph::poller::OutputEvent;
+
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            register_kernel::<MultiOutputInvalidSource>("MultiOutputInvalidSource").unwrap()
+        });
+        let graph = Graph::from_yaml(
+            r#"
+executors: [{name: cpu, type: ThreadPoolExecutor, num_threads: 1}]
+nodes:
+  - {name: source, kernel: MultiOutputInvalidSource, executor: cpu, input_ports: [], output_ports: [good, bad]}
+input_ports: []
+output_ports: [good, bad]
+"#,
+        )
+        .unwrap();
+        let good = graph.add_poller("good").unwrap();
+        let bad = graph.add_poller("bad").unwrap();
+
+        graph.start().unwrap();
+        let error = graph.wait_done_timeout(Duration::from_secs(1)).unwrap_err();
+        assert!(matches!(error, Error::Kernel(_)), "got {error:?}");
+        assert!(
+            error.to_string().contains("timestamps must be monotonic"),
+            "got {error}"
+        );
+
+        for (name, poller) in [("good", good), ("bad", bad)] {
+            let mut events = Vec::new();
+            while let Some(event) = poller.try_next_event() {
+                events.push(event);
+            }
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, OutputEvent::Packet(_))),
+                "failed invocation published data on {name}: {events:?}"
+            );
+        }
+    }
+
     #[test]
     fn fixed_size_dispatch_takes_consumer_sched_before_queue() {
         let (_graph, inner, edge) = fixed_size_graph();

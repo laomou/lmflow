@@ -898,9 +898,11 @@ class KernelRunner {
     }
   }
   ~KernelRunner() {
+    Operation operation(*this);
     if (h_) {
       py::gil_scoped_release unlock;
       lmflow_kernel_runner_free(h_);
+      h_ = nullptr;
     }
   }
   KernelRunner(const KernelRunner&) = delete;
@@ -921,6 +923,7 @@ class KernelRunner {
     }
   }
   void initialize() {
+    Operation operation(*this);
     LMFlowStatus status;
     {
       py::gil_scoped_release unlock;
@@ -929,6 +932,7 @@ class KernelRunner {
     check(status, "KernelRunner.initialize");
   }
   void begin_run() {
+    Operation operation(*this);
     LMFlowStatus status;
     {
       py::gil_scoped_release unlock;
@@ -937,6 +941,7 @@ class KernelRunner {
     check(status, "KernelRunner.begin_run");
   }
   void add_input(std::size_t port, const py::object& value, std::optional<int64_t> ts) {
+    Operation operation(*this);
     const LMFlowPacket packet = to_flow_packet(value, ts.value_or(LMFLOW_TS_UNSET));
     LMFlowStatus status;
     {
@@ -946,6 +951,7 @@ class KernelRunner {
     check(status, "KernelRunner.add_input");
   }
   void process(int64_t timestamp) {
+    Operation operation(*this);
     LMFlowStatus status;
     {
       py::gil_scoped_release unlock;
@@ -954,6 +960,7 @@ class KernelRunner {
     check(status, "KernelRunner.process");
   }
   py::object try_next(std::size_t port) {
+    Operation operation(*this);
     LMFlowPacket out{};
     LMFlowStatus status;
     {
@@ -966,6 +973,7 @@ class KernelRunner {
   }
   void end_run(uint32_t kind = LMFLOW_TERMINATION_KIND_NORMAL,
                 const char* error = nullptr) {
+    Operation operation(*this);
     LMFlowStatus status;
     {
       py::gil_scoped_release unlock;
@@ -974,6 +982,7 @@ class KernelRunner {
     check(status, "KernelRunner.end_run");
   }
   void shutdown() {
+    Operation operation(*this);
     LMFlowStatus status;
     {
       py::gil_scoped_release unlock;
@@ -982,10 +991,12 @@ class KernelRunner {
     check(status, "KernelRunner.shutdown");
   }
   std::string cleanup_report_json() {
+    Operation operation(*this);
     const char* report = lmflow_kernel_runner_cleanup_report_json(h_);
     return report ? report : "{}";
   }
   py::object termination() {
+    Operation operation(*this);
     uint32_t kind = 0;
     const char* error = nullptr;
     check(lmflow_kernel_runner_termination(h_, &kind, &error),
@@ -997,8 +1008,40 @@ class KernelRunner {
   }
 
  private:
+  class Operation {
+   public:
+    explicit Operation(KernelRunner& owner)
+        : owner_(owner), lock_(owner.operation_mutex_, std::defer_lock) {
+      if (active_runner_ == &owner_) {
+        throw std::runtime_error(
+            "KernelRunner methods cannot be called reentrantly from its own callback");
+      }
+      // Never wait for another native call while holding the GIL: that call may be
+      // invoking a Python kernel callback which needs the GIL to make progress.
+      if (!lock_.try_lock()) {
+        py::gil_scoped_release unlock;
+        lock_.lock();
+      }
+      previous_runner_ = active_runner_;
+      active_runner_ = &owner_;
+    }
+    ~Operation() { active_runner_ = previous_runner_; }
+
+    Operation(const Operation&) = delete;
+    Operation& operator=(const Operation&) = delete;
+
+   private:
+    KernelRunner& owner_;
+    std::unique_lock<std::mutex> lock_;
+    const KernelRunner* previous_runner_ = nullptr;
+  };
+
+  static thread_local const KernelRunner* active_runner_;
+  std::mutex operation_mutex_;
   LMFlowKernelRunner* h_ = nullptr;
 };
+
+thread_local const KernelRunner* KernelRunner::active_runner_ = nullptr;
 
 /// 图。**必须在解释器销毁前关闭** —— 用 with 语句,或显式 close()。
 class Graph {
@@ -1020,7 +1063,7 @@ class Graph {
     LMFlowGraph* handle_ = nullptr;
   };
 
-  Graph() {
+  Graph() : callbacks_(std::make_unique<CallbackState>()) {
     if (lmflow_abi_version() != LMFLOW_ABI_VERSION) {
       throw std::runtime_error("lmflow: ABI version mismatch; extension module and engine library versions differ");
     }
@@ -1030,10 +1073,12 @@ class Graph {
   ~Graph() {
     // A callback can drop the last Python reference to its graph.  Rejecting close in
     // that context is preferable to self-deadlock; never let the exception escape a
-    // destructor (the native handle intentionally leaks in this unsupported path).
+    // destructor.  If native teardown did not complete, both the native handle and the
+    // callback adapter must survive: native callbacks may still hold their raw pointers.
     try {
       close();
     } catch (...) {
+      callbacks_.release();
     }
   }
 
@@ -1079,20 +1124,20 @@ class Graph {
     auto call = acquire_call();
     std::shared_ptr<py::function> slot;
     {
-      std::lock_guard<std::mutex> lock(callbacks_mutex_);
-      if (callbacks_closed_) throw std::runtime_error("graph is closed");
+      std::lock_guard<std::mutex> lock(callbacks_->mutex);
+      if (callbacks_->closed) throw std::runtime_error("graph is closed");
       // The native lifecycle keeps registered callbacks alive through quiescence.
       // A shared owner also covers a registration losing a race with close: the
       // native call rejects the stale handle without dereferencing the user pointer.
       slot = std::make_shared<py::function>(fn);
-      observers_.push_back(slot);
+      callbacks_->observers.push_back(slot);
     }
     const LMFlowStatus status = lmflow_graph_observe_ex(
         call.get(), port.c_str(), observe_timestamp_bounds, &observer_trampoline,
         slot.get());
     if (status != LMFLOW_OK) {
-      std::lock_guard<std::mutex> lock(callbacks_mutex_);
-      observers_.remove(slot);
+      std::lock_guard<std::mutex> lock(callbacks_->mutex);
+      callbacks_->observers.remove(slot);
     }
     check(status, "observe");
   }
@@ -1219,9 +1264,9 @@ class Graph {
 
     if (clearing) {
       {
-        std::lock_guard<std::mutex> lock(callbacks_mutex_);
-        if (callbacks_closed_) throw std::runtime_error("graph is closed");
-        previous.swap(wakeup_callback_);
+        std::lock_guard<std::mutex> lock(callbacks_->mutex);
+        if (callbacks_->closed) throw std::runtime_error("graph is closed");
+        previous.swap(callbacks_->wakeup);
       }
       LMFlowStatus status;
       {
@@ -1229,8 +1274,8 @@ class Graph {
         status = lmflow_graph_set_wakeup_callback(call.get(), nullptr, nullptr);
       }
       if (status != LMFLOW_OK) {
-        std::lock_guard<std::mutex> lock(callbacks_mutex_);
-        if (!callbacks_closed_ && !wakeup_callback_) wakeup_callback_ = previous;
+        std::lock_guard<std::mutex> lock(callbacks_->mutex);
+        if (!callbacks_->closed && !callbacks_->wakeup) callbacks_->wakeup = previous;
       }
       update_lock.unlock();
       check(status, "set_wakeup_callback");
@@ -1238,19 +1283,19 @@ class Graph {
     }
 
     {
-      std::lock_guard<std::mutex> lock(callbacks_mutex_);
-      if (callbacks_closed_) throw std::runtime_error("graph is closed");
-      previous.swap(wakeup_callback_);
-      wakeup_callback_ = next;
+      std::lock_guard<std::mutex> lock(callbacks_->mutex);
+      if (callbacks_->closed) throw std::runtime_error("graph is closed");
+      previous.swap(callbacks_->wakeup);
+      callbacks_->wakeup = next;
     }
     LMFlowStatus status;
     {
       py::gil_scoped_release unlock;
-      status = lmflow_graph_set_wakeup_callback(call.get(), &wakeup_trampoline, this);
+      status = lmflow_graph_set_wakeup_callback(call.get(), &wakeup_trampoline, callbacks_.get());
     }
     if (status != LMFLOW_OK) {
-      std::lock_guard<std::mutex> lock(callbacks_mutex_);
-      if (!callbacks_closed_) wakeup_callback_ = previous;
+      std::lock_guard<std::mutex> lock(callbacks_->mutex);
+      if (!callbacks_->closed) callbacks_->wakeup = previous;
     }
     update_lock.unlock();
     check(status, "set_wakeup_callback");
@@ -1328,8 +1373,8 @@ class Graph {
       }
 
       {
-        std::lock_guard<std::mutex> lock(callbacks_mutex_);
-        callbacks_closed_ = true;
+        std::lock_guard<std::mutex> lock(callbacks_->mutex);
+        callbacks_->closed = true;
       }
 
       LMFlowStatus status = LMFLOW_OK;
@@ -1344,8 +1389,8 @@ class Graph {
       }
       if (status != LMFLOW_OK) {
         {
-          std::lock_guard<std::mutex> lock(callbacks_mutex_);
-          callbacks_closed_ = false;
+          std::lock_guard<std::mutex> lock(callbacks_->mutex);
+          callbacks_->closed = false;
         }
         {
           std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1371,9 +1416,9 @@ class Graph {
       std::shared_ptr<py::object> wakeup;
       std::list<std::shared_ptr<py::function>> observers;
       {
-        std::lock_guard<std::mutex> lock(callbacks_mutex_);
-        wakeup.swap(wakeup_callback_);
-        observers.swap(observers_);
+        std::lock_guard<std::mutex> lock(callbacks_->mutex);
+        wakeup.swap(callbacks_->wakeup);
+        observers.swap(callbacks_->observers);
       }
       wakeup.reset();
       observers.clear();
@@ -1396,11 +1441,11 @@ class Graph {
   static void wakeup_trampoline(void* user) noexcept {
     callback::run_void(
         "wakeup", "lmflow: wakeup callback raised an exception", [&] {
-          auto* self = static_cast<Graph*>(user);
+          auto* state = static_cast<CallbackState*>(user);
           std::shared_ptr<py::object> slot;
           {
-            std::lock_guard<std::mutex> lock(self->callbacks_mutex_);
-            slot = self->wakeup_callback_;
+            std::lock_guard<std::mutex> lock(state->mutex);
+            slot = state->wakeup;
           }
           if (!slot) return;
           callback::invoke(*slot);
@@ -1412,11 +1457,15 @@ class Graph {
   mutable std::condition_variable close_cv_;
   bool closing_ = false;
   bool closed_ = false;
-  mutable std::mutex callbacks_mutex_;
+  struct CallbackState {
+    std::mutex mutex;
+    bool closed = false;
+    std::list<std::shared_ptr<py::function>> observers;
+    std::shared_ptr<py::object> wakeup;
+  };
+
+  std::unique_ptr<CallbackState> callbacks_;
   std::mutex wakeup_update_mutex_;
-  bool callbacks_closed_ = false;
-  std::list<std::shared_ptr<py::function>> observers_;
-  std::shared_ptr<py::object> wakeup_callback_;
 };
 
 py::tuple Context::new_buffer(const std::vector<int64_t>& shape, const py::object& dtype) {

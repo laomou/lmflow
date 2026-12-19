@@ -387,11 +387,14 @@ pub unsafe extern "C" fn lmflow_ctx_option_i64_array(
         let (Some(x), Some(k)) = (ctx_ref(c), cstr(key)) else {
             return 0;
         };
-        let mut tmp = vec![0i64; cap];
-        let n = x.options.i64_array(k, &mut tmp);
-        if !out.is_null() && cap > 0 {
-            std::ptr::copy_nonoverlapping(tmp.as_ptr(), out, cap.min(n));
+        let n = x.options.count(k);
+        if out.is_null() || cap == 0 {
+            return n;
         }
+        let written = cap.min(n);
+        let mut tmp = vec![0i64; written];
+        x.options.i64_array(k, &mut tmp);
+        std::ptr::copy_nonoverlapping(tmp.as_ptr(), out, written);
         n
     })
 }
@@ -407,11 +410,14 @@ pub unsafe extern "C" fn lmflow_ctx_option_f64_array(
         let (Some(x), Some(k)) = (ctx_ref(c), cstr(key)) else {
             return 0;
         };
-        let mut tmp = vec![0f64; cap];
-        let n = x.options.f64_array(k, &mut tmp);
-        if !out.is_null() && cap > 0 {
-            std::ptr::copy_nonoverlapping(tmp.as_ptr(), out, cap.min(n));
+        let n = x.options.count(k);
+        if out.is_null() || cap == 0 {
+            return n;
         }
+        let written = cap.min(n);
+        let mut tmp = vec![0f64; written];
+        x.options.f64_array(k, &mut tmp);
+        std::ptr::copy_nonoverlapping(tmp.as_ptr(), out, written);
         n
     })
 }
@@ -427,11 +433,14 @@ pub unsafe extern "C" fn lmflow_ctx_option_str_array(
         let (Some(x), Some(k)) = (ctx_ref(c), cstr(key)) else {
             return 0;
         };
-        let mut tmp = vec![std::ptr::null(); cap];
-        let n = x.options.str_array(k, &mut tmp);
-        if !out.is_null() && cap > 0 {
-            std::ptr::copy_nonoverlapping(tmp.as_ptr(), out, cap.min(n));
+        let n = x.options.count(k);
+        if out.is_null() || cap == 0 {
+            return n;
         }
+        let written = cap.min(n);
+        let mut tmp = vec![std::ptr::null(); written];
+        x.options.str_array(k, &mut tmp);
+        std::ptr::copy_nonoverlapping(tmp.as_ptr(), out, written);
         n
     })
 }
@@ -466,4 +475,91 @@ pub unsafe extern "C" fn lmflow_ctx_side_packet(
             .map(borrow_packet)
             .unwrap_or_default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn option_array_length_queries_do_not_allocate_from_cap() {
+        let root: serde_yaml::Value = serde_yaml::from_str(
+            r#"{"ints":[1,2,3],"floats":[0.5,1.5],"strings":["first","second"]}"#,
+        )
+        .unwrap();
+        let options = Arc::new(crate::context::Options::new(root));
+        let config: crate::config::GraphConfig = serde_yaml::from_str("{}").unwrap();
+        let ports = Arc::new(crate::kernel::PortTable::default());
+        let ctx = crate::context::Context::new(
+            "node".into(),
+            "kernel".into(),
+            ports.clone(),
+            ports,
+            options,
+            Arc::new(BTreeMap::new()),
+            Arc::new(crate::runtime::GraphShared::new(config)),
+        );
+        let c = &ctx as *const crate::context::Context as *const LMFlowContext;
+
+        unsafe {
+            // The caller may query the required length with an unusable capacity. No
+            // allocation proportional to cap may happen before the null check.
+            assert_eq!(
+                lmflow_ctx_option_i64_array(c, c"ints".as_ptr(), std::ptr::null_mut(), usize::MAX),
+                3
+            );
+            assert_eq!(
+                lmflow_ctx_option_f64_array(
+                    c,
+                    c"floats".as_ptr(),
+                    std::ptr::null_mut(),
+                    usize::MAX
+                ),
+                2
+            );
+            assert_eq!(
+                lmflow_ctx_option_str_array(
+                    c,
+                    c"strings".as_ptr(),
+                    std::ptr::null_mut(),
+                    usize::MAX
+                ),
+                2
+            );
+
+            let mut ints = [99i64; 2];
+            let mut floats = [99.0f64; 1];
+            let mut strings = [std::ptr::null(); 1];
+            assert_eq!(
+                lmflow_ctx_option_i64_array(c, c"ints".as_ptr(), ints.as_mut_ptr(), ints.len()),
+                3
+            );
+            assert_eq!(
+                lmflow_ctx_option_f64_array(
+                    c,
+                    c"floats".as_ptr(),
+                    floats.as_mut_ptr(),
+                    floats.len()
+                ),
+                2
+            );
+            assert_eq!(
+                lmflow_ctx_option_str_array(
+                    c,
+                    c"strings".as_ptr(),
+                    strings.as_mut_ptr(),
+                    strings.len()
+                ),
+                2
+            );
+            assert_eq!(ints, [1, 2]);
+            assert_eq!(floats, [0.5]);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(strings[0]).to_str().unwrap(),
+                "first"
+            );
+        }
+    }
 }

@@ -31,6 +31,11 @@ to each GitHub Release.
   instance, begin/end each run explicitly, and shut down every attempted Initialize in reverse order.
   Primary termination is immutable; EndRun/Shutdown failures remain observable without skipping
   best-effort cleanup. Side packets are immutable after initialization, including across reset.
+- **Memory-safety and concurrency hardening.** Python Graph callbacks survive reentrant last-reference
+  destruction, Python KernelRunner calls serialize per instance, C option-array length queries no longer
+  allocate from caller capacity, C++ packets reject untyped or mismatched access, and C++ kernel destructor
+  exceptions cannot cross the C ABI. Batch readiness now uses a consistent queue/bound snapshot, and
+  multi-output flushes preflight every output before publishing any sibling packet.
 
 ## [0.5.0] — 2026-12-18
 

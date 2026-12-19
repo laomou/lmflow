@@ -260,7 +260,8 @@ class Packet {
   template <typename T>
   const T* TryGet() const {
     if (!raw_.payload) return nullptr;
-    if (raw_.type_id != 0 && raw_.type_id != TypeId<T>()) return nullptr;
+    // type_id 0 is LMFLOW_TYPE_NONE (untyped), not a wildcard.
+    if (raw_.type_id != TypeId<T>()) return nullptr;
     return static_cast<const T*>(raw_.payload);
   }
 
@@ -987,7 +988,10 @@ class Context {
  * 有则自动接线(SFINAE 检测),无则跳过。 */
 class Kernel {
  public:
-  virtual ~Kernel() = default;
+  // Potentially-throwing destructors are contained by KernelAdapter<T>::destroy at
+  // the C ABI boundary. Keeping this exception specification permits kernels to
+  // release resources from noexcept(false) destructors without std::terminate.
+  virtual ~Kernel() noexcept(false) = default;
   virtual Status Initialize(Context&) { return Status::Ok(); }
   virtual Status BeginRun(Context&) { return Status::Ok(); }
   virtual Status Process(Context&) = 0;
@@ -1020,7 +1024,17 @@ struct KernelAdapter {
       return nullptr;
     }
   }
-  static void destroy(void* self) { delete static_cast<T*>(self); }
+  static void destroy(void* self) noexcept {
+    // A destructor may be explicitly noexcept(false). Never let that exception cross
+    // the extern "C" boundary: it would unwind through the Rust engine and abort.
+    try {
+      delete static_cast<T*>(self);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "lmflow: kernel destructor threw: %s\n", e.what());
+    } catch (...) {
+      std::fprintf(stderr, "lmflow: kernel destructor threw a non-standard exception\n");
+    }
+  }
 
   static void get_contract(void*, LMFlowContract* c) {
     if constexpr (internal::HasGetContract<T>::value) {
