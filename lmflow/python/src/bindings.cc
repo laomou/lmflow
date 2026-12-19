@@ -732,7 +732,11 @@ void cleanup_python_registry() {
 }
 
 int64_t current_python_interpreter_id() {
-  return PyInterpreterState_GetID(PyThreadState_Get()->interp);
+  PyThreadState* state = PyThreadState_Get();
+  if (!state || !state->interp) {
+    throw std::runtime_error("Python interpreter state is unavailable");
+  }
+  return PyInterpreterState_GetID(state->interp);
 }
 
 void prepare_python_registry_locked(PyKernelRegistry& registry) {
@@ -1717,7 +1721,43 @@ void cleanup_log_callback() {
 
 using namespace lmflow_python;
 
-PYBIND11_MODULE(_lmflow, m) {
+namespace {
+
+// pybind11 keeps process-static internals, including a TLS thread-state cache.
+// A full Py_FinalizeEx/Py_Initialize cycle invalidates both. Reset the internals
+// pointer at the next module import, before PYBIND11_ENSURE_INTERNALS_READY can
+// reuse the previous interpreter's objects. Normal reimports in one interpreter
+// keep the existing internals.
+void prepare_python_module_internals() {
+  static std::atomic<uint64_t> module_generation{
+      std::numeric_limits<uint64_t>::max()};
+  const uint64_t generation =
+      interpreter_generation.load(std::memory_order_acquire);
+  if (module_generation.exchange(generation, std::memory_order_acq_rel) !=
+      generation) {
+    pybind11::detail::get_internals_pp() = nullptr;
+  }
+}
+
+}  // namespace
+
+static void pybind11_init__lmflow(py::module_ &m);
+static py::module_::module_def pybind11_module_def__lmflow;
+
+PYBIND11_PLUGIN_IMPL(_lmflow) {
+  PYBIND11_CHECK_PYTHON_VERSION
+  prepare_python_module_internals();
+  PYBIND11_ENSURE_INTERNALS_READY
+  auto m = py::module_::create_extension_module(
+      "_lmflow", nullptr, &pybind11_module_def__lmflow);
+  try {
+    pybind11_init__lmflow(m);
+    return m.ptr();
+  }
+  PYBIND11_CATCH_INIT_EXCEPTIONS
+}
+
+static void pybind11_init__lmflow(py::module_ &m) {
   m.doc() = "Python bindings for the lmflow engine (pybind11)";
 
   // A subinterpreter can reinitialize this extension after a previous interpreter
