@@ -809,7 +809,9 @@ void lmflow_poller_free(LMFlowPoller*);
 
 /* ---------- 单算子测试驱动 ----------
  * 不解析 Graph YAML、不启动 executor。显式生命周期与 Graph 相同:initialize 每实例一次,
- * begin_run/end_run 每 run 一次,shutdown 在最终销毁前一次。 */
+ * begin_run/end_run 每 run 一次,shutdown 在最终销毁前一次。
+ * 调用方必须在外部串行化同一个 LMFlowKernelRunner* 上的所有操作,且不得让任何操作与
+ * lmflow_kernel_runner_free() 并发;本接口不提供内部同步或并发 use/free 安全性。 */
 LMFlowKernelRunner* lmflow_kernel_runner_new(
     const char* kernel, size_t input_ports, size_t output_ports);
 void lmflow_kernel_runner_free(LMFlowKernelRunner*);
