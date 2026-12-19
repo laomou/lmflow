@@ -92,9 +92,13 @@ interposition is active. The support contract for AddressSanitizer and allocator
 through `LD_PRELOAD` (for example jemalloc or tcmalloc) requires ordinary symbol interposition
 across the host/FFmpeg allocation boundary **and no conflicting globally visible host FFmpeg
 symbols**. When interposition is active, the loader switches to `RTLD_LOCAL` and validates
-resolved symbols against the process-wide scope. A conflicting host FFmpeg definition causes an
-explicit plugin-load error rather than silently binding through the wrong library; remove the
-conflicting host FFmpeg symbols when using an interposed allocator or sanitizer.
+every default-visibility `GLOBAL`/`WEAK` dynamic symbol exported by each selected FFmpeg
+library against the process-wide scope before resolving LMFlow's API table. This includes
+internal and transitive references such as `av_log`, not only symbols LMFlow calls directly.
+If the dynamic symbol table cannot be inspected, or a conflicting host FFmpeg definition is
+found, the plugin fails to load explicitly rather than silently binding through the wrong
+library; remove the conflicting host FFmpeg symbols when using an interposed allocator or
+sanitizer.
 
 If FFmpeg 7.x development files are not found during configuration, CMake warns and disables this
 option, producing a base extension without the media plugins.

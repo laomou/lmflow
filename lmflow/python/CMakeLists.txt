@@ -106,8 +106,13 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       add_library(lmflow_ffmpeg_runtime_allocator MODULE
         tests/fixtures/ffmpeg_runtime_allocator.cc)
+      add_library(lmflow_ffmpeg_runtime_internal_conflict MODULE
+        tests/fixtures/ffmpeg_runtime_internal_conflict.cc)
       add_dependencies(ffmpeg_runtime_isolation_test
         lmflow_ffmpeg_runtime_allocator)
+      add_dependencies(ffmpeg_runtime_allocator_test
+        lmflow_ffmpeg_runtime_allocator
+        lmflow_ffmpeg_runtime_internal_conflict)
 
       # Interposition requires RTLD_LOCAL, which is safe only when no host
       # FFmpeg ABI is visible. This case must fail before calling that ABI.
@@ -125,6 +130,14 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
       add_test(NAME ffmpeg_runtime_allocator_cross_free
         COMMAND ffmpeg_runtime_allocator_test --check-allocator)
       set_tests_properties(ffmpeg_runtime_allocator_cross_free PROPERTIES
+        LABELS "python;ffmpeg;loader;allocator"
+        ENVIRONMENT
+          "LD_PRELOAD=$<TARGET_FILE:lmflow_ffmpeg_runtime_allocator>")
+
+      add_test(NAME ffmpeg_runtime_allocator_internal_conflict
+        COMMAND ffmpeg_runtime_allocator_test --expect-internal-conflict
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_internal_conflict>")
+      set_tests_properties(ffmpeg_runtime_allocator_internal_conflict PROPERTIES
         LABELS "python;ffmpeg;loader;allocator"
         ENVIRONMENT
           "LD_PRELOAD=$<TARGET_FILE:lmflow_ffmpeg_runtime_allocator>")

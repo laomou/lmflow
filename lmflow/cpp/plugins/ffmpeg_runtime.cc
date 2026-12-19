@@ -9,7 +9,15 @@
 
 #include <dlfcn.h>
 
+#if defined(__GLIBC__)
+#include <elf.h>
+#include <link.h>
+#endif
+
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -142,8 +150,8 @@ int LibraryOpenFlags() {
   // selected above instead of a host application's other FFmpeg ABI.
   //
   // RTLD_DEEPBIND also bypasses allocator and sanitizer interposition. Preserve
-  // those contracts when present; ResolveSymbol() then rejects host FFmpeg ABI
-  // collisions instead of silently binding through the wrong library.
+  // those contracts when present; export validation then rejects host FFmpeg
+  // ABI collisions instead of silently binding through the wrong library.
   if (!SanitizerRuntimeActive() && !AllocatorInterposed()) {
     flags |= RTLD_DEEPBIND;
   }
@@ -191,9 +199,166 @@ void* OpenLibrary(const LibrarySpec& spec, int flags, std::string* attempted) {
   return handle;
 }
 
+std::string HostSymbolConflictError(const char* name, void* host_symbol) {
+  Dl_info host_info{};
+  dladdr(host_symbol, &host_info);
+  return std::string("host FFmpeg symbol '") + name +
+         "' conflicts with the selected runtime library (" +
+         (host_info.dli_fname != nullptr ? host_info.dli_fname
+                                         : "unknown host object") +
+         "); cannot safely disable RTLD_DEEPBIND while allocator or "
+         "sanitizer interposition is active";
+}
+
+#if defined(__GLIBC__)
+bool ValidateExportedSymbols(void* handle, std::string* error) {
+  // Without RTLD_DEEPBIND, glibc may bind FFmpeg's internal and transitive
+  // references to an already-global host symbol before the selected dependency
+  // group. Checking only the API table below would miss symbols such as av_log,
+  // so inspect every default-visibility GLOBAL/WEAK dynamic export instead.
+  link_map* map = nullptr;
+  if (dlinfo(handle, RTLD_DI_LINKMAP, &map) != 0 || map == nullptr ||
+      map->l_ld == nullptr) {
+    *error = "could not inspect the ELF dynamic symbol table";
+    return false;
+  }
+
+  const ElfW(Sym)* symbols = nullptr;
+  const char* strings = nullptr;
+  size_t string_size = 0;
+  size_t symbol_entry_size = sizeof(ElfW(Sym));
+  const ElfW(Word)* sysv_hash = nullptr;
+  const ElfW(Word)* gnu_hash = nullptr;
+  for (const ElfW(Dyn)* entry = map->l_ld; entry->d_tag != DT_NULL; ++entry) {
+    switch (entry->d_tag) {
+      case DT_SYMTAB:
+        symbols = reinterpret_cast<const ElfW(Sym)*>(entry->d_un.d_ptr);
+        break;
+      case DT_STRTAB:
+        strings = reinterpret_cast<const char*>(entry->d_un.d_ptr);
+        break;
+      case DT_STRSZ:
+        string_size = static_cast<size_t>(entry->d_un.d_val);
+        break;
+      case DT_SYMENT:
+        symbol_entry_size = static_cast<size_t>(entry->d_un.d_val);
+        break;
+      case DT_HASH:
+        sysv_hash = reinterpret_cast<const ElfW(Word)*>(entry->d_un.d_ptr);
+        break;
+      case DT_GNU_HASH:
+        gnu_hash = reinterpret_cast<const ElfW(Word)*>(entry->d_un.d_ptr);
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (symbols == nullptr || strings == nullptr || string_size == 0 ||
+      symbol_entry_size != sizeof(ElfW(Sym))) {
+    *error = "the ELF dynamic symbol table is incomplete or unsupported";
+    return false;
+  }
+
+  size_t symbol_count = 0;
+  if (sysv_hash != nullptr) {
+    // DT_HASH stores nchain at index 1, including undefined symbols.
+    symbol_count = static_cast<size_t>(sysv_hash[1]);
+  } else if (gnu_hash != nullptr) {
+    const ElfW(Word) bucket_count = gnu_hash[0];
+    const ElfW(Word) symbol_offset = gnu_hash[1];
+    const ElfW(Word) bloom_count = gnu_hash[2];
+    if (bucket_count == 0 || bloom_count == 0 ||
+        bloom_count > SIZE_MAX / sizeof(ElfW(Addr))) {
+      *error = "the ELF GNU hash table is malformed";
+      return false;
+    }
+    // The header and bucket/chain arrays use 32-bit words, while the bloom
+    // filter uses pointer-sized words (64-bit on LP64).
+    const ElfW(Addr)* bloom = reinterpret_cast<const ElfW(Addr)*>(gnu_hash + 4);
+    const ElfW(Word)* buckets =
+        reinterpret_cast<const ElfW(Word)*>(bloom + bloom_count);
+    const ElfW(Word)* chains = buckets + bucket_count;
+    ElfW(Word) max_index = 0;
+    bool found_symbol = false;
+    for (ElfW(Word) bucket = 0; bucket < bucket_count; ++bucket) {
+      ElfW(Word) index = buckets[bucket];
+      if (index == 0) continue;  // Empty bucket.
+      if (index < symbol_offset) {
+        *error = "the ELF GNU hash table has an invalid symbol index";
+        return false;
+      }
+      for (;;) {
+        const ElfW(Word) hash = chains[index - symbol_offset];
+        if (!found_symbol || index > max_index) max_index = index;
+        found_symbol = true;
+        if ((hash & 1u) != 0) break;  // End of this bucket's chain.
+        if (index == std::numeric_limits<ElfW(Word)>::max()) {
+          *error = "the ELF GNU hash table has an unterminated chain";
+          return false;
+        }
+        ++index;
+      }
+    }
+    if (found_symbol) {
+      if (max_index == std::numeric_limits<size_t>::max()) {
+        *error = "the ELF GNU hash table has too many symbols";
+        return false;
+      }
+      symbol_count = static_cast<size_t>(max_index) + 1;
+    }
+  } else {
+    *error = "the ELF dynamic symbol table has no supported hash table";
+    return false;
+  }
+
+  for (size_t i = 0; i < symbol_count; ++i) {
+    const ElfW(Sym)& symbol = symbols[i];
+    const unsigned bind = symbol.st_info >> 4;
+    const unsigned visibility = symbol.st_other & 0x3u;
+    if (symbol.st_shndx == SHN_UNDEF || symbol.st_shndx == SHN_ABS ||
+        (bind != STB_GLOBAL && bind != STB_WEAK) || visibility != STV_DEFAULT ||
+        symbol.st_name == 0 || symbol.st_name >= string_size) {
+      continue;
+    }
+
+    const char* name = strings + symbol.st_name;
+    if (std::memchr(name, '\0', string_size - symbol.st_name) == nullptr) {
+      *error = "the ELF dynamic string table is malformed";
+      return false;
+    }
+
+    dlerror();
+    void* selected_symbol = dlsym(handle, name);
+    const char* selected_error = dlerror();
+    if (selected_error != nullptr || selected_symbol == nullptr) {
+      *error = std::string("exported symbol '") + name +
+               "' could not be resolved from the selected runtime";
+      if (selected_error != nullptr) {
+        *error += ": ";
+        *error += selected_error;
+      }
+      return false;
+    }
+
+    dlerror();
+    void* host_symbol = dlsym(RTLD_DEFAULT, name);
+    // dlsym reports an error for the ordinary case where this selected-only
+    // export has no process-wide definition. A non-null mismatch is the
+    // conflict; a null lookup simply means there is nothing to interpose.
+    (void)dlerror();
+    if (host_symbol != nullptr && host_symbol != selected_symbol) {
+      *error = HostSymbolConflictError(name, host_symbol);
+      return false;
+    }
+  }
+  return true;
+}
+#endif
+
 template <typename Function>
 bool ResolveSymbol(void* handle, const char* name, Function* target,
-                   bool validate_host_symbol, std::string* error) {
+                   std::string* error) {
   dlerror();
   void* symbol = dlsym(handle, name);
   const char* dl_error = dlerror();
@@ -205,28 +370,6 @@ bool ResolveSymbol(void* handle, const char* name, Function* target,
     }
     return false;
   }
-
-  if (validate_host_symbol) {
-    // Without RTLD_DEEPBIND, glibc may bind FFmpeg's transitive references to
-    // an already-global host symbol before the selected dependency group.
-    // dlsym(handle) still returns the selected definition, so compare it with
-    // the process-wide definition and fail before any media operation runs.
-    dlerror();
-    void* host_symbol = dlsym(RTLD_DEFAULT, name);
-    const char* host_error = dlerror();
-    if (!host_error && host_symbol != nullptr && host_symbol != symbol) {
-      Dl_info host_info{};
-      dladdr(host_symbol, &host_info);
-      *error = std::string("host FFmpeg symbol '") + name +
-               "' conflicts with the selected runtime library (" +
-               (host_info.dli_fname != nullptr ? host_info.dli_fname
-                                               : "unknown host object") +
-               "); cannot safely disable RTLD_DEEPBIND while allocator or "
-               "sanitizer interposition is active";
-      return false;
-    }
-  }
-
   *target = reinterpret_cast<Function>(symbol);
   return true;
 }
@@ -254,12 +397,15 @@ bool LoadLocked() {
       return false;
     }
     g_handles[i] = handle;
+    if (validate_host_symbols && !ValidateExportedSymbols(handle, &tls_error)) {
+      tls_error = LibraryName(spec) + ": " + tls_error;
+      return false;
+    }
 
-#define LMFLOW_FFMPEG_RUNTIME_RESOLVE(name)                              \
-  if (!ResolveSymbol(handle, #name, &name, validate_host_symbols,             \
-                     &tls_error)) {                                          \
-    tls_error = LibraryName(spec) + ": " + tls_error;                       \
-    return false;                                                            \
+#define LMFLOW_FFMPEG_RUNTIME_RESOLVE(name)                       \
+  if (!ResolveSymbol(handle, #name, &name, &tls_error)) {            \
+    tls_error = LibraryName(spec) + ": " + tls_error;                \
+    return false;                                                  \
   }
 
     switch (i) {
@@ -353,7 +499,7 @@ bool LoadLocked() {
     VersionFunction version = nullptr;
     if (!ResolveSymbol(handle, spec.version_symbol,
                        reinterpret_cast<VersionFunction*>(&version),
-                       validate_host_symbols, &tls_error)) {
+                       &tls_error)) {
       tls_error = LibraryName(spec) + ": " + tls_error;
       return false;
     }

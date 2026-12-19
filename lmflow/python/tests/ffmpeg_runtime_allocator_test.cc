@@ -16,9 +16,9 @@ void Require(bool condition, const std::string& message) {
   if (!condition) throw std::runtime_error(message);
 }
 
-void* ResolveDefaultSymbol(const char* name) {
+void* ResolveSymbol(void* handle, const char* name) {
   dlerror();
-  void* symbol = dlsym(RTLD_DEFAULT, name);
+  void* symbol = dlsym(handle, name);
   const char* error = dlerror();
   Require(symbol != nullptr && error == nullptr,
           std::string("could not resolve ") + name + ": " +
@@ -26,17 +26,62 @@ void* ResolveDefaultSymbol(const char* name) {
   return symbol;
 }
 
+void* ResolveDefaultSymbol(const char* name) {
+  return ResolveSymbol(RTLD_DEFAULT, name);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
-    Require(argc == 2,
+    Require(argc >= 2,
             "usage: ffmpeg_runtime_allocator_test "
-            "<--check-allocator|--asan>");
+            "<--check-allocator|--asan|--expect-internal-conflict <dso>");
     const std::string mode = argv[1];
-    Require(mode == "--check-allocator" || mode == "--asan",
+    Require(mode == "--check-allocator" || mode == "--asan" ||
+                mode == "--expect-internal-conflict",
             "unknown allocator test mode: " + mode);
 
+    if (mode == "--expect-internal-conflict") {
+      Require(argc == 3, "--expect-internal-conflict requires a fixture DSO");
+      int (*allocator_owns)(void*) = reinterpret_cast<int (*)(void*)>(
+          ResolveDefaultSymbol("lmflow_test_allocator_owns"));
+
+      dlerror();
+      void* fixture = dlopen(argv[2], RTLD_NOW | RTLD_GLOBAL);
+      const char* fixture_error = dlerror();
+      Require(fixture != nullptr,
+              std::string("could not preload internal-conflict fixture: ") +
+                  (fixture_error != nullptr ? fixture_error : "unknown error"));
+      int (*av_log_calls)() = reinterpret_cast<int (*)()>(
+          ResolveDefaultSymbol("lmflow_test_av_log_calls"));
+      void* host_av_log = ResolveDefaultSymbol("av_log");
+      Require(host_av_log == ResolveSymbol(fixture, "av_log"),
+              "internal-conflict fixture did not publish av_log globally");
+
+      // The fixture must be rejected before any FFmpeg operation can call its
+      // aborting av_log definition, even though LMFlow never resolves av_log
+      // through its explicit API table.
+      Require(!lmflow::ffmpeg_runtime::Load(),
+              "FFmpeg runtime loaded despite a conflicting internal symbol");
+      const std::string error = lmflow::ffmpeg_runtime::LastError();
+      Require(error.find("host FFmpeg symbol 'av_log'") != std::string::npos,
+              "load error did not identify av_log: " + error);
+      Require(error.find("cannot safely disable RTLD_DEEPBIND") !=
+                  std::string::npos,
+              "load error did not explain the fallback conflict: " + error);
+      Require(av_log_calls() == 0,
+              "FFmpeg called the conflicting internal symbol before rejection");
+      void* allocation = std::malloc(16);
+      Require(allocation != nullptr && allocator_owns(allocation) == 1,
+              "allocator interposition was not preserved on failure");
+      std::free(allocation);
+
+      std::cout << "ffmpeg_runtime_allocator_test: passed (" << mode << ")\n";
+      return 0;
+    }
+
+    Require(argc == 2, "unexpected allocator test arguments");
     int (*allocator_owns)(void*) = nullptr;
     if (mode == "--check-allocator") {
       allocator_owns = reinterpret_cast<int (*)(void*)>(
@@ -47,9 +92,9 @@ int main(int argc, char** argv) {
       (void)ResolveDefaultSymbol("__asan_init");
     }
 
-    Require(lmflow::ffmpeg_runtime::Load(),
-            std::string("FFmpeg runtime failed to load: ") +
-                lmflow::ffmpeg_runtime::LastError());
+    const bool loaded = lmflow::ffmpeg_runtime::Load();
+    Require(loaded, std::string("FFmpeg runtime failed to load: ") +
+                        lmflow::ffmpeg_runtime::LastError());
 
     constexpr size_t kAllocationSize = 4096;
     void* host_allocation = std::malloc(kAllocationSize);

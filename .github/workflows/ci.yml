@@ -316,7 +316,7 @@ jobs:
             ffmpeg_runtime_isolation_test ffmpeg_runtime_allocator_test \
             ffmpeg_runtime_asan_test -j
           ctest --test-dir build/python-ci \
-            -R '^ffmpeg_runtime_(isolation|allocator_host_conflict|allocator_cross_free|asan_cross_free)$' \
+            -R '^ffmpeg_runtime_(isolation|allocator_host_conflict|allocator_cross_free|allocator_internal_conflict|asan_cross_free)$' \
             --output-on-failure
       - name: Verify optional FFmpeg plugin loading
         run: |
