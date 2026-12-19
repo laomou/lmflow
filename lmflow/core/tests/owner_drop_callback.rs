@@ -1,7 +1,7 @@
 mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Weak};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,41 @@ shutdown_signal_kernel!(ObserverShutdownSignal, OBSERVER_SHUTDOWN);
 shutdown_signal_kernel!(WakeupShutdownSignal, WAKEUP_SHUTDOWN);
 shutdown_signal_kernel!(CrossThreadShutdownSignal, CROSS_THREAD_SHUTDOWN);
 
+static KERNEL_CALLBACK_STATE: Mutex<Option<CallbackState>> = Mutex::new(None);
+static KERNEL_CALLBACK_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+struct KernelCallbackShutdownSignal;
+
+impl Kernel for KernelCallbackShutdownSignal {
+    fn get_contract(contract: &mut KernelContract) {
+        contract.input_any(0);
+        contract.output_any(0);
+    }
+
+    fn process(&mut self, _context: &mut KernelCtx) -> lmflow::Result<()> {
+        let state = KERNEL_CALLBACK_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .expect("kernel callback state not installed");
+        let graph = state
+            .graph
+            .upgrade()
+            .expect("graph disappeared in kernel callback");
+        state.entered.store(true, Ordering::Release);
+        wait_flag(&state.release, "kernel callback release");
+        drop(graph);
+        Ok(())
+    }
+
+    fn shutdown(&mut self, _context: &mut KernelCtx) -> lmflow::Result<()> {
+        KERNEL_CALLBACK_SHUTDOWN.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
 struct CallbackState {
     graph: Weak<Graph>,
     entered: Arc<AtomicBool>,
@@ -140,6 +175,31 @@ fn rust_owner_drop_from_wakeup_defers_teardown_until_callback_returns() {
 
     wait_flag(&WAKEUP_SHUTDOWN, "deferred wakeup-triggered graph shutdown");
     closer.join().expect("input closer panicked");
+}
+
+#[test]
+fn rust_owner_drop_from_kernel_callback_defers_teardown_until_callback_returns() {
+    lmflow::register_kernel::<KernelCallbackShutdownSignal>("RustOwnerDropKernelCallback").unwrap();
+    KERNEL_CALLBACK_SHUTDOWN.store(false, Ordering::Release);
+
+    let graph = Arc::new(graph_with_kernel("RustOwnerDropKernelCallback"));
+    let (state, entered, release) = callback_state(&graph);
+    *KERNEL_CALLBACK_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state);
+    let input = graph.input("in").expect("input");
+    graph.start().expect("start");
+    input
+        .send(Packet::from_i64(1).at(Timestamp(0)))
+        .expect("send");
+    wait_flag(&entered, "kernel callback entry");
+    drop(graph);
+    release.store(true, Ordering::Release);
+    wait_flag(
+        &KERNEL_CALLBACK_SHUTDOWN,
+        "kernel callback deferred graph shutdown",
+    );
+    drop(input);
 }
 
 #[test]
