@@ -103,6 +103,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -162,6 +163,39 @@ inline size_t CheckedMultiply(size_t lhs, size_t rhs, const char* what) {
     throw std::overflow_error(std::string("flow/vk: ") + what + " overflows size_t");
   }
   return lhs * rhs;
+}
+
+/// Tests can deterministically exercise storage-range boundaries without depending on a
+/// particular GPU's VkPhysicalDeviceLimits. The override is thread-local so concurrent
+/// callers cannot affect one another, and the scoped wrapper restores nested overrides.
+inline thread_local std::optional<VkDeviceSize> storage_buffer_range_limit_for_test;
+
+class ScopedStorageBufferRangeLimitForTest {
+ public:
+  explicit ScopedStorageBufferRangeLimitForTest(VkDeviceSize limit)
+      : previous_(storage_buffer_range_limit_for_test) {
+    storage_buffer_range_limit_for_test = limit;
+  }
+  ~ScopedStorageBufferRangeLimitForTest() { storage_buffer_range_limit_for_test = previous_; }
+  ScopedStorageBufferRangeLimitForTest(const ScopedStorageBufferRangeLimitForTest&) = delete;
+  ScopedStorageBufferRangeLimitForTest& operator=(const ScopedStorageBufferRangeLimitForTest&) =
+      delete;
+
+ private:
+  std::optional<VkDeviceSize> previous_;
+};
+
+inline VkDeviceSize EffectiveStorageBufferRangeLimit(VkDeviceSize device_limit) {
+  return storage_buffer_range_limit_for_test.value_or(device_limit);
+}
+
+inline void ValidateStorageBufferRange(VkDeviceSize bytes, VkDeviceSize max_range,
+                                       const char* what) {
+  if (bytes > max_range) {
+    throw std::invalid_argument(std::string("flow/vk: ") + what + " storage buffer range " +
+                                std::to_string(bytes) + " exceeds maxStorageBufferRange " +
+                                std::to_string(max_range));
+  }
 }
 
 }  // namespace detail
@@ -281,8 +315,8 @@ class Context {
   /// 一块可复用的 buffer(staging 或计算 buffer)。
   ///
   /// `capacity` 是创建时 `VkBufferCreateInfo::size` 的值 —— **不是** `requirements.size`。
-  /// 复用门槛必须按 buffer 大小判断:`vkCmdCopyBuffer` 的 region 和 `VK_WHOLE_SIZE` 的
-  /// descriptor range 都由 buffer 大小约束,而规范允许 `requirements.size > info.size`。
+  /// 复用门槛必须按 buffer 大小判断:`vkCmdCopyBuffer` 的 region 和 descriptor range
+  /// 都由 buffer 大小约束,而规范允许 `requirements.size > info.size`。
   /// 若按内存大小放行,就会把一个更小的 VkBuffer 当成更大的用 —— 越界拷贝加过短的
   /// descriptor,而且这在不做 padding 的驱动上完全看不出来(实测 CI 的 lavapipe 对 11 种
   /// 尺寸 padding 恒为 0)。内存侧不必担心:它按 `requirements.size` 分配,必然 >= `capacity`。
@@ -330,6 +364,26 @@ class Context {
     return StatsOf(image_pool_);
   }
 
+  /// Descriptor pools roll over when full or fragmented. Pools with outstanding sets remain
+  /// alive until those sets retire on the timeline; `retired_pools` counts those draining pools.
+  struct DescriptorPoolStats {
+    size_t pools = 0;
+    size_t retired_pools = 0;
+    uint64_t capacity = 0;
+    uint64_t in_use = 0;
+  };
+  DescriptorPoolStats descriptor_pool_stats() {
+    std::lock_guard<std::mutex> guard(submit_mutex_);
+    DescriptorPoolStats stats;
+    stats.pools = descriptor_pools_.size();
+    for (const auto& pool : descriptor_pools_) {
+      if (pool.retired) ++stats.retired_pools;
+      stats.capacity += pool.capacity;
+      stats.in_use += pool.used;
+    }
+    return stats;
+  }
+
   /// 延迟回收项对其 buffer 的处置方式。
   enum class Reclaim : uint8_t {
     kDestroy,  ///< 直接销毁(非池化路径;`RetireLocked` 的默认)
@@ -342,6 +396,7 @@ class Context {
     uint64_t value = 0;
     VkCommandBuffer command_buffer = VK_NULL_HANDLE;
     VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+    VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
     /// 待处置的 buffer。`reclaim` 决定是销毁还是归还哪个池 —— 归还的安全性与销毁**同源**,
     /// 都由「时间线值已过 ⇒ GPU 用完」保证,故池化不引入新的 use-after-free 面。
     /// 一次性的 command buffer / descriptor set 无论哪种都照常销毁。
@@ -494,11 +549,13 @@ class Context {
   /// command buffer / descriptor set。与 `RetireLocked` 同一套延迟回收,故归还也晚于所有
   /// 在途工作。调用方须持有 submit_mutex()。
   void RetireImageLocked(uint64_t value, VkCommandBuffer command_buffer,
-                         VkDescriptorSet descriptor_set, const BufferSlot& slot) noexcept {
+                         VkDescriptorSet descriptor_set, VkDescriptorPool descriptor_pool,
+                         const BufferSlot& slot) noexcept {
     Retired retired;
     retired.value = value;
     retired.command_buffer = command_buffer;
     retired.descriptor_set = descriptor_set;
+    retired.descriptor_pool = descriptor_pool;
     retired.slot = slot;
     retired.reclaim = Reclaim::kImage;
     RetireLocked(retired);
@@ -614,34 +671,126 @@ class Context {
     *command_buffer = allocated;
   }
 
-  /// 分配命令缓冲与 descriptor set。调用方须持有 submit_mutex()。
+ private:
+  size_t FindAvailableDescriptorPoolLocked() const {
+    for (size_t i = 0; i < descriptor_pools_.size(); ++i) {
+      if (!descriptor_pools_[i].retired &&
+          descriptor_pools_[i].used < descriptor_pools_[i].capacity) {
+        return i;
+      }
+    }
+    return descriptor_pools_.size();
+  }
+
+  size_t CreateDescriptorPoolLocked() {
+    if (next_descriptor_pool_capacity_ > UINT32_MAX / 2) {
+      throw std::runtime_error("flow/vk: descriptor pool capacity overflow");
+    }
+    const uint32_t capacity = next_descriptor_pool_capacity_;
+    VkDescriptorPoolSize size{};
+    size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    size.descriptorCount = capacity * 2;
+    VkDescriptorPoolCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    info.maxSets = capacity;
+    info.poolSizeCount = 1;
+    info.pPoolSizes = &size;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    Check(vkCreateDescriptorPool(device_, &info, nullptr, &pool), "vkCreateDescriptorPool");
+    auto cleanup = detail::MakeScopeGuard([&] {
+      if (pool) vkDestroyDescriptorPool(device_, pool, nullptr);
+    });
+    descriptor_pools_.push_back({pool, capacity, 0, false});
+    cleanup.Release();
+    next_descriptor_pool_capacity_ = capacity <= UINT32_MAX / 4 ? capacity * 2 : UINT32_MAX / 2;
+    return descriptor_pools_.size() - 1;
+  }
+
+  void DestroyRetiredPoolsIfEmptyLocked() {
+    size_t i = 0;
+    while (i < descriptor_pools_.size()) {
+      auto& pool = descriptor_pools_[i];
+      if (pool.retired && pool.used == 0) {
+        if (pool.handle) vkDestroyDescriptorPool(device_, pool.handle, nullptr);
+        descriptor_pools_.erase(descriptor_pools_.begin() + i);
+      } else {
+        ++i;
+      }
+    }
+  }
+
+ public:
+  /// 分配命令缓冲与 descriptor set,并返回拥有该 set 的 pool。调用方须持有 submit_mutex()。
   void AllocateLocked(VkDescriptorSetLayout set_layout, VkCommandBuffer* command_buffer,
-                      VkDescriptorSet* descriptor_set) {
+                      VkDescriptorSet* descriptor_set, VkDescriptorPool* descriptor_pool) {
     *command_buffer = VK_NULL_HANDLE;
     *descriptor_set = VK_NULL_HANDLE;
+    *descriptor_pool = VK_NULL_HANDLE;
     VkCommandBuffer allocated_command = VK_NULL_HANDLE;
     AllocateCommandLocked(&allocated_command);
     auto cleanup = detail::MakeScopeGuard(
-        [&] { FreeDispatchLocked(allocated_command, VK_NULL_HANDLE); });
+        [&] { FreeDispatchLocked(allocated_command, VK_NULL_HANDLE, VK_NULL_HANDLE); });
 
-    VkDescriptorSetAllocateInfo set_alloc{};
-    set_alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    set_alloc.descriptorPool = descriptor_pool_;
-    set_alloc.descriptorSetCount = 1;
-    set_alloc.pSetLayouts = &set_layout;
-    VkDescriptorSet allocated = VK_NULL_HANDLE;
-    Check(vkAllocateDescriptorSets(device_, &set_alloc, &allocated),
-          "vkAllocateDescriptorSets");
-    *command_buffer = allocated_command;
-    *descriptor_set = allocated;
-    cleanup.Release();
+    size_t pool_index = FindAvailableDescriptorPoolLocked();
+    bool created_pool = false;
+    if (pool_index == descriptor_pools_.size()) {
+      pool_index = CreateDescriptorPoolLocked();
+      created_pool = true;
+    }
+    for (;;) {
+      auto& pool = descriptor_pools_[pool_index];
+      VkDescriptorSetAllocateInfo set_alloc{};
+      set_alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+      set_alloc.descriptorPool = pool.handle;
+      set_alloc.descriptorSetCount = 1;
+      set_alloc.pSetLayouts = &set_layout;
+      VkDescriptorSet allocated = VK_NULL_HANDLE;
+      const VkResult result = vkAllocateDescriptorSets(device_, &set_alloc, &allocated);
+      if (result == VK_SUCCESS) {
+        ++pool.used;
+        if (pool.used == pool.capacity) pool.retired = true;
+        *command_buffer = allocated_command;
+        *descriptor_set = allocated;
+        *descriptor_pool = pool.handle;
+        cleanup.Release();
+        return;
+      }
+      if (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL) {
+        Check(result, "vkAllocateDescriptorSets");
+      }
+
+      // A full or fragmented pool can no longer satisfy this set. Stop allocating from it,
+      // but keep it alive until every set already issued from it has retired on the timeline.
+      pool.retired = true;
+      pool_index = FindAvailableDescriptorPoolLocked();
+      if (pool_index == descriptor_pools_.size()) {
+        if (created_pool) {
+          DestroyRetiredPoolsIfEmptyLocked();
+          Check(result, "vkAllocateDescriptorSets");
+        }
+        pool_index = CreateDescriptorPoolLocked();
+        created_pool = true;
+      }
+    }
   }
 
   /// 释放一次性的 command buffer / descriptor set。调用方须持有 submit_mutex()。
-  void FreeDispatchLocked(VkCommandBuffer command_buffer,
-                          VkDescriptorSet descriptor_set) noexcept {
+  void FreeDispatchLocked(VkCommandBuffer command_buffer, VkDescriptorSet descriptor_set,
+                          VkDescriptorPool descriptor_pool) noexcept {
     if (command_buffer) vkFreeCommandBuffers(device_, command_pool_, 1, &command_buffer);
-    if (descriptor_set) vkFreeDescriptorSets(device_, descriptor_pool_, 1, &descriptor_set);
+    if (!descriptor_set || !descriptor_pool) return;
+    if (vkFreeDescriptorSets(device_, descriptor_pool, 1, &descriptor_set) != VK_SUCCESS) return;
+    for (size_t i = 0; i < descriptor_pools_.size(); ++i) {
+      auto& pool = descriptor_pools_[i];
+      if (pool.handle != descriptor_pool) continue;
+      if (pool.used > 0) --pool.used;
+      if (pool.retired && pool.used == 0) {
+        vkDestroyDescriptorPool(device_, pool.handle, nullptr);
+        descriptor_pools_.erase(descriptor_pools_.begin() + i);
+      }
+      return;
+    }
   }
 
   /// 已签发的最大时间线值。任何**可能**引用某块显存的提交,其签发值都 ≤ 本值
@@ -691,7 +840,7 @@ class Context {
   }
 
   void DisposeRetiredLocked(const Retired& retired) noexcept {
-    FreeDispatchLocked(retired.command_buffer, retired.descriptor_set);
+    FreeDispatchLocked(retired.command_buffer, retired.descriptor_set, retired.descriptor_pool);
     switch (retired.reclaim) {
       case Reclaim::kStaging:
         if (retired.slot.buffer) RecycleLocked(staging_pool_, retired.slot);
@@ -726,10 +875,10 @@ class Context {
         vkDestroyShaderModule(device_, entry.second.module, nullptr);
       }
       programs_.clear();
-      if (descriptor_pool_) {
-        vkDestroyDescriptorPool(device_, descriptor_pool_, nullptr);
-        descriptor_pool_ = VK_NULL_HANDLE;
+      for (const auto& pool : descriptor_pools_) {
+        if (pool.handle) vkDestroyDescriptorPool(device_, pool.handle, nullptr);
       }
+      descriptor_pools_.clear();
       if (command_pool_) {
         vkDestroyCommandPool(device_, command_pool_, nullptr);
         command_pool_ = VK_NULL_HANDLE;
@@ -870,17 +1019,7 @@ class Context {
     Check(vkCreateCommandPool(device_, &pool_info, nullptr, &command_pool_),
           "vkCreateCommandPool");
 
-    VkDescriptorPoolSize size{};
-    size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    size.descriptorCount = kMaxSets * 2;
-    VkDescriptorPoolCreateInfo descriptor_info{};
-    descriptor_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    descriptor_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    descriptor_info.maxSets = kMaxSets;
-    descriptor_info.poolSizeCount = 1;
-    descriptor_info.pPoolSizes = &size;
-    Check(vkCreateDescriptorPool(device_, &descriptor_info, nullptr, &descriptor_pool_),
-          "vkCreateDescriptorPool");
+    CreateDescriptorPoolLocked();
     guard.Dismiss();
   }
 
@@ -939,9 +1078,10 @@ class Context {
       retired_.pop_back();
       DisposeRetiredLocked(entry);
     }
+    DestroyRetiredPoolsIfEmptyLocked();
   }
 
-  static constexpr uint32_t kMaxSets = 1024;
+  static constexpr uint32_t kInitialDescriptorPoolCapacity = 1024;
 
   VkInstance instance_ = VK_NULL_HANDLE;
   VkPhysicalDevice physical_ = VK_NULL_HANDLE;
@@ -954,7 +1094,14 @@ class Context {
   VkSemaphore timeline_ = VK_NULL_HANDLE;
   uint64_t timeline_value_ = 0;
   VkCommandPool command_pool_ = VK_NULL_HANDLE;
-  VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
+  struct DescriptorPool {
+    VkDescriptorPool handle = VK_NULL_HANDLE;
+    uint32_t capacity = 0;
+    uint32_t used = 0;
+    bool retired = false;
+  };
+  std::vector<DescriptorPool> descriptor_pools_;
+  uint32_t next_descriptor_pool_capacity_ = kInitialDescriptorPoolCapacity;
   std::vector<Retired> retired_;
   /// 两个空闲 buffer 池(受 submit_mutex_ 保护,同 retired_)。上限见 kMaxPooledSlots /
   /// kMaxPooledBytes;acquire/recycle 实现见 TryAcquireLocked / RecycleLocked。
@@ -1059,6 +1206,11 @@ class Image {
     const size_t byte_count = detail::CheckedMultiply(count, DtypeSize(dtype), "Image byte size");
     static_assert(sizeof(VkDeviceSize) >= sizeof(size_t), "VkDeviceSize must hold size_t");
     const VkDeviceSize bytes = static_cast<VkDeviceSize>(byte_count);
+    if (!context) throw std::invalid_argument("flow/vk: Image context must not be null");
+    detail::ValidateStorageBufferRange(
+        bytes,
+        detail::EffectiveStorageBufferRangeLimit(context->compute_limits().maxStorageBufferRange),
+        "Image");
 
     Image image;
     image.dtype_ = dtype;
@@ -1193,9 +1345,11 @@ class Image {
   }
 
   /// 把一次 dispatch 的一次性资源挂到本 Image 上,随它一起延迟回收。
-  void RetainDispatch(VkCommandBuffer command_buffer, VkDescriptorSet descriptor_set) {
+  void RetainDispatch(VkCommandBuffer command_buffer, VkDescriptorSet descriptor_set,
+                      VkDescriptorPool descriptor_pool) {
     command_buffer_ = command_buffer;
     descriptor_set_ = descriptor_set;
+    descriptor_pool_ = descriptor_pool;
   }
 
  private:
@@ -1222,13 +1376,14 @@ class Image {
       {
         std::lock_guard<std::mutex> guard(context_->submit_mutex());
         context_->RetireImageLocked(context_->last_issued_locked(), command_buffer_,
-                                    descriptor_set_, slot);
+                                    descriptor_set_, descriptor_pool_, slot);
         context_->ReclaimCompletedLocked();
       }
       buffer_ = VK_NULL_HANDLE;
       memory_ = VK_NULL_HANDLE;
       command_buffer_ = VK_NULL_HANDLE;
       descriptor_set_ = VK_NULL_HANDLE;
+      descriptor_pool_ = VK_NULL_HANDLE;
       context_.reset();
     } catch (...) {
       // Destructors and noexcept move assignment cannot propagate mutex errors. Leak the
@@ -1242,6 +1397,7 @@ class Image {
     memory_ = other.memory_;
     command_buffer_ = other.command_buffer_;
     descriptor_set_ = other.descriptor_set_;
+    descriptor_pool_ = other.descriptor_pool_;
     ready_ = other.ready_;
     dtype_ = other.dtype_;
     ndim_ = other.ndim_;
@@ -1255,6 +1411,7 @@ class Image {
     other.memory_ = VK_NULL_HANDLE;
     other.command_buffer_ = VK_NULL_HANDLE;
     other.descriptor_set_ = VK_NULL_HANDLE;
+    other.descriptor_pool_ = VK_NULL_HANDLE;
     other.capacity_ = 0;
     other.type_index_ = 0;
     other.ndim_ = 0;
@@ -1265,6 +1422,7 @@ class Image {
   VkDeviceMemory memory_ = VK_NULL_HANDLE;
   VkCommandBuffer command_buffer_ = VK_NULL_HANDLE;
   VkDescriptorSet descriptor_set_ = VK_NULL_HANDLE;
+  VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
   uint64_t ready_ = 0;
   int32_t dtype_ = 0;
   int ndim_ = 0;
@@ -1403,7 +1561,8 @@ inline Image Upload(const std::shared_ptr<Context>& context, const LMFlowBuffer&
     if (submitted) {
       context->RetireStagingLocked(signalled, command_buffer, staging);
     } else {
-      if (command_allocated) context->FreeDispatchLocked(command_buffer, VK_NULL_HANDLE);
+      if (command_allocated)
+        context->FreeDispatchLocked(command_buffer, VK_NULL_HANDLE, VK_NULL_HANDLE);
       if (staging_acquired) context->DestroySlot(staging);
     }
   });
@@ -1493,7 +1652,8 @@ inline Packet Download(const Image& image) {
     if (submitted) {
       context->RetireStagingLocked(signalled, command_buffer, staging);
     } else {
-      if (command_allocated) context->FreeDispatchLocked(command_buffer, VK_NULL_HANDLE);
+      if (command_allocated)
+        context->FreeDispatchLocked(command_buffer, VK_NULL_HANDLE, VK_NULL_HANDLE);
       if (staging_acquired) context->DestroySlot(staging);
     }
   });
@@ -1725,6 +1885,10 @@ inline Image Enqueue(const Image& input, const DispatchSpec& spec, const uint32_
     throw std::invalid_argument("flow/vk: Enqueue needs a valid vk::Image input");
   }
   const std::shared_ptr<Context>& context = input.context();
+  const VkDeviceSize storage_limit =
+      detail::EffectiveStorageBufferRangeLimit(context->compute_limits().maxStorageBufferRange);
+  detail::ValidateStorageBufferRange(static_cast<VkDeviceSize>(input.byte_size()), storage_limit,
+                                     "Enqueue input");
   int64_t shape[kMaxNdim] = {0, 0, 0, 0};
   const int out_ndim = spec.ndim != 0 ? spec.ndim : input.ndim();
   if (spec.ndim != 0) {
@@ -1744,6 +1908,8 @@ inline Image Enqueue(const Image& input, const DispatchSpec& spec, const uint32_
       detail::PlanDispatch(spec, output_elements, context->compute_limits());
   Image output =
       Image::Allocate(context, spec.dtype != 0 ? spec.dtype : input.dtype(), out_ndim, shape);
+  detail::ValidateStorageBufferRange(static_cast<VkDeviceSize>(output.byte_size()), storage_limit,
+                                     "Enqueue output");
 
   const Context::Program& program =
       context->ProgramFor(spirv, spirv_words, entry, push_constant_bytes);
@@ -1751,19 +1917,19 @@ inline Image Enqueue(const Image& input, const DispatchSpec& spec, const uint32_
   uint64_t signalled = 0;
   VkCommandBuffer command_buffer = VK_NULL_HANDLE;
   VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+  VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
   {
     std::lock_guard<std::mutex> guard(context->submit_mutex());
     context->ReclaimCompletedLocked();
-    context->AllocateLocked(program.set_layout, &command_buffer, &descriptor_set);
-    auto dispatch_cleanup = detail::MakeScopeGuard([&] {
-      context->FreeDispatchLocked(command_buffer, descriptor_set);
-    });
+    context->AllocateLocked(program.set_layout, &command_buffer, &descriptor_set, &descriptor_pool);
+    auto dispatch_cleanup = detail::MakeScopeGuard(
+        [&] { context->FreeDispatchLocked(command_buffer, descriptor_set, descriptor_pool); });
 
     VkDescriptorBufferInfo buffers[2]{};
     buffers[0].buffer = input.buffer();
-    buffers[0].range = VK_WHOLE_SIZE;
+    buffers[0].range = static_cast<VkDeviceSize>(input.byte_size());
     buffers[1].buffer = output.buffer();
-    buffers[1].range = VK_WHOLE_SIZE;
+    buffers[1].range = static_cast<VkDeviceSize>(output.byte_size());
     VkWriteDescriptorSet writes[2]{};
     for (uint32_t i = 0; i < 2; ++i) {
       writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1791,7 +1957,7 @@ inline Image Enqueue(const Image& input, const DispatchSpec& spec, const uint32_
 
     signalled = context->SubmitLocked(command_buffer, input.ready());
     output.SetReady(signalled);
-    output.RetainDispatch(command_buffer, descriptor_set);
+    output.RetainDispatch(command_buffer, descriptor_set, descriptor_pool);
     dispatch_cleanup.Release();
   }
   return output;

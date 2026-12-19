@@ -162,6 +162,25 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
       "LINKER:--wrap=vkWaitSemaphores")
     add_test(NAME lmflow_vulkan_exception_test COMMAND lmflow_vulkan_exception_test)
     set_tests_properties(lmflow_vulkan_exception_test PROPERTIES SKIP_RETURN_CODE 77)
+
+    # Storage-range rejection ordering and descriptor-pool rollover/retirement use
+    # wrapped Vulkan entry points for deterministic observations at the ABI boundary.
+    add_executable(lmflow_vulkan_resource_limits_test tests/resource_limits_test.cc)
+    target_include_directories(lmflow_vulkan_resource_limits_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    target_link_libraries(lmflow_vulkan_resource_limits_test PRIVATE lmflow::vulkan)
+    add_dependencies(lmflow_vulkan_resource_limits_test flow_engine)
+    target_link_options(lmflow_vulkan_resource_limits_test PRIVATE
+      "LINKER:--wrap=vkCreateBuffer"
+      "LINKER:--wrap=vkAllocateDescriptorSets"
+      "LINKER:--wrap=vkUpdateDescriptorSets"
+      "LINKER:--wrap=vkCmdDispatch"
+      "LINKER:--wrap=vkQueueSubmit"
+      "LINKER:--wrap=vkGetSemaphoreCounterValue")
+    add_test(NAME lmflow_vulkan_resource_limits_test
+      COMMAND lmflow_vulkan_resource_limits_test)
+    set_tests_properties(lmflow_vulkan_resource_limits_test
+      PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()
 
