@@ -253,25 +253,95 @@ fn discover_plugin_paths() -> Result<Vec<PathBuf>, String> {
     Ok(plugins)
 }
 
-fn load_one(path: &Path) -> Result<(), String> {
-    let library = Arc::new(
-        unsafe { Library::new(path) }
-            .map_err(|error| format!("cannot load kernel plugin {}: {error}", path.display()))?,
-    );
+#[cfg(windows)]
+fn open_plugin_library(path: &Path) -> Result<Library, String> {
+    use libloading::os::windows::{
+        Library as WindowsLibrary, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    };
+    // Search only the plugin's own directory plus the normal application/user/system
+    // directories. In particular, do not add the process CWD or raw PATH entries.
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+    unsafe { WindowsLibrary::load_with_flags(path, flags) }
+        .map(Into::into)
+        .map_err(|error| format!("cannot load kernel plugin {}: {error}", path.display()))
+}
+
+#[cfg(not(windows))]
+fn open_plugin_library(path: &Path) -> Result<Library, String> {
+    unsafe { Library::new(path) }
+        .map_err(|error| format!("cannot load kernel plugin {}: {error}", path.display()))
+}
+
+// Windows satisfies same-basename dependencies from the first loaded module before it
+// consults the next plugin directory. Reject ambiguous private DLL layouts up front so
+// two plugins cannot silently bind different versions of the same dependency.
+#[cfg(any(windows, test))]
+fn validate_private_dll_basenames(paths: &[PathBuf]) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    let mut owners: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for plugin in paths {
+        let Some(directory) = plugin.parent() else {
+            continue;
+        };
+        let entries = fs::read_dir(directory).map_err(|error| {
+            format!(
+                "cannot read kernel plugin directory {}: {error}",
+                directory.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!("cannot read entry in {}: {error}", directory.display())
+            })?;
+            let path = entry.path();
+            if !path.is_file() || !is_plugin_file_for_os(&path, "windows") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| format!("private DLL name is not valid UTF-8: {}", path.display()))?
+                .to_ascii_lowercase();
+            let canonical = fs::canonicalize(&path)
+                .map_err(|error| format!("cannot resolve {}: {error}", path.display()))?;
+            if let Some(previous) = owners.insert(name.clone(), canonical.clone()) {
+                if previous != canonical {
+                    return Err(format!(
+                        "private DLL basename `{name}` is not process-unique: {} and {}",
+                        previous.display(),
+                        canonical.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_one(path: &Path) -> Result<bool, String> {
+    let library = Arc::new(open_plugin_library(path)?);
     // dlopen runs constructors. Retain the DSO before resolving symbols or calling plugin code,
     // since constructors/ABI probes must not be able to leave registry pointers into an unloaded DSO.
     retain_plugin_library(Arc::clone(&library));
 
-    let abi_version = unsafe {
-        *library
-            .get::<AbiVersionFn>(b"lmflow_kernel_plugin_abi_version\0")
-            .map_err(|error| {
-                format!(
+    let abi_version =
+        match unsafe { library.get::<AbiVersionFn>(b"lmflow_kernel_plugin_abi_version\0") } {
+            Ok(symbol) => *symbol,
+            Err(error) => {
+                // Windows plugin directories may also contain private dependency DLLs. They are
+                // loaded and retained above, but only DLLs exporting the plugin ABI marker are
+                // registration candidates. Other platforms keep strict missing-entrypoint errors.
+                if cfg!(windows) {
+                    return Ok(false);
+                }
+                return Err(format!(
                     "kernel plugin {} does not export lmflow_kernel_plugin_abi_version: {error}",
                     path.display()
-                )
-            })?
-    };
+                ));
+            }
+        };
     let version =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { abi_version() }))
             .map_err(|_| {
@@ -339,16 +409,20 @@ fn load_one(path: &Path) -> Result<(), String> {
         ));
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// Version negotiation completes before the plugin registration callback or any kernel
 /// vtable callback is invoked. Every loaded DSO is retained for process lifetime.
 pub fn load_kernel_plugins() -> Result<PluginLibraries, String> {
     let paths = discover_plugin_paths()?;
+    #[cfg(windows)]
+    validate_private_dll_basenames(&paths)?;
     let staging_guard = StagingGuard::begin()?;
     for path in paths {
-        load_one(&path)?;
+        if !load_one(&path)? {
+            continue;
+        }
     }
 
     let staging = staging_guard.finish();
@@ -361,6 +435,38 @@ pub fn load_kernel_plugins() -> Result<PluginLibraries, String> {
 mod tests {
     use super::is_plugin_file_for_os;
     use std::path::Path;
+
+    #[test]
+    fn rejects_ambiguous_private_dll_basenames() {
+        use super::validate_private_dll_basenames;
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nonce = std::process::id() as u64 * 1_000_003 + NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("lmflow-private-dll-test-{nonce}"));
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(first.join("plugin_one.dll"), b"").unwrap();
+        fs::write(second.join("plugin_two.dll"), b"").unwrap();
+        fs::write(first.join("shared.dll"), b"first").unwrap();
+        fs::write(second.join("shared.dll"), b"second").unwrap();
+
+        let paths = vec![first.join("plugin_one.dll"), second.join("plugin_two.dll")];
+        let error = validate_private_dll_basenames(&paths).unwrap_err();
+        assert!(
+            error.contains("shared.dll"),
+            "unexpected diagnostic: {error}"
+        );
+        assert!(
+            error.contains("not process-unique"),
+            "unexpected diagnostic: {error}"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn recognizes_platform_plugin_suffixes() {

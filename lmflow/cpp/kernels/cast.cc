@@ -20,18 +20,20 @@ class CastKernel : public lmflow::Kernel {
     LMFlowBuffer in{};
     // 用 LMFLOW_RET_CHECK_MSG:失败时自动带上表达式与 file:line,定位不靠猜。
     LMFLOW_RET_CHECK_MSG(cc, cc.Input(0).AsBuffer(&in), "input is not a buffer");
-    LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::is_cpu_buffer_with_data(in),
-                         "input buffer must be CPU-backed with non-null data");
+    LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::is_cpu_buffer(in),
+                         "input buffer must be CPU-backed");
     LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::is_math_dtype(in.dtype),
                          "input dtype is not a supported numeric dtype");
     LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::is_contiguous(in), "input buffer must be contiguous");
+    int64_t n = 0;
+    LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::elem_count(in, &n),
+                         "input buffer shape is invalid or overflows");
+    LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::has_data_for_count(in, n),
+                         "input buffer data must be non-null for a non-empty view");
 
     LMFlowBuffer out{};
     lmflow::Packet p = lmflow::Packet::NewBuffer(in.ndim, in.shape, out_dt_, &out);
     LMFLOW_RET_CHECK_MSG(cc, !p.IsEmpty(), "failed to allocate output buffer");
-    int64_t n = 0;
-    LMFLOW_RET_CHECK_MSG(cc, lmflow_bufutil::elem_count(in, &n),
-                         "input buffer shape is invalid or overflows");
     const size_t is = lmflow_dtype_size(in.dtype), os = lmflow_dtype_size(out_dt_);
     const auto* src = static_cast<const uint8_t*>(in.data);
     auto* dst = static_cast<uint8_t*>(out.data);

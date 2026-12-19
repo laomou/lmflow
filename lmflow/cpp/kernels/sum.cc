@@ -1,4 +1,4 @@
-// sum.cc —— 有状态累加:跨包保持 total,Close 时在流尾单包位置吐出总和。
+// sum.cc —— 有状态累加:跨包保持 total,正常 EndRun 时在流尾单包位置吐出总和。
 #include "kernel_api.hpp"
 
 #include "integer_util.hpp"
@@ -23,8 +23,10 @@ class SumKernel : public lmflow::Kernel {
     return lmflow::Status::Ok();  // 中途不产出
   }
   lmflow::Status EndRun(lmflow::Context& cc) override {
-    // 流尾单包位置:表示「整条流结束时的一个汇总结果」
-    cc.Emit(0, lmflow::Packet::FromI64(total_).At(LMFLOW_TS_POST_STREAM));
+    // 只有正常完成的流才发布汇总;错误/取消时部分总和不能伪装成最终结果。
+    if (cc.TerminationKind() == LMFLOW_TERMINATION_KIND_NORMAL) {
+      cc.Emit(0, lmflow::Packet::FromI64(total_).At(LMFLOW_TS_POST_STREAM));
+    }
     return lmflow::Status::Ok();
   }
 

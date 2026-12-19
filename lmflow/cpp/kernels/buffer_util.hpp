@@ -134,8 +134,13 @@ inline bool is_contiguous(const LMFlowBuffer& b) {
   return true;
 }
 
-inline bool is_cpu_buffer_with_data(const LMFlowBuffer& b) {
-  return b.device == LMFLOW_DEVICE_CPU && b.data != nullptr;
+inline bool is_cpu_buffer(const LMFlowBuffer& b) {
+  return b.device == LMFLOW_DEVICE_CPU;
+}
+
+// 零元素视图没有可访问的存储,data 可以为 null;非空视图必须有数据指针。
+inline bool has_data_for_count(const LMFlowBuffer& b, int64_t count) {
+  return count == 0 || b.data != nullptr;
 }
 
 // 本工具支持的数值 dtype。
@@ -171,7 +176,7 @@ inline double read_f64(const void* p, int32_t dt) {
   }
 }
 
-// 整型目标:NaN → 0;±inf / 越界有限值 → 对应端点;其余就近取整。
+// 整型目标:NaN → 0;±inf / 越界有限值 → 对应端点;其余按当前浮点舍入模式就近取整。
 // 必须先把 NaN 和端点单独处理:static_cast<double>(INT64_MAX) 会舍入到 2^63,
 // 直接 clamp 到那个 double 再转回 int64_t 仍是未定义行为。
 template <typename T>

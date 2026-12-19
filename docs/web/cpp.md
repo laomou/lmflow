@@ -1297,6 +1297,12 @@ DOT output displays the implementation language separately, so kernel names rema
 `lmflow/cpp/tests/kernels/`; they are deliberately not part of the default registry.
 `NormalizeKernel` and the accidental `AbiProbeKernel` registration are not bundled.
 
+`CastKernel`, `AffineKernel`, `ClampKernel`, `ReduceKernel`, and `InvertKernel` accept
+zero-element CPU buffers whose data pointer is null. Non-empty CPU buffers still require a
+non-null data pointer. Buffer-to-integer conversion maps NaN to zero, saturates infinities and
+out-of-range finite values to the target endpoints, and rounds all other values to nearest
+according to the current floating-point rounding mode.
+
 `AddScalarKernel` and `MultiplyScalarKernel` can be used as ordinary Graph Nodes. For small dependent
 operations, put the same Node descriptions inside an explicit `block`. Block is a native Rust-core
 facility: it resolves each inner implementation through the ordinary language-neutral kernel registry,
