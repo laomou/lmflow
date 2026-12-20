@@ -132,6 +132,10 @@ LMFlowStatus lmflow_packet_set_metadata_str(LMFlowPacket* pkt, const char* key, 
 bool lmflow_packet_metadata_i64(const LMFlowPacket* pkt, const char* key, int64_t* out);
 bool lmflow_packet_metadata_f64(const LMFlowPacket* pkt, const char* key, double* out);
 bool lmflow_packet_metadata_bool(const LMFlowPacket* pkt, const char* key, bool* out);
+/* 返回线程局部借用的 NUL 结尾 UTF-8 字符串:指针不归调用方所有,也不随 pkt
+ * 生命周期延长,仅在本线程下次调用 lmflow_packet_metadata_str() 前(或线程退出前)
+ * 有效;需保留时必须复制。若 Rust 侧元数据值含嵌入 NUL,本函数返回 false,
+ * 通过 lmflow_last_error() 报告错误,且不修改 *out。 */
 bool lmflow_packet_metadata_str(const LMFlowPacket* pkt, const char* key, const char** out);
 bool lmflow_packet_has_metadata(const LMFlowPacket* pkt, const char* key);
 bool lmflow_packet_remove_metadata(LMFlowPacket* pkt, const char* key);

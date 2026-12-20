@@ -349,6 +349,8 @@ class Packet {
   bool Metadata(const char* key, bool* out) const {
     return lmflow_packet_metadata_bool(&raw_, key, out);
   }
+  /// 返回线程局部借用的 NUL 结尾 UTF-8 字符串,仅在本线程下次调用本函数前有效;
+  /// 需保留时必须复制。值含嵌入 NUL 时返回 false,设置 lmflow_last_error(),且不修改 *out。
   bool Metadata(const char* key, const char** out) const {
     return lmflow_packet_metadata_str(&raw_, key, out);
   }

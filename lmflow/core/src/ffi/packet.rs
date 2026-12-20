@@ -275,12 +275,21 @@ pub unsafe extern "C" fn lmflow_packet_metadata_str(
         let Some(MetadataValue::String(value)) = body.metadata.get(key) else {
             return false;
         };
+        let value = match std::ffi::CString::new(value.as_str()) {
+            Ok(value) => value,
+            Err(_) => {
+                last_error::set(&format!(
+                    "metadata string for key `{key}` contains an embedded NUL byte"
+                ));
+                return false;
+            }
+        };
         thread_local! {
             static METADATA_STRING: std::cell::RefCell<std::ffi::CString> =
                 std::cell::RefCell::new(std::ffi::CString::default());
         }
         METADATA_STRING.with(|buffer| {
-            *buffer.borrow_mut() = std::ffi::CString::new(value.as_str()).unwrap_or_default();
+            *buffer.borrow_mut() = value;
             if !out.is_null() {
                 *out = buffer.borrow().as_ptr();
             }
