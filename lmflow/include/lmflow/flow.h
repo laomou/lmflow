@@ -97,8 +97,11 @@ typedef struct LMFlowMat LMFlowMat;           /* CPU 2D/HWC BUFFER 矩阵句柄 
  * 三种所有权语义,由 owner 字段区分:
  *  1) 宿主/算子新建:owner=NULL,drop_fn 非空。提交给引擎(send/emit)后引擎接管,
  *     内部以引用计数持有,引用归零时调用一次 drop_fn。
- *  2) 引擎借出(lmflow_ctx_input / observer 回调):owner 非空,**借用**,
- *     调用方不得 drop、不得在回调结束后继续使用。
+ *  2) 引擎借出(lmflow_ctx_input / lmflow_ctx_side_packet / observer 回调):owner 非空,**借用**,
+ *     调用方不得 drop、不得在回调结束后继续使用。**不得直接把借用包传给任何消费
+ *     所有权的接口**(send / try_send / emit / add_packet / set_side_packet 等):
+ *     必须先 lmflow_packet_clone,再移交那份调用方拥有的克隆;原借用包只在文档规定的
+ *     回调 / Context 生命周期内有效。
  *  3) 引擎移交(lmflow_poller_next_status/timeout):owner 非空且已为宿主递增引用,
  *     宿主**必须**调 lmflow_packet_drop,否则泄漏。
  * payload==NULL 表示空包(仅携带时间戳,用于时间戳边界 / 关流)。
@@ -116,7 +119,8 @@ typedef struct {
 /* 释放一个由调用方持有的包。两种持有形态都能正确处理:
  *   owner != NULL  —— 归还引擎引用(引用归零时引擎调 drop_fn);
  *   owner == NULL  —— 直接调用 drop_fn(未提交的自建包)。
- * **借用**得来的包(lmflow_ctx_input / observer 回调参数)不得调用本函数。
+ * **借用**得来的包(lmflow_ctx_input / observer 回调参数)不得调用本函数;
+ * 需要取得一份可 drop / 可移交的所有权时,先调用 lmflow_packet_clone。
  * pkt 字段会在任何 drop_fn / 最终 release_fn 之前清零,因此释放回调可重入本函数;
  * 调用后 pkt 保持为空,可安全重复调用。 */
 void lmflow_packet_drop(LMFlowPacket* pkt);
@@ -338,6 +342,7 @@ bool lmflow_packet_as_buffer(const LMFlowPacket* pkt, LMFlowBuffer* out);
  *   引用数 >= 2,CoW 必然复制,省拷贝的意图就落空了。 */
 
 /* 引用计数 +1,得到一份**调用方拥有**的包(不拷贝数据)。用完须 emit/send 或 lmflow_packet_drop。
+ * 这是借用包转交所有权的正确方式:clone 返回的包可移交,原借用包仍只在回调/Context 期内有效。
  * payload/owner/drop_fn 均为 NULL 的结构空包没有引用计数,但仍可克隆并保留 timestamp。
  * owner 为空且非结构空的外部包不可克隆:返回空包并设置 lmflow_last_error()。 */
 LMFlowPacket lmflow_packet_clone(const LMFlowPacket* pkt);
@@ -543,11 +548,11 @@ bool lmflow_ctx_input_is_empty(const LMFlowContext*, size_t in_idx);
 /* 该输入口是否已终结:上游已关闭且队列已排空 —— 即「再也不会有数据了」。
  * 与 is_empty 的区别:is_empty 只说此刻没有,is_done 说的是永远不会再有。 */
 bool lmflow_ctx_input_is_done(const LMFlowContext*, size_t in_idx);
-LMFlowPacket lmflow_ctx_input(const LMFlowContext*, size_t in_idx); /* 借用第 0 项,勿 drop */
+LMFlowPacket lmflow_ctx_input(const LMFlowContext*, size_t in_idx); /* 借用第 0 项,勿 drop;需移交先 clone */
 /* 本次调用某输入口的包数:单包策略恒 0/1;`batch` 策略为该批实际大小。 */
 size_t lmflow_ctx_input_count(const LMFlowContext*, size_t in_idx);
 /* 借用某输入口的第 k 个包(语义同 lmflow_ctx_input)。`batch` 策略下配合 input_count 遍历一批。 */
-LMFlowPacket lmflow_ctx_input_at(const LMFlowContext*, size_t in_idx, size_t k); /* 借用,勿 drop */
+LMFlowPacket lmflow_ctx_input_at(const LMFlowContext*, size_t in_idx, size_t k); /* 借用,勿 drop;需移交先 clone */
 /* 快路径:只要第 0 项的数据指针,省去按值返回整个结构体 */
 const void* lmflow_ctx_input_payload(const LMFlowContext*, size_t in_idx);
 int64_t lmflow_ctx_input_timestamp(const LMFlowContext*);
@@ -565,7 +570,7 @@ LMFlowPacket lmflow_ctx_take_input_at(LMFlowContext*, size_t in_idx, size_t k);
 /* Unset timestamps inherit the activation timestamp. The result must be a legal
  * stream timestamp; EndRun outputs require an explicit timestamp (activation is Done).
  * Invalid output timestamps fail the callback, even if it returns OK. */
-void lmflow_ctx_emit(LMFlowContext*, size_t out_idx, LMFlowPacket pkt);   /* 移交所有权 */
+void lmflow_ctx_emit(LMFlowContext*, size_t out_idx, LMFlowPacket pkt);   /* 移交所有权;借用包须先 clone */
 /* `batch` 策略下 forward 只转发第 0 项;其他项须用 forward_at。 */
 void lmflow_ctx_forward(LMFlowContext*, size_t in_idx, size_t out_idx); /* 直通第 0 项,复用同一 payload */
 /* 直通第 k 项;空槽/越界项按 output failure 处理并使回调失败。 */
@@ -725,6 +730,7 @@ const char* lmflow_ctx_options_json(const LMFlowContext*);
  *
  * 必须在第一次成功 Initialize 之前设置(之后返回 LMFLOW_ERR_STATE)。
  * 调用即消费 pkt 的所有权,**无论返回 OK 或错误**,调用方都不得再 drop。
+ * 借用的 input / observer / side_packet 包不得直接传入;须先 lmflow_packet_clone 并移交克隆。
  * 设置成功后引擎持有到 graph 释放;初始化后禁止插入或替换,reset 后仍保持冻结。
  * 初始化前同名重复设置以最后一次为准;被替换的旧 pkt 在释放内部锁后销毁。
  * Graph 与 KernelRunner 的 Context::reset 都会保留 side packet,因此 shutdown 回调内仍可读取。 */
@@ -786,7 +792,8 @@ void lmflow_graph_free(LMFlowGraph*);
  *   因此内部无损背压不会阻塞 worker:生产者保留 staging 后让出线程,下游出队后恢复。 */
 LMFlowInput* lmflow_graph_input(LMFlowGraph*, const char* port);
 /* send / try_send 调用即消费 pkt 的所有权,**无论返回 OK、WOULD_BLOCK、CLOSED
- * 或其它错误**,调用方都不得再 drop。失败表示包未进入图,但其引用已由本次调用释放。 */
+ * 或其它错误**,调用方都不得再 drop。失败表示包未进入图,但其引用已由本次调用释放。
+ * 借用的 input / observer / side_packet 包不得直接传入;须先 lmflow_packet_clone 并移交克隆。 */
 /* Concurrent sends on one input are serialized through dispatch. try_send returns
  * WOULD_BLOCK while another thread dispatches on that input. Same-input sends
  * reentered from its dispatch callback return ERR_STATE. close waits for the active
@@ -798,7 +805,8 @@ void lmflow_input_close(LMFlowInput*);
  * 了图,句柄仍安全(之后再用只会返回「图已结束」错误,不会 use-after-free)。
  * 不释放会泄漏引擎(句柄的引用一直撑着)。可传 NULL。 */
 void lmflow_input_free(LMFlowInput*);
-/* 便捷式(内部查表),所有权语义同 lmflow_input_send:无论成败都消费 pkt。 */
+/* 便捷式(内部查表),所有权语义同 lmflow_input_send:无论成败都消费 pkt。
+ * 借用的 input / observer / side_packet 包不得直接传入;须先 lmflow_packet_clone 并移交克隆。 */
 LMFlowStatus lmflow_graph_add_packet(LMFlowGraph*, const char* port, LMFlowPacket pkt);
 LMFlowStatus lmflow_graph_close_input(LMFlowGraph*, const char* port);
 void lmflow_graph_close_all_inputs(LMFlowGraph*);
@@ -878,7 +886,9 @@ LMFlowStatus lmflow_kernel_runner_add_input(
 LMFlowStatus lmflow_kernel_runner_process(LMFlowKernelRunner*, int64_t timestamp);
 /* 非阻塞读取 initialize/begin_run/process/end_run 产生的输出;暂无输出返回 LMFLOW_ERR_WOULD_BLOCK。
  * 输出按回调顺序排队并可跨 run 边界保留;shutdown 暂存的输出被丢弃。
- * out 为 NULL 时返回 LMFLOW_ERR_INVALID_ARG,且不消费 packet。 */
+ * out 必须为 NULL 或指向已初始化的结构空包(payload / owner 为 NULL 且 drop_fn 为空,
+ * 例如 LMFlowPacket out = {0});否则返回 LMFLOW_ERR_INVALID_ARG,不修改或释放 out 中的旧包,
+ * 也不消费 packet。 */
 LMFlowStatus lmflow_kernel_runner_try_next(
     LMFlowKernelRunner*, size_t port, LMFlowPacket* out);
 LMFlowStatus lmflow_kernel_runner_end_run(
@@ -905,7 +915,14 @@ LMFlowStatus lmflow_kernel_runner_termination(
  * observer 注册后不支持移除。
  *
  * 推模式:回调在工作线程执行,pkt 为**借用**(回调返回后失效,需要留存请自行深拷贝)。
- * 回调内不得调用 lmflow_graph_* 生命周期函数,否则死锁。 */
+ * 回调内不得调用 lmflow_graph_* 生命周期函数,否则死锁。
+ *
+ * 没有 observer 注销接口:reset 保留注册,后续每轮都可能再次回调。因此 cb 的代码
+ * (包括其所在动态模块)与 user 指向的存储必须一直有效,直到图**最终释放**:
+ * lmflow_graph_free 返回前会停止接纳新 observer 回调,等待已进入的回调返回,再销毁注册。
+ * 只有它返回后,调用方才可卸载 cb 所在模块或释放/复用 user 存储。lmflow_graph_shutdown
+ * 只做最终 kernel shutdown,不会移除 observer 注册;若要在 shutdown 后回收 cb/user,仍需
+ * lmflow_graph_free。保留 Input/Poller 句柄不会延长这段有效期,也不会在最终释放后触发 observer。 */
 LMFlowStatus lmflow_graph_observe(LMFlowGraph*, const char* port, void (*cb)(void* user, LMFlowPacket pkt),
                               void* user);
 LMFlowStatus lmflow_graph_observe_ex(LMFlowGraph*, const char* port, bool observe_timestamp_bounds,

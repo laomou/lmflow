@@ -132,6 +132,12 @@ pub unsafe extern "C" fn lmflow_kernel_runner_try_next(
         if out.is_null() {
             return fail(Error::InvalidArg("output packet pointer is null".into()));
         }
+        let packet = &*out;
+        if !packet.owner.is_null() || !packet.payload.is_null() || packet.drop_fn.is_some() {
+            return fail(Error::InvalidArg(
+                "output packet must be empty before receiving".into(),
+            ));
+        }
         match handle.runner.try_output(port) {
             Ok(Some(packet)) => {
                 *out = own_packet(packet);
@@ -143,7 +149,7 @@ pub unsafe extern "C" fn lmflow_kernel_runner_try_next(
     })
 }
 
-// Explicit instance/run lifecycle matching Graph and the v5 C ABI.
+// Explicit instance/run lifecycle matching Graph and the v6 C ABI.
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_kernel_runner_initialize(p: *mut LMFlowKernelRunner) -> i32 {
     guard(|| {

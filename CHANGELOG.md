@@ -34,6 +34,21 @@ to each GitHub Release.
   register. Payload release callbacks run outside graph locks after queue accounting and per-edge
   dropped counters are updated. Drop warnings distinguish feedback-register eviction and closure
   from the fixed-size input policy.
+- **KernelRunner output ownership.** `lmflow_kernel_runner_try_next` now rejects a non-empty
+  output slot before consuming queued output. The previous packet is neither overwritten nor
+  released, and the queue remains unchanged; callers pass an initialized empty slot such as
+  `LMFlowPacket out = {0};`, and `timestamp`-only structural slots are accepted.
+- **Borrowed C packet transfer.** The C ABI documentation now requires an explicit
+  `lmflow_packet_clone` before passing a borrowed input, observer, or side-packet handle to any
+  ownership-consuming API (`send` / `try_send` / `emit` / `add_packet` / `set_side_packet`).
+  The original borrowed handle remains callback/Context-scoped. The C++ facade continues to
+  retain borrowed payloads automatically in `Packet::release`, and a native C regression covers
+  cloning and emitting while the original borrowed input remains readable.
+- **Observer callback lifetime.** The C API now explicitly requires observer callback code and
+  `user` storage to remain valid until `lmflow_graph_free` returns. Reset preserves registrations;
+  final free stops callback admission and waits for active callbacks before destroying them.
+  `lmflow_graph_shutdown` does not unregister observers. C ABI regressions cover reuse across reset
+  and waiting for an active observer during final free.
 - **Custom type object layouts.** Individual and plugin-batch type descriptor registration now reject
   sizes that are not a multiple of their alignment, in addition to the existing nonzero-size and
   power-of-two-alignment checks. Diagnostics identify the type, size, and alignment; failed batches
