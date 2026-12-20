@@ -166,6 +166,11 @@ impl KernelRunner {
         }
         self.context.reset();
         self.context.input_ts = Timestamp::min();
+        // A new run starts only after the previous EndRun has completed. Clear shared
+        // per-run diagnostics before BeginRun so this run cannot observe stale state.
+        self.context.shared.reset_run_state();
+        // BeginRun has been attempted, so its failure path owes the kernel one EndRun.
+        self.run_active = true;
         let status = unsafe {
             self.kernel
                 .begin_run(&mut self.context as *mut _ as *mut c_void)
@@ -181,7 +186,6 @@ impl KernelRunner {
             let _ = self.shutdown();
             return Err(error);
         }
-        self.run_active = true;
         self.enqueue_staging();
         Ok(())
     }
@@ -339,5 +343,64 @@ impl Drop for KernelRunner {
     fn drop(&mut self) {
         let _ = self.end_run(RunTermination::Normal);
         let _ = self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{register_kernel, Kernel, KernelCtx};
+
+    #[derive(Default)]
+    struct SharedResetProbe;
+
+    impl Kernel for SharedResetProbe {
+        fn process(&mut self, _context: &mut KernelCtx) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn begin_run_resets_shared_state_only_at_the_next_run_boundary() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| register_kernel::<SharedResetProbe>("SharedResetProbe").unwrap());
+        let mut runner = KernelRunner::new("SharedResetProbe", 0, 0).unwrap();
+        runner.begin_run().unwrap();
+
+        runner
+            .context
+            .shared
+            .record_error(Error::Kernel("stale error".into()));
+        runner.context.shared.cancel();
+        runner.context.shared.counter_add("stale", 7);
+        runner.context.shared.on_enqueue(8);
+        runner.context.shared.record_cleanup(
+            CleanupPhase::EndRun,
+            Some("kernel_runner"),
+            "SharedResetProbe",
+            Error::Kernel("stale cleanup".into()),
+        );
+        runner.end_run(RunTermination::Normal).unwrap();
+
+        // EndRun completes without clearing diagnostics; the next BeginRun is the boundary.
+        assert!(runner.context.shared.has_error());
+        assert!(runner.context.shared.first_error().is_some());
+        assert!(runner.context.shared.is_cancelled());
+        assert_eq!(runner.context.shared.counter_value("stale"), 7);
+        assert_eq!(runner.context.shared.total_queued(), 1);
+        assert!(!runner.context.shared.cleanup_report().is_empty());
+        assert!(matches!(
+            runner.context.shared.termination(),
+            Some(RunTermination::Error(_))
+        ));
+
+        runner.begin_run().unwrap();
+        assert!(!runner.context.shared.has_error());
+        assert!(runner.context.shared.first_error().is_none());
+        assert!(!runner.context.shared.is_cancelled());
+        assert_eq!(runner.context.shared.counter_value("stale"), 0);
+        assert_eq!(runner.context.shared.total_queued(), 0);
+        assert!(runner.context.shared.cleanup_report().is_empty());
+        assert_eq!(runner.context.shared.termination(), None);
     }
 }
