@@ -74,9 +74,9 @@ output_ports: ["out"]
         assert_eq!(
             values,
             if run == 0 {
-                vec![11, 12, 13]
+                vec![11, 12, 13, 15]
             } else {
-                vec![12, 13]
+                vec![12, 13, 15]
             }
         );
         graph.wait_done().unwrap();

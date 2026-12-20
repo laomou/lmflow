@@ -29,6 +29,13 @@ to each GitHub Release.
 
 ### Fixed
 
+- **Packet and KernelRunner C contract hardening.** Null packet accessor/CoW outputs are rejected before
+  mutation; CoW detaches the handle before adopted-buffer release callbacks so they may reenter safely;
+  structurally empty ownerless packets clone with their timestamp. KernelRunner validates Process arity
+  and stream timestamps before callbacks, tracks Initialize attempts for exactly-once Shutdown, clears
+  pending inputs on explicit Shutdown, rejects late packet/options mutations with `State`, preserves side
+  packets through reset/Shutdown, and queues Initialize/BeginRun outputs across run boundaries while
+  discarding Shutdown staging.
 - **Kernel create failure handling.** A present C-vtable `create` callback returning NULL now fails
   Graph/KernelRunner construction before any lifecycle callback or `destroy`; stateless kernels must
   set `create` to NULL. This allocation contract is part of the intentional core ABI 6 break;

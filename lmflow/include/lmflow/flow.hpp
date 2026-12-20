@@ -317,6 +317,8 @@ class Packet {
         lmflow_packet_adopt_buffer(&buffer, LMFLOW_TS_UNSET, release_fn, user_data));
   }
 
+  /// pkt 与全部输出指针必须非 NULL(as_bytes 还要求 d/n 均非空);无效指针返回 false、
+  /// 设置 lmflow_last_error(),且不修改输出。type 不符或空包也返回 false。
   bool AsBytes(const void** d, size_t* n) const { return lmflow_packet_as_bytes(&raw_, d, n); }
   bool AsI64(int64_t* o) const { return lmflow_packet_as_i64(&raw_, o); }
   bool AsF64(double* o) const { return lmflow_packet_as_f64(&raw_, o); }
@@ -372,14 +374,18 @@ class Packet {
   bool AsBuffer(LMFlowBuffer* o) const { return lmflow_packet_as_buffer(&raw_, o); }
 
   /* ---- 引用与写时复制 ---- */
-  /// 引用 +1,得到一份自己拥有的包(不拷贝数据)。
+  /// 引用 +1,得到一份自己拥有的包(不拷贝数据)。payload/owner/drop_fn 均为 NULL 的
+  /// 结构空包可克隆并保留 timestamp;非空外部包不可克隆,返回空包并设置 last_error。
   Packet Clone() const { return Adopt(lmflow_packet_clone(&raw_)); }
   /// 取得独占可写视图:独占则零拷贝,被共享才复制。前置条件是本包为自己所拥有
-  /// (典型来源是 Context::TakeInput),借用的输入包会返回错误。
+  /// (典型来源是 Context::TakeInput),借用的输入包会返回错误。输出指针必须非 NULL。
+  /// CoW 复制共享/READONLY adopt buffer 时可能触发 release_fn;此时 raw_ 暂时为空,
+  /// release_fn 可重入同一 Packet 并观察到空包,返回前所有权总会恢复。
   LMFlowStatus MakeMutableBuffer(LMFlowBuffer* o) {
     if (own_ != Own::Engine) return LMFLOW_ERR_INVALID_ARG;
     return lmflow_packet_make_mutable_buffer(&raw_, o);
   }
+  /// 同 MakeMutableBuffer;d/n 必须均非 NULL,否则返回 LMFLOW_ERR_INVALID_ARG 且不修改包。
   LMFlowStatus MakeMutableBytes(void** d, size_t* n) {
     if (own_ != Own::Engine) return LMFLOW_ERR_INVALID_ARG;
     return lmflow_packet_make_mutable_bytes(&raw_, d, n);
@@ -704,6 +710,9 @@ class Poller {
   friend class Graph;
 };
 
+/// 单算子测试驱动:initialize 每实例至多一次,begin_run/end_run 每 run 一次;一旦尝试
+/// initialize(包括失败),shutdown 恰好一次。initialize 前直接析构不会调用 Shutdown,
+/// 但仍会 destroy。所有调用(包括与析构)必须在外部串行化。
 class KernelRunner {
  public:
   KernelRunner(const char* kernel, size_t input_ports = 1, size_t output_ports = 1)
@@ -725,10 +734,12 @@ class KernelRunner {
     return *this;
   }
 
+  /// shutdown 后返回 State。
   Status set_options_json(const char* json) {
     ensure_handle();
     return Status(lmflow_kernel_runner_set_options_json(handle_, json));
   }
+  /// 调用即消费 packet;shutdown 后返回 State。被替换包的释放回调可重入同一 runner。
   Status set_side_packet(const char* name, Packet packet) {
     ensure_handle();
     return Status(lmflow_kernel_runner_set_side_packet(handle_, name, packet.release()));
@@ -741,14 +752,19 @@ class KernelRunner {
     ensure_handle();
     return Status(lmflow_kernel_runner_begin_run(handle_));
   }
+  /// 调用即消费 packet;shutdown 后返回 State。
   Status add_input(size_t port, Packet packet) {
     ensure_handle();
     return Status(lmflow_kernel_runner_add_input(handle_, port, packet.release()));
   }
+  /// timestamp 与每个非空输入包的有效 timestamp 必须在 PreStream..=PostStream;
+  /// UNSET 包继承 timestamp,非法值不会调用 Process。
   Status process(int64_t timestamp) {
     ensure_handle();
     return Status(lmflow_kernel_runner_process(handle_, timestamp));
   }
+  /// 按 initialize/begin_run/process/end_run 的顺序读取输出;输出可跨 run 保留,
+  /// Shutdown 暂存的输出被丢弃。暂无输出返回 nullopt。
   std::optional<Packet> try_next(size_t port = 0) {
     ensure_handle();
     LMFlowPacket raw{};
@@ -761,6 +777,7 @@ class KernelRunner {
     ensure_handle();
     return Status(lmflow_kernel_runner_end_run(handle_, kind, error));
   }
+  /// 清空 pending inputs;仅当尝试过 Initialize 时调用一次 Shutdown。幂等。
   Status shutdown() {
     ensure_handle();
     return Status(lmflow_kernel_runner_shutdown(handle_));
@@ -981,7 +998,9 @@ class Context {
     return lmflow_ctx_option_str_array(c_, key, out, cap);
   }
 
-  /* ---- side packet:宿主注入的常量对象(模型句柄、标定参数…)---- */
+  /* ---- side packet:宿主注入的常量对象(模型句柄、标定参数…)----
+   * Context::reset 不清除 side packet,因此 Initialize/BeginRun/Process/EndRun/Shutdown
+   * 回调内均可读取。 */
   bool HasSidePacket(const char* name) const { return lmflow_ctx_has_side_packet(c_, name); }
   /// 借用,不得 drop、不得跨回调留存。
   Packet SidePacket(const char* name) const {

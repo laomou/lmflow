@@ -232,7 +232,7 @@ void ExpectOverflow(lmflow::Graph& graph, const std::string& context) {
   }
 }
 
-void TestFilterTimestampOverflow() {
+void TestFilterRejectsNonStreamTimestamp() {
   lmflow::KernelRunner runner("FilterKernel");
   Check(runner.set_options_json(R"({"threshold":0})").ok(),
         "FilterKernel options failed");
@@ -242,14 +242,14 @@ void TestFilterTimestampOverflow() {
         "FilterKernel input failed");
   const lmflow::Status status =
       runner.process(std::numeric_limits<int64_t>::max());
-  if (status.code() != LMFLOW_ERR_KERNEL) {
-    throw std::runtime_error("FilterKernel timestamp bound: expected "
-                             "LMFLOW_ERR_KERNEL, got " +
+  if (status.code() != LMFLOW_ERR_INVALID_ARG) {
+    throw std::runtime_error("FilterKernel non-stream timestamp: expected "
+                             "LMFLOW_ERR_INVALID_ARG, got " +
                              std::to_string(status.code()));
   }
   const char* error = lmflow_last_error();
-  Check(error && std::strstr(error, "overflow"),
-        "FilterKernel missing timestamp bound overflow diagnostic");
+  Check(error && std::strstr(error, "timestamp"),
+        "FilterKernel missing non-stream timestamp diagnostic");
   Check(runner.end_run().ok() && runner.shutdown().ok(),
         "FilterKernel cleanup failed");
 }
@@ -535,7 +535,7 @@ int main() {
     TestEmptyCpuBuffers();
     TestSumTerminationOutput();
     TestStringifyKernel();
-    TestFilterTimestampOverflow();
+    TestFilterRejectsNonStreamTimestamp();
     TestScaleOverflow();
     TestZipOverflow();
     TestZipPortLayouts();

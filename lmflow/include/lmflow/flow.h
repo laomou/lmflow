@@ -198,7 +198,9 @@ LMFlowPacket lmflow_packet_from_f64(double value, int64_t ts);
 LMFlowPacket lmflow_packet_from_bool(bool value, int64_t ts);
 LMFlowPacket lmflow_packet_from_str(const char* utf8, int64_t ts);
 
-/* 读取内建类型;type_id 不符或空包返回 false。返回的指针在包存活期间有效。 */
+/* 读取内建类型;type_id 不符或空包返回 false。pkt 与全部输出指针必须非 NULL:
+ * as_bytes 还要求 data/len 均非 NULL。任一指针为 NULL 时返回 false、设置
+ * lmflow_last_error(),且不修改任何输出。返回的指针在包存活期间有效。 */
 bool lmflow_packet_as_bytes(const LMFlowPacket* pkt, const void** data, size_t* len);
 bool lmflow_packet_as_i64(const LMFlowPacket* pkt, int64_t* out);
 bool lmflow_packet_as_f64(const LMFlowPacket* pkt, double* out);
@@ -331,16 +333,21 @@ bool lmflow_packet_as_buffer(const LMFlowPacket* pkt, LMFlowBuffer* out);
  * ⚠ 若不 take_input 而只是 as_buffer + clone,上下文仍持有一份引用 ——
  *   引用数 >= 2,CoW 必然复制,省拷贝的意图就落空了。 */
 
-/* 引用计数 +1,得到一份**调用方拥有**的包(不拷贝数据)。用完须 emit/send 或 lmflow_packet_drop。 */
+/* 引用计数 +1,得到一份**调用方拥有**的包(不拷贝数据)。用完须 emit/send 或 lmflow_packet_drop。
+ * payload/owner/drop_fn 均为 NULL 的结构空包没有引用计数,但仍可克隆并保留 timestamp。
+ * owner 为空且非结构空的外部包不可克隆:返回空包并设置 lmflow_last_error()。 */
 LMFlowPacket lmflow_packet_clone(const LMFlowPacket* pkt);
 
-/* 取得独占可写视图(CoW)。out 为 NULL 时返回 LMFLOW_ERR_INVALID_ARG,且不修改 pkt。
+/* 取得独占可写视图(CoW)。pkt 与全部输出指针必须非 NULL(make_mutable_bytes 还要求
+ * data/len 均非 NULL);否则返回 LMFLOW_ERR_INVALID_ARG、设置 lmflow_last_error(),且不修改 pkt。
  *  - 引用数 == 1 → 原地返回可写视图,**零拷贝**;
  *  - 引用数 > 1  → 复制一份,*pkt 改为指向副本,再返回其可写视图。
- * 前置条件:pkt 必须为调用方所拥有(owner 非空或自建包),不能是借用的输入包。
+ * 前置条件:pkt 必须为调用方所拥有(owner 非空),不能是借用的输入包。
  * 支持引擎分配或 adopt 的 BUFFER，以及其它引擎内建 payload。返回视图始终满足 dtype
  * 自然对齐。adopt 的可写 BUFFER 在独占时保持原始 strides 并原地修改；READONLY 或共享时
- * 复制成连续、对齐的引擎缓冲。
+ * 复制成连续、对齐的引擎缓冲。复制共享或 READONLY adopt buffer 可能触发旧 buffer 的
+ * release_fn:调用期间 *pkt 暂时为空,release_fn 可重入同一 pkt 句柄并观察到空包;成功或失败
+ * 返回前都会恢复本次 CoW 的所有权(重入写入的 displaced 值会被释放)。
  * 对自定义 C++ payload 引擎只有 drop_fn、无从复制,返回 LMFLOW_ERR_INVALID_ARG。 */
 LMFlowStatus lmflow_packet_make_mutable_buffer(LMFlowPacket* pkt, LMFlowBuffer* out);
 LMFlowStatus lmflow_packet_make_mutable_bytes(LMFlowPacket* pkt, void** data, size_t* len);
@@ -707,10 +714,11 @@ const char* lmflow_ctx_options_json(const LMFlowContext*);
  * 必须在第一次成功 Initialize 之前设置(之后返回 LMFLOW_ERR_STATE)。
  * 调用即消费 pkt 的所有权,**无论返回 OK 或错误**,调用方都不得再 drop。
  * 设置成功后引擎持有到 graph 释放;初始化后禁止插入或替换,reset 后仍保持冻结。
- * 初始化前同名重复设置以最后一次为准;被替换的旧 pkt 在释放内部锁后销毁。 */
+ * 初始化前同名重复设置以最后一次为准;被替换的旧 pkt 在释放内部锁后销毁。
+ * Graph 与 KernelRunner 的 Context::reset 都会保留 side packet,因此 shutdown 回调内仍可读取。 */
 LMFlowStatus lmflow_graph_set_side_packet(LMFlowGraph*, const char* name, LMFlowPacket pkt);
 
-/* 算子在 initialize/begin_run/process/end_run 内按名字读取(**借用**,不得 drop)。
+/* 算子在 initialize/begin_run/process/end_run/shutdown 内按名字读取(**借用**,不得 drop)。
  * 名字不存在时返回空包,可用 lmflow_ctx_has_side_packet 先判断。 */
 LMFlowPacket lmflow_ctx_side_packet(const LMFlowContext*, const char* name);
 bool lmflow_ctx_has_side_packet(const LMFlowContext*, const char* name);
@@ -828,26 +836,34 @@ uint64_t lmflow_poller_dropped_count(LMFlowPoller*);
 void lmflow_poller_free(LMFlowPoller*);
 
 /* ---------- 单算子测试驱动 ----------
- * 不解析 Graph YAML、不启动 executor。显式生命周期与 Graph 相同:initialize 每实例一次,
- * begin_run/end_run 每 run 一次,shutdown 在最终销毁前一次。
- * 调用方必须在外部串行化同一个 LMFlowKernelRunner* 上的所有操作,且不得让任何操作与
- * lmflow_kernel_runner_free() 并发;本接口不提供内部同步或并发 use/free 安全性。 */
+ * 不解析 Graph YAML、不启动 executor。显式生命周期与 Graph 相同:initialize 每实例至多一次,
+ * begin_run/end_run 每 run 一次;一旦尝试 initialize(即使回调失败),最终 shutdown 恰好一次。
+ * 若在 initialize 前因缺少必需 side packet 而失败,或直接 free/drop,则不调用 shutdown;
+ * destroy 仍会执行。调用方必须在外部串行化同一个 LMFlowKernelRunner* 上的所有操作,且不得让
+ * 任何操作与 lmflow_kernel_runner_free() 并发;本接口不提供内部同步或并发 use/free 安全性。 */
 LMFlowKernelRunner* lmflow_kernel_runner_new(
     const char* kernel, size_t input_ports, size_t output_ports);
 void lmflow_kernel_runner_free(LMFlowKernelRunner*);
 LMFlowStatus lmflow_kernel_runner_set_options_json(
     LMFlowKernelRunner*, const char* options_json);
-/* 调用即消费 packet 所有权，无论返回成功或错误（包括 runner 为 NULL 或 name 无效）。 */
+/* 调用即消费 packet 所有权，无论返回成功或错误（包括 runner 为 NULL 或 name 无效）。
+ * shutdown 后返回 LMFLOW_ERR_STATE。替换的旧 pkt 在释放内部借用后销毁,因此其 drop/release
+ * 回调可以重入同一个 runner 句柄。 */
 LMFlowStatus lmflow_kernel_runner_set_side_packet(
     LMFlowKernelRunner*, const char* name, LMFlowPacket packet);
 LMFlowStatus lmflow_kernel_runner_initialize(LMFlowKernelRunner*);
 LMFlowStatus lmflow_kernel_runner_begin_run(LMFlowKernelRunner*);
-/* 调用即消费 packet 所有权，无论返回成功或错误。 */
+/* 调用即消费 packet 所有权，无论返回成功或错误。shutdown 后返回 LMFLOW_ERR_STATE。 */
 LMFlowStatus lmflow_kernel_runner_add_input(
     LMFlowKernelRunner*, size_t port, LMFlowPacket packet);
-/* 运行一次 process，使用 timestamp 作为本次调用的 input_timestamp。 */
+/* 运行一次 process，使用 timestamp 作为本次调用的 input_timestamp。输入数量必须与构造时
+ * 的 input_ports 完全一致;数量不符时返回 LMFLOW_ERR_INVALID_ARG,且不会触发 initialize/begin_run。
+ * timestamp 以及每个非空输入包的有效 timestamp 都必须是 PreStream..=PostStream(含端点):
+ * UNSET 包继承调用 timestamp,显式合法 timestamp 原样保留,空包也参与校验。非法值返回
+ * LMFLOW_ERR_INVALID_ARG,不调用 Process 并释放本次输入;不要求单调递增。 */
 LMFlowStatus lmflow_kernel_runner_process(LMFlowKernelRunner*, int64_t timestamp);
-/* 非阻塞读取 process/end_run 产生的输出；暂无输出返回 LMFLOW_ERR_WOULD_BLOCK。
+/* 非阻塞读取 initialize/begin_run/process/end_run 产生的输出;暂无输出返回 LMFLOW_ERR_WOULD_BLOCK。
+ * 输出按回调顺序排队并可跨 run 边界保留;shutdown 暂存的输出被丢弃。
  * out 为 NULL 时返回 LMFLOW_ERR_INVALID_ARG,且不消费 packet。 */
 LMFlowStatus lmflow_kernel_runner_try_next(
     LMFlowKernelRunner*, size_t port, LMFlowPacket* out);
@@ -857,6 +873,9 @@ LMFlowStatus lmflow_kernel_runner_shutdown(LMFlowKernelRunner*);
 
 /* initialize and begin_run are idempotent while their phase is active; end_run is idempotent
  * after a run has ended; shutdown is idempotent and is also performed by free/drop.
+ * shutdown always clears pending inputs even when no run is active, then closes an active run and
+ * invokes Shutdown exactly once if Initialize was attempted. After shutdown, add_input,
+ * set_side_packet, and set_options_json return LMFLOW_ERR_STATE.
  * shutdown returns KERNEL when cleanup failed; inspect JSON for every failure. It never
  * overwrites the primary termination, and output staged by Shutdown is discarded. */
 /* Stable JSON: {"failures":[{"phase","node","kernel","code","error"}]}. The returned string

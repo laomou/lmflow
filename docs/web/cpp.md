@@ -509,8 +509,10 @@ bool lmflow_packet_as_bool(const LMFlowPacket*, bool* out);
 bool lmflow_packet_as_str(const LMFlowPacket*, const char** out);
 ```
 
-The `as_*` accessors return `false` on a type mismatch or an empty packet. Returned pointers stay
-valid as long as the packet does.
+The `as_*` accessors require non-null packet and output pointers (`as_bytes` requires both `data`
+and `len`). They return `false` and set a useful last error on a null pointer, type mismatch, or
+empty packet, leaving output arguments unchanged on failure. Returned pointers stay valid as long
+as the packet does.
 
 The `lmflow_packet_metadata_*` getters likewise return `false` for a missing key or type mismatch.
 They also require a non-NULL output pointer: passing NULL returns `false`, leaves the caller's
@@ -629,6 +631,16 @@ LMFlowStatus lmflow_packet_make_mutable_bytes(LMFlowPacket* pkt, void** data, si
 Payloads are immutable and shared; mutation goes through copy-on-write. **The rule that makes it
 actually zero-copy: take the input first, then make it mutable.**
 
+`lmflow_packet_clone` also accepts a structurally empty ownerless packet, preserving its timestamp
+and type without taking ownership of any allocation. An ownerless packet that still carries a
+payload or a release callback is foreign and cannot be cloned.
+
+Both mutable functions validate every required output pointer before changing packet ownership and
+leave outputs untouched on failure. During copy-on-write, an adopted buffer's release callback runs
+only after the mutable packet handle has been detached, so the callback may re-enter the same packet
+handle and observe it as temporarily empty. The original or copied packet is restored on success or
+failure; any different value inserted by the callback is released during restoration.
+
 ```cpp
 lmflow::Packet p = cc.TakeInput(0);      // now the sole reference
 LMFlowBuffer buf{};
@@ -685,16 +697,30 @@ timestamp bounds; `EndRun` may emit final packets while downstream nodes are sti
 graph validates every callback's outputs before publication. Initialization output is emitted
 only once; BeginRun/EndRun output is emitted for each run and obeys internal queue capacity.
 `KernelRunner` follows the same contract, including implicit Initialize/BeginRun when needed.
+Its `try_next` queue can return Initialize output once, then BeginRun/Process/EndRun output in run
+order. Queued output may remain available across run boundaries; Shutdown output is discarded.
 Resetting a graph keeps initialized instances and runs BeginRun/EndRun again without rerunning
 Initialize.
 
 KernelRunner retains fatal Initialize/BeginRun callback and output-validation errors: later calls
-return the original error. Recreate the runner after correcting the cause. A failed Initialize
-still receives Shutdown after any partial resource acquisition. EndRun/Shutdown failures are
-available through `cleanup_report_json()` and never replace the primary error. Missing required
-side packets can be supplied before Initialize. The C ABI function
-`lmflow_kernel_runner_set_side_packet` consumes the supplied packet on every return path, including
-an invalid runner handle or side-packet name; callers must not drop it after the call.
+return the original error. Recreate the runner after correcting the cause. Shutdown is owed exactly
+once only after Initialize was attempted, including when that attempt fails; dropping the runner
+before Initialize is skipped does not call Shutdown, and Destroy still runs. EndRun/Shutdown failures
+are available through `cleanup_report_json()` and never replace the primary error. Side packets
+remain available through Shutdown, including after `Context::reset`. Missing required side packets
+can be supplied before Initialize.
+
+Before Process, KernelRunner validates input-vector arity before any Initialize/BeginRun callback and
+validates the call timestamp plus every present input packet's effective timestamp. An UNSET packet
+inherits the legal call timestamp; explicit legal timestamps are preserved. Invalid input is released
+without invoking Process, and no monotonicity between valid packets is required. After Shutdown,
+`add_input` and `set_side_packet` return a State error; repeated Shutdown is idempotent and drops
+pending inputs even when no run is active.
+
+The C ABI function `lmflow_kernel_runner_set_side_packet` consumes the supplied packet on every return
+path, including an invalid runner handle or side-packet name; callers must not drop it after the
+call. A replaced packet is released only after the mutable runner borrow has ended, so its release
+callback may safely re-enter the same runner.
 
 ```cpp
 #include "lmflow/flow.hpp"

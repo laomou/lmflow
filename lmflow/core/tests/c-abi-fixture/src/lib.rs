@@ -7,6 +7,25 @@ unsafe extern "C" {
     pub fn lmflow_c_fixture_self_test() -> c_int;
     pub fn lmflow_c_fixture_packet_drop_external_reentrant_test() -> c_int;
     pub fn lmflow_c_fixture_packet_drop_adopted_reentrant_test() -> c_int;
+    pub fn lmflow_c_fixture_packet_accessor_null_test() -> c_int;
+    pub fn lmflow_c_fixture_packet_mutable_bytes_null_test() -> c_int;
+    pub fn lmflow_c_fixture_packet_mutable_buffer_reentrant_test() -> c_int;
+    pub fn lmflow_c_fixture_packet_mutable_buffer_nested_reentrant_test() -> c_int;
+    pub fn lmflow_c_fixture_packet_clone_empty_test() -> c_int;
+    pub fn lmflow_c_fixture_runner_side_packet_reentrant_test() -> c_int;
+    pub fn lmflow_c_fixture_runner_pending_and_post_shutdown_test() -> c_int;
+    pub fn lmflow_c_fixture_runner_timestamp_test() -> c_int;
+    pub fn lmflow_c_fixture_runner_lifecycle_test() -> c_int;
+    pub fn lmflow_c_fixture_process_timestamps(call: *mut i64, input: *mut i64);
+    pub fn lmflow_c_fixture_lifecycle_counts(
+        initializes: *mut c_int,
+        shutdowns: *mut c_int,
+        destroys: *mut c_int,
+    );
+    pub fn lmflow_c_fixture_register_lifecycle(
+        name: *const c_char,
+        fail_initialize: c_int,
+    ) -> c_int;
     pub fn lmflow_c_fixture_register(name: *const c_char) -> c_int;
     pub fn lmflow_c_fixture_register_failure(name: *const c_char, fail_initialize: c_int) -> c_int;
     pub fn lmflow_c_fixture_failure_events(out: *mut i64, capacity: usize, count: *mut usize);
@@ -52,6 +71,42 @@ pub unsafe fn packet_drop_external_reentrant_test() -> c_int {
 
 pub unsafe fn packet_drop_adopted_reentrant_test() -> c_int {
     unsafe { lmflow_c_fixture_packet_drop_adopted_reentrant_test() }
+}
+
+pub unsafe fn packet_accessor_null_test() -> c_int {
+    unsafe { lmflow_c_fixture_packet_accessor_null_test() }
+}
+
+pub unsafe fn packet_mutable_bytes_null_test() -> c_int {
+    unsafe { lmflow_c_fixture_packet_mutable_bytes_null_test() }
+}
+
+pub unsafe fn packet_mutable_buffer_reentrant_test() -> c_int {
+    unsafe { lmflow_c_fixture_packet_mutable_buffer_reentrant_test() }
+}
+
+pub unsafe fn packet_mutable_buffer_nested_reentrant_test() -> c_int {
+    unsafe { lmflow_c_fixture_packet_mutable_buffer_nested_reentrant_test() }
+}
+
+pub unsafe fn packet_clone_empty_test() -> c_int {
+    unsafe { lmflow_c_fixture_packet_clone_empty_test() }
+}
+
+pub unsafe fn runner_side_packet_reentrant_test() -> c_int {
+    unsafe { lmflow_c_fixture_runner_side_packet_reentrant_test() }
+}
+
+pub unsafe fn runner_pending_and_post_shutdown_test() -> c_int {
+    unsafe { lmflow_c_fixture_runner_pending_and_post_shutdown_test() }
+}
+
+pub unsafe fn runner_timestamp_test() -> c_int {
+    unsafe { lmflow_c_fixture_runner_timestamp_test() }
+}
+
+pub unsafe fn runner_lifecycle_test() -> c_int {
+    unsafe { lmflow_c_fixture_runner_lifecycle_test() }
 }
 
 pub unsafe fn table_size() -> c_uint {
