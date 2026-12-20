@@ -820,8 +820,10 @@ LMFlowPoller* lmflow_graph_add_poller_ex(LMFlowGraph*, const char* port, bool ob
 #define LMFLOW_POLLER_LATEST 3
 LMFlowPoller* lmflow_graph_add_poller_bounded(
     LMFlowGraph*, const char* port, size_t capacity, int overflow_policy);
-/* 以下三个接收函数的 out 必须非 NULL。out == NULL 时返回 LMFLOW_ERR_INVALID_ARG，
- * 且不会等待、出队或丢弃任何包。 */
+/* 以下三个接收函数的 out 必须非 NULL,且必须为空:payload == NULL、owner == NULL、
+ * drop_fn == NULL。timestamp / type_id 可保留任意值。
+ * out == NULL 或非空时返回 LMFLOW_ERR_INVALID_ARG,且不会等待、出队、丢弃任何包,
+ * 也不会修改或释放 out。仅 LMFLOW_OK 时写入并转移包所有权;其它返回码不修改 out。 */
 /* 阻塞取下一包。输入仍开放时，图暂时空闲不会结束等待:
  *   LMFLOW_OK = 写入一个包;
  *   LMFLOW_ERR_CLOSED = poller 正常结束且队列为空;

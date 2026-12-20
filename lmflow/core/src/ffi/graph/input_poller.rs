@@ -202,6 +202,19 @@ unsafe fn poller_ref<'a>(p: *mut LMFlowPoller) -> Option<&'a Poller> {
     }
 }
 
+unsafe fn require_empty_output(out: *mut LMFlowPacket) -> Result<(), Error> {
+    if out.is_null() {
+        return Err(Error::InvalidArg("output packet pointer is null".into()));
+    }
+    let packet = &*out;
+    if !packet.owner.is_null() || !packet.payload.is_null() || packet.drop_fn.is_some() {
+        return Err(Error::InvalidArg(
+            "output packet must be empty before receiving".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_poller_dropped_count(p: *mut LMFlowPoller) -> u64 {
     guard_val(0, || poller_ref(p).map_or(0, Poller::dropped_count))
@@ -216,8 +229,8 @@ pub unsafe extern "C" fn lmflow_poller_next_status(
         let Some(poller) = poller_ref(p) else {
             return fail(Error::InvalidArg("poller handle is null".into()));
         };
-        if out.is_null() {
-            return fail(Error::InvalidArg("output packet pointer is null".into()));
+        if let Err(error) = require_empty_output(out) {
+            return fail(error);
         }
         match poller.next_result() {
             Ok(Some(pkt)) => {
@@ -239,8 +252,8 @@ pub unsafe extern "C" fn lmflow_poller_try_next_status(
         let Some(poller) = poller_ref(p) else {
             return fail(Error::InvalidArg("poller handle is null".into()));
         };
-        if out.is_null() {
-            return fail(Error::InvalidArg("output packet pointer is null".into()));
+        if let Err(error) = require_empty_output(out) {
+            return fail(error);
         }
         match poller.try_next_status() {
             Ok(crate::graph::PollerStatus::Packet(pkt)) => {
@@ -264,8 +277,8 @@ pub unsafe extern "C" fn lmflow_poller_next_timeout(
         let Some(poller) = poller_ref(p) else {
             return fail(Error::InvalidArg("poller handle is null".into()));
         };
-        if out.is_null() {
-            return fail(Error::InvalidArg("output packet pointer is null".into()));
+        if let Err(error) = require_empty_output(out) {
+            return fail(error);
         }
         match poller.next_timeout(std::time::Duration::from_millis(timeout_ms.max(0) as u64)) {
             Ok(Some(pkt)) => {

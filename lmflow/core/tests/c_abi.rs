@@ -1455,6 +1455,143 @@ output_ports: [out]
     }
 }
 
+#[test]
+fn poller_receive_functions_reject_owned_output_without_consuming_packets() {
+    common::register_test_kernels();
+    unsafe {
+        let graph = lmflow_graph_new();
+        let yaml = cs(r#"
+nodes:
+  - { name: pass, kernel: PassThrough, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+"#);
+        assert_eq!(lmflow_graph_init_from_yaml(graph, yaml.as_ptr()), 0);
+        let output = cs("out");
+        let poller = lmflow_graph_add_poller(graph, output.as_ptr());
+        assert!(!poller.is_null(), "{}", last_error());
+        assert_eq!(lmflow_graph_start(graph), 0);
+
+        let input_name = cs("in");
+        let input = lmflow_graph_input(graph, input_name.as_ptr());
+        assert!(!input.is_null(), "{}", last_error());
+        for i in 0..3i32 {
+            assert_eq!(lmflow_input_send(input, make_int_packet(i, i as i64)), 0);
+        }
+        assert_eq!(lmflow_graph_wait_until_idle(graph), 0);
+        assert_eq!(lmflow_graph_total_queued(graph), 3);
+
+        let (mut engine_owned, engine_releases) = adopted_buffer_packet();
+        let engine_original = (
+            engine_owned.payload,
+            engine_owned.type_id,
+            engine_owned.timestamp,
+            engine_owned.owner,
+            engine_owned.drop_fn,
+        );
+        for status in [
+            lmflow_poller_next_status(poller, &mut engine_owned),
+            lmflow_poller_try_next_status(poller, &mut engine_owned),
+            lmflow_poller_next_timeout(poller, &mut engine_owned, 1000),
+        ] {
+            assert_eq!(status, lmflow::status::code::INVALID_ARG);
+            assert!(last_error().contains("output packet must be empty"));
+            assert_eq!(
+                (
+                    engine_owned.payload,
+                    engine_owned.type_id,
+                    engine_owned.timestamp,
+                    engine_owned.owner,
+                    engine_owned.drop_fn,
+                ),
+                engine_original
+            );
+            assert_eq!(engine_releases.load(Ordering::SeqCst), 0);
+            assert_eq!(lmflow_graph_total_queued(graph), 3);
+        }
+        lmflow_packet_drop(&mut engine_owned);
+        assert_eq!(engine_releases.load(Ordering::SeqCst), 1);
+
+        let mut foreign_owned = make_int_packet(42, 7);
+        let foreign_original = (
+            foreign_owned.payload,
+            foreign_owned.type_id,
+            foreign_owned.timestamp,
+            foreign_owned.owner,
+            foreign_owned.drop_fn,
+        );
+        for status in [
+            lmflow_poller_next_status(poller, &mut foreign_owned),
+            lmflow_poller_try_next_status(poller, &mut foreign_owned),
+            lmflow_poller_next_timeout(poller, &mut foreign_owned, 1000),
+        ] {
+            assert_eq!(status, lmflow::status::code::INVALID_ARG);
+            assert!(last_error().contains("output packet must be empty"));
+            assert_eq!(
+                (
+                    foreign_owned.payload,
+                    foreign_owned.type_id,
+                    foreign_owned.timestamp,
+                    foreign_owned.owner,
+                    foreign_owned.drop_fn,
+                ),
+                foreign_original
+            );
+            assert_eq!(lmflow_graph_total_queued(graph), 3);
+        }
+        lmflow_packet_drop(&mut foreign_owned);
+
+        // Metadata alone does not make an output slot non-empty.
+        let mut packet = LMFlowPacket {
+            timestamp: 99,
+            type_id: 123,
+            ..Default::default()
+        };
+        assert_eq!(lmflow_poller_next_status(poller, &mut packet), 0);
+        assert_eq!(*(packet.payload as *const i32), 0);
+        assert_eq!(packet.timestamp, 0);
+        lmflow_packet_drop(&mut packet);
+
+        assert_eq!(lmflow_poller_next_timeout(poller, &mut packet, 1000), 0);
+        assert_eq!(*(packet.payload as *const i32), 1);
+        assert_eq!(packet.timestamp, 1);
+        lmflow_packet_drop(&mut packet);
+
+        assert_eq!(lmflow_poller_try_next_status(poller, &mut packet), 0);
+        assert_eq!(*(packet.payload as *const i32), 2);
+        assert_eq!(packet.timestamp, 2);
+        lmflow_packet_drop(&mut packet);
+        assert_eq!(lmflow_graph_total_queued(graph), 0);
+
+        let mut idle = LMFlowPacket {
+            timestamp: 77,
+            type_id: 88,
+            ..Default::default()
+        };
+        assert_eq!(
+            lmflow_poller_try_next_status(poller, &mut idle),
+            lmflow::status::code::WOULD_BLOCK
+        );
+        assert_eq!(idle.timestamp, 77);
+        assert_eq!(idle.type_id, 88);
+        assert!(idle.payload.is_null() && idle.owner.is_null() && idle.drop_fn.is_none());
+
+        lmflow_graph_close_all_inputs(graph);
+        assert_eq!(lmflow_graph_wait_done(graph), 0);
+        assert_eq!(
+            lmflow_poller_next_status(poller, &mut idle),
+            lmflow::status::code::CLOSED
+        );
+        assert_eq!(idle.timestamp, 77);
+        assert_eq!(idle.type_id, 88);
+        assert!(idle.payload.is_null() && idle.owner.is_null() && idle.drop_fn.is_none());
+
+        lmflow_input_free(input);
+        lmflow_poller_free(poller);
+        lmflow_graph_free(graph);
+    }
+}
+
 /// 与 examples/cpp/hello_world/hello_world_host.cc 等价的完整流程。
 #[test]
 fn full_pipeline_through_c_abi() {

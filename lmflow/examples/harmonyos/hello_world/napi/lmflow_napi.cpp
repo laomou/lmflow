@@ -48,7 +48,7 @@ napi_value RunScale(napi_env env, napi_callback_info info) {
     napi_get_value_int64(env, el, &v);
 
     lmflow_input_send(in, lmflow_packet_from_i64(v, i));
-    LMFlowPacket pkt;
+    LMFlowPacket pkt{};
     if (lmflow_poller_next(poller, &pkt)) {
       int64_t out = 0;
       lmflow_packet_as_i64(&pkt, &out);

@@ -96,7 +96,7 @@ Java_com_lmflow_demo_LmFlow_runScale(JNIEnv* env, jclass, jlongArray inputs, jlo
       lmflow_input_free(in); lmflow_poller_free(poller); lmflow_graph_free(g);
       return nullptr;
     }
-    LMFlowPacket pkt;
+    LMFlowPacket pkt{};
     if (lmflow_poller_next_status(poller, &pkt) == LMFLOW_OK) {
       int64_t v = 0;
       if (lmflow_packet_as_i64(&pkt, &v)) out.push_back(v);

@@ -370,18 +370,18 @@ output_ports: [out]
     unsafe { lmflow_graph_close_all_inputs(graph) };
     assert_eq!(unsafe { lmflow_graph_wait_done_timeout(graph, 2_000) }, 0);
 
-    let mut out = std::mem::MaybeUninit::<LMFlowPacket>::zeroed();
+    let mut out = LMFlowPacket::default();
     assert_eq!(
-        unsafe { lmflow_poller_try_next_status(output, out.as_mut_ptr()) },
+        unsafe { lmflow_poller_try_next_status(output, &mut out) },
         0
     );
     let mut value = 0;
-    assert!(unsafe { lmflow_packet_as_i64(&out.assume_init(), &mut value) });
+    assert!(unsafe { lmflow_packet_as_i64(&out, &mut value) });
     assert_eq!(value, 9);
-    let mut new_packet = unsafe { out.assume_init() };
+    let mut new_packet = std::mem::take(&mut out);
     unsafe { lmflow_packet_drop(&mut new_packet) };
     assert_eq!(
-        unsafe { lmflow_poller_try_next_status(output, out.as_mut_ptr()) },
+        unsafe { lmflow_poller_try_next_status(output, &mut out) },
         lmflow::status::code::CLOSED
     );
 
