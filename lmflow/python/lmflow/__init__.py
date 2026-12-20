@@ -71,7 +71,11 @@ the original wrapper becomes empty, and submitting it again raises ``ValueError`
 Packets returned by ``Context.input``, ``Context.input_at``,
 ``Context.side_packet``, and ``Graph.observe`` retain an engine reference and remain
 readable after the callback or graph teardown. They keep borrowed transfer semantics:
-forwarding clones a reference, while mutation still requires ``Context.take_input``.
+forwarding clones a reference, while mutation still requires ``Context.take_input`` or
+``Context.take_input_at``. Under the ``batch`` policy, ``Context.input``,
+``Context.take_input``, and ``Context.forward`` address item zero only; use the
+corresponding ``*_at`` methods to access or transfer another item without losing the rest
+of the batch.
 The ``Context`` object itself is callback-scoped; using a saved context after its
 callback returns raises ``ValueError``.
 

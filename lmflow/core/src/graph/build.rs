@@ -11,7 +11,7 @@
 use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
 
@@ -271,6 +271,8 @@ impl GraphInner {
             host_signal: super::HostSignal::default(),
             paused: AtomicBool::new(false),
             blocked_flush_nodes: Mutex::new(BTreeSet::new()),
+            blocked_flush_generation: AtomicU64::new(0),
+            deferred_input_closes: Mutex::new(BTreeSet::new()),
             side_packets: Mutex::new(BTreeMap::new()),
             side_packets_frozen: AtomicBool::new(false),
             lifecycle_failed: AtomicBool::new(false),

@@ -577,13 +577,19 @@ class Context {
     return Packet::clone_borrowed(lmflow_ctx_input_at(c_, i, k));
   }
 
-  /// 取走输入包(所有权移交)。写时复制省拷贝的第一步。
+  /// 取走第 0 项(所有权移交)。`batch` 策略下其他项须用 take_input_at。
   Packet* take_input(size_t i) { return new Packet(lmflow_ctx_take_input(c_, i), true); }
+  /// 取走第 k 项(所有权移交);剩余项保持原相对顺序。
+  Packet* take_input_at(size_t i, size_t k) {
+    return new Packet(lmflow_ctx_take_input_at(c_, i, k), true);
+  }
 
   void emit(size_t out, const py::object& value, std::optional<int64_t> ts) {
     lmflow_ctx_emit(c_, out, to_flow_packet(value, ts.value_or(LMFLOW_TS_UNSET)));
   }
+  /// `batch` 策略下只转发第 0 项;其他项须用 forward_at。
   void forward(size_t in, size_t out) { lmflow_ctx_forward(c_, in, out); }
+  void forward_at(size_t in, size_t k, size_t out) { lmflow_ctx_forward_at(c_, in, k, out); }
   void set_next_timestamp_bound(size_t out, int64_t b) {
     lmflow_ctx_set_next_ts_bound(c_, out, b);
   }
@@ -1895,17 +1901,21 @@ static void pybind11_init__lmflow(py::module_ &m) {
       .def("output_name", &Context::output_name)
       .def("input_is_empty", &Context::input_is_empty, "Whether this input port has no packet this round.")
       .def("input_is_done", &Context::input_is_done, "Whether this input port is closed and drained.")
-      .def("input", &Context::input, py::arg("index"), "Return a retained input packet at index (does not take it).")
+      .def("input", &Context::input, py::arg("index"), "Return a retained input packet at index (item zero under `batch`; does not take it).")
       .def("input_count", &Context::input_count, py::arg("index"),
            "Number of packets at this input port this call (1 normally; the batch size under the `batch` policy).")
       .def("input_at", &Context::input_at, py::arg("index"), py::arg("k"),
            "Return a retained k-th packet at this input port (iterate a batch together with input_count).")
       .def("take_input", &Context::take_input, py::arg("index"),
-           "Take the input packet at index (enables zero-copy in-place rewrite).")
+           "Take the input packet at index (item zero under `batch`; enables zero-copy rewrite).")
+      .def("take_input_at", &Context::take_input_at, py::arg("index"), py::arg("k"),
+           "Take the k-th input packet (removes it from a batch while preserving remaining order).")
       .def("emit", &Context::emit, py::arg("index"), py::arg("value"), py::arg("ts") = std::nullopt,
            "Emit a packet on output port index (defaults to the input timestamp).")
       .def("forward", &Context::forward, py::arg("in_index"), py::arg("out_index"),
-           "Zero-copy forward an input packet to an output port.")
+           "Zero-copy forward an input packet to an output port (item zero under `batch`).")
+      .def("forward_at", &Context::forward_at, py::arg("in_index"), py::arg("k"), py::arg("out_index"),
+           "Zero-copy forward the k-th input packet to an output port.")
       .def("set_next_timestamp_bound", &Context::set_next_timestamp_bound)
       .def("new_buffer", &Context::new_buffer, py::arg("shape"), py::arg("dtype"),
            "Engine-side buffer allocation; returns (packet, writable numpy view) (zero-copy).")

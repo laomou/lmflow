@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Barrier, Mutex, Once};
 use std::time::Duration;
 
-use super::State;
+use super::{EdgeId, GraphInner, IngressGuard, State};
 use crate::kernel_api::{register_kernel, Kernel, KernelContract, KernelCtx};
 use crate::{Graph, Packet, Timestamp};
 
@@ -357,4 +357,123 @@ output_ports: [out]
         1,
         "graph drop must not repeat EndRun"
     );
+}
+
+fn input_edge(g: &Graph, name: &str) -> EdgeId {
+    g.inner
+        .graph_inputs
+        .iter()
+        .copied()
+        .find(|&edge| g.inner.edges[edge].name == name)
+        .unwrap()
+}
+
+fn finish_owned_ingress(inner: &GraphInner, edge: EdgeId, mut guard: IngressGuard<'_>) {
+    if guard.release_unless_closing() {
+        inner.close_edge_committed(edge);
+    }
+    drop(guard);
+    inner.drain_deferred_input_closes();
+}
+
+fn two_input_graph() -> Graph {
+    graph(
+        r#"executors:
+  - {name: cpu, type: ThreadPoolExecutor, num_threads: 2}
+nodes: []
+input_ports: [a, b]
+output_ports: []
+"#,
+    )
+}
+
+#[test]
+fn callback_close_of_another_busy_input_is_completed_after_its_owner_releases() {
+    let _guard = TEST_LOCK.lock().unwrap();
+
+    for close_all in [false, true] {
+        let g = two_input_graph();
+        let a = input_edge(&g, "a");
+        let b = input_edge(&g, "b");
+        let owner_a = g.inner.edges[a].enter_ingress(false).unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let worker = {
+            let inner = Arc::clone(&g.inner);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let owner_b = inner.edges[b].enter_ingress(false).unwrap();
+                barrier.wait();
+                inner.close_edge(a);
+                if close_all {
+                    inner.close_edge(b);
+                }
+                assert!(
+                    !inner.edges[a].is_closed(),
+                    "close must remain deferred while another sender owns input a"
+                );
+                assert!(inner.deferred_input_closes.lock().unwrap().contains(&a));
+                barrier.wait();
+                finish_owned_ingress(&inner, b, owner_b);
+            })
+        };
+
+        barrier.wait();
+        barrier.wait();
+        worker.join().unwrap();
+        finish_owned_ingress(&g.inner, a, owner_a);
+
+        assert!(
+            g.inner.edges[a].is_closed(),
+            "input a must eventually close"
+        );
+        assert_eq!(g.inner.edges[b].is_closed(), close_all);
+        assert!(g.inner.deferred_input_closes.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn closing_an_input_clears_a_stale_deferred_record() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let g = two_input_graph();
+    let a = input_edge(&g, "a");
+    g.inner.deferred_input_closes.lock().unwrap().insert(a);
+
+    g.inner.close_edge(a);
+
+    assert!(g.inner.edges[a].is_closed());
+    assert!(g.inner.deferred_input_closes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn simultaneous_callback_closes_leave_no_input_stranded() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let g = two_input_graph();
+    let a = input_edge(&g, "a");
+    let b = input_edge(&g, "b");
+    let barrier = Arc::new(Barrier::new(3));
+    let workers: Vec<_> = [a, b]
+        .into_iter()
+        .map(|owned| {
+            let inner = Arc::clone(&g.inner);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let owner = inner.edges[owned].enter_ingress(false).unwrap();
+                barrier.wait();
+                inner.close_edge(a);
+                inner.close_edge(b);
+                barrier.wait();
+                finish_owned_ingress(&inner, owned, owner);
+            })
+        })
+        .collect();
+
+    barrier.wait();
+    barrier.wait();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+
+    assert!(g.inner.edges[a].is_closed());
+    assert!(g.inner.edges[b].is_closed());
+    assert!(g.inner.deferred_input_closes.lock().unwrap().is_empty());
 }

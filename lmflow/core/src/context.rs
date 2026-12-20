@@ -276,10 +276,29 @@ impl Context {
 
     /// 取走输入包:所有权移交算子,槽位变空。这是 CoW 零拷贝的前提 ——
     /// 不取走的话上下文仍持一份引用,`make_mutable` 必然复制。
+    /// Under the `batch` policy this removes item zero; use
+    /// [`take_input_at`](Self::take_input_at) for other items.
     pub fn take_input(&mut self, idx: usize) -> Packet {
-        match self.inputs.get_mut(idx) {
-            Some(slot) => slot.take().unwrap_or_default(),
-            None => Packet::empty(),
+        self.take_input_at(idx, 0)
+    }
+
+    /// Take ownership of batch item `k` from input port `idx`.
+    /// Out-of-range ports/items return an empty packet, matching [`Self::take_input`].
+    pub fn take_input_at(&mut self, idx: usize, k: usize) -> Packet {
+        match self.input_batches.get_mut(idx) {
+            Some(batch) if !batch.is_empty() => {
+                if k < batch.len() {
+                    batch.remove(k)
+                } else {
+                    Packet::empty()
+                }
+            }
+            _ if k == 0 => self
+                .inputs
+                .get_mut(idx)
+                .and_then(|slot| slot.take())
+                .unwrap_or_default(),
+            _ => Packet::empty(),
         }
     }
 
@@ -306,18 +325,21 @@ impl Context {
         Ok(())
     }
 
-    /// 零拷贝直通:只克隆引用计数。
+    /// 零拷贝直通:只克隆引用计数。Under the `batch` policy this forwards
+    /// item zero; use [`forward_at`](Self::forward_at) for other items.
     pub fn forward(&mut self, in_idx: usize, out_idx: usize) -> Result<()> {
-        let pkt = self
-            .inputs
-            .get(in_idx)
-            .and_then(|s| s.clone())
-            .ok_or_else(|| {
-                Error::InvalidArg(format!(
-                    "node `{}`: forward input port {in_idx} is empty or out of range",
-                    self.node_name
-                ))
-            })?;
+        self.forward_at(in_idx, 0, out_idx)
+    }
+
+    /// Zero-copy passthrough of batch item `k` from input `in_idx` to output `out_idx`.
+    /// Out-of-range ports/items return an error rather than silently dropping a batch item.
+    pub fn forward_at(&mut self, in_idx: usize, k: usize, out_idx: usize) -> Result<()> {
+        let pkt = self.input_at(in_idx, k).cloned().ok_or_else(|| {
+            Error::InvalidArg(format!(
+                "node `{}`: forward input port {in_idx} item {k} is empty or out of range",
+                self.node_name
+            ))
+        })?;
         self.emit(out_idx, pkt)
     }
 
@@ -516,6 +538,66 @@ mod tests {
         );
         // 重复取走返回空包而不是 panic
         assert!(c.take_input(0).is_empty());
+    }
+
+    #[test]
+    fn batch_take_and_forward_address_exact_items_without_loss_or_duplication() {
+        let mut c = ctx("{}");
+        c.input_ts = Timestamp(0);
+        c.input_batches[0] = vec![
+            Packet::new(10i32).at(Timestamp(0)),
+            Packet::new(11i32).at(Timestamp(1)),
+            Packet::new(12i32).at(Timestamp(2)),
+        ];
+
+        let taken = c.take_input_at(0, 1);
+        assert_eq!(taken.get::<i32>(), Some(&11));
+        assert_eq!(c.input_count(0), 2);
+        assert_eq!(
+            c.input_at(0, 0).and_then(|p| p.get::<i32>()).copied(),
+            Some(10)
+        );
+        assert_eq!(
+            c.input_at(0, 1).and_then(|p| p.get::<i32>()).copied(),
+            Some(12)
+        );
+
+        c.forward_at(0, 1, 0).unwrap();
+        assert_eq!(c.input_count(0), 2, "forward borrows rather than removes");
+        assert_eq!(c.staging[0].len(), 1);
+        assert_eq!(c.staging[0][0].get::<i32>(), Some(&12));
+        assert_eq!(
+            c.input_at(0, 1).and_then(|p| p.get::<i32>()).copied(),
+            Some(12)
+        );
+
+        assert_eq!(c.take_input(0).get::<i32>(), Some(&10));
+        assert_eq!(c.take_input(0).get::<i32>(), Some(&12));
+        assert_eq!(c.input_count(0), 0);
+        assert!(c.take_input(0).is_empty());
+    }
+
+    #[test]
+    fn indexed_batch_access_rejects_missing_items_without_losing_remaining_data() {
+        let mut c = ctx("{}");
+        c.input_batches[0] = vec![Packet::new(10i32), Packet::new(11i32)];
+
+        assert!(c.take_input_at(0, 2).is_empty());
+        assert!(c.take_input_at(0, usize::MAX).is_empty());
+        assert!(c.take_input_at(1, 0).is_empty());
+        assert!(c.forward_at(0, 2, 0).is_err());
+        assert!(c.forward_at(0, usize::MAX, 0).is_err());
+        assert!(c.forward_at(1, 0, 0).is_err());
+        assert!(c.staging[0].is_empty());
+        assert_eq!(c.input_count(0), 2);
+        assert_eq!(
+            c.input_at(0, 0).and_then(|p| p.get::<i32>()).copied(),
+            Some(10)
+        );
+        assert_eq!(
+            c.input_at(0, 1).and_then(|p| p.get::<i32>()).copied(),
+            Some(11)
+        );
     }
 
     #[test]

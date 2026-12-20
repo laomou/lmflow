@@ -1,3 +1,4 @@
+use super::lifecycle::CloseAdvance;
 use super::*;
 
 // Internal queue and watermark backpressure.
@@ -230,6 +231,33 @@ impl GraphInner {
             .remove(&n);
     }
 
+    /// Retry immediately when a resume raced with parking. Keep `flushing` set
+    /// while the marker is withdrawn so no other worker can claim this retry.
+    pub(super) fn park_blocked_flush(
+        &self,
+        n: NodeId,
+        sched: &mut NodeSched,
+        kind: BlockedFlush,
+        observed: u64,
+    ) -> bool {
+        self.set_blocked_flush(n, sched, kind);
+        let input_generation_changed = match sched.blocked_input_generation.take() {
+            Some((consumer, port, generation)) => {
+                self.nodes[consumer].input_ports[port].capacity_generation() != generation
+            }
+            None => false,
+        };
+        if observed != self.blocked_flush_generation.load(Ordering::Acquire)
+            || input_generation_changed
+        {
+            self.clear_blocked_flush(n, sched);
+            true
+        } else {
+            sched.flushing = false;
+            false
+        }
+    }
+
     pub(super) fn drive_invocation_flushes(&self, n: NodeId, mut first: Option<(usize, bool)>) {
         let node = &self.nodes[n];
         loop {
@@ -258,21 +286,26 @@ impl GraphInner {
             };
 
             if ok && !self.shared.is_cancelled() && !self.shared.has_error() {
-                match self.flush_staging(n, slot) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-                        sched.flushing = false;
-                        self.set_blocked_flush(
-                            n,
-                            &mut sched,
-                            BlockedFlush::Invocation { slot, ok },
-                        );
-                        return;
-                    }
-                    Err(error) => {
-                        unsafe { node.ctx_slot(slot) }.discard_staging();
-                        self.shared.record_error(error);
+                loop {
+                    let generation = self.blocked_flush_generation.load(Ordering::Acquire);
+                    match self.flush_staging(n, slot) {
+                        Ok(true) => break,
+                        Ok(false) => {
+                            let mut sched = node.sched.lock().expect("scheduler lock poisoned");
+                            if !self.park_blocked_flush(
+                                n,
+                                &mut sched,
+                                BlockedFlush::Invocation { slot, ok },
+                                generation,
+                            ) {
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            unsafe { node.ctx_slot(slot) }.discard_staging();
+                            self.shared.record_error(error);
+                            break;
+                        }
                     }
                 }
             } else {
@@ -289,6 +322,20 @@ impl GraphInner {
     }
 
     pub(super) fn resume_blocked_flushes(&self) {
+        self.blocked_flush_generation.fetch_add(1, Ordering::AcqRel);
+        self.scan_blocked_flushes();
+    }
+
+    /// Rollback wakes already-parked producers directly. Producers that have
+    /// observed `Full` but have not parked yet are handled by the per-input
+    /// capacity epoch captured in `NodeSched::blocked_input_generation`; unlike a
+    /// global generation bump, that cannot make the failing producer retry its
+    /// own unchanged input forever.
+    pub(super) fn resume_blocked_flushes_after_rollback(&self) {
+        self.scan_blocked_flushes();
+    }
+
+    fn scan_blocked_flushes(&self) {
         if self.shared.is_cancelled() || self.shared.has_error() {
             self.finish_all_backpressure_blocks();
         }
@@ -335,65 +382,87 @@ impl GraphInner {
     /// published, so even other slots cannot process ahead of this flush.
     fn resume_blocked_open(&self, n: NodeId) {
         let node = &self.nodes[n];
-        if self.shared.is_cancelled() || self.shared.has_error() {
-            unsafe { node.ctx_slot(0) }.discard_staging();
-        } else {
-            match self.flush_staging(n, 0) {
-                Ok(true) => {}
-                Ok(false) => {
-                    node.sched.lock().expect("scheduler lock poisoned").flushing = false;
-                    return;
-                }
-                Err(error) => {
-                    unsafe { node.ctx_slot(0) }.discard_staging();
-                    self.shared.record_error(error);
+        let mut generation = self.blocked_flush_generation.load(Ordering::Acquire);
+        loop {
+            if self.shared.is_cancelled() || self.shared.has_error() {
+                unsafe { node.ctx_slot(0) }.discard_staging();
+            } else {
+                match self.flush_staging(n, 0) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let mut sched = node.sched.lock().expect("scheduler lock poisoned");
+                        if !self.park_blocked_flush(
+                            n,
+                            &mut sched,
+                            BlockedFlush::Initialize,
+                            generation,
+                        ) {
+                            return;
+                        }
+                        generation = self.blocked_flush_generation.load(Ordering::Acquire);
+                        continue;
+                    }
+                    Err(error) => {
+                        unsafe { node.ctx_slot(0) }.discard_staging();
+                        self.shared.record_error(error);
+                    }
                 }
             }
+            {
+                let mut sched = node.sched.lock().expect("scheduler lock poisoned");
+                self.clear_blocked_flush(n, &mut sched);
+                sched.flushing = false;
+                sched.in_flight -= 1;
+                sched.free_slots.push(0);
+            }
+            self.notify_activity();
+            self.finish(n);
+            return;
         }
-        {
-            let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-            self.clear_blocked_flush(n, &mut sched);
-            sched.flushing = false;
-            sched.in_flight -= 1;
-            sched.free_slots.push(0);
-        }
-        self.notify_activity();
-        self.finish(n);
     }
 
-    pub(super) fn resume_blocked_close(&self, n: NodeId) {
+    pub(super) fn resume_blocked_close(&self, n: NodeId) -> CloseAdvance {
         let node = &self.nodes[n];
-        if self.shared.is_cancelled() || self.shared.has_error() {
-            unsafe { node.ctx_slot(0) }.discard_staging();
-        } else {
-            match self.flush_staging(n, 0) {
-                Ok(true) => {}
-                Ok(false) => {
-                    node.sched.lock().expect("scheduler lock poisoned").flushing = false;
-                    return;
-                }
-                Err(error) => {
-                    unsafe { node.ctx_slot(0) }.discard_staging();
-                    self.shared.record_cleanup(
-                        crate::lifecycle::CleanupPhase::EndRun,
-                        Some(&node.name),
-                        node.kernel.kernel_name(),
-                        error,
-                    );
+        let mut generation = self.blocked_flush_generation.load(Ordering::Acquire);
+        loop {
+            if self.shared.is_cancelled() || self.shared.has_error() {
+                unsafe { node.ctx_slot(0) }.discard_staging();
+            } else {
+                match self.flush_staging(n, 0) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let mut sched = node.sched.lock().expect("scheduler lock poisoned");
+                        if !self.park_blocked_flush(n, &mut sched, BlockedFlush::EndRun, generation)
+                        {
+                            return CloseAdvance::Blocked;
+                        }
+                        generation = self.blocked_flush_generation.load(Ordering::Acquire);
+                        continue;
+                    }
+                    Err(error) => {
+                        unsafe { node.ctx_slot(0) }.discard_staging();
+                        self.shared.record_cleanup(
+                            crate::lifecycle::CleanupPhase::EndRun,
+                            Some(&node.name),
+                            node.kernel.kernel_name(),
+                            error,
+                        );
+                    }
                 }
             }
+            unsafe { node.ctx_slot(0) }.clear_inputs();
+            {
+                let mut sched = node.sched.lock().expect("scheduler lock poisoned");
+                self.clear_blocked_flush(n, &mut sched);
+                sched.flushing = false;
+                sched.closed = true;
+            }
+            for &edge in &node.outputs {
+                self.close_edge(edge);
+            }
+            self.notify_activity();
+            return CloseAdvance::Completed;
         }
-        unsafe { node.ctx_slot(0) }.clear_inputs();
-        {
-            let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-            self.clear_blocked_flush(n, &mut sched);
-            sched.flushing = false;
-            sched.closed = true;
-        }
-        for &edge in &node.outputs {
-            self.close_edge(edge);
-        }
-        self.notify_activity();
     }
 
     /// 把某个槽暂存区的输出分发到下游(此时不持有任何算子回调栈)。
@@ -414,6 +483,12 @@ impl GraphInner {
             };
             reservations
         };
+        if self.shared.is_cancelled() || self.shared.has_error() {
+            self.release_internal_reservations_after_rollback(&reservations);
+            unsafe { node.ctx_slot(slot) }.discard_staging();
+            self.resume_blocked_flushes_after_rollback();
+            return Ok(true);
+        }
         // Preflight every output before publishing any sibling. Validation must not
         // mutate last_sent: a later invalid output would otherwise leave earlier outputs
         // with committed history even though none of this invocation was dispatched.
@@ -447,7 +522,7 @@ impl GraphInner {
                         self.nodes[n].name, message
                     )));
                     self.notify_activity();
-                    self.release_internal_reservations(&reservations);
+                    self.release_internal_reservations_after_rollback(&reservations);
                     self.resume_blocked_flushes();
                     return Ok(true);
                 }
@@ -508,7 +583,8 @@ impl GraphInner {
                     continue;
                 };
                 if count > capacity {
-                    self.release_internal_reservations(&reservations);
+                    self.release_internal_reservations_after_rollback(&reservations);
+                    self.resume_blocked_flushes_after_rollback();
                     return Err(Error::Kernel(format!(
                         "node `{}` emits a batch of {count} packets to edge `{}`, exceeding consumer \
                          `{}` input port `{}` effective packet capacity {capacity}; set \
@@ -522,7 +598,16 @@ impl GraphInner {
                     )));
                 }
                 match input.try_reserve(capacity, count) {
-                    ReserveOutcome::Full { queued, reserved } => {
+                    ReserveOutcome::Full {
+                        queued,
+                        reserved,
+                        generation,
+                    } => {
+                        self.nodes[producer]
+                            .sched
+                            .lock()
+                            .expect("scheduler lock poisoned")
+                            .blocked_input_generation = Some((consumer, port, generation));
                         self.mark_input_queue_blocked(InputQueueBlockContext {
                             producer,
                             consumer,
@@ -532,7 +617,8 @@ impl GraphInner {
                             reserved,
                             incoming: count,
                         });
-                        self.release_internal_reservations(&reservations);
+                        self.release_internal_reservations_after_rollback(&reservations);
+                        self.resume_blocked_flushes_after_rollback();
                         return Ok(None);
                     }
                     ReserveOutcome::Reserved => {
@@ -553,6 +639,16 @@ impl GraphInner {
         for reservation in reservations {
             self.nodes[reservation.node].input_ports[reservation.port]
                 .release_reservation(reservation.packets);
+        }
+    }
+
+    pub(super) fn release_internal_reservations_after_rollback(
+        &self,
+        reservations: &[InputQueueReservation],
+    ) {
+        for reservation in reservations {
+            self.nodes[reservation.node].input_ports[reservation.port]
+                .release_reservation_after_rollback(reservation.packets);
         }
     }
 
@@ -683,5 +779,287 @@ impl GraphInner {
         };
         self.propagate_bound(edge, bound);
         false
+    }
+}
+
+#[cfg(test)]
+mod blocked_flush_tests {
+    use super::*;
+    use crate::kernel_api::{register_kernel, Kernel, KernelCtx};
+    use std::sync::Once;
+
+    #[derive(Default)]
+    struct ReservationProbe;
+
+    impl Kernel for ReservationProbe {
+        fn process(&mut self, _context: &mut KernelCtx) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn register_probe() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| register_kernel::<ReservationProbe>("BlockedFlushProbe").unwrap());
+    }
+
+    fn node_id(inner: &GraphInner, name: &str) -> NodeId {
+        inner
+            .nodes
+            .iter()
+            .position(|node| node.name == name)
+            .unwrap_or_else(|| panic!("missing node {name}"))
+    }
+
+    fn edge_id(inner: &GraphInner, name: &str) -> EdgeId {
+        inner
+            .edges
+            .iter()
+            .position(|edge| edge.name == name)
+            .unwrap_or_else(|| panic!("missing edge {name}"))
+    }
+
+    fn stage_one(inner: &GraphInner, node: NodeId, port: usize, value: i64) {
+        unsafe { inner.nodes[node].ctx_slot(0) }.staging[port]
+            .push(Packet::from_i64(value).at(Timestamp(value)));
+    }
+
+    #[test]
+    fn reservation_rollback_wakes_a_producer_parked_on_an_earlier_edge() {
+        register_probe();
+        let graph = Graph::from_yaml(
+            r#"
+            nodes:
+              - {name: a, kernel: BlockedFlushProbe, output_ports: [x, y]}
+              - {name: b, kernel: BlockedFlushProbe, output_ports: [z]}
+              - {name: sink_x, kernel: BlockedFlushProbe, input_ports: [x], input_queues: {packets: 2}}
+              - {name: sink_y, kernel: BlockedFlushProbe, input_ports: [y], input_queues: {packets: 1}}
+              - {name: sink_z, kernel: BlockedFlushProbe, input_ports: [z], input_queues: {packets: 1}}
+            "#,
+        )
+        .unwrap();
+        let inner = &graph.inner;
+        let a = node_id(inner, "a");
+        let b = node_id(inner, "b");
+        let sink_x = node_id(inner, "sink_x");
+        let sink_y = node_id(inner, "sink_y");
+        let sink_z = node_id(inner, "sink_z");
+        let ax = edge_id(inner, "x");
+        let ay = edge_id(inner, "y");
+
+        inner.nodes[sink_x].input_ports[0]
+            .enqueue(
+                &[Packet::from_i64(1).at(Timestamp(1))],
+                None,
+                &inner.shared,
+                None,
+            )
+            .unwrap();
+        inner.nodes[sink_y].input_ports[0]
+            .enqueue(
+                &[Packet::from_i64(2).at(Timestamp(2))],
+                None,
+                &inner.shared,
+                None,
+            )
+            .unwrap();
+        stage_one(inner, b, 0, 3);
+        {
+            let mut sched = inner.nodes[b].sched.lock().unwrap();
+            sched.in_flight = 1;
+            inner.set_blocked_flush(
+                b,
+                &mut sched,
+                BlockedFlush::Invocation { slot: 0, ok: true },
+            );
+        }
+
+        assert!(inner
+            .reserve_internal_capacity(a, &[(ax, 1), (ay, 1)])
+            .unwrap()
+            .is_none());
+        assert_eq!(inner.nodes[sink_x].input_ports[0].queue_len(), 1);
+        assert_eq!(inner.nodes[sink_x].input_ports[0].reserved(), 0);
+        assert_eq!(inner.nodes[sink_y].input_ports[0].reserved(), 0);
+        assert_eq!(inner.nodes[sink_z].input_ports[0].queue_len(), 1);
+        assert!(inner.nodes[b].sched.lock().unwrap().blocked_flush.is_none());
+        let queued = inner.nodes[sink_z].input_ports[0]
+            .queue
+            .lock()
+            .unwrap()
+            .front()
+            .and_then(Packet::as_i64);
+        assert_eq!(queued, Some(3));
+    }
+
+    #[test]
+    fn a_resume_between_full_observation_and_parking_cannot_be_lost() {
+        register_probe();
+        for kind in [
+            BlockedFlush::Initialize,
+            BlockedFlush::Invocation { slot: 0, ok: true },
+            BlockedFlush::EndRun,
+        ] {
+            let graph = Graph::from_yaml(
+                r#"
+                nodes:
+                  - {name: producer, kernel: BlockedFlushProbe, output_ports: [out]}
+                  - {name: sink, kernel: BlockedFlushProbe, input_ports: [out], input_queues: {packets: 1}}
+                "#,
+            )
+            .unwrap();
+            let inner = &graph.inner;
+            let producer = node_id(inner, "producer");
+            let sink = node_id(inner, "sink");
+            inner.nodes[sink].input_ports[0]
+                .enqueue(
+                    &[Packet::from_i64(1).at(Timestamp(1))],
+                    None,
+                    &inner.shared,
+                    None,
+                )
+                .unwrap();
+            stage_one(inner, producer, 0, 2);
+
+            let observed = inner.blocked_flush_generation.load(Ordering::Acquire);
+            assert!(!inner.flush_staging(producer, 0).unwrap());
+            assert!(inner.nodes[sink].input_ports[0]
+                .pop_front(&inner.shared, None)
+                .0
+                .is_some());
+            // The consumer's resume runs before the producer publishes its marker.
+            inner.resume_blocked_flushes();
+            {
+                let mut sched = inner.nodes[producer].sched.lock().unwrap();
+                sched.flushing = true;
+                assert!(inner.park_blocked_flush(producer, &mut sched, kind, observed));
+                assert!(sched.blocked_flush.is_none());
+                assert!(sched.flushing);
+            }
+            // No second dequeue is needed: the raced park retries immediately.
+            assert!(inner.flush_staging(producer, 0).unwrap());
+            assert_eq!(inner.nodes[sink].input_ports[0].queue_len(), 1);
+            let queued = inner.nodes[sink].input_ports[0]
+                .queue
+                .lock()
+                .unwrap()
+                .front()
+                .and_then(Packet::as_i64);
+            assert_eq!(queued, Some(2));
+        }
+    }
+
+    #[test]
+    fn rollback_between_full_observation_and_parking_cannot_be_lost() {
+        register_probe();
+        for kind in [
+            BlockedFlush::Initialize,
+            BlockedFlush::Invocation { slot: 0, ok: true },
+            BlockedFlush::EndRun,
+        ] {
+            let graph = Graph::from_yaml(
+                r#"
+                nodes:
+                  - {name: a, kernel: BlockedFlushProbe, output_ports: [y]}
+                  - {name: b, kernel: BlockedFlushProbe, output_ports: [x]}
+                  - {name: sink_x, kernel: BlockedFlushProbe, input_ports: [x], input_queues: {packets: 2}}
+                  - {name: sink_y, kernel: BlockedFlushProbe, input_ports: [y], input_queues: {packets: 1}}
+                "#,
+            )
+            .unwrap();
+            let inner = &graph.inner;
+            let a = node_id(inner, "a");
+            let b = node_id(inner, "b");
+            let sink_x = node_id(inner, "sink_x");
+            let sink_y = node_id(inner, "sink_y");
+            let ax = edge_id(inner, "x");
+            let ay = edge_id(inner, "y");
+
+            inner.nodes[sink_x].input_ports[0]
+                .enqueue(
+                    &[Packet::from_i64(1).at(Timestamp(1))],
+                    None,
+                    &inner.shared,
+                    None,
+                )
+                .unwrap();
+            inner.nodes[sink_y].input_ports[0]
+                .enqueue(
+                    &[Packet::from_i64(2).at(Timestamp(2))],
+                    None,
+                    &inner.shared,
+                    None,
+                )
+                .unwrap();
+
+            std::thread::scope(|scope| {
+                // Block A after it reserves X but before it observes Y as Full. This
+                // forces the exact rollback interleaving without timing-dependent sleeps.
+                let y_queue = inner.nodes[sink_y].input_ports[0].queue.lock().unwrap();
+                let a_thread = scope.spawn(|| {
+                    inner
+                        .reserve_internal_capacity(a, &[(ax, 1), (ay, 1)])
+                        .unwrap()
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while inner.nodes[sink_x].input_ports[0].reserved() == 0 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "producer did not reserve the earlier edge"
+                    );
+                    std::thread::yield_now();
+                }
+
+                stage_one(inner, b, 0, 3);
+                let observed = inner.blocked_flush_generation.load(Ordering::Acquire);
+                assert!(!inner.flush_staging(b, 0).unwrap());
+
+                // A now observes Y as Full and rolls back X after B observed Full on X
+                // but before B publishes its blocked marker.
+                drop(y_queue);
+                assert!(a_thread.join().unwrap().is_none());
+                assert_eq!(inner.nodes[sink_x].input_ports[0].reserved(), 0);
+
+                // A's own failed port did not gain capacity, so it must park rather than
+                // recursively retrying the reservation that just failed.
+                let (retry, blocked) = {
+                    let mut sched = inner.nodes[a].sched.lock().unwrap();
+                    sched.flushing = true;
+                    let retry = inner.park_blocked_flush(a, &mut sched, kind, observed);
+                    let blocked = sched.blocked_flush.is_some();
+                    inner.clear_blocked_flush(a, &mut sched);
+                    sched.flushing = false;
+                    (retry, blocked)
+                };
+                assert!(!retry);
+                assert!(blocked);
+
+                // B observed X before the rollback. No dequeue or unrelated resume occurs;
+                // the per-input epoch alone must make its raced park retry immediately.
+                let (retry, blocked, flushing) = {
+                    let mut sched = inner.nodes[b].sched.lock().unwrap();
+                    sched.flushing = true;
+                    let retry = inner.park_blocked_flush(b, &mut sched, kind, observed);
+                    let blocked = sched.blocked_flush.is_some();
+                    let flushing = sched.flushing;
+                    if !retry {
+                        inner.clear_blocked_flush(b, &mut sched);
+                        sched.flushing = false;
+                    }
+                    (retry, blocked, flushing)
+                };
+                assert!(retry);
+                assert!(!blocked);
+                assert!(flushing);
+                assert!(inner.flush_staging(b, 0).unwrap());
+                assert_eq!(inner.nodes[sink_x].input_ports[0].queue_len(), 2);
+                let queued = inner.nodes[sink_x].input_ports[0]
+                    .queue
+                    .lock()
+                    .unwrap()
+                    .back()
+                    .and_then(Packet::as_i64);
+                assert_eq!(queued, Some(3));
+            });
+        }
     }
 }

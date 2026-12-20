@@ -22,6 +22,10 @@ to each GitHub Release.
 - **Lifecycle reporting.** Run termination is immutable; EndRun/Shutdown failures are available
   separately through JSON cleanup reports. Owning Graph destruction performs deterministic Shutdown
   even when caller-owned Input/Poller handles remain alive.
+- **Indexed batch input ownership.** Rust, C, C++, and Python now expose `take_input_at` /
+  `forward_at` alongside `input_at`. Legacy `take_input` / `forward` operations explicitly address
+  batch item zero instead of silently ignoring the batch; indexed take preserves the remaining item
+  order and invalid indexed forward fails the callback instead of dropping data.
 
 ### Fixed
 
@@ -53,6 +57,11 @@ to each GitHub Release.
   instance, begin/end each run explicitly, and shut down every attempted Initialize in reverse order.
   Primary termination is immutable; EndRun/Shutdown failures remain observable without skipping
   best-effort cleanup. Side packets are immutable after initialization, including across reset.
+- **Backpressure wakeups and deferred input close.** Rollback now resumes producers parked on
+  earlier outputs, a generation check closes the Full-to-park wakeup race for Initialize/Process/EndRun
+  flushes, and forced termination discards EndRun staging consistently. Closing one input from a
+  callback that owns another input records a durable deferred close, so the target cannot be stranded
+  half-closed when its owner releases admission.
 - **Memory-safety and concurrency hardening.** Python Graph callbacks survive reentrant last-reference
   destruction, Python KernelRunner calls serialize per instance, C option-array length queries no longer
   allocate from caller capacity, C++ packets reject untyped or mismatched access, and C++ kernel destructor

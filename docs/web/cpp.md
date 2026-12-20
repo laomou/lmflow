@@ -448,7 +448,11 @@ three forms, and what you must do differs in each:
 |---|---|---|
 | **Host-created** (`owner == NULL`) | you filled the struct in yourself, or a `lmflow_packet_from_*` constructor | the engine adopts it when you submit it; if you never submit it, `lmflow_packet_drop` it |
 | **Borrowed** | `lmflow_ctx_input`, `lmflow_ctx_input_at`, an observer callback argument, `lmflow_ctx_side_packet` | **never** drop it, and never let it outlive the callback |
-| **Transferred** | `lmflow_poller_next_status`, `_try_next_status`, `_next_timeout`, `lmflow_ctx_take_input` | you **must** `lmflow_packet_drop` it, or it leaks |
+| **Transferred** | `lmflow_poller_next_status`, `_try_next_status`, `_next_timeout`, `lmflow_ctx_take_input`, `lmflow_ctx_take_input_at` | you **must** `lmflow_packet_drop` it, or it leaks |
+
+Under the `batch` policy, `input` / `input_is_empty` / `input_payload` / `take_input` / `forward`
+address item zero only. Use `input_at(i, k)` to borrow another item, `take_input_at(i, k)` to
+transfer it (the remaining items keep their order), and `forward_at(i, k, out)` to forward it.
 
 ```c
 void lmflow_packet_drop(LMFlowPacket* pkt);

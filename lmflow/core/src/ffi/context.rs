@@ -207,10 +207,22 @@ pub unsafe extern "C" fn lmflow_ctx_input_timestamp(c: *const LMFlowContext) -> 
         ctx_ref(c).map_or(Timestamp::unset().0, |x| x.input_ts.0)
     })
 }
+/// Take ownership of batch item zero from input port `idx`.
+/// Under the `batch` policy this removes item zero; use lmflow_ctx_take_input_at for other items.
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_ctx_take_input(c: *mut LMFlowContext, idx: usize) -> LMFlowPacket {
+    lmflow_ctx_take_input_at(c, idx, 0)
+}
+/// Take ownership of item `k` from input port `idx`. Out-of-range ports/items return an empty
+/// packet. The remaining batch items retain their order, so callers can index them explicitly.
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_ctx_take_input_at(
+    c: *mut LMFlowContext,
+    idx: usize,
+    k: usize,
+) -> LMFlowPacket {
     guard_val(LMFlowPacket::default(), || match ctx_mut(c) {
-        Some(x) => own_packet(x.take_input(idx)),
+        Some(x) => own_packet(x.take_input_at(idx, k)),
         None => LMFlowPacket::default(),
     })
 }
@@ -229,11 +241,24 @@ pub unsafe extern "C" fn lmflow_ctx_emit(c: *mut LMFlowContext, out_idx: usize, 
         }
     });
 }
+/// Zero-copy passthrough of batch item zero from input `in_idx` to output `out_idx`.
+/// Under the `batch` policy use lmflow_ctx_forward_at for other items.
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_ctx_forward(c: *mut LMFlowContext, in_idx: usize, out_idx: usize) {
+    lmflow_ctx_forward_at(c, in_idx, 0, out_idx)
+}
+/// Zero-copy passthrough of item `k` from input `in_idx` to output `out_idx`.
+/// Out-of-range ports/items set the context/last error and fail the invocation.
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_ctx_forward_at(
+    c: *mut LMFlowContext,
+    in_idx: usize,
+    k: usize,
+    out_idx: usize,
+) {
     guard_val((), || {
         if let Some(x) = ctx_mut(c) {
-            if let Err(e) = x.forward(in_idx, out_idx) {
+            if let Err(e) = x.forward_at(in_idx, k, out_idx) {
                 if !x.output_failed {
                     x.set_error(&e.to_string());
                 }
@@ -459,7 +484,6 @@ pub unsafe extern "C" fn lmflow_ctx_options_json(c: *const LMFlowContext) -> *co
 }
 
 // ---- side packet ----
-
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_ctx_has_side_packet(
     c: *const LMFlowContext,
@@ -592,5 +616,57 @@ mod tests {
                 "first"
             );
         }
+    }
+
+    #[test]
+    fn indexed_c_input_ownership_preserves_batch_items() {
+        let config: crate::config::GraphConfig = serde_yaml::from_str("nodes: []").unwrap();
+        let in_ports = Arc::new(crate::kernel::PortTable::build(&["in".into()], "test").unwrap());
+        let out_ports = Arc::new(crate::kernel::PortTable::build(&["out".into()], "test").unwrap());
+        let mut ctx = crate::context::Context::new(
+            "node".into(),
+            "kernel".into(),
+            in_ports,
+            out_ports,
+            Arc::new(crate::context::Options::new(serde_yaml::Value::Null)),
+            Arc::new(BTreeMap::new()),
+            Arc::new(crate::runtime::GraphShared::new(config)),
+        );
+        ctx.input_ts = Timestamp(0);
+        ctx.input_batches[0] = vec![
+            crate::packet::Packet::new(10i32),
+            crate::packet::Packet::new(11i32),
+            crate::packet::Packet::new(12i32),
+        ];
+        let c = &mut ctx as *mut crate::context::Context as *mut LMFlowContext;
+
+        let taken = unsafe { take_packet(lmflow_ctx_take_input_at(c, 0, 1)) };
+        assert_eq!(taken.get::<i32>(), Some(&11));
+        assert_eq!(ctx.input_count(0), 2);
+        assert_eq!(
+            ctx.input_at(0, 0).and_then(|p| p.get::<i32>()).copied(),
+            Some(10)
+        );
+        assert_eq!(
+            ctx.input_at(0, 1).and_then(|p| p.get::<i32>()).copied(),
+            Some(12)
+        );
+
+        unsafe { lmflow_ctx_forward_at(c, 0, 1, 0) };
+        assert_eq!(ctx.input_count(0), 2);
+        assert_eq!(ctx.staging[0].len(), 1);
+        assert_eq!(ctx.staging[0][0].get::<i32>(), Some(&12));
+
+        unsafe { lmflow_ctx_forward_at(c, 0, 9, 0) };
+        assert!(ctx.output_failed);
+        assert!(last_error::take().contains("item 9"));
+        assert_eq!(ctx.staging[0].len(), 1);
+        assert_eq!(ctx.input_count(0), 2);
+
+        let first = unsafe { take_packet(lmflow_ctx_take_input(c, 0)) };
+        let last = unsafe { take_packet(lmflow_ctx_take_input(c, 0)) };
+        assert_eq!(first.get::<i32>(), Some(&10));
+        assert_eq!(last.get::<i32>(), Some(&12));
+        assert_eq!(ctx.input_count(0), 0);
     }
 }
