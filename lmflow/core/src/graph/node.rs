@@ -295,12 +295,23 @@ impl Edge {
         }
     }
 
-    pub(super) fn enter_ingress_close(&self, defer_if_busy: bool) -> Option<IngressGuard<'_>> {
+    pub(super) fn enter_ingress_close(
+        &self,
+        defer_if_busy: bool,
+        on_defer: impl FnOnce(),
+    ) -> Option<IngressGuard<'_>> {
         let current = std::thread::current().id();
         let mut state = self.ingress.lock().expect("ingress lock poisoned");
         state.closing = true;
         self.ingress_changed.notify_all();
-        if state.owner == Some(current) || (defer_if_busy && state.owner.is_some()) {
+        if state.owner == Some(current) {
+            return None;
+        }
+        if defer_if_busy && state.owner.is_some() {
+            // Record the close while still holding ingress. If the sender wins
+            // the race it will observe no owner and commit directly; otherwise
+            // its release path is guaranteed to find this durable record.
+            on_defer();
             return None;
         }
         while state.owner.is_some() {
@@ -370,6 +381,10 @@ pub(super) struct NodeSched {
     pub(super) blocked_flush: Option<BlockedFlush>,
     /// 是否已有线程在做刷新 —— 保证刷新按序、串行(否则并发刷新会打乱下游顺序)。
     pub(super) flushing: bool,
+    /// The input port and capacity epoch captured by the most recent `Full`
+    /// observation. `park_blocked_flush` consumes it to close the check-to-park
+    /// race for rollback releases without waking the failing producer itself.
+    pub(super) blocked_input_generation: Option<(NodeId, usize, u64)>,
     /// Source 本次调用刷新完成后，如何延迟唤醒。
     pub(super) source_reschedule: Option<SourceReschedule>,
 }
@@ -566,7 +581,11 @@ impl SourcePacer {
 
 pub(super) enum ReserveOutcome {
     Reserved,
-    Full { queued: usize, reserved: usize },
+    Full {
+        queued: usize,
+        reserved: usize,
+        generation: u64,
+    },
 }
 
 /// Single consumer input port: queue, byte/reservation accounting, backpressure stats,
@@ -581,6 +600,10 @@ pub(super) struct InputPort {
     pub(super) queue: Mutex<VecDeque<Packet>>,
     /// 已由上游刷新预留、尚未真正入队的槽数。与 queue len 合计做并发容量判定。
     pub(super) reserved: AtomicUsize,
+    /// Monotonic notification epoch for capacity released by a failed reservation.
+    /// Producers capture it before observing `Full`, so a rollback cannot slip
+    /// between that observation and publication of the blocked marker.
+    pub(super) capacity_generation: AtomicU64,
     /// 当前输入队列内 payload 的浅字节数。
     pub(super) bytes: AtomicU64,
     /// 本输入口的背压与高水位统计。
@@ -598,6 +621,7 @@ impl InputPort {
             is_back_edge,
             queue: Mutex::new(VecDeque::new()),
             reserved: AtomicUsize::new(0),
+            capacity_generation: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             stats: InputQueueStats::default(),
             closed: AtomicBool::new(false),
@@ -615,6 +639,10 @@ impl InputPort {
 
     pub(super) fn reserved(&self) -> usize {
         self.reserved.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn capacity_generation(&self) -> u64 {
+        self.capacity_generation.load(Ordering::Acquire)
     }
 
     pub(super) fn is_closed(&self, ordering: Ordering) -> bool {
@@ -772,6 +800,10 @@ impl InputPort {
 
     /// Atomically check capacity + reserve `incoming` slots under the queue lock.
     pub(super) fn try_reserve(&self, capacity: usize, incoming: usize) -> ReserveOutcome {
+        // Read the notification epoch before checking capacity. A rollback publishes
+        // its epoch only after subtracting the reservation; seeing the new epoch
+        // therefore guarantees the freed slots are visible to the capacity check.
+        let generation = self.capacity_generation.load(Ordering::Acquire);
         // queue len 与 reservation 必须在同一把 queue 锁下观察/更新。
         // 否则可能读到旧 len，恰逢另一刷新已入队并释放 reservation，
         // 两个刷新都以为有空位而共同越过容量。
@@ -779,7 +811,11 @@ impl InputPort {
         let queued = queue.len();
         let reserved = self.reserved.load(Ordering::SeqCst);
         if queued + reserved + incoming > capacity {
-            return ReserveOutcome::Full { queued, reserved };
+            return ReserveOutcome::Full {
+                queued,
+                reserved,
+                generation,
+            };
         }
         self.reserved.fetch_add(incoming, Ordering::SeqCst);
         ReserveOutcome::Reserved
@@ -787,6 +823,15 @@ impl InputPort {
 
     pub(super) fn release_reservation(&self, packets: usize) {
         self.reserved.fetch_sub(packets, Ordering::SeqCst);
+    }
+
+    /// Release slots that will never be enqueued and notify producers that
+    /// observed this port as full before the release became visible.
+    pub(super) fn release_reservation_after_rollback(&self, packets: usize) {
+        self.reserved.fetch_sub(packets, Ordering::SeqCst);
+        if packets != 0 {
+            self.capacity_generation.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Drain all queued packets and drop them outside the queue lock (R1).
@@ -807,6 +852,7 @@ impl InputPort {
     pub(super) fn reset(&self, shared: &GraphShared) {
         self.drain_all(shared);
         self.reserved.store(0, Ordering::SeqCst);
+        self.capacity_generation.store(0, Ordering::SeqCst);
         self.stats.reset();
         self.closed.store(false, Ordering::SeqCst);
         // input_bounds 必须回 pre_stream()(不是上一轮 close 推到的 done())——
@@ -831,6 +877,7 @@ impl NodeSched {
             pending_flush: BTreeMap::new(),
             blocked_flush: None,
             flushing: false,
+            blocked_input_generation: None,
             source_reschedule: None,
         }
     }

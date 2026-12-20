@@ -110,10 +110,10 @@ impl GraphInner {
         // Do not reserve this input while pumping/waiting for watermark space:
         // delegated callbacks may need to close or send on it. Serialize only commit.
         let mut ingress = self.edges[edge].enter_ingress(blocking)?;
-        if !admission.is_current() {
-            return Err(Error::Closed);
-        }
         let result = (|| {
+            if !admission.is_current() {
+                return Err(Error::Closed);
+            }
             if self.edges[edge].is_closed() {
                 return Err(Error::Closed);
             }
@@ -134,10 +134,17 @@ impl GraphInner {
             self.schedule_consumers(edge);
             Ok(())
         })();
-        if ingress.release_unless_closing() {
+        let closing = ingress.release_unless_closing();
+        if closing {
             self.close_edge_committed(edge);
             self.set_state_draining_if_all_inputs_closed();
         }
+        // A callback on another input may have requested this close while this
+        // sender owned the ingress. Drop ownership before draining so a
+        // concurrent closer cannot leave a fresh deferral for this closed edge
+        // after the drain has taken its snapshot.
+        drop(ingress);
+        self.drain_deferred_input_closes();
         result
     }
 

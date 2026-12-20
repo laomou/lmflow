@@ -2,7 +2,7 @@ mod common;
 
 use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::{Barrier, Mutex, Once};
 use std::time::Duration;
 
 use lmflow::{register_kernel, Graph, Kernel, KernelContract, KernelCtx, Packet, Timestamp};
@@ -144,6 +144,47 @@ impl Kernel for EmitOnClose {
     }
 }
 
+static FORCED_END_MODE: AtomicUsize = AtomicUsize::new(0);
+static FORCED_END_CALLS: AtomicUsize = AtomicUsize::new(0);
+static FORCED_SINK_CALLS: AtomicUsize = AtomicUsize::new(0);
+static FORCED_END_ENTERED: Barrier = Barrier::new(2);
+static FORCED_END_RELEASE: Barrier = Barrier::new(2);
+
+#[derive(Default)]
+struct ForcedEndEmitter;
+
+impl Kernel for ForcedEndEmitter {
+    fn process(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+        let packet = context.input(0).cloned().unwrap();
+        context.emit(0, packet)
+    }
+
+    fn end_run(
+        &mut self,
+        context: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::Result<()> {
+        FORCED_END_CALLS.fetch_add(1, Ordering::SeqCst);
+        if FORCED_END_MODE.load(Ordering::SeqCst) == 1 {
+            FORCED_END_ENTERED.wait();
+            FORCED_END_RELEASE.wait();
+        }
+        context.emit(0, Packet::from_i64(99).at(Timestamp(1)))
+    }
+}
+
+#[derive(Default)]
+struct ForcedEndSink;
+
+impl Kernel for ForcedEndSink {
+    fn process(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+        if context.input(0).and_then(Packet::as_i64) == Some(99) {
+            FORCED_SINK_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct JoinCount;
 
@@ -185,6 +226,8 @@ fn register_test_kernels() {
     let _ = register_kernel::<Duplicate>("InternalBpDuplicate");
     let _ = register_kernel::<Burst>("InternalBpBurst");
     let _ = register_kernel::<EmitOnClose>("InternalBpEmitOnClose");
+    let _ = register_kernel::<ForcedEndEmitter>("InternalBpForcedEndEmitter");
+    let _ = register_kernel::<ForcedEndSink>("InternalBpForcedEndSink");
     let _ = register_kernel::<JoinCount>("InternalBpJoinCount");
     let _ = register_kernel::<CloseJoinCount>("InternalBpCloseJoinCount");
     let _ = register_kernel::<PortJoinCount>("InternalBpPortJoinCount");
@@ -1010,4 +1053,72 @@ input_ports: [in, never]
     assert!(message.contains("reserved=0"));
     assert!(message.contains("blocked="));
     graph.cancel();
+}
+
+#[test]
+fn forced_termination_discards_end_run_output_in_every_close_path() {
+    register_test_kernels();
+    for mode in 0..3 {
+        FORCED_END_MODE.store(mode, Ordering::SeqCst);
+        FORCED_END_CALLS.store(0, Ordering::SeqCst);
+        FORCED_SINK_CALLS.store(0, Ordering::SeqCst);
+        let graph = Graph::from_yaml(
+            r#"
+            executors:
+              - { name: pool, num_threads: 2 }
+            nodes:
+              - { name: producer, kernel: InternalBpForcedEndEmitter, input_ports: [in], output_ports: [mid], executor: pool }
+              - { name: sink, kernel: InternalBpForcedEndSink, input_ports: [mid, gate], executor: pool, input_queues: { packets: 1 } }
+            input_ports: [in, gate]
+            "#,
+        )
+        .unwrap();
+        graph.start().unwrap();
+        let input = graph.input("in").unwrap();
+        let sink = (0..graph.node_count())
+            .find(|&node| graph.node_name(node) == Some("sink"))
+            .unwrap();
+        match mode {
+            0 => {
+                // Cancellation is already visible when Close enters EndRun.
+                graph.cancel();
+                let _ = graph.close_input("in");
+            }
+            1 => {
+                // Cancellation races the EndRun callback itself. Give the
+                // producer one packet so Close follows a completed Process.
+                input.send(Packet::from_i64(0).at(Timestamp(0))).unwrap();
+                graph.close_input("in").unwrap();
+                FORCED_END_ENTERED.wait();
+                graph.cancel();
+                FORCED_END_RELEASE.wait();
+            }
+            2 => {
+                // EndRun first blocks on a full downstream queue, then cancel
+                // resumes it and forces the staged packet to be discarded.
+                input.send(Packet::from_i64(0).at(Timestamp(0))).unwrap();
+                graph.close_input("in").unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !graph
+                    .input_queue_stats(sink, 0)
+                    .map(|stats| stats.blocked)
+                    .unwrap_or(false)
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "mode {mode}: EndRun never blocked: {}",
+                        graph.dump()
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                graph.cancel();
+            }
+            _ => unreachable!(),
+        }
+
+        let error = graph.wait_done_timeout(Duration::from_secs(2)).unwrap_err();
+        assert_eq!(error.code(), lmflow::status::code::CANCELLED, "mode {mode}");
+        assert_eq!(FORCED_END_CALLS.load(Ordering::SeqCst), 1, "mode {mode}");
+        assert_eq!(FORCED_SINK_CALLS.load(Ordering::SeqCst), 0, "mode {mode}");
+    }
 }

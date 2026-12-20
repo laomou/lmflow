@@ -299,6 +299,11 @@ pub(crate) struct GraphInner {
     paused: AtomicBool,
     /// 因下游无损输入队列已满而保留 staging 的节点。下游每次出队后重试这些刷新。
     blocked_flush_nodes: Mutex<BTreeSet<NodeId>>,
+    /// Monotonic wakeup generation used to close the blocked-flush check/park race.
+    blocked_flush_generation: AtomicU64,
+    /// Input closes deferred behind another dispatch callback. The active
+    /// sender drains this set after releasing its own ingress ownership.
+    deferred_input_closes: Mutex<BTreeSet<EdgeId>>,
     side_packets: Mutex<BTreeMap<String, Packet>>,
     /// Side packets become immutable once any kernel instance has initialized.
     side_packets_frozen: AtomicBool,

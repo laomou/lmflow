@@ -683,15 +683,18 @@ fn finish(node) {
 
 ```rust
 struct Context {
-    inputs:  Vec<Option<Packet>>,   // None = 已被 take_input 取走
-    staging: Vec<Vec<Packet>>,      // 每个输出口一个暂存队列
-    input_ts: Timestamp,
+    inputs:       Vec<Option<Packet>>,   // 单包策略;None = 已被 take_input 取走
+    input_batches: Vec<Vec<Packet>>,      // batch 策略;take_input_at 会移除指定项
+    staging:      Vec<Vec<Packet>>,      // 每个输出口一个暂存队列
+    input_ts:     Timestamp,
 }
 ```
 
 - `emit(i, pkt)` → `staging[i].push(接管 pkt)`。
-- `forward(in, out)` → `staging[out].push(inputs[in].clone())`(仅 `Arc::clone`)。
-- `take_input(i)` → `inputs[i].take()`,所有权移交算子(CoW 的前提,§3.4)。
+- `input(i)` / `take_input(i)` / `forward(in, out)` 在 `batch` 策略下均只操作第 0 项;
+  `input_at(i, k)` / `take_input_at(i, k)` / `forward_at(in, k, out)` 精确定位第 k 项。
+- `take_input_at` 用 `Vec::remove` 移交该项所有权,剩余项保持原相对顺序(CoW 的前提,§3.4);
+  越界端口/项返回空包。`forward_at` 只克隆被选中项的引用,空槽/越界项返回错误,不静默丢批。
 - 分发时对每条输出边按消费者数 `Arc::clone`。
 
 ⚠ **裸 C ABI 用户注意**:`take_input` 后若既不 `emit` 也不 `drop` 就早退,会泄漏。
@@ -1149,7 +1152,9 @@ input_policy: { type: sync_set, sets: [["left", "right"], ["imu"]] }
 
 `batch` 把多个时间戳**攒成一批**一次交给算子(与「单包/次」相反):`process()` 里 `input_count(i)`
 给出本次批大小、`input_at(i, k)` 取第 k 个包 —— 单包策略下 `input_count` 恒 0/1,故同一套访问器
-两种交付通用。攒够 `capacity` 即触发,**关流时不足一批也刷出**(不丢数据),批的输出时间戳继承批内
+两种交付通用。需要移交或转发某一项时,用 `take_input_at(i, k)` / `forward_at(i, k, out)`;
+旧的 `take_input(i)` / `forward(i, out)` 明确只操作第 0 项,不会隐式遍历或丢弃其余项。
+攒够 `capacity` 即触发,**关流时不足一批也刷出**(不丢数据),批的输出时间戳继承批内
 末包(下游单调)。用于批推理、窗口聚合;测试样板 `BatchSumKernel` 位于 `cpp/tests/kernels/`,不默认注册。单正向输入口的有效无损
 队列容量不得小于 batch size,否则产出达到批量后会在上游 staging 与下游等待整批之间停滞;
 该组合在建图期拒绝。多正向输入口若容量偏小则产生 `batch_queue_capacity_below_batch_size`
