@@ -102,21 +102,25 @@ symbols**. When interposition is active, the loader uses `RTLD_LOCAL` and prefli
 selected FFmpeg file before any real `dlopen`. The preflight parses the ELF dynamic, symbol,
 hash, and symbol-version tables using bounds checked against the file's mapped `PT_LOAD`
 segments; malformed or unsupported metadata fails closed. It compares every defined,
-default-visibility `GLOBAL`/`WEAK` export, including internal and transitive references such
-as `av_log`, with the process-wide scope using the export's exact symbol version when one is
-present. This includes hidden-version defined exports because glibc relocations can bind
-them to a host definition. The check also covers glibc's unversioned fallback in both directions:
-a versioned candidate export conflicts with an unversioned host definition, and an unversioned
-candidate export conflicts with a hidden versioned host definition. Exports with different
-versions are allowed, as are definitions already loaded from the same inode. Absolute (`SHN_ABS`)
-exports are accepted only when an existing host definition has the same address.
+default-visibility or `STV_PROTECTED` `GLOBAL`/`WEAK` export, including internal and transitive
+references such as `av_log`, with the process-wide scope using the export's exact symbol version
+when one is present. Protected definitions bind references inside their defining object locally,
+but a dependent DSO's relocation can still bind a same-named host definition, so they receive
+the same conservative conflict check as default-visibility exports. Hidden and internal symbols
+are not externally preemptible and are excluded. Hidden-version defined exports are checked
+because glibc relocations can bind them to a host definition. The check also covers glibc's
+unversioned fallback in both directions: a versioned candidate export conflicts with an
+unversioned host definition, and an unversioned candidate export conflicts with a hidden
+versioned host definition. Exports with different versions are allowed, as are definitions
+already loaded from the same inode. Absolute (`SHN_ABS`) exports are accepted only when an
+existing host definition has the same address.
 
 Validation completes before relocations or constructors can call a conflicting host ABI.
 If a file cannot be inspected, or a conflicting host FFmpeg definition is found, the plugin
 fails to load explicitly rather than silently binding through the wrong library; remove the
 conflicting host FFmpeg symbols when using an interposed allocator or sanitizer. The ELF
-preflight and its GNU/SysV-hash, malformed-metadata, symbol-version, absolute-symbol, and
-constructor-time regressions are Linux/glibc-specific.
+preflight and its GNU/SysV-hash, malformed-metadata, symbol-version, absolute-symbol,
+protected-symbol binding/conflict, and constructor-time regressions are Linux/glibc-specific.
 
 macOS does not use `RTLD_DEEPBIND`. Its dyld two-level namespace records the provider of each
 undefined symbol at link time instead of doing Linux-style global-symbol preemption, and

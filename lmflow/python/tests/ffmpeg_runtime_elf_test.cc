@@ -112,6 +112,78 @@ int RejectBeforeLoadCommand(int argc, char** argv) {
   return 0;
 }
 
+int ProtectedConflictCommand(int argc, char** argv) {
+  if (argc != 4) {
+    std::cerr << "usage: elf_test protected-conflict <host> <candidate>\n";
+    return 2;
+  }
+  void* host = Open(argv[2], RTLD_NOW | RTLD_GLOBAL);
+  auto host_calls =
+      Symbol<unsigned long (*)()>(host, "lmflow_elf_protected_host_calls");
+  auto reset_host_calls =
+      Symbol<void (*)()>(host, "lmflow_elf_protected_host_reset");
+  reset_host_calls();
+
+  std::string error;
+  if (Validate(argv[3], "", &error)) {
+    std::cerr << "expected preflight rejection for protected symbol\n";
+    return 1;
+  }
+  if (error.find("lmflow_elf_protected_probe") == std::string::npos) {
+    std::cerr << "unexpected preflight error: " << error << "\n";
+    return 1;
+  }
+  if (host_calls() != 0) {
+    std::cerr << "host protected-symbol implementation ran before rejection\n";
+    return 1;
+  }
+  return 0;
+}
+
+int BindProtectedCommand(int argc, char** argv) {
+  if (argc != 9) {
+    std::cerr << "usage: elf_test bind-protected <host> <candidate> <consumer> "
+                 "<host-after-candidate> <candidate-after-candidate> "
+                 "<host-after-consumer> <candidate-after-consumer>\n";
+    return 2;
+  }
+  void* host = Open(argv[2], RTLD_NOW | RTLD_GLOBAL);
+  auto host_calls =
+      Symbol<unsigned long (*)()>(host, "lmflow_elf_protected_host_calls");
+  auto reset_host_calls =
+      Symbol<void (*)()>(host, "lmflow_elf_protected_host_reset");
+  reset_host_calls();
+
+  void* candidate = Open(argv[3], RTLD_NOW | RTLD_LOCAL);
+  auto candidate_calls = Symbol<unsigned long (*)()>(
+      candidate, "lmflow_elf_protected_candidate_calls");
+  auto check = [&](const char* stage, unsigned long actual_host,
+                   unsigned long actual_candidate, unsigned long expected_host,
+                   unsigned long expected_candidate) {
+    if (actual_host == expected_host &&
+        actual_candidate == expected_candidate) {
+      return;
+    }
+    std::cerr << stage << " protected binding host=" << actual_host
+              << " candidate=" << actual_candidate
+              << ", expected host=" << expected_host
+              << " candidate=" << expected_candidate << "\n";
+    std::exit(1);
+  };
+
+  const auto candidate_host = std::strtoul(argv[5], nullptr, 10);
+  const auto candidate_calls_expected = std::strtoul(argv[6], nullptr, 10);
+  check("candidate", host_calls(), candidate_calls(), candidate_host,
+        candidate_calls_expected);
+
+  Open(argv[4], RTLD_NOW | RTLD_LOCAL);
+  const auto consumer_host = std::strtoul(argv[7], nullptr, 10);
+  const auto consumer_candidate = std::strtoul(argv[8], nullptr, 10);
+  check("consumer", host_calls(), candidate_calls(), consumer_host,
+        consumer_candidate);
+  return 0;
+}
+
 int BindCommand(int argc, char** argv) {
   if (argc != 8) {
     std::cerr << "usage: elf_test bind <host> <candidate> "
@@ -154,9 +226,16 @@ int main(int argc, char** argv) {
   if (argc >= 2 && std::string(argv[1]) == "reject-before-load") {
     return RejectBeforeLoadCommand(argc, argv);
   }
+  if (argc >= 2 && std::string(argv[1]) == "protected-conflict") {
+    return ProtectedConflictCommand(argc, argv);
+  }
+  if (argc >= 2 && std::string(argv[1]) == "bind-protected") {
+    return BindProtectedCommand(argc, argv);
+  }
   if (argc >= 2 && std::string(argv[1]) == "bind") {
     return BindCommand(argc, argv);
   }
-  std::cerr << "usage: elf_test validate|preload|reject-before-load|bind ...\n";
+  std::cerr << "usage: elf_test validate|preload|reject-before-load|"
+               "protected-conflict|bind-protected|bind ...\n";
   return 2;
 }

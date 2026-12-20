@@ -23,6 +23,7 @@ DT_VERDEF = 0x6FFFFFFC
 PT_LOAD = 1
 PT_DYNAMIC = 2
 SHN_UNDEF = 0
+STV_PROTECTED = 3
 
 
 class Elf64:
@@ -300,6 +301,9 @@ def main():
     parser.add_argument("unversioned", type=Path)
     parser.add_argument("absolute_same", type=Path)
     parser.add_argument("absolute_different", type=Path)
+    parser.add_argument("protected_host", type=Path)
+    parser.add_argument("protected_candidate", type=Path)
+    parser.add_argument("protected_consumer", type=Path)
     args = parser.parse_args()
 
     for fixture in (args.gnu, args.sysv, args.both):
@@ -361,7 +365,25 @@ def main():
              success=False, contains="host FFmpeg symbol 'lmflow_elf_absolute'")
     validate(args.elf_test, args.absolute_different, host=args.absolute_same,
              success=False, contains="host FFmpeg symbol 'lmflow_elf_absolute'")
-    print("ELF metadata, version, relocation, and SHN_ABS checks passed")
+
+    # Protected definitions are preemptible by dependent DSOs even though
+    # references inside the defining object bind locally. Verify both binding
+    # directions and that preflight rejects the conflicting host definition
+    # before the candidate constructor can run.
+    protected_candidate = Elf64(args.protected_candidate)
+    _, symbol_offset, _ = protected_candidate.find_defined_symbol(
+        "lmflow_elf_protected_probe")
+    visibility = protected_candidate.data[symbol_offset + 5] & 0x3
+    if visibility != STV_PROTECTED:
+        raise AssertionError(
+            f"{args.protected_candidate}: protected probe has visibility {visibility}")
+    validate(args.elf_test, args.protected_candidate)
+    run(args.elf_test,
+        ["protected-conflict", args.protected_host, args.protected_candidate], True)
+    run(args.elf_test,
+        ["bind-protected", args.protected_host, args.protected_candidate,
+         args.protected_consumer, 0, 1, 1, 1], True)
+    print("ELF metadata, version, relocation, SHN_ABS, and STV_PROTECTED checks passed")
 
 
 if __name__ == "__main__":

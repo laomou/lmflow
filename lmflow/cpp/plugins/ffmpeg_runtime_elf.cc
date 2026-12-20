@@ -898,8 +898,14 @@ bool ValidateElfLibrary(const std::string& path,
 
     const unsigned bind = symbol.st_info >> 4;
     const unsigned visibility = symbol.st_other & 0x3u;
+    // STV_PROTECTED is externally visible to dependent DSOs even though
+    // references inside the defining DSO bind locally. A dependent relocation
+    // can therefore still reach a conflicting host definition, so validate
+    // protected exports just like default-visibility exports. Hidden/internal
+    // visibility remains excluded because those names are not lookup-eligible.
     if (!defined || (bind != STB_GLOBAL && bind != STB_WEAK) ||
-        visibility != STV_DEFAULT || symbol.st_name == 0) {
+        (visibility != STV_DEFAULT && visibility != STV_PROTECTED) ||
+        symbol.st_name == 0) {
       continue;
     }
     const char* name = strings + symbol.st_name;

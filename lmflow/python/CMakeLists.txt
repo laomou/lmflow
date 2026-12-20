@@ -263,6 +263,20 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
         tests/fixtures/ffmpeg_runtime_elf_absolute.cc)
       target_compile_definitions(lmflow_ffmpeg_runtime_elf_absolute_different
         PRIVATE LMFLOW_ELF_ABSOLUTE_VALUE=22136)
+
+      # Protected definitions bind locally within the defining object, but a
+      # dependent DSO can still resolve a same-named global host definition.
+      _lmflow_add_ffmpeg_elf_fixture(lmflow_ffmpeg_runtime_elf_protected_host
+        tests/fixtures/ffmpeg_runtime_elf_protected_host.cc)
+      _lmflow_add_ffmpeg_elf_fixture(lmflow_ffmpeg_runtime_elf_protected_candidate
+        tests/fixtures/ffmpeg_runtime_elf_protected_candidate.cc)
+      _lmflow_add_ffmpeg_elf_fixture(lmflow_ffmpeg_runtime_elf_protected_consumer
+        tests/fixtures/ffmpeg_runtime_elf_protected_consumer.cc)
+      target_link_options(lmflow_ffmpeg_runtime_elf_protected_consumer PRIVATE
+        "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_protected_candidate>"
+        "-Wl,-rpath,$ORIGIN")
+      add_dependencies(lmflow_ffmpeg_runtime_elf_protected_consumer
+        lmflow_ffmpeg_runtime_elf_protected_candidate)
       add_dependencies(ffmpeg_runtime_elf_test
         lmflow_ffmpeg_runtime_elf_gnu lmflow_ffmpeg_runtime_elf_sysv
         lmflow_ffmpeg_runtime_elf_both
@@ -270,7 +284,10 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
         lmflow_ffmpeg_runtime_elf_version_a_copy
         lmflow_ffmpeg_runtime_elf_unversioned
         lmflow_ffmpeg_runtime_elf_absolute_same
-        lmflow_ffmpeg_runtime_elf_absolute_different)
+        lmflow_ffmpeg_runtime_elf_absolute_different
+        lmflow_ffmpeg_runtime_elf_protected_host
+        lmflow_ffmpeg_runtime_elf_protected_candidate
+        lmflow_ffmpeg_runtime_elf_protected_consumer)
       add_test(NAME ffmpeg_runtime_elf_metadata
         COMMAND "${Python_EXECUTABLE}"
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/ffmpeg_runtime_elf_metadata_test.py"
@@ -283,7 +300,10 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
           "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_version_a_copy>"
           "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_unversioned>"
           "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_absolute_same>"
-          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_absolute_different>")
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_absolute_different>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_protected_host>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_protected_candidate>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_protected_consumer>")
       set_tests_properties(ffmpeg_runtime_elf_metadata PROPERTIES
         LABELS "python;ffmpeg;loader;elf")
 
