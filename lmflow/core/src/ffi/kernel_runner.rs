@@ -62,18 +62,19 @@ pub unsafe extern "C" fn lmflow_kernel_runner_set_side_packet(
 ) -> i32 {
     guard(|| {
         let mut owned = Some(take_packet(packet));
-        let replaced = {
-            let Some(handle) = runner_ref(p) else {
-                return fail(Error::InvalidArg("kernel runner handle is null".into()));
-            };
-            let Some(name) = cstr(name) else {
-                return fail(Error::InvalidArg("side packet name is null".into()));
-            };
+        // Capture every validation result instead of returning from inside the mutable borrow.
+        // Rejected packets are released below, after the borrow has ended, just like displaced
+        // packets: either drop callback may reenter this same runner handle.
+        let (replaced, result) = match (|| {
+            let handle = runner_ref(p)
+                .ok_or_else(|| Error::InvalidArg("kernel runner handle is null".into()))?;
+            let name =
+                cstr(name).ok_or_else(|| Error::InvalidArg("side packet name is null".into()))?;
             handle.runner.set_side_packet_replacing(name, &mut owned)
+        })() {
+            Ok(replaced) => (replaced, Ok(())),
+            Err(error) => (None, Err(error)),
         };
-        // The mutable runner borrow has ended. Releasing the displaced packet may invoke a
-        // native callback that reenters this same runner handle.
-        let result = replaced.as_ref().map(|_| ()).map_err(|error| error.clone());
         drop(replaced);
         drop(owned);
         to_status(result)

@@ -738,6 +738,70 @@ fail:
   return LMFLOW_ERR_KERNEL;
 }
 
+static LMFlowStatus rejected_side_packet_allows_reentry(
+    LMFlowKernelRunner *runner, const char *name) {
+  LMFlowPacket packet = {0};
+  ExternalDropState state = {0};
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  make_external_packet(&packet, &state, 1);
+  /* The packet is passed by value, so the caller's struct remains stale after
+   * ownership transfers. Do not let the release callback reenter through it. */
+  state.packet = NULL;
+  state.runner = runner;
+  external_drop_state = &state;
+  CHECK(lmflow_kernel_runner_set_side_packet(runner, name, packet) ==
+        LMFLOW_ERR_INVALID_ARG);
+  packet = (LMFlowPacket){0};
+  CHECK(last_error_contains("side packet name is null"));
+  CHECK(state.calls == 1);
+  CHECK(state.runner_reentered);
+  CHECK(state.runner_status == LMFLOW_ERR_WOULD_BLOCK);
+  external_drop_state = NULL;
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  external_drop_state = NULL;
+  return LMFLOW_ERR_KERNEL;
+}
+
+LMFlowStatus lmflow_c_fixture_runner_rejected_side_packet_reentrant_test(void) {
+  LMFlowKernelRunner *runner = NULL;
+  const char *invalid_names[] = {NULL, "\xC3\x28"};
+  size_t index;
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  external_drop_state = NULL;
+  CHECK(lmflow_c_fixture_register("c-fixture-rejected-side-reentrant") ==
+        LMFLOW_OK);
+  runner = lmflow_kernel_runner_new("c-fixture-rejected-side-reentrant", 0, 1);
+  CHECK(runner != NULL);
+
+  for (index = 0; index < sizeof(invalid_names) / sizeof(invalid_names[0]);
+       ++index) {
+    CHECK(rejected_side_packet_allows_reentry(runner, invalid_names[index]) ==
+          LMFLOW_OK);
+  }
+
+  lmflow_kernel_runner_free(runner);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  external_drop_state = NULL;
+  if (runner != NULL) lmflow_kernel_runner_free(runner);
+  return LMFLOW_ERR_KERNEL;
+}
+
 LMFlowStatus lmflow_c_fixture_runner_pending_and_post_shutdown_test(void) {
   LMFlowKernelRunner *runner = NULL;
   ExternalDropState state = {0};
