@@ -959,6 +959,9 @@ class Context {
   void Forward(size_t in, size_t out) { lmflow_ctx_forward(c_, in, out); }
   /// 零拷贝转发第 k 项;空槽/越界项使回调失败。
   void ForwardAt(size_t in, size_t k, size_t out) { lmflow_ctx_forward_at(c_, in, k, out); }
+  /// Legal bounds are PreStream through OneOverPostStream; Done is reserved for actual edge
+  /// closure. Bounds must not precede staged data, and later output cannot precede a pending bound.
+  /// Duplicate/non-advancing bounds are ignored unless they contradict staged data.
   void SetNextTimestampBound(size_t i, int64_t bound) { lmflow_ctx_set_next_ts_bound(c_, i, bound); }
 
   /* ---- node options ---- */

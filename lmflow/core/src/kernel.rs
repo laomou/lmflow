@@ -539,13 +539,9 @@ impl KernelInstance {
         }
         let context = unsafe { &mut *(ctx as *mut Context) };
         context.termination_kind = termination.termination_kind();
-        let error = termination.message().map(|error| {
-            // C strings cannot contain embedded NUL bytes. Keep the rest of the diagnostic
-            // intact and make each NUL visible to the callback instead of replacing the whole
-            // message with a generic placeholder.
-            std::ffi::CString::new(error.replace('\0', "\\0"))
-                .expect("embedded NUL must be escaped")
-        });
+        let error = termination
+            .message()
+            .map(|message| runtime::diagnostic_cstring(&message));
         let kind = match termination {
             RunTermination::Normal => 0,
             RunTermination::Error(_) => 1,

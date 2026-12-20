@@ -539,6 +539,62 @@ mod tests {
     }
 
     #[test]
+    fn set_next_bound_c_abi_validates_sentinels_and_staged_data() {
+        fn context() -> crate::context::Context {
+            let config: crate::config::GraphConfig = serde_yaml::from_str("{}").unwrap();
+            let ports = Arc::new(crate::kernel::PortTable::build(&["out".into()], "test").unwrap());
+            crate::context::Context::new(
+                "node".into(),
+                "kernel".into(),
+                Arc::new(crate::kernel::PortTable::default()),
+                ports,
+                Arc::new(crate::context::Options::new(serde_yaml::Value::Null)),
+                Arc::new(BTreeMap::new()),
+                Arc::new(crate::runtime::GraphShared::new(config)),
+            )
+        }
+
+        for bound in [
+            Timestamp::unset(),
+            Timestamp::unstarted(),
+            Timestamp::done(),
+        ] {
+            let mut ctx = context();
+            let c = &mut ctx as *mut crate::context::Context as *mut LMFlowContext;
+            unsafe { lmflow_ctx_set_next_ts_bound(c, 0, bound.0) };
+            assert!(ctx.output_failed);
+            assert!(ctx
+                .error_msg
+                .as_deref()
+                .unwrap()
+                .contains("has invalid bound"));
+            assert!(ctx.next_bounds[0].is_none());
+        }
+
+        let mut ctx = context();
+        let c = &mut ctx as *mut crate::context::Context as *mut LMFlowContext;
+        unsafe { lmflow_ctx_set_next_ts_bound(c, 0, Timestamp::one_over_post_stream().0) };
+        assert!(!ctx.output_failed);
+        assert_eq!(ctx.next_bounds[0], Some(Timestamp::one_over_post_stream()));
+
+        let mut ctx = context();
+        let c = &mut ctx as *mut crate::context::Context as *mut LMFlowContext;
+        unsafe {
+            lmflow_ctx_emit(c, 0, lmflow_packet_from_i64(1, 20));
+            assert!(!ctx.output_failed);
+            lmflow_ctx_set_next_ts_bound(c, 0, 10);
+        }
+        assert!(ctx.output_failed);
+        assert!(ctx
+            .error_msg
+            .as_deref()
+            .unwrap()
+            .contains("precedes last emitted packet timestamp 20"));
+        assert_eq!(ctx.next_bounds[0], None);
+        assert!(last_error::take().contains("precedes last emitted packet timestamp 20"));
+    }
+
+    #[test]
     fn option_array_length_queries_do_not_allocate_from_cap() {
         let root: serde_yaml::Value = serde_yaml::from_str(
             r#"{"ints":[1,2,3],"floats":[0.5,1.5],"strings":["first","second"]}"#,

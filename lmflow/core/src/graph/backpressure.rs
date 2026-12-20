@@ -489,10 +489,11 @@ impl GraphInner {
             self.resume_blocked_flushes_after_rollback();
             return Ok(true);
         }
-        // Preflight every output before publishing any sibling. Validation must not
-        // mutate last_sent: a later invalid output would otherwise leave earlier outputs
-        // with committed history even though none of this invocation was dispatched.
-        #[cfg(any(debug_assertions, test))]
+        // Preflight every output in every build mode before publishing any sibling.
+        // Validation must not mutate last_sent: a later invalid output would otherwise
+        // leave earlier outputs with committed history even though none of this
+        // invocation was dispatched. Release must reject stale packets before dispatch,
+        // not merely record their timestamps afterward.
         {
             let validation = (|| -> std::result::Result<Vec<(EdgeId, Timestamp)>, String> {
                 let ctx = unsafe { node.ctx_slot(slot) };

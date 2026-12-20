@@ -11,6 +11,17 @@ use crate::config::GraphConfig;
 use crate::lifecycle::{CleanupPhase, CleanupReport, RunTermination};
 use crate::status::Error;
 
+// ---------------------------------------------------------------- 诊断字符串
+
+/// Convert diagnostic text to a C string without silently discarding content.
+///
+/// C strings cannot contain embedded NUL bytes. Escape each one as the two visible
+/// characters `\\0` so every diagnostic boundary preserves the original message.
+pub(crate) fn diagnostic_cstring(value: &str) -> CString {
+    CString::new(value.replace('\0', "\\0"))
+        .expect("embedded NUL must be escaped before C string conversion")
+}
+
 // ---------------------------------------------------------------- 日志
 
 pub const LOG_ERROR: i32 = 0;
@@ -150,9 +161,8 @@ pub fn log(level: i32, msg: &str) {
         (cb, sink.user, Arc::clone(&sink.dispatches))
     };
     let _guard = DispatchGuard(dispatches);
-    if let Ok(c) = CString::new(msg) {
-        unsafe { cb(user, level, c.as_ptr()) };
-    }
+    let c = diagnostic_cstring(msg);
+    unsafe { cb(user, level, c.as_ptr()) };
 }
 
 pub fn log_warn(msg: &str) {
@@ -188,12 +198,14 @@ pub mod last_error {
     use std::cell::RefCell;
     use std::ffi::{c_char, CString};
 
+    use super::diagnostic_cstring;
+
     thread_local! {
         static LAST: RefCell<CString> = RefCell::new(CString::default());
     }
 
     pub fn set(msg: &str) {
-        let c = CString::new(msg).unwrap_or_default();
+        let c = diagnostic_cstring(msg);
         LAST.with(|l| *l.borrow_mut() = c);
     }
 

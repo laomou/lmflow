@@ -6,7 +6,9 @@ use lmflow::ffi::{
     lmflow_kernel_abi_version, lmflow_register_kernel, LMFlowContext, LMFlowKernelRegistration,
     LMFlowKernelVTable,
 };
-use lmflow::{Graph, KernelRunner, Packet, State, Timestamp};
+use lmflow::{
+    register_kernel, Error, Graph, Kernel, KernelCtx, KernelRunner, Packet, State, Timestamp,
+};
 use lmflow_c_abi_fixture as fixture;
 use std::ffi::{c_void, CStr, CString};
 use std::sync::{
@@ -599,6 +601,80 @@ unsafe extern "C" fn capture_end_run_termination(
 
 unsafe extern "C" fn lifecycle_noop(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
     0
+}
+
+#[derive(Default)]
+struct GraphDiagnosticFailure;
+
+impl Kernel for GraphDiagnosticFailure {
+    fn process(&mut self, _context: &mut KernelCtx) -> lmflow::status::Result<()> {
+        Err(Error::Kernel("bad\0错误".into()))
+    }
+}
+
+#[test]
+fn graph_c_diagnostic_getters_escape_embedded_nul() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    register_kernel::<GraphDiagnosticFailure>("GraphDiagnosticFailure").unwrap();
+    let yaml = CString::new(
+        r#"
+executors: [{name: pool, type: ThreadPoolExecutor, num_threads: 1}]
+nodes:
+  - {name: fail, kernel: GraphDiagnosticFailure, executor: pool, input_ports: [in]}
+input_ports: [in]
+"#,
+    )
+    .unwrap();
+    let graph = lmflow::ffi::lmflow_graph_new();
+    assert!(!graph.is_null());
+    assert_eq!(
+        unsafe { lmflow::ffi::lmflow_graph_init_from_yaml(graph, yaml.as_ptr()) },
+        0
+    );
+    let input = unsafe { lmflow::ffi::lmflow_graph_input(graph, c"in".as_ptr()) };
+    assert!(!input.is_null());
+    assert_eq!(unsafe { lmflow::ffi::lmflow_graph_start(graph) }, 0);
+    let packet = lmflow::ffi::lmflow_packet_from_i64(1, 0);
+    assert_eq!(unsafe { lmflow::ffi::lmflow_input_send(input, packet) }, 0);
+    unsafe { lmflow::ffi::lmflow_input_free(input) };
+    unsafe { lmflow::ffi::lmflow_graph_close_all_inputs(graph) };
+    assert_eq!(
+        unsafe { lmflow::ffi::lmflow_graph_wait_done_timeout(graph, 2_000) },
+        lmflow::status::code::KERNEL
+    );
+
+    let mut kind = u32::MAX;
+    let mut message = std::ptr::null();
+    assert_eq!(
+        unsafe { lmflow::ffi::lmflow_graph_termination(graph, &mut kind, &mut message) },
+        0
+    );
+    assert_eq!(kind, lmflow::ffi::TERMINATION_ERROR);
+    let termination = unsafe { CStr::from_ptr(message) }.to_str().unwrap();
+    assert!(
+        termination.contains("bad\\0错误"),
+        "termination: {termination:?}"
+    );
+    let global = unsafe { CStr::from_ptr(lmflow::ffi::lmflow_last_error()) }
+        .to_str()
+        .unwrap();
+    assert!(global.contains("bad\\0错误"), "last_error: {global:?}");
+    let graph_error = unsafe { CStr::from_ptr(lmflow::ffi::lmflow_graph_last_error(graph)) }
+        .to_str()
+        .unwrap();
+    assert!(
+        graph_error.contains("bad\\0错误"),
+        "graph_last_error: {graph_error:?}"
+    );
+    unsafe { lmflow::ffi::lmflow_graph_free(graph) };
+
+    lmflow::runtime::last_error::set("last\0错误");
+    let global = unsafe { CStr::from_ptr(lmflow::ffi::lmflow_last_error()) }
+        .to_str()
+        .unwrap();
+    assert_eq!(global, "last\\0错误");
 }
 
 #[test]

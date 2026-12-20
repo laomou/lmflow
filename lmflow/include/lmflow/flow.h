@@ -47,7 +47,9 @@ typedef int32_t LMFlowStatus; /* 0 = OK */
 #define LMFLOW_ERR_STATE 11       /* 图状态不允许该操作(如 start 两次、未 start 就 send)*/
 
 /* 最近一次失败的可读描述(线程局部)。仅在下一次本线程调用 flow_* 之前有效。
- * 成功路径不保证清空,只应在拿到非 0 状态或 NULL 句柄后读取。 */
+ * 成功路径不保证清空,只应在拿到非 0 状态或 NULL 句柄后读取。
+ * 诊断文本中的内嵌 NUL 统一转义为两个可见字符 \0,不会截断后续内容。该规则适用于
+ * lmflow_last_error、lmflow_graph_last_error、Graph/KernelRunner termination 及 EndRun error。 */
 const char* lmflow_last_error(void);
 
 /* ---------- 日志 ----------
@@ -566,6 +568,10 @@ void lmflow_ctx_emit(LMFlowContext*, size_t out_idx, LMFlowPacket pkt);   /* 移
 void lmflow_ctx_forward(LMFlowContext*, size_t in_idx, size_t out_idx); /* 直通第 0 项,复用同一 payload */
 /* 直通第 k 项;空槽/越界项按 output failure 处理并使回调失败。 */
 void lmflow_ctx_forward_at(LMFlowContext*, size_t in_idx, size_t k, size_t out_idx);
+/* 设置本输出口的下一时间戳边界。合法范围为 PRE_STREAM..ONE_OVER_POST_STREAM;
+ * UNSET/UNSTARTED 不表示流进展,DONE 只保留给端口实际关闭。边界不得早于本次已暂存的数据,
+ * 已设置边界后也不得再 emit 更早的数据。重复或更低的边界若不与暂存数据矛盾则被忽略;
+ * 引擎同样忽略不推进已发布边界的请求。非法调用使本次回调失败,即使回调返回 OK。 */
 void lmflow_ctx_set_next_ts_bound(LMFlowContext*, size_t out_idx, int64_t bound);
 
 /* ---------- 算子的自我信息、日志与错误 ----------

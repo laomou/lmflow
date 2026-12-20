@@ -321,6 +321,16 @@ impl Context {
                 pkt.timestamp()
             )));
         }
+        if let Some(bound) = self.next_bounds[out_idx] {
+            if pkt.timestamp() < bound {
+                return Err(Error::InvalidArg(format!(
+                    "node `{}`: emit output port {out_idx} timestamp {} precedes explicit bound {}",
+                    self.node_name,
+                    pkt.timestamp(),
+                    bound
+                )));
+            }
+        }
         self.staging[out_idx].push(pkt);
         Ok(())
     }
@@ -343,15 +353,41 @@ impl Context {
         self.emit(out_idx, pkt)
     }
 
+    /// Set an explicit progress bound for one output port.
+    ///
+    /// Legal bounds are `PreStream..=OneOverPostStream`. `Done` is reserved for
+    /// actual edge closure, while `Unset` and `Unstarted` do not describe stream
+    /// progress. A bound must not precede data already staged on the same port.
+    /// Lower or duplicate bounds that do not contradict staged data are accepted;
+    /// the engine preserves its existing non-advancing-bound ignore behavior.
     pub fn set_next_bound(&mut self, out_idx: usize, bound: Timestamp) -> Result<()> {
         let output_count = self.next_bounds.len();
-        let slot = self.next_bounds.get_mut(out_idx).ok_or_else(|| {
-            Error::InvalidArg(format!(
+        if out_idx >= output_count {
+            return Err(Error::InvalidArg(format!(
                 "node `{}`: set_next_bound output port {out_idx} is out of range (kernel has {output_count} outputs)",
                 self.node_name,
-            ))
-        })?;
-        *slot = Some(bound);
+            )));
+        }
+        if !bound.is_allowed_as_stream_bound() {
+            return Err(Error::InvalidArg(format!(
+                "node `{}`: set_next_bound output port {out_idx} has invalid bound {}; expected PreStream through OneOverPostStream (Done is reserved for edge closure)",
+                self.node_name, bound
+            )));
+        }
+        if let Some(last) = self.staging[out_idx].last() {
+            if bound < last.timestamp() {
+                return Err(Error::InvalidArg(format!(
+                    "node `{}`: set_next_bound output port {out_idx} bound {} precedes last emitted packet timestamp {}",
+                    self.node_name,
+                    bound,
+                    last.timestamp()
+                )));
+            }
+        }
+        if self.next_bounds[out_idx].is_some_and(|current| bound <= current) {
+            return Ok(());
+        }
+        self.next_bounds[out_idx] = Some(bound);
         Ok(())
     }
 
@@ -503,6 +539,65 @@ mod tests {
         let mut c = ctx("{}");
         let err = c.emit(9, Packet::new(1i32)).unwrap_err();
         assert!(err.to_string().contains("out of range"), "{err}");
+    }
+
+    #[test]
+    fn set_next_bound_rejects_non_progress_sentinels_and_accepts_terminal_bound() {
+        let mut c = ctx("{}");
+        for bound in [
+            Timestamp::unset(),
+            Timestamp::unstarted(),
+            Timestamp::done(),
+        ] {
+            let error = c.set_next_bound(0, bound).unwrap_err();
+            assert!(error.to_string().contains("invalid bound"), "{error}");
+            assert!(c.next_bounds[0].is_none());
+        }
+
+        c.set_next_bound(0, Timestamp::pre_stream()).unwrap();
+        c.set_next_bound(0, Timestamp::one_over_post_stream())
+            .unwrap();
+        assert_eq!(c.next_bounds[0], Some(Timestamp::one_over_post_stream()));
+    }
+
+    #[test]
+    fn set_next_bound_preserves_nonadvancing_ignore_and_rejects_regression_after_data() {
+        let mut c = ctx("{}");
+        c.set_next_bound(0, Timestamp(10)).unwrap();
+        c.set_next_bound(0, Timestamp(10)).unwrap();
+        c.set_next_bound(0, Timestamp(5)).unwrap();
+        assert_eq!(c.next_bounds[0], Some(Timestamp(10)));
+
+        c.set_next_bound(0, Timestamp(20)).unwrap();
+        c.emit(0, Packet::new(1i32).at(Timestamp(20))).unwrap();
+        let error = c.set_next_bound(0, Timestamp(10)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("precedes last emitted packet timestamp 20"),
+            "{error}"
+        );
+        assert_eq!(c.next_bounds[0], Some(Timestamp(20)));
+        assert_eq!(c.staging[0].len(), 1);
+
+        c.set_next_bound(0, Timestamp(20)).unwrap();
+        c.emit(0, Packet::new(2i32).at(Timestamp(21))).unwrap();
+        assert_eq!(c.staging[0].len(), 2);
+    }
+
+    #[test]
+    fn emit_rejects_data_before_an_explicit_bound_without_losing_it() {
+        let mut c = ctx("{}");
+        c.set_next_bound(0, Timestamp(10)).unwrap();
+        let error = c.emit(0, Packet::new(1i32).at(Timestamp(9))).unwrap_err();
+        assert!(
+            error.to_string().contains("precedes explicit bound 10"),
+            "{error}"
+        );
+        assert!(c.staging[0].is_empty());
+
+        c.emit(0, Packet::new(2i32).at(Timestamp(10))).unwrap();
+        assert_eq!(c.staging[0][0].get::<i32>(), Some(&2));
     }
 
     #[test]

@@ -444,8 +444,8 @@ impl OutputSubscription {
     }
 
     /// Validate one output batch without changing its timestamp history. Multi-output
-    /// flushes use this to preflight every sibling before publishing any of them.
-    #[cfg(any(debug_assertions, test))]
+    /// flushes use this to preflight every sibling before publishing any of them. This
+    /// runs in every build mode so Release cannot dispatch data behind a published bound.
     pub(super) fn validate_output_monotonic(
         &self,
         edge: &Edge,
@@ -483,7 +483,6 @@ impl OutputSubscription {
 
     /// Commit timestamp history only after every output batch in a flush has passed
     /// preflight. The caller serializes flushes for the producing node.
-    #[cfg(any(debug_assertions, test))]
     pub(super) fn commit_output_monotonic(&self, edge: &Edge, timestamp: Timestamp) {
         *edge.last_sent.lock().expect("timestamp lock poisoned") = timestamp;
     }
@@ -501,11 +500,11 @@ impl OutputSubscription {
     }
 
     /// Advance published-bound history. Lower or duplicate bounds retain the
-    /// existing ignore behavior. Debug builds additionally reject an advancing
-    /// bound that contradicts data already emitted on the same edge.
+    /// existing ignore behavior. In every build mode, an advancing bound must not
+    /// contradict data already emitted on the same edge.
     pub(super) fn advance_published_bound(
         &self,
-        _edge: &Edge,
+        edge: &Edge,
         bound: Timestamp,
     ) -> std::result::Result<bool, String> {
         let mut last = self
@@ -515,15 +514,12 @@ impl OutputSubscription {
         if bound <= *last {
             return Ok(false);
         }
-        #[cfg(debug_assertions)]
-        {
-            let last_sent = *_edge.last_sent.lock().expect("timestamp lock poisoned");
-            if bound < last_sent {
-                return Err(format!(
-                    "internal edge `{}` published bound {} precedes last data timestamp {}",
-                    _edge.name, bound, last_sent
-                ));
-            }
+        let last_sent = *edge.last_sent.lock().expect("timestamp lock poisoned");
+        if last_sent != Timestamp::unset() && bound < last_sent {
+            return Err(format!(
+                "internal edge `{}` published bound {} precedes last data timestamp {}",
+                edge.name, bound, last_sent
+            ));
         }
         *last = bound;
         Ok(true)
@@ -639,7 +635,6 @@ impl OutputSubscription {
     /// subscribers never receive them.
     pub(super) fn publish_bound(&self, graph: &GraphInner, edge_id: EdgeId, bound: Timestamp) {
         if !self.has_timestamp_bound_subscriber() {
-            #[cfg(debug_assertions)]
             if let Err(message) = self.advance_published_bound(&graph.edges[edge_id], bound) {
                 Self::record_bound_error(graph, message);
             }
@@ -1052,7 +1047,36 @@ output_ports: [out]
     }
 
     #[test]
-    fn close_does_not_duplicate_done_event_after_explicit_done_bound() {
+    fn advancing_bound_behind_last_sent_is_rejected_in_every_build_mode() {
+        let graph = graph();
+        let edge = graph.inner.output_by_name["out"];
+        let edge_state = &graph.inner.edges[edge];
+        let subscription = &edge_state.subscription;
+        *subscription.last_published_bound.lock().unwrap() = Timestamp(5);
+        *edge_state.last_sent.lock().unwrap() = Timestamp(20);
+
+        let error = subscription
+            .advance_published_bound(edge_state, Timestamp(10))
+            .unwrap_err();
+        assert!(
+            error.contains("published bound 10 precedes last data timestamp 20"),
+            "{error}"
+        );
+        assert!(!subscription
+            .advance_published_bound(edge_state, Timestamp(5))
+            .unwrap());
+        assert!(!subscription
+            .advance_published_bound(edge_state, Timestamp(4))
+            .unwrap());
+
+        *edge_state.last_sent.lock().unwrap() = Timestamp(10);
+        assert!(subscription
+            .advance_published_bound(edge_state, Timestamp(10))
+            .unwrap());
+    }
+
+    #[test]
+    fn close_does_not_duplicate_done_event_when_called_twice() {
         use std::sync::atomic::AtomicUsize;
 
         let graph = graph();
@@ -1070,7 +1094,7 @@ output_ports: [out]
         let edge = graph.inner.output_by_name["out"];
         graph.inner.edges[edge]
             .subscription
-            .publish_bound(&graph.inner, edge, Timestamp::done());
+            .close(&graph.inner, edge);
         graph.inner.edges[edge]
             .subscription
             .close(&graph.inner, edge);
