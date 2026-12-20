@@ -1286,6 +1286,34 @@ lmflow::Packet p = lmflow::NewMatPacket(h, w, 3, LMFLOW_DTYPE_U8, &out);
 cc.Emit(0, std::move(p).At(cc.InputTimestamp()));
 ```
 
+## OpenCL and Vulkan shader caches
+
+The optional GPU adapters keep compiled shader objects in process-lifetime caches so rebuilding a
+graph reuses the same OpenCL kernels or Vulkan pipelines. There is no automatic entry bound or
+eviction: a host that generates unbounded shader variants must clear the caches at a controlled
+synchronization point.
+
+~~~cpp
+// OpenCL: lmflow/adapters/opencl/include/lmflow/opencl.hpp
+auto stats = lmflow::ocl::Context::Shared()->kernel_cache_stats();
+auto cleared = lmflow::ocl::Context::Shared()->ClearKernelCache();
+
+// Vulkan: lmflow/adapters/vulkan/include/lmflow/vulkan.hpp
+auto vk_stats = lmflow::vk::Context::Shared()->program_cache_stats();
+auto vk_cleared = lmflow::vk::Context::Shared()->ClearProgramCache();
+~~~
+
+The statistics report entry counts and host-side cache-key bytes; they are not device-memory
+estimates. A clear operation first excludes new adapter dispatches, then waits for the OpenCL queue
+or Vulkan device to become idle, and only then destroys cached objects. If that wait fails, the cache
+is left intact and the operation throws so the host can retry.
+
+A successful clear invalidates every raw `cl_kernel` or `const Program&` previously returned by
+`KernelFor` or `ProgramFor`. Adapter `Enqueue` calls are serialized with clear and may safely overlap
+it. Direct cache users must finish using their handles before clear returns, and external users of the
+underlying queue/device must provide their own synchronization. Do not invoke clear from a callback
+that already holds the adapter dispatch mutex.
+
 ## The bundled C++ kernels
 
 Available automatically when the bundled kernels component is linked. Most default registered

@@ -4,14 +4,21 @@
 // operator new override injects host allocation failures without adding
 // production test hooks.
 
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <pthread.h>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "lmflow/vulkan.hpp"
@@ -81,6 +88,20 @@ struct Counts {
 
 Counts g_counts;
 
+std::mutex g_submit_gate_mutex;
+std::condition_variable g_submit_gate_cv;
+bool g_submit_gate_entered = false;
+bool g_submit_gate_released = false;
+thread_local bool g_submit_gate_active = false;
+
+std::mutex g_dispatch_lock_gate_mutex;
+std::condition_variable g_dispatch_lock_gate_cv;
+std::atomic<bool> g_dispatch_lock_gate_enabled{false};
+thread_local bool g_dispatch_lock_gate_active = false;
+std::atomic<pthread_mutex_t *> g_dispatch_lock_target{nullptr};
+bool g_dispatch_lock_gate_entered = false;
+bool g_dispatch_lock_gate_released = false;
+
 void ResetCounts() { g_counts = Counts{}; }
 
 struct ScaleParams {
@@ -126,12 +147,50 @@ void *operator new(std::size_t size) {
 
 void *operator new[](std::size_t size) { return ::operator new(size); }
 
+void *operator new(std::size_t size, const std::nothrow_t &) noexcept {
+  try {
+    return ::operator new(size);
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+void *operator new[](std::size_t size, const std::nothrow_t &) noexcept {
+  try {
+    return ::operator new[](size);
+  } catch (...) {
+    return nullptr;
+  }
+}
+
 void operator delete(void *ptr) noexcept { std::free(ptr); }
 void operator delete[](void *ptr) noexcept { std::free(ptr); }
 void operator delete(void *ptr, std::size_t) noexcept { std::free(ptr); }
 void operator delete[](void *ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete(void *ptr, const std::nothrow_t &) noexcept {
+  std::free(ptr);
+}
+void operator delete[](void *ptr, const std::nothrow_t &) noexcept {
+  std::free(ptr);
+}
 
 extern "C" {
+
+extern int __real_pthread_mutex_lock(pthread_mutex_t *mutex);
+
+int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex) {
+  // Gate only the Clear thread. Enqueue output destruction may lock the same
+  // dispatch mutex after submission and must remain free to finish.
+  if (g_dispatch_lock_gate_active &&
+      g_dispatch_lock_gate_enabled.load(std::memory_order_acquire) &&
+      mutex == g_dispatch_lock_target.load(std::memory_order_acquire)) {
+    std::unique_lock<std::mutex> lock(g_dispatch_lock_gate_mutex);
+    g_dispatch_lock_gate_entered = true;
+    g_dispatch_lock_gate_cv.notify_all();
+    g_dispatch_lock_gate_cv.wait(lock, [] { return g_dispatch_lock_gate_released; });
+  }
+  return __real_pthread_mutex_lock(mutex);
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateShaderModule(
     VkDevice device, const VkShaderModuleCreateInfo *create_info,
@@ -443,6 +502,12 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkQueueSubmit(VkQueue queue,
                                                     const VkSubmitInfo *submits,
                                                     VkFence fence) {
   ++g_counts.submit;
+  if (g_submit_gate_active) {
+    std::unique_lock<std::mutex> lock(g_submit_gate_mutex);
+    g_submit_gate_entered = true;
+    g_submit_gate_cv.notify_all();
+    g_submit_gate_cv.wait(lock, [] { return g_submit_gate_released; });
+  }
   if (g_fail == FailPoint::kSubmit)
     return VK_ERROR_OUT_OF_HOST_MEMORY;
   return __real_vkQueueSubmit(queue, submit_count, submits, fence);
@@ -723,6 +788,121 @@ int TestEnqueueFailures(const std::shared_ptr<lmflow::vk::Context> &context) {
   return EXIT_SUCCESS;
 }
 
+int TestProgramCacheEnqueueClearCriticalSection(
+    const std::shared_ptr<lmflow::vk::Context> &context) {
+  constexpr size_t words = sizeof(kScaleSpv) / sizeof(kScaleSpv[0]);
+  static_cast<void>(context->ClearProgramCache());
+  const int64_t shape[] = {4};
+  lmflow::vk::Image input =
+      lmflow::vk::Image::Allocate(context, LMFLOW_DTYPE_F32, 1, shape);
+  const ScaleParams params{2.0f, 4};
+
+  {
+    std::lock_guard<std::mutex> guard(g_submit_gate_mutex);
+    g_submit_gate_entered = false;
+    g_submit_gate_released = false;
+  }
+
+  std::exception_ptr enqueue_error;
+  std::exception_ptr clear_error;
+  std::thread enqueue_thread([&] {
+    g_submit_gate_active = true;
+    try {
+      auto output = lmflow::vk::EnqueueUnary(input, kScaleSpv, words, "main",
+                                             &params, sizeof(params));
+      if (!output.valid())
+        throw std::runtime_error("invalid enqueue output");
+    } catch (...) {
+      enqueue_error = std::current_exception();
+    }
+    g_submit_gate_active = false;
+
+  });
+
+  bool entered = false;
+  {
+    std::unique_lock<std::mutex> lock(g_submit_gate_mutex);
+    entered = g_submit_gate_cv.wait_for(lock, std::chrono::seconds(5),
+                                        [] { return g_submit_gate_entered; });
+  }
+
+  pthread_mutex_t *dispatch_mutex = context->submit_mutex().native_handle();
+  bool dispatch_was_locked = false;
+  bool dispatch_lock_entered = false;
+  std::thread clear_thread;
+
+
+  if (entered) {
+
+    const int trylock_result = ::pthread_mutex_trylock(dispatch_mutex);
+    dispatch_was_locked = trylock_result == EBUSY;
+    if (trylock_result == 0)
+      ::pthread_mutex_unlock(dispatch_mutex);
+
+    {
+      std::lock_guard<std::mutex> guard(g_dispatch_lock_gate_mutex);
+      g_dispatch_lock_gate_entered = false;
+      g_dispatch_lock_gate_released = false;
+    }
+    g_dispatch_lock_target.store(dispatch_mutex, std::memory_order_release);
+    g_dispatch_lock_gate_enabled.store(true, std::memory_order_release);
+
+    clear_thread = std::thread([&] {
+      g_dispatch_lock_gate_active = true;
+
+      try {
+        static_cast<void>(context->ClearProgramCache());
+      } catch (...) {
+        clear_error = std::current_exception();
+      }
+      g_dispatch_lock_gate_active = false;
+    });
+
+    {
+
+      std::unique_lock<std::mutex> lock(g_dispatch_lock_gate_mutex);
+      dispatch_lock_entered =
+          g_dispatch_lock_gate_cv.wait_for(lock, std::chrono::seconds(5),
+                                           [] { return g_dispatch_lock_gate_entered; });
+    }
+  }
+
+  // Enqueue is blocked inside vkQueueSubmit while holding submit_mutex_.
+  // Clear is held at its real pthread_mutex_lock call for that mutex.
+  // Release Enqueue first, then allow Clear to acquire the mutex.
+  {
+    std::lock_guard<std::mutex> guard(g_submit_gate_mutex);
+    g_submit_gate_released = true;
+  }
+  g_submit_gate_cv.notify_all();
+
+  enqueue_thread.join();
+
+  if (clear_thread.joinable()) {
+    {
+      std::lock_guard<std::mutex> guard(g_dispatch_lock_gate_mutex);
+      g_dispatch_lock_gate_released = true;
+    }
+    g_dispatch_lock_gate_cv.notify_all();
+
+    clear_thread.join();
+
+  }
+  g_dispatch_lock_gate_enabled.store(false, std::memory_order_release);
+  g_dispatch_lock_target.store(nullptr, std::memory_order_release);
+
+  CHECK(entered);
+  CHECK(dispatch_was_locked);
+  CHECK(dispatch_lock_entered);
+  CHECK(!enqueue_error);
+  CHECK(!clear_error);
+
+  auto output = lmflow::vk::EnqueueUnary(input, kScaleSpv, words, "main",
+                                         &params, sizeof(params));
+  CHECK(output.valid());
+  return EXIT_SUCCESS;
+}
+
 int TestRetirementFailures(
     const std::shared_ptr<lmflow::vk::Context> &context) {
   lmflow::vk::Context::BufferSlot slot;
@@ -812,12 +992,21 @@ int main() {
   }
 
   CHECK(TestProgramFailures(context) == EXIT_SUCCESS);
+
   CHECK(TestAllocateLockedFailure(context) == EXIT_SUCCESS);
+
   CHECK(TestImageAllocateFailures(context) == EXIT_SUCCESS);
+
   CHECK(TestStagingFailures(context) == EXIT_SUCCESS);
+
   CHECK(TestMappedFailures(context) == EXIT_SUCCESS);
+
   CHECK(TestDownloadMappedAllocationFailure(context) == EXIT_SUCCESS);
+
   CHECK(TestEnqueueFailures(context) == EXIT_SUCCESS);
+
+  CHECK(TestProgramCacheEnqueueClearCriticalSection(context) == EXIT_SUCCESS);
+
   CHECK(TestRetirementFailures(context) == EXIT_SUCCESS);
   std::puts("vulkan exception safety: ok");
   return EXIT_SUCCESS;

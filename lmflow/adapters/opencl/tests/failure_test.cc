@@ -2,14 +2,23 @@
 
 #include <lmflow/opencl.hpp>
 
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <future>
 #include <iostream>
+#include <mutex>
 #include <new>
+#include <pthread.h>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -41,29 +50,47 @@ FakeQueue g_queue;
 alignas(64) unsigned char g_mapped[256]{};
 
 struct FakeState {
-  int fail_queue_creation = 0;
-  bool fail_unmap = false;
-  bool arm_after_build = false;
-  bool arm_after_kernel = false;
-  bool arm_after_map = false;
-  int fail_next_allocation = 0;
-  int contexts_created = 0;
-  int contexts_released = 0;
-  int queues_created = 0;
-  int queues_released = 0;
-  int mems_created = 0;
-  int mems_released = 0;
-  int programs_created = 0;
-  int programs_released = 0;
-  int kernels_created = 0;
-  int kernels_released = 0;
-  int events_released = 0;
-  int maps = 0;
-  int unmaps = 0;
-  int enqueues = 0;
+  std::atomic<int> fail_queue_creation{0};
+  std::atomic<bool> fail_unmap{false};
+  std::atomic<bool> arm_after_build{false};
+  std::atomic<bool> arm_after_kernel{false};
+  std::atomic<bool> arm_after_map{false};
+  std::atomic<int> fail_next_allocation{0};
+  std::atomic<int> contexts_created{0};
+  std::atomic<int> contexts_released{0};
+  std::atomic<int> queues_created{0};
+  std::atomic<int> queues_released{0};
+  std::atomic<int> mems_created{0};
+  std::atomic<int> mems_released{0};
+  std::atomic<int> programs_created{0};
+  std::atomic<int> programs_released{0};
+  std::atomic<int> kernels_created{0};
+  std::atomic<int> kernels_released{0};
+  std::atomic<int> events_released{0};
+  std::atomic<int> maps{0};
+  std::atomic<int> unmaps{0};
+  std::atomic<int> enqueues{0};
+  std::atomic<int> finish_calls{0};
+  std::atomic<int> kernels_released_at_finish{-1};
+  std::atomic<int> programs_released_at_finish{-1};
+  std::atomic<bool> fail_finish{false};
 };
 
 FakeState g;
+
+std::mutex g_enqueue_gate_mutex;
+std::condition_variable g_enqueue_gate_cv;
+bool g_enqueue_gate_enabled = false;
+bool g_enqueue_gate_entered = false;
+bool g_enqueue_gate_released = false;
+
+std::mutex g_dispatch_lock_gate_mutex;
+std::condition_variable g_dispatch_lock_gate_cv;
+std::atomic<bool> g_dispatch_lock_gate_enabled{false};
+thread_local bool g_dispatch_lock_gate_active = false;
+std::atomic<pthread_mutex_t *> g_dispatch_lock_target{nullptr};
+bool g_dispatch_lock_gate_entered = false;
+bool g_dispatch_lock_gate_released = false;
 
 void ArmNextAllocation() { g.fail_next_allocation = 1; }
 
@@ -234,6 +261,181 @@ void TestMappedHandoffUnmapFailureBypassesPool() {
   CHECK(context->image_pool_stats().slots == slots_after_failure + 1);
 }
 
+void TestKernelCacheClearWaitsForQueueAndCanRecover() {
+  const auto &context = lmflow::ocl::Context::Shared();
+  static_cast<void>(context->ClearKernelCache());
+
+  constexpr int kEntries = 32;
+  for (int i = 0; i < kEntries; ++i) {
+    const std::string entry = "cache_clear_" + std::to_string(i);
+    const std::string source = "__kernel void " + entry + "() {}";
+    CHECK(context->KernelFor(source, entry) != nullptr);
+  }
+  const auto before = context->kernel_cache_stats();
+  CHECK(before.programs == kEntries);
+  CHECK(before.kernels == kEntries);
+  CHECK(before.program_key_bytes > 0);
+  CHECK(before.kernel_key_bytes > before.program_key_bytes);
+
+  // Keep a dispatched Image and its completion event alive across the clear.
+  const int64_t shape[] = {4};
+  auto input =
+      lmflow::ocl::Image::Allocate(context, LMFLOW_DTYPE_U8, 1, shape);
+  auto output = lmflow::ocl::Enqueue(
+      input, lmflow::ocl::DispatchSpec{}, "__kernel void cache_clear_0() {}",
+      "cache_clear_0", [](cl_kernel) {});
+  CHECK(output.ready() != nullptr);
+
+  const int programs_before_clear = g.programs_released;
+  const int kernels_before_clear = g.kernels_released;
+  g.finish_calls = 0;
+  g.kernels_released_at_finish = -1;
+  g.programs_released_at_finish = -1;
+  const auto cleared = context->ClearKernelCache();
+  CHECK(cleared.programs == kEntries);
+  CHECK(cleared.kernels == kEntries);
+  CHECK(cleared.program_key_bytes == before.program_key_bytes);
+  CHECK(cleared.kernel_key_bytes == before.kernel_key_bytes);
+  CHECK(g.finish_calls == 1);
+  CHECK(g.kernels_released_at_finish == kernels_before_clear);
+  CHECK(g.programs_released_at_finish == programs_before_clear);
+  CHECK(g.kernels_released == kernels_before_clear + kEntries);
+  CHECK(g.programs_released == programs_before_clear + kEntries);
+  const auto empty = context->kernel_cache_stats();
+  CHECK(empty.programs == 0 && empty.kernels == 0);
+  CHECK(empty.program_key_bytes == 0 && empty.kernel_key_bytes == 0);
+
+  // A failed queue wait must leave every cache entry intact for a later retry.
+  CHECK(context->KernelFor("__kernel void cache_clear_retry() {}",
+                           "cache_clear_retry") != nullptr);
+  const auto retained = context->kernel_cache_stats();
+  const int retained_programs = g.programs_released;
+  const int retained_kernels = g.kernels_released;
+  g.fail_finish = true;
+  ExpectThrow([&] { static_cast<void>(context->ClearKernelCache()); },
+              "clFinish");
+  g.fail_finish = false;
+  const auto after_failure = context->kernel_cache_stats();
+  CHECK(after_failure.programs == retained.programs);
+  CHECK(after_failure.kernels == retained.kernels);
+  CHECK(after_failure.program_key_bytes == retained.program_key_bytes);
+  CHECK(after_failure.kernel_key_bytes == retained.kernel_key_bytes);
+  CHECK(g.programs_released == retained_programs);
+  CHECK(g.kernels_released == retained_kernels);
+
+  const auto retried = context->ClearKernelCache();
+  CHECK(retried.programs == 1 && retried.kernels == 1);
+  CHECK(context->kernel_cache_stats().programs == 0);
+}
+
+void TestKernelCacheEnqueueClearCriticalSection() {
+  const auto &context = lmflow::ocl::Context::Shared();
+  static_cast<void>(context->ClearKernelCache());
+  const int64_t shape[] = {4};
+  auto input = lmflow::ocl::Image::Allocate(context, LMFLOW_DTYPE_U8, 1, shape);
+  const std::string source = "__kernel void cache_race() {}";
+  const std::string entry = "cache_race";
+
+  {
+    std::lock_guard<std::mutex> guard(g_enqueue_gate_mutex);
+    g_enqueue_gate_enabled = true;
+    g_enqueue_gate_entered = false;
+    g_enqueue_gate_released = false;
+  }
+
+  std::exception_ptr enqueue_error;
+  std::exception_ptr clear_error;
+  std::thread enqueue_thread([&] {
+    try {
+      auto output = lmflow::ocl::Enqueue(input, lmflow::ocl::DispatchSpec{},
+                                         source, entry, [](cl_kernel) {});
+      CHECK(output.valid());
+    } catch (...) {
+      enqueue_error = std::current_exception();
+    }
+  });
+
+  bool entered = false;
+  {
+    std::unique_lock<std::mutex> lock(g_enqueue_gate_mutex);
+    entered = g_enqueue_gate_cv.wait_for(lock, std::chrono::seconds(5),
+                                         [] { return g_enqueue_gate_entered; });
+  }
+
+  pthread_mutex_t *dispatch_mutex = context->enqueue_mutex().native_handle();
+  bool dispatch_was_locked = false;
+  bool dispatch_lock_entered = false;
+  std::thread clear_thread;
+
+  if (entered) {
+    const int trylock_result = ::pthread_mutex_trylock(dispatch_mutex);
+    dispatch_was_locked = trylock_result == EBUSY;
+    if (trylock_result == 0)
+      ::pthread_mutex_unlock(dispatch_mutex);
+
+    {
+      std::lock_guard<std::mutex> guard(g_dispatch_lock_gate_mutex);
+      g_dispatch_lock_gate_entered = false;
+      g_dispatch_lock_gate_released = false;
+    }
+    g_dispatch_lock_target.store(dispatch_mutex, std::memory_order_release);
+    g_dispatch_lock_gate_enabled.store(true, std::memory_order_release);
+
+    clear_thread = std::thread([&] {
+      g_dispatch_lock_gate_active = true;
+      try {
+        static_cast<void>(context->ClearKernelCache());
+      } catch (...) {
+        clear_error = std::current_exception();
+      }
+      g_dispatch_lock_gate_active = false;
+    });
+
+    {
+      std::unique_lock<std::mutex> lock(g_dispatch_lock_gate_mutex);
+      dispatch_lock_entered =
+          g_dispatch_lock_gate_cv.wait_for(lock, std::chrono::seconds(5),
+                                           [] { return g_dispatch_lock_gate_entered; });
+    }
+  }
+
+  // Enqueue is blocked inside clEnqueueNDRangeKernel while holding
+  // enqueue_mutex_. Clear is held at its real pthread_mutex_lock call for that
+  // mutex. Release Enqueue first, then allow Clear to acquire the mutex.
+  {
+    std::lock_guard<std::mutex> guard(g_enqueue_gate_mutex);
+    g_enqueue_gate_released = true;
+  }
+  g_enqueue_gate_cv.notify_all();
+  enqueue_thread.join();
+  if (clear_thread.joinable()) {
+    {
+      std::lock_guard<std::mutex> guard(g_dispatch_lock_gate_mutex);
+      g_dispatch_lock_gate_released = true;
+    }
+    g_dispatch_lock_gate_cv.notify_all();
+    clear_thread.join();
+  }
+  {
+    std::lock_guard<std::mutex> guard(g_enqueue_gate_mutex);
+    g_enqueue_gate_enabled = false;
+  }
+  g_dispatch_lock_gate_enabled.store(false, std::memory_order_release);
+  g_dispatch_lock_target.store(nullptr, std::memory_order_release);
+
+  CHECK(entered);
+  CHECK(dispatch_was_locked);
+  CHECK(dispatch_lock_entered);
+  if (enqueue_error)
+    std::rethrow_exception(enqueue_error);
+  if (clear_error)
+    std::rethrow_exception(clear_error);
+
+  auto output = lmflow::ocl::Enqueue(input, lmflow::ocl::DispatchSpec{}, source,
+                                     entry, [](cl_kernel) {});
+  CHECK(output.valid());
+}
+
 void TestKernelCacheAllocationFailureReleasesHandles() {
   const auto &context = lmflow::ocl::Context::Shared();
   const std::string source = "__kernel void cache_failure_entry() {}";
@@ -279,6 +481,22 @@ void operator delete[](void *memory, std::size_t) noexcept {
 }
 
 extern "C" {
+
+extern int __real_pthread_mutex_lock(pthread_mutex_t *mutex);
+
+int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex) {
+  // Gate only the Clear thread. Enqueue output destruction may lock the same
+  // dispatch mutex after submission and must remain free to finish.
+  if (g_dispatch_lock_gate_active &&
+      g_dispatch_lock_gate_enabled.load(std::memory_order_acquire) &&
+      mutex == g_dispatch_lock_target.load(std::memory_order_acquire)) {
+    std::unique_lock<std::mutex> lock(g_dispatch_lock_gate_mutex);
+    g_dispatch_lock_gate_entered = true;
+    g_dispatch_lock_gate_cv.notify_all();
+    g_dispatch_lock_gate_cv.wait(lock, [] { return g_dispatch_lock_gate_released; });
+  }
+  return __real_pthread_mutex_lock(mutex);
+}
 
 cl_int CL_API_CALL __wrap_clGetPlatformIDs(cl_uint num_entries,
                                            cl_platform_id *platforms,
@@ -454,9 +672,24 @@ cl_int CL_API_CALL __wrap_clEnqueueNDRangeKernel(cl_command_queue, cl_kernel,
                                                  cl_uint, const cl_event *,
                                                  cl_event *event) {
   ++g.enqueues;
+  {
+    std::unique_lock<std::mutex> lock(g_enqueue_gate_mutex);
+    if (g_enqueue_gate_enabled) {
+      g_enqueue_gate_entered = true;
+      g_enqueue_gate_cv.notify_all();
+      g_enqueue_gate_cv.wait(lock, [] { return g_enqueue_gate_released; });
+    }
+  }
   if (event)
     *event = reinterpret_cast<cl_event>(new FakeEvent{});
   return CL_SUCCESS;
+}
+
+cl_int CL_API_CALL __wrap_clFinish(cl_command_queue) {
+  ++g.finish_calls;
+  g.kernels_released_at_finish = g.kernels_released.load();
+  g.programs_released_at_finish = g.programs_released.load();
+  return g.fail_finish ? CL_OUT_OF_RESOURCES : CL_SUCCESS;
 }
 
 cl_int CL_API_CALL __wrap_clReleaseEvent(cl_event event) {
@@ -498,6 +731,8 @@ int main() {
     TestDispatchValidationHappensBeforeAllocation();
     TestMappedHandoffAllocationFailureUnmaps();
     TestMappedHandoffUnmapFailureBypassesPool();
+    TestKernelCacheClearWaitsForQueueAndCanRecover();
+    TestKernelCacheEnqueueClearCriticalSection();
     TestKernelCacheAllocationFailureReleasesHandles();
     std::cout << "all lmflow OpenCL failure-injection tests passed\n";
     return 0;

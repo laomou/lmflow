@@ -1,4 +1,5 @@
 find_package(Vulkan REQUIRED)
+find_package(Threads REQUIRED)
 
 add_library(lmflow_vulkan_support INTERFACE)
 target_include_directories(lmflow_vulkan_support INTERFACE
@@ -125,14 +126,23 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
       "LINKER:--wrap=vkCreateCommandPool"
       "LINKER:--wrap=vkDestroyCommandPool"
       "LINKER:--wrap=vkCreateDescriptorPool"
-      "LINKER:--wrap=vkDestroyDescriptorPool")
+      "LINKER:--wrap=vkDestroyDescriptorPool"
+      "LINKER:--wrap=vkCreateShaderModule"
+      "LINKER:--wrap=vkDestroyShaderModule"
+      "LINKER:--wrap=vkCreateDescriptorSetLayout"
+      "LINKER:--wrap=vkDestroyDescriptorSetLayout"
+      "LINKER:--wrap=vkCreatePipelineLayout"
+      "LINKER:--wrap=vkDestroyPipelineLayout"
+      "LINKER:--wrap=vkCreateComputePipelines"
+      "LINKER:--wrap=vkDestroyPipeline")
     add_test(NAME lmflow_vulkan_construction_failure_test
       COMMAND lmflow_vulkan_construction_failure_test)
 
     add_executable(lmflow_vulkan_exception_test tests/exception_test.cc)
     target_include_directories(lmflow_vulkan_exception_test PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/tests")
-    target_link_libraries(lmflow_vulkan_exception_test PRIVATE lmflow::vulkan)
+    target_link_libraries(lmflow_vulkan_exception_test
+      PRIVATE lmflow::vulkan Threads::Threads)
     add_dependencies(lmflow_vulkan_exception_test flow_engine)
     target_link_options(lmflow_vulkan_exception_test PRIVATE
       "LINKER:--wrap=vkCreateShaderModule"
@@ -159,7 +169,8 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
       "LINKER:--wrap=vkBeginCommandBuffer"
       "LINKER:--wrap=vkEndCommandBuffer"
       "LINKER:--wrap=vkQueueSubmit"
-      "LINKER:--wrap=vkWaitSemaphores")
+      "LINKER:--wrap=vkWaitSemaphores"
+      "LINKER:--wrap=pthread_mutex_lock")
     add_test(NAME lmflow_vulkan_exception_test COMMAND lmflow_vulkan_exception_test)
     set_tests_properties(lmflow_vulkan_exception_test PROPERTIES SKIP_RETURN_CODE 77)
 
