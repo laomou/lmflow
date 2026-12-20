@@ -558,7 +558,7 @@ pub struct Graph {
 
 - 其它组合返回 **`LMFLOW_ERR_STATE`**(如 `start` 两次、未 `start` 就 `send`)。
 - `start` / `reset` 在**整个操作期间**(包括 `initialize` / `begin_run` 等用户回调)持有图级生命周期互斥令牌。并发或重入的 `start` / `reset`,以及在 `start` 进行期间调用 `set_side_packet` / `add_poller` / `observe`,都立即返回 `LMFLOW_ERR_STATE`,不会阻塞等待。生命周期令牌独立于状态锁与调度锁,只负责生命周期互斥,不改变各 API内部的锁顺序。
-- 生命周期状态锁、终止状态锁与错误锁的统一顺序为 `state -> termination -> error`。`cancel()` 在持有 `state` 时认领终止;正常完成也在持有 `state` 时认领 `Normal` 并发布 `Terminated`。二者共用同一临界区,既避免反向获取,也避免 `Normal` 已认领但 `Terminated` 尚未发布时取消把图标记为 cancelled。
+- 生命周期状态锁、终止状态锁与错误锁的统一顺序为 `state -> termination -> error`。`cancel()` 在持有 `state` 时认领终止;正常完成也在持有 `state` 时认领 `Normal` 并发布 `Terminated`。二者共用同一临界区,既避免反向获取,也避免 `Normal` 已认领但 `Terminated` 尚未发布时取消把图标记为 cancelled。`cancel()`、`shutdown()` 与 owner teardown 都通过同一个取消入口先持有 `state` 再认领 `Cancelled`,因此零节点图的终止发布与 shutdown 取消也遵循同一同步协议。
 - **`add_poller` / `observe` 必须在 `start` 之前**,否则可能丢失已产出的包。
 - **重跑已支持**(§7.13):`Terminated` 后可 `reset` 复位重跑(保留算子实例);或 `free` 释放。
 

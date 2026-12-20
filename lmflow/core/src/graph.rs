@@ -493,15 +493,7 @@ struct GraphOwner {
 
 impl GraphOwner {
     fn teardown(inner: &GraphInner) {
-        let needs_shutdown = {
-            let state = inner.state.lock().expect("state lock poisoned");
-            if *state != State::Terminated {
-                inner.shared.cancel();
-                true
-            } else {
-                false
-            }
-        };
+        let needs_shutdown = inner.cancel_if_active().is_some();
         // Retained Input/Poller handles can outlive this owner. Permanently close the host
         // callback gate before teardown so their late activity cannot reach freed user pointers.
         inner.quiesce_host_callbacks();
@@ -676,20 +668,7 @@ impl Graph {
     /// callers that need a deterministic cancellation result should join the
     /// cancelling thread before waiting.
     pub fn cancel(&self) {
-        // Cancellation after normal completion must not rewrite the terminal result.
-        // Serialize the decision with the scheduler's transition to Terminated.
-        let started = {
-            let state = self.inner.state.lock().expect("state lock poisoned");
-            if *state == State::Terminated {
-                return;
-            }
-            self.inner.shared.cancel();
-            *state != State::Initialized
-        };
-        // Only resume blocked flushes once start() has published Running. If cancel()
-        // raced with an in-flight start() that is still Initialized, start() owns the
-        // BlockedFlush::Initialize reservations and will roll them back without invoking EndRun.
-        self.inner.cancel_active_work(started);
+        self.inner.cancel();
     }
 
     /// Wait for completion, checking the timeout between delegated callbacks.

@@ -1226,6 +1226,42 @@ output_ports: [out]
     }
 
     #[test]
+    fn zero_node_shutdown_serializes_with_terminal_publication() {
+        let graph = Graph::from_yaml("nodes: []").unwrap();
+        graph.start().unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let shutdown_graph = graph.snapshot();
+        let shutdown = std::thread::spawn(move || {
+            crate::graph::lifecycle::set_shutdown_cancel_hook(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }));
+            shutdown_graph.shutdown().unwrap();
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("shutdown did not reach the cancellation entry");
+
+        // Publish the zero-node graph's Normal termination after shutdown has
+        // observed Running but before it requests cancellation.
+        graph.wait_done_timeout(Duration::from_secs(1)).unwrap();
+        release_tx.send(()).unwrap();
+        shutdown.join().unwrap();
+
+        assert_eq!(graph.state(), State::Terminated);
+        assert_eq!(
+            graph.termination(),
+            Some(crate::lifecycle::RunTermination::Normal)
+        );
+        assert!(
+            !graph.shared_for_inspection().is_cancelled(),
+            "shutdown must not mark an already-terminated zero-node graph cancelled"
+        );
+    }
+
+    #[test]
     fn cancellation_during_source_resumption_cannot_requeue_delayed_wake() {
         let (graph, inner) = source_pool_graph();
         let node = &inner.nodes[0];

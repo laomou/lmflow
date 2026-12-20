@@ -1,6 +1,19 @@
 use super::scheduler::KernelPhase;
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    static SHUTDOWN_CANCEL_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn set_shutdown_cancel_hook(hook: Box<dyn FnOnce()>) {
+    SHUTDOWN_CANCEL_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(hook);
+    });
+}
+
 // Graph start, shutdown, reset, and wait state machine.
 
 impl Graph {
@@ -706,12 +719,39 @@ impl GraphInner {
         Ok(())
     }
 
+    /// Claim cancellation under the lifecycle state lock. `None` means the graph
+    /// already published `Terminated`; `Some(false)` means cancellation raced with
+    /// an in-flight start and start still owns active-work rollback.
+    pub(super) fn cancel_if_active(&self) -> Option<bool> {
+        let state = self.state.lock().expect("state lock poisoned");
+        if *state == State::Terminated {
+            return None;
+        }
+        self.shared.cancel();
+        Some(*state != State::Initialized)
+    }
+
+    pub(super) fn cancel(&self) {
+        if let Some(started) = self.cancel_if_active() {
+            // Only resume blocked flushes once start() has published Running. If
+            // cancel() raced with an in-flight start() that is still Initialized,
+            // start() owns the BlockedFlush::Initialize reservations and rolls them
+            // back without invoking EndRun.
+            self.cancel_active_work(started);
+        }
+    }
+
     pub(super) fn shutdown(&self) -> Result<crate::lifecycle::CleanupReport> {
         let _lifecycle = self.try_lifecycle_op("shutdown")?;
         let state = self.state();
         if matches!(state, State::Running | State::Draining) {
-            self.shared.cancel();
-            self.cancel_active_work(true);
+            #[cfg(test)]
+            SHUTDOWN_CANCEL_HOOK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+            self.cancel();
             // Cancellation is the expected primary termination for explicit
             // shutdown; all kernel cleanup still completes before returning.
             let _ = self.wait_done(None);
