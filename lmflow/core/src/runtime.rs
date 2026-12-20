@@ -260,6 +260,12 @@ pub const TERMINATION_NORMAL: i32 = 0;
 pub const TERMINATION_ERROR: i32 = 1;
 pub const TERMINATION_CANCELLED: i32 = 2;
 
+#[derive(Default)]
+struct TerminationState {
+    primary: Option<RunTermination>,
+    normal_closing: bool,
+}
+
 pub struct GraphShared {
     pub config: GraphConfig,
     pub(crate) buffer_pool: std::sync::Arc<BufferPool>,
@@ -269,11 +275,10 @@ pub struct GraphShared {
     error_c: CStrArena,
     has_error: AtomicBool,
     cancelled: AtomicBool,
-    /// Set once natural EndRun/close propagation begins. Cancellation after this
-    /// point is late; the immutable Normal claim is published at Terminated.
-    normal_closing: AtomicBool,
-    /// First claimed immutable termination reason for the current run.
-    termination: Mutex<Option<RunTermination>>,
+    /// The primary termination claim and the natural-close reservation share one
+    /// lock so cancellation cannot pass a stale normal-close check before claiming.
+    /// The immutable Normal claim is still published only at Terminated.
+    termination: Mutex<TerminationState>,
     /// Run-wide reason frozen by the first EndRun callback. This is deliberately
     /// separate from the primary termination so later observer errors or a late
     /// cancellation can still determine the final result without rewriting the
@@ -308,8 +313,7 @@ impl GraphShared {
             error_c: CStrArena::default(),
             has_error: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
-            normal_closing: AtomicBool::new(false),
-            termination: Mutex::new(None),
+            termination: Mutex::new(TerminationState::default()),
             end_run_termination: Mutex::new(None),
             cleanup: Mutex::new(CleanupReport::default()),
             total_queued: AtomicUsize::new(0),
@@ -350,11 +354,10 @@ impl GraphShared {
             .end_run_termination
             .lock()
             .expect("end_run lock poisoned") = None;
-        *self.termination.lock().expect("termination lock poisoned") = None;
+        *self.termination.lock().expect("termination lock poisoned") = TerminationState::default();
         *self.error.lock().expect("error lock poisoned") = None;
         self.has_error.store(false, Ordering::SeqCst);
         self.cancelled.store(false, Ordering::SeqCst);
-        self.normal_closing.store(false, Ordering::SeqCst);
         *self.cleanup.lock().expect("cleanup lock poisoned") = CleanupReport::default();
         self.total_queued.store(0, Ordering::Relaxed);
         self.total_queued_bytes.store(0, Ordering::Relaxed);
@@ -404,7 +407,7 @@ impl GraphShared {
         // primary error before releasing the termination lock, so readers cannot
         // observe Error(A) from termination() and Error(B) from here.
         let termination = self.termination.lock().expect("termination lock poisoned");
-        if let Some(RunTermination::Error(error)) = &*termination {
+        if let Some(RunTermination::Error(error)) = &termination.primary {
             return Some(error.clone());
         }
         drop(termination);
@@ -425,9 +428,13 @@ impl GraphShared {
 
     /// Reserve the natural completion path before EndRun begins. The public
     /// termination snapshot is still unpublished until every output close callback
-    /// has had a chance to report a primary error.
+    /// has had a chance to report a primary error. The reservation shares the
+    /// termination lock with cancellation, making the two transitions linearizable.
     pub fn begin_normal_close(&self) {
-        self.normal_closing.store(true, Ordering::Release);
+        self.termination
+            .lock()
+            .expect("termination lock poisoned")
+            .normal_closing = true;
     }
 
     /// Record a cancellation request and attempt to claim termination. The
@@ -435,10 +442,17 @@ impl GraphShared {
     /// Once natural close has begun, cancellation is late and cannot replace the
     /// Normal result that will be published at lifecycle completion.
     pub fn cancel(&self) {
-        if self.normal_closing.load(Ordering::Acquire) {
+        self.cancel_with_hook(|| {});
+    }
+
+    fn cancel_with_hook(&self, after_check: impl FnOnce()) {
+        let mut state = self.termination.lock().expect("termination lock poisoned");
+        if state.normal_closing {
             return;
         }
-        self.claim_termination(RunTermination::Cancelled);
+        // Tests use this hook to pause inside the check/claim critical section.
+        after_check();
+        self.claim_termination_locked(&mut state, RunTermination::Cancelled);
     }
 
     /// Claim the run termination once. Later error/cancellation/normal claims are ignored.
@@ -448,26 +462,41 @@ impl GraphShared {
     }
 
     fn claim_termination_inner(&self, termination: RunTermination) -> (RunTermination, bool) {
-        let mut slot = self.termination.lock().expect("termination lock poisoned");
-        if matches!(termination, RunTermination::Cancelled) {
+        let mut state = self.termination.lock().expect("termination lock poisoned");
+        self.claim_termination_locked(&mut state, termination)
+    }
+
+    fn claim_termination_locked(
+        &self,
+        state: &mut TerminationState,
+        termination: RunTermination,
+    ) -> (RunTermination, bool) {
+        if matches!(&termination, RunTermination::Cancelled) {
             self.cancelled.store(true, Ordering::SeqCst);
         }
-        if slot.is_none() {
+        if state.primary.is_none() {
             if let RunTermination::Error(error) = &termination {
                 *self.error.lock().expect("error lock poisoned") = Some(error.clone());
                 self.has_error.store(true, Ordering::SeqCst);
             }
-            *slot = Some(termination.clone());
-            let claimed = slot.clone().expect("termination was just claimed");
-            return (claimed, true);
+            state.primary = Some(termination.clone());
+            (
+                state.primary.clone().expect("termination was just claimed"),
+                true,
+            )
+        } else {
+            (
+                state.primary.clone().expect("termination was just claimed"),
+                false,
+            )
         }
-        (slot.clone().expect("termination was just claimed"), false)
     }
 
     pub fn termination(&self) -> Option<RunTermination> {
         self.termination
             .lock()
             .expect("termination lock poisoned")
+            .primary
             .clone()
     }
 
@@ -715,6 +744,81 @@ mod tests {
         cancelled.cancel();
         cancelled.record_error(Error::Kernel("later".into()));
         assert_eq!(cancelled.termination_kind(), TERMINATION_CANCELLED);
+    }
+
+    #[test]
+    fn cancellation_check_and_claim_share_the_normal_close_lock() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let shared = Arc::new(shared());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (close_started_tx, close_started_rx) = mpsc::channel();
+        let (close_done_tx, close_done_rx) = mpsc::channel();
+
+        let cancel_shared = Arc::clone(&shared);
+        let cancel = std::thread::spawn(move || {
+            cancel_shared.cancel_with_hook(|| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let close_shared = Arc::clone(&shared);
+        let close = std::thread::spawn(move || {
+            close_started_tx.send(()).unwrap();
+            close_shared.begin_normal_close();
+            close_done_tx.send(()).unwrap();
+        });
+        close_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            close_done_rx
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
+            "normal close must wait for the cancellation check/claim critical section"
+        );
+
+        release_tx.send(()).unwrap();
+        cancel.join().unwrap();
+        close.join().unwrap();
+        assert_eq!(shared.termination(), Some(RunTermination::Cancelled));
+        assert_eq!(shared.end_run_termination(), RunTermination::Cancelled);
+        assert!(matches!(
+            shared.termination_result(),
+            Some(Err(Error::Cancelled))
+        ));
+    }
+
+    #[test]
+    fn normal_close_reservation_rejects_later_cancellation() {
+        let shared = shared();
+        shared.begin_normal_close();
+        shared.cancel_with_hook(|| panic!("late cancellation passed the normal-close check"));
+
+        assert!(!shared.is_cancelled());
+        assert!(shared.termination().is_none());
+        assert_eq!(shared.end_run_termination(), RunTermination::Normal);
+        shared.claim_termination(RunTermination::Normal);
+        assert_eq!(shared.termination_result(), Some(Ok(())));
+    }
+
+    #[test]
+    fn cancellation_before_normal_close_reservation_wins() {
+        let shared = shared();
+        shared.cancel();
+        shared.begin_normal_close();
+        shared.claim_termination(RunTermination::Normal);
+
+        assert_eq!(shared.termination(), Some(RunTermination::Cancelled));
+        assert_eq!(shared.end_run_termination(), RunTermination::Cancelled);
+        assert!(matches!(
+            shared.termination_result(),
+            Some(Err(Error::Cancelled))
+        ));
     }
 
     #[test]

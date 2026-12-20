@@ -66,6 +66,7 @@ static END_RUN_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static END_RUN_GATE: OnceLock<Gate> = OnceLock::new();
 static END_RUN_SNAPSHOT_GATE: OnceLock<Gate> = OnceLock::new();
 static END_RUN_SNAPSHOTS: Mutex<Vec<(String, RunTermination, i32)>> = Mutex::new(Vec::new());
+static PROCESS_GATE: OnceLock<Gate> = OnceLock::new();
 static SHUTDOWN_GATE: OnceLock<Gate> = OnceLock::new();
 
 fn shutdown_gate() -> &'static Gate {
@@ -78,6 +79,10 @@ fn end_run_gate() -> &'static Gate {
 
 fn end_run_snapshot_gate() -> &'static Gate {
     END_RUN_SNAPSHOT_GATE.get_or_init(Gate::new)
+}
+
+fn process_gate() -> &'static Gate {
+    PROCESS_GATE.get_or_init(Gate::new)
 }
 
 fn record_end_run_snapshot(context: &KernelCtx, termination: RunTermination) {
@@ -133,6 +138,26 @@ impl Kernel for EndRunSnapshotSink {
     }
 
     fn process(&mut self, _context: &mut KernelCtx) -> Result<()> {
+        Ok(())
+    }
+
+    fn end_run(&mut self, context: &mut KernelCtx, termination: RunTermination) -> Result<()> {
+        record_end_run_snapshot(context, termination);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CancelBeforeCloseSource;
+
+impl Kernel for CancelBeforeCloseSource {
+    fn get_contract(contract: &mut KernelContract) {
+        contract.output_any(0);
+    }
+
+    fn process(&mut self, context: &mut KernelCtx) -> Result<()> {
+        process_gate().enter_and_wait();
+        context.source_done();
         Ok(())
     }
 
@@ -283,6 +308,7 @@ fn register_test_items() {
         register_kernel::<BlockingShutdownSource>("TerminationBlockingShutdownSource").unwrap();
         register_kernel::<EndRunSnapshotSource>("TerminationEndRunSnapshotSource").unwrap();
         register_kernel::<EndRunSnapshotSink>("TerminationEndRunSnapshotSink").unwrap();
+        register_kernel::<CancelBeforeCloseSource>("TerminationCancelBeforeCloseSource").unwrap();
     });
 }
 
@@ -463,6 +489,68 @@ fn normal_termination_wins_over_cancel_from_end_run() {
     assert!(matches!(
         output.try_next_status().unwrap(),
         PollerStatus::Closed
+    ));
+}
+
+#[test]
+fn normal_close_reservation_rejects_cancellation_during_end_run() {
+    let _guard = test_lock();
+    register_test_items();
+    end_run_snapshot_gate().reset();
+    END_RUN_SNAPSHOTS.lock().unwrap().clear();
+    let graph = Graph::from_yaml(
+        r#"
+executors: [{name: pool, type: ThreadPoolExecutor, num_threads: 1}]
+nodes:
+  - {name: source, kernel: TerminationEndRunSnapshotSource, executor: pool, output_ports: [out]}
+  - {name: sink, kernel: TerminationEndRunSnapshotSink, executor: pool, input_ports: [out]}
+input_ports: []
+output_ports: []
+"#,
+    )
+    .unwrap();
+
+    graph.start().unwrap();
+    assert!(end_run_snapshot_gate().wait_until_entered(Duration::from_secs(2)));
+    graph.cancel();
+    end_run_snapshot_gate().release();
+
+    graph.wait_done_timeout(Duration::from_secs(2)).unwrap();
+    assert_end_run_snapshots(RunTermination::Normal);
+    assert!(matches!(graph.termination(), Some(RunTermination::Normal)));
+}
+
+#[test]
+fn cancellation_before_normal_close_reservation_wins_end_run_snapshot() {
+    let _guard = test_lock();
+    register_test_items();
+    process_gate().reset();
+    END_RUN_SNAPSHOTS.lock().unwrap().clear();
+    let graph = Graph::from_yaml(
+        r#"
+executors: [{name: pool, type: ThreadPoolExecutor, num_threads: 1}]
+nodes:
+  - {name: source, kernel: TerminationCancelBeforeCloseSource, executor: pool, output_ports: [out]}
+  - {name: sink, kernel: TerminationEndRunSnapshotSink, executor: pool, input_ports: [out]}
+input_ports: []
+output_ports: []
+"#,
+    )
+    .unwrap();
+
+    graph.start().unwrap();
+    assert!(process_gate().wait_until_entered(Duration::from_secs(2)));
+    graph.cancel();
+    process_gate().release();
+
+    assert!(matches!(
+        graph.wait_done_timeout(Duration::from_secs(2)),
+        Err(Error::Cancelled)
+    ));
+    assert_end_run_snapshots(RunTermination::Cancelled);
+    assert!(matches!(
+        graph.termination(),
+        Some(RunTermination::Cancelled)
     ));
 }
 
