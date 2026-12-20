@@ -4,14 +4,18 @@
 // operator new override injects host allocation failures without adding
 // production test hooks.
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "lmflow/vulkan.hpp"
@@ -81,6 +85,12 @@ struct Counts {
 
 Counts g_counts;
 
+std::mutex g_submit_gate_mutex;
+std::condition_variable g_submit_gate_cv;
+bool g_submit_gate_entered = false;
+bool g_submit_gate_released = false;
+thread_local bool g_submit_gate_active = false;
+
 void ResetCounts() { g_counts = Counts{}; }
 
 struct ScaleParams {
@@ -126,10 +136,32 @@ void *operator new(std::size_t size) {
 
 void *operator new[](std::size_t size) { return ::operator new(size); }
 
+void *operator new(std::size_t size, const std::nothrow_t &) noexcept {
+  try {
+    return ::operator new(size);
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+void *operator new[](std::size_t size, const std::nothrow_t &) noexcept {
+  try {
+    return ::operator new[](size);
+  } catch (...) {
+    return nullptr;
+  }
+}
+
 void operator delete(void *ptr) noexcept { std::free(ptr); }
 void operator delete[](void *ptr) noexcept { std::free(ptr); }
 void operator delete(void *ptr, std::size_t) noexcept { std::free(ptr); }
 void operator delete[](void *ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete(void *ptr, const std::nothrow_t &) noexcept {
+  std::free(ptr);
+}
+void operator delete[](void *ptr, const std::nothrow_t &) noexcept {
+  std::free(ptr);
+}
 
 extern "C" {
 
@@ -443,6 +475,12 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkQueueSubmit(VkQueue queue,
                                                     const VkSubmitInfo *submits,
                                                     VkFence fence) {
   ++g_counts.submit;
+  if (g_submit_gate_active) {
+    std::unique_lock<std::mutex> lock(g_submit_gate_mutex);
+    g_submit_gate_entered = true;
+    g_submit_gate_cv.notify_all();
+    g_submit_gate_cv.wait(lock, [] { return g_submit_gate_released; });
+  }
   if (g_fail == FailPoint::kSubmit)
     return VK_ERROR_OUT_OF_HOST_MEMORY;
   return __real_vkQueueSubmit(queue, submit_count, submits, fence);
@@ -723,6 +761,87 @@ int TestEnqueueFailures(const std::shared_ptr<lmflow::vk::Context> &context) {
   return EXIT_SUCCESS;
 }
 
+int TestProgramCacheEnqueueClearCriticalSection(
+    const std::shared_ptr<lmflow::vk::Context> &context) {
+  constexpr size_t words = sizeof(kScaleSpv) / sizeof(kScaleSpv[0]);
+  static_cast<void>(context->ClearProgramCache());
+  const int64_t shape[] = {4};
+  lmflow::vk::Image input =
+      lmflow::vk::Image::Allocate(context, LMFLOW_DTYPE_F32, 1, shape);
+  const ScaleParams params{2.0f, 4};
+
+  {
+    std::lock_guard<std::mutex> guard(g_submit_gate_mutex);
+    g_submit_gate_entered = false;
+    g_submit_gate_released = false;
+  }
+
+  std::exception_ptr enqueue_error;
+  std::exception_ptr clear_error;
+  std::thread enqueue_thread([&] {
+    g_submit_gate_active = true;
+    try {
+      auto output = lmflow::vk::EnqueueUnary(input, kScaleSpv, words, "main",
+                                             &params, sizeof(params));
+      if (!output.valid())
+        throw std::runtime_error("invalid enqueue output");
+    } catch (...) {
+      enqueue_error = std::current_exception();
+    }
+    g_submit_gate_active = false;
+  });
+
+  bool entered = false;
+  {
+    std::unique_lock<std::mutex> lock(g_submit_gate_mutex);
+    entered = g_submit_gate_cv.wait_for(lock, std::chrono::seconds(5),
+                                        [] { return g_submit_gate_entered; });
+  }
+
+  std::promise<void> clear_started;
+  auto clear_started_future = clear_started.get_future();
+  std::promise<void> clear_done;
+  auto clear_future = clear_done.get_future();
+  std::thread clear_thread([&] {
+    clear_started.set_value();
+    try {
+      static_cast<void>(context->ClearProgramCache());
+    } catch (...) {
+      clear_error = std::current_exception();
+    }
+    clear_done.set_value();
+  });
+
+  const auto clear_started_status =
+      clear_started_future.wait_for(std::chrono::seconds(5));
+
+  // Enqueue is blocked inside vkQueueSubmit while holding submit_mutex_.
+  // Clear must not be able to finish in that state.
+  const auto clear_status =
+      clear_future.wait_for(std::chrono::milliseconds(1000));
+
+  {
+    std::lock_guard<std::mutex> guard(g_submit_gate_mutex);
+    g_submit_gate_released = true;
+  }
+  g_submit_gate_cv.notify_all();
+  enqueue_thread.join();
+  clear_thread.join();
+
+  CHECK(entered);
+  CHECK(clear_started_status == std::future_status::ready);
+  CHECK(clear_status == std::future_status::timeout);
+  CHECK(!enqueue_error);
+  CHECK(!clear_error);
+  CHECK(clear_future.wait_for(std::chrono::seconds(0)) ==
+        std::future_status::ready);
+
+  auto output = lmflow::vk::EnqueueUnary(input, kScaleSpv, words, "main",
+                                         &params, sizeof(params));
+  CHECK(output.valid());
+  return EXIT_SUCCESS;
+}
+
 int TestRetirementFailures(
     const std::shared_ptr<lmflow::vk::Context> &context) {
   lmflow::vk::Context::BufferSlot slot;
@@ -818,6 +937,7 @@ int main() {
   CHECK(TestMappedFailures(context) == EXIT_SUCCESS);
   CHECK(TestDownloadMappedAllocationFailure(context) == EXIT_SUCCESS);
   CHECK(TestEnqueueFailures(context) == EXIT_SUCCESS);
+  CHECK(TestProgramCacheEnqueueClearCriticalSection(context) == EXIT_SUCCESS);
   CHECK(TestRetirementFailures(context) == EXIT_SUCCESS);
   std::puts("vulkan exception safety: ok");
   return EXIT_SUCCESS;

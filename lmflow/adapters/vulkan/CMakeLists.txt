@@ -40,7 +40,7 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
    AND NOT LMFLOW_BUILD_PYTHON
    AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
   add_executable(lmflow_vulkan_test tests/vulkan_test.cc)
-  target_link_libraries(lmflow_vulkan_test PRIVATE lmflow::vulkan Threads::Threads)
+  target_link_libraries(lmflow_vulkan_test PRIVATE lmflow::vulkan)
   add_dependencies(lmflow_vulkan_test flow_engine)
   add_test(NAME lmflow_vulkan_test COMMAND lmflow_vulkan_test)
 
@@ -141,7 +141,8 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
     add_executable(lmflow_vulkan_exception_test tests/exception_test.cc)
     target_include_directories(lmflow_vulkan_exception_test PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/tests")
-    target_link_libraries(lmflow_vulkan_exception_test PRIVATE lmflow::vulkan)
+    target_link_libraries(lmflow_vulkan_exception_test
+      PRIVATE lmflow::vulkan Threads::Threads)
     add_dependencies(lmflow_vulkan_exception_test flow_engine)
     target_link_options(lmflow_vulkan_exception_test PRIVATE
       "LINKER:--wrap=vkCreateShaderModule"
