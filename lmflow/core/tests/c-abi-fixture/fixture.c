@@ -16,6 +16,8 @@ static size_t fixture_event_count;
 static int fixture_initialized;
 static int fixture_shutdown;
 static int fixture_destroyed;
+static int64_t fixture_process_call_timestamp;
+static int64_t fixture_process_input_timestamp;
 
 static void event(int64_t code) {
   if (fixture_event_count < sizeof(fixture_events) / sizeof(fixture_events[0])) {
@@ -29,6 +31,8 @@ static void *fixture_create(void *factory) {
   fixture_shutdown = 0;
   fixture_destroyed = 0;
   fixture_event_count = 0;
+  fixture_process_call_timestamp = LMFLOW_TS_UNSET;
+  fixture_process_input_timestamp = LMFLOW_TS_UNSET;
   return calloc(1, sizeof(int));
 }
 
@@ -54,6 +58,8 @@ static LMFlowStatus fixture_begin(void *self, LMFlowContext *ctx) {
 
 static LMFlowStatus fixture_process(void *self, LMFlowContext *ctx) {
   (void)self;
+  fixture_process_call_timestamp = lmflow_ctx_input_timestamp(ctx);
+  fixture_process_input_timestamp = lmflow_ctx_input(ctx, 0).timestamp;
   event(3);
   lmflow_ctx_emit(ctx, 0, lmflow_packet_from_i64(13, LMFLOW_TS_UNSET));
   lmflow_ctx_source_done(ctx);
@@ -63,8 +69,8 @@ static LMFlowStatus fixture_process(void *self, LMFlowContext *ctx) {
 static LMFlowStatus fixture_end(void *self, LMFlowContext *ctx, uint32_t kind,
                                 const char *error) {
   (void)self;
-  (void)ctx;
   event(4);
+  lmflow_ctx_emit(ctx, 0, lmflow_packet_from_i64(15, LMFLOW_TS_POST_STREAM));
   if (kind == LMFLOW_TERMINATION_ERROR) {
     if (error == NULL || strcmp(error, "primary failure") != 0) return LMFLOW_ERR_KERNEL;
   } else if (error != NULL) {
@@ -106,6 +112,12 @@ void lmflow_c_fixture_events(int64_t *out, size_t capacity, size_t *count) {
   size_t n = fixture_event_count < capacity ? fixture_event_count : capacity;
   if (out != NULL) memcpy(out, fixture_events, n * sizeof(fixture_events[0]));
   *count = n;
+}
+
+void lmflow_c_fixture_process_timestamps(int64_t *call_timestamp,
+                                            int64_t *input_timestamp) {
+  *call_timestamp = fixture_process_call_timestamp;
+  *input_timestamp = fixture_process_input_timestamp;
 }
 
 int lmflow_c_fixture_instance_counts(int *initialized, int *shutdown, int *destroyed) {
@@ -157,6 +169,9 @@ LMFlowStatus lmflow_c_fixture_self_test(void) {
   CHECK(lmflow_kernel_runner_end_run(runner, LMFLOW_TERMINATION_NORMAL, NULL) == LMFLOW_OK);
   CHECK(lmflow_kernel_runner_termination(runner, &kind, &error) == LMFLOW_OK);
   CHECK(kind == LMFLOW_TERMINATION_ERROR);
+  CHECK(lmflow_kernel_runner_try_next(runner, 0, &packet) == LMFLOW_OK);
+  CHECK(lmflow_packet_as_i64(&packet, &value) && value == 15);
+  lmflow_packet_drop(&packet);
 
   CHECK(lmflow_kernel_runner_begin_run(runner) == LMFLOW_OK);
   CHECK(lmflow_kernel_runner_termination(runner, &kind, &error) == LMFLOW_ERR_WOULD_BLOCK);
@@ -166,6 +181,9 @@ LMFlowStatus lmflow_c_fixture_self_test(void) {
   CHECK(lmflow_kernel_runner_end_run(runner, LMFLOW_TERMINATION_CANCELLED, NULL) == LMFLOW_OK);
   CHECK(lmflow_kernel_runner_termination(runner, &kind, &error) == LMFLOW_OK);
   CHECK(kind == LMFLOW_TERMINATION_CANCELLED);
+  CHECK(lmflow_kernel_runner_try_next(runner, 0, &packet) == LMFLOW_OK);
+  CHECK(lmflow_packet_as_i64(&packet, &value) && value == 15);
+  lmflow_packet_drop(&packet);
   CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_ERR_KERNEL);
   CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_ERR_KERNEL);
   report = lmflow_kernel_runner_cleanup_report_json(runner);
@@ -195,9 +213,12 @@ static int packet_is_empty(const LMFlowPacket *packet) {
 
 typedef struct {
   LMFlowPacket *packet;
+  LMFlowKernelRunner *runner;
   int calls;
   int saw_empty;
   int reentered;
+  int runner_reentered;
+  LMFlowStatus runner_status;
 } ExternalDropState;
 
 static ExternalDropState *external_drop_state;
@@ -205,10 +226,17 @@ static ExternalDropState *external_drop_state;
 static void external_drop_reentrant(void *payload) {
   ExternalDropState *state = external_drop_state;
   ++state->calls;
-  state->saw_empty = packet_is_empty(state->packet);
+  state->saw_empty = state->packet != NULL && packet_is_empty(state->packet);
   if (state->saw_empty) {
     state->reentered = 1;
     lmflow_packet_drop(state->packet);
+  }
+  if (state->runner != NULL) {
+    uint32_t kind = 99;
+    const char *error = NULL;
+    state->runner_status = lmflow_kernel_runner_termination(
+        state->runner, &kind, &error);
+    state->runner_reentered = 1;
   }
   free(payload);
 }
@@ -301,6 +329,527 @@ LMFlowStatus lmflow_c_fixture_packet_drop_adopted_reentrant_test(void) {
   return LMFLOW_OK;
 
 fail:
+  return LMFLOW_ERR_KERNEL;
+}
+
+static int last_error_contains(const char *needle) {
+  const char *error = lmflow_last_error();
+  return error != NULL && strstr(error, needle) != NULL;
+}
+
+LMFlowStatus lmflow_c_fixture_packet_accessor_null_test(void) {
+  LMFlowPacket packet = lmflow_packet_from_bytes("abc", 3, 0);
+  const void *data = (const void *)1;
+  size_t len = 99;
+  int64_t integer = 77;
+  double real = 1.25;
+  bool boolean = true;
+  const char *text = (const char *)1;
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  CHECK(!lmflow_packet_as_bytes(NULL, &data, &len));
+  CHECK(data == (const void *)1 && len == 99);
+  CHECK(last_error_contains("pkt is null"));
+  CHECK(!lmflow_packet_as_bytes(&packet, NULL, &len));
+  CHECK(len == 99 && last_error_contains("non-null"));
+  CHECK(!lmflow_packet_as_bytes(&packet, &data, NULL));
+  CHECK(data == (const void *)1 && last_error_contains("non-null"));
+
+  CHECK(!lmflow_packet_as_i64(NULL, &integer));
+  CHECK(integer == 77 && last_error_contains("pkt is null"));
+  CHECK(!lmflow_packet_as_i64(&packet, NULL));
+  CHECK(last_error_contains("out is null"));
+  CHECK(!lmflow_packet_as_f64(NULL, &real));
+  CHECK(real == 1.25 && last_error_contains("pkt is null"));
+  CHECK(!lmflow_packet_as_f64(&packet, NULL));
+  CHECK(last_error_contains("out is null"));
+  CHECK(!lmflow_packet_as_bool(NULL, &boolean));
+  CHECK(boolean && last_error_contains("pkt is null"));
+  CHECK(!lmflow_packet_as_bool(&packet, NULL));
+  CHECK(last_error_contains("out is null"));
+  CHECK(!lmflow_packet_as_str(NULL, &text));
+  CHECK(text == (const char *)1 && last_error_contains("pkt is null"));
+  CHECK(!lmflow_packet_as_str(&packet, NULL));
+  CHECK(last_error_contains("out is null"));
+
+  CHECK(lmflow_packet_as_bytes(&packet, &data, &len));
+  CHECK(len == 3 && memcmp(data, "abc", 3) == 0);
+  lmflow_packet_drop(&packet);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  lmflow_packet_drop(&packet);
+  return LMFLOW_ERR_KERNEL;
+}
+
+LMFlowStatus lmflow_c_fixture_packet_mutable_bytes_null_test(void) {
+  const unsigned char bytes[3] = {1, 2, 3};
+  LMFlowPacket packet = lmflow_packet_from_bytes(bytes, sizeof(bytes), 0);
+  LMFlowPacket shared = lmflow_packet_clone(&packet);
+  void *original_payload = packet.payload;
+  void *shared_payload = shared.payload;
+  void *data = (void *)1;
+  size_t len = 99;
+  const void *readback = NULL;
+  size_t readback_len = 0;
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  CHECK(shared.owner != NULL);
+  CHECK(lmflow_packet_make_mutable_bytes(&shared, NULL, &len) ==
+        LMFLOW_ERR_INVALID_ARG);
+  CHECK(len == 99 && last_error_contains("non-null"));
+  CHECK(shared.owner != NULL && shared.payload == shared_payload);
+  CHECK(lmflow_packet_make_mutable_bytes(&shared, &data, NULL) ==
+        LMFLOW_ERR_INVALID_ARG);
+  CHECK(data == (void *)1 && last_error_contains("non-null"));
+  CHECK(shared.owner != NULL && shared.payload == shared_payload);
+  CHECK(lmflow_packet_make_mutable_bytes(&shared, NULL, NULL) ==
+        LMFLOW_ERR_INVALID_ARG);
+  CHECK(shared.owner != NULL && shared.payload == shared_payload);
+  CHECK(lmflow_packet_as_bytes(&shared, &readback, &readback_len));
+  CHECK(readback_len == sizeof(bytes) &&
+        memcmp(readback, bytes, sizeof(bytes)) == 0);
+
+  CHECK(lmflow_packet_make_mutable_bytes(&shared, &data, &len) == LMFLOW_OK);
+  CHECK(len == sizeof(bytes));
+  ((unsigned char *)data)[0] = 9;
+  CHECK(lmflow_packet_as_bytes(&packet, &readback, &readback_len));
+  CHECK(readback_len == sizeof(bytes) &&
+        memcmp(readback, bytes, sizeof(bytes)) == 0);
+  CHECK(((const unsigned char *)readback)[0] == 1);
+  CHECK(packet.payload == original_payload);
+
+  lmflow_packet_drop(&shared);
+  lmflow_packet_drop(&packet);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  lmflow_packet_drop(&shared);
+  lmflow_packet_drop(&packet);
+  return LMFLOW_ERR_KERNEL;
+}
+
+LMFlowStatus lmflow_c_fixture_packet_mutable_buffer_reentrant_test(void) {
+  LMFlowPacket packet = {0};
+  LMFlowPacket scalar = lmflow_packet_from_i64(42, 7);
+  LMFlowBuffer buffer = {0};
+  LMFlowBuffer out = {0};
+  AdoptedReleaseState state = {0};
+  void *data = NULL;
+  size_t len = 0;
+  int64_t value = 0;
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  state.packet = &packet;
+  buffer.data = state.bytes;
+  buffer.ndim = 1;
+  buffer.shape[0] = 4;
+  buffer.strides[0] = 1;
+  buffer.dtype = LMFLOW_DTYPE_U8;
+  buffer.device = LMFLOW_DEVICE_CPU;
+  buffer.flags = LMFLOW_BUF_FLAG_READONLY;
+  packet = lmflow_packet_adopt_buffer(&buffer, 123, adopted_release_reentrant, &state);
+  CHECK(packet.owner != NULL);
+  CHECK(lmflow_packet_make_mutable_buffer(&packet, &out) == LMFLOW_OK);
+  CHECK(state.calls == 1 && state.saw_empty && state.reentered);
+  CHECK(packet.owner != NULL && !packet_is_empty(&packet));
+  CHECK(out.data != state.bytes && (out.flags & LMFLOW_BUF_FLAG_READONLY) == 0);
+  ((unsigned char *)out.data)[0] = 9;
+  lmflow_packet_drop(&packet);
+  CHECK(state.calls == 1);
+
+  CHECK(lmflow_packet_make_mutable_buffer(&scalar, &out) ==
+        LMFLOW_ERR_INVALID_ARG);
+  CHECK(scalar.owner != NULL);
+  CHECK(lmflow_packet_as_i64(&scalar, &value) && value == 42);
+  CHECK(last_error_contains("not an LMFlowBuffer"));
+  CHECK(lmflow_packet_make_mutable_bytes(&scalar, &data, &len) ==
+        LMFLOW_ERR_INVALID_ARG);
+  CHECK(scalar.owner != NULL && data == NULL && len == 0);
+  CHECK(lmflow_packet_as_i64(&scalar, &value) && value == 42);
+  lmflow_packet_drop(&scalar);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  lmflow_packet_drop(&packet);
+  lmflow_packet_drop(&scalar);
+  return LMFLOW_ERR_KERNEL;
+}
+
+LMFlowStatus lmflow_c_fixture_packet_clone_empty_test(void) {
+  LMFlowPacket empty = {0};
+  LMFlowPacket clone;
+  int foreign_payload = 0;
+  LMFlowPacket foreign = {0};
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  empty.timestamp = 123;
+  clone = lmflow_packet_clone(&empty);
+  CHECK(clone.timestamp == 123 && clone.payload == NULL &&
+        clone.owner == NULL && clone.drop_fn == NULL);
+  lmflow_packet_drop(&clone);
+  CHECK(packet_is_empty(&clone));
+
+  foreign.payload = &foreign_payload;
+  foreign.type_id = LMFLOW_TYPE_I64;
+  foreign.timestamp = 456;
+  clone = lmflow_packet_clone(&foreign);
+  CHECK(packet_is_empty(&clone));
+  CHECK(last_error_contains("structurally empty"));
+  CHECK(foreign.payload == &foreign_payload && foreign.timestamp == 456);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  return LMFLOW_ERR_KERNEL;
+}
+
+static void make_external_packet(LMFlowPacket *packet, ExternalDropState *state,
+                                 int value) {
+  int *payload = malloc(sizeof(*payload));
+  state->packet = NULL;
+  if (payload == NULL) {
+    *packet = lmflow_packet_from_i64(0, LMFLOW_TS_UNSET);
+    return;
+  }
+  *payload = value;
+  packet->payload = payload;
+  packet->type_id = 42;
+  packet->timestamp = LMFLOW_TS_UNSET;
+  packet->owner = NULL;
+  packet->drop_fn = external_drop_reentrant;
+  state->packet = packet;
+}
+
+LMFlowStatus lmflow_c_fixture_runner_side_packet_reentrant_test(void) {
+  LMFlowKernelRunner *runner = NULL;
+  LMFlowPacket old = {0};
+  LMFlowPacket replacement = {0};
+  ExternalDropState state = {0};
+  int old_transferred = 0;
+  int replacement_transferred = 0;
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  external_drop_state = &state;
+  CHECK(lmflow_c_fixture_register("c-fixture-side-reentrant") == LMFLOW_OK);
+  runner = lmflow_kernel_runner_new("c-fixture-side-reentrant", 0, 1);
+  CHECK(runner != NULL);
+  make_external_packet(&old, &state, 1);
+  old.timestamp = 0;
+  state.packet = NULL;
+  state.runner = runner;
+  CHECK(lmflow_kernel_runner_set_side_packet(runner, "replace", old) == LMFLOW_OK);
+  old_transferred = 1;
+  replacement = lmflow_packet_from_i64(2, 0);
+  CHECK(lmflow_kernel_runner_set_side_packet(runner, "replace", replacement) ==
+        LMFLOW_OK);
+  replacement_transferred = 1;
+  CHECK(state.calls == 1 && state.runner_reentered);
+  CHECK(state.runner_status == LMFLOW_ERR_WOULD_BLOCK);
+
+  lmflow_kernel_runner_free(runner);
+  runner = NULL;
+  external_drop_state = NULL;
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  if (!old_transferred) lmflow_packet_drop(&old);
+  if (!replacement_transferred) lmflow_packet_drop(&replacement);
+  if (runner != NULL) lmflow_kernel_runner_free(runner);
+  external_drop_state = NULL;
+  return LMFLOW_ERR_KERNEL;
+}
+
+LMFlowStatus lmflow_c_fixture_runner_pending_and_post_shutdown_test(void) {
+  LMFlowKernelRunner *runner = NULL;
+  ExternalDropState state = {0};
+  LMFlowPacket packet = {0};
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  external_drop_state = &state;
+  CHECK(lmflow_c_fixture_register("c-fixture-pending-shutdown") == LMFLOW_OK);
+  runner = lmflow_kernel_runner_new("c-fixture-pending-shutdown", 1, 1);
+  CHECK(runner != NULL);
+  make_external_packet(&packet, &state, 1);
+  CHECK(lmflow_kernel_runner_add_input(runner, 0, packet) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_OK);
+  CHECK(state.calls == 1);
+  lmflow_kernel_runner_free(runner);
+  runner = NULL;
+
+  CHECK(lmflow_c_fixture_register("c-fixture-post-shutdown") == LMFLOW_OK);
+  runner = lmflow_kernel_runner_new("c-fixture-post-shutdown", 1, 1);
+  CHECK(runner != NULL);
+  CHECK(lmflow_kernel_runner_initialize(runner) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_ERR_KERNEL);
+
+  memset(&state, 0, sizeof(state));
+  make_external_packet(&packet, &state, 2);
+  CHECK(lmflow_kernel_runner_add_input(runner, 0, packet) == LMFLOW_ERR_STATE);
+  CHECK(state.calls == 1);
+  memset(&state, 0, sizeof(state));
+  make_external_packet(&packet, &state, 3);
+  CHECK(lmflow_kernel_runner_set_side_packet(runner, "late", packet) ==
+        LMFLOW_ERR_STATE);
+  CHECK(state.calls == 1);
+  CHECK(lmflow_kernel_runner_set_options_json(runner, "{}") == LMFLOW_ERR_STATE);
+  CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_ERR_KERNEL);
+
+  lmflow_kernel_runner_free(runner);
+  runner = NULL;
+  external_drop_state = NULL;
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  if (runner != NULL) lmflow_kernel_runner_free(runner);
+  external_drop_state = NULL;
+  return LMFLOW_ERR_KERNEL;
+}
+
+static int fixture_events_contain(int64_t code) {
+  int64_t events[64];
+  size_t count = 0;
+  size_t i;
+  lmflow_c_fixture_events(events, 64, &count);
+  for (i = 0; i < count; ++i) {
+    if (events[i] == code) return 1;
+  }
+  return 0;
+}
+
+LMFlowStatus lmflow_c_fixture_runner_timestamp_test(void) {
+  const int64_t invalid_calls[] = {
+      LMFLOW_TS_UNSET, LMFLOW_TS_UNSTARTED, LMFLOW_TS_ONE_OVER_POST_STREAM,
+      LMFLOW_TS_DONE};
+  const int64_t invalid_packets[] = {
+      LMFLOW_TS_UNSTARTED, LMFLOW_TS_ONE_OVER_POST_STREAM, LMFLOW_TS_DONE};
+  const int64_t valid_calls[] = {
+      LMFLOW_TS_PRE_STREAM, LMFLOW_TS_MIN, 0, LMFLOW_TS_MAX, LMFLOW_TS_POST_STREAM};
+  size_t i;
+  LMFlowKernelRunner *runner = NULL;
+  LMFlowPacket packet;
+  int64_t call_timestamp = 0;
+  int64_t input_timestamp = 0;
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  CHECK(lmflow_c_fixture_register("c-fixture-timestamps") == LMFLOW_OK);
+  for (i = 0; i < sizeof(invalid_calls) / sizeof(invalid_calls[0]); ++i) {
+    runner = lmflow_kernel_runner_new("c-fixture-timestamps", 1, 1);
+    CHECK(runner != NULL);
+    packet = lmflow_packet_from_i64(1, LMFLOW_TS_UNSET);
+    CHECK(lmflow_kernel_runner_add_input(runner, 0, packet) == LMFLOW_OK);
+    CHECK(lmflow_kernel_runner_process(runner, invalid_calls[i]) ==
+          LMFLOW_ERR_INVALID_ARG);
+    CHECK(!fixture_events_contain(3));
+    lmflow_kernel_runner_free(runner);
+    runner = NULL;
+  }
+
+  for (i = 0; i < sizeof(invalid_packets) / sizeof(invalid_packets[0]); ++i) {
+    runner = lmflow_kernel_runner_new("c-fixture-timestamps", 1, 1);
+    CHECK(runner != NULL);
+    packet = lmflow_packet_from_i64(1, invalid_packets[i]);
+    CHECK(lmflow_kernel_runner_add_input(runner, 0, packet) == LMFLOW_OK);
+    CHECK(lmflow_kernel_runner_process(runner, 0) == LMFLOW_ERR_INVALID_ARG);
+    CHECK(!fixture_events_contain(3));
+    lmflow_kernel_runner_free(runner);
+    runner = NULL;
+  }
+
+  runner = lmflow_kernel_runner_new("c-fixture-timestamps", 1, 1);
+  CHECK(runner != NULL);
+  packet = (LMFlowPacket){0};
+  packet.timestamp = LMFLOW_TS_UNSTARTED;
+  CHECK(lmflow_kernel_runner_add_input(runner, 0, packet) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_process(runner, 0) == LMFLOW_ERR_INVALID_ARG);
+  CHECK(!fixture_events_contain(3));
+  lmflow_kernel_runner_free(runner);
+  runner = NULL;
+
+  for (i = 0; i < sizeof(valid_calls) / sizeof(valid_calls[0]); ++i) {
+    runner = lmflow_kernel_runner_new("c-fixture-timestamps", 1, 1);
+    CHECK(runner != NULL);
+    packet = lmflow_packet_from_i64(1, LMFLOW_TS_UNSET);
+    CHECK(lmflow_kernel_runner_add_input(runner, 0, packet) == LMFLOW_OK);
+    CHECK(lmflow_kernel_runner_process(runner, valid_calls[i]) == LMFLOW_OK);
+    lmflow_c_fixture_process_timestamps(&call_timestamp, &input_timestamp);
+    CHECK(call_timestamp == valid_calls[i]);
+    CHECK(input_timestamp == valid_calls[i]);
+    lmflow_kernel_runner_free(runner);
+    runner = NULL;
+  }
+
+  runner = lmflow_kernel_runner_new("c-fixture-timestamps", 1, 1);
+  CHECK(runner != NULL);
+  packet = lmflow_packet_from_i64(1, LMFLOW_TS_POST_STREAM);
+  CHECK(lmflow_kernel_runner_add_input(runner, 0, packet) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_process(runner, LMFLOW_TS_PRE_STREAM) == LMFLOW_OK);
+  lmflow_c_fixture_process_timestamps(&call_timestamp, &input_timestamp);
+  CHECK(call_timestamp == LMFLOW_TS_PRE_STREAM);
+  CHECK(input_timestamp == LMFLOW_TS_POST_STREAM);
+  lmflow_kernel_runner_free(runner);
+  runner = NULL;
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  if (runner != NULL) lmflow_kernel_runner_free(runner);
+  return LMFLOW_ERR_KERNEL;
+}
+
+static int lifecycle_initializes;
+static int lifecycle_shutdowns;
+static int lifecycle_destroys;
+static int lifecycle_fail_initialize;
+
+static void *lifecycle_create(void *factory) {
+  (void)factory;
+  lifecycle_initializes = 0;
+  lifecycle_shutdowns = 0;
+  lifecycle_destroys = 0;
+  return calloc(1, sizeof(int));
+}
+
+static void lifecycle_get_contract(void *factory, LMFlowContract *contract) {
+  (void)factory;
+  lmflow_contract_require_side_packet(contract, "required");
+}
+
+static LMFlowStatus lifecycle_initialize(void *self, LMFlowContext *ctx) {
+  (void)self;
+  ++lifecycle_initializes;
+  if (lifecycle_fail_initialize) {
+    lmflow_ctx_set_error(ctx, "lifecycle initialize failed");
+    return LMFLOW_ERR_KERNEL;
+  }
+  return LMFLOW_OK;
+}
+
+static LMFlowStatus lifecycle_process(void *self, LMFlowContext *ctx) {
+  (void)self;
+  (void)ctx;
+  return LMFLOW_OK;
+}
+
+static LMFlowStatus lifecycle_shutdown(void *self, LMFlowContext *ctx) {
+  (void)self;
+  (void)ctx;
+  ++lifecycle_shutdowns;
+  return LMFLOW_OK;
+}
+
+static void lifecycle_destroy(void *self) {
+  ++lifecycle_destroys;
+  free(self);
+}
+
+LMFlowStatus lmflow_c_fixture_register_lifecycle(const char *name,
+                                                 int fail_initialize) {
+  LMFlowKernelVTable table = {lifecycle_create, lifecycle_get_contract,
+                              lifecycle_initialize, NULL, lifecycle_process,
+                              NULL, lifecycle_shutdown, lifecycle_destroy};
+  lifecycle_fail_initialize = fail_initialize;
+  return lmflow_register_kernel_with_language(
+      name, &table, NULL, LMFLOW_KERNEL_LANGUAGE_C);
+}
+
+void lmflow_c_fixture_lifecycle_counts(int *initializes, int *shutdowns,
+                                       int *destroys) {
+  *initializes = lifecycle_initializes;
+  *shutdowns = lifecycle_shutdowns;
+  *destroys = lifecycle_destroys;
+}
+
+LMFlowStatus lmflow_c_fixture_runner_lifecycle_test(void) {
+  LMFlowKernelRunner *runner = NULL;
+  int initializes = 0;
+  int shutdowns = 0;
+  int destroys = 0;
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  CHECK(lmflow_c_fixture_register_lifecycle("c-fixture-lifecycle-skipped", 0) ==
+        LMFLOW_OK);
+  runner = lmflow_kernel_runner_new("c-fixture-lifecycle-skipped", 0, 0);
+  CHECK(runner != NULL);
+  lmflow_kernel_runner_free(runner);
+  runner = NULL;
+  lmflow_c_fixture_lifecycle_counts(&initializes, &shutdowns, &destroys);
+  CHECK(initializes == 0 && shutdowns == 0 && destroys == 1);
+
+  runner = lmflow_kernel_runner_new("c-fixture-lifecycle-skipped", 0, 0);
+  CHECK(runner != NULL);
+  CHECK(lmflow_kernel_runner_initialize(runner) == LMFLOW_ERR_INVALID_ARG);
+  lmflow_kernel_runner_free(runner);
+  runner = NULL;
+  lmflow_c_fixture_lifecycle_counts(&initializes, &shutdowns, &destroys);
+  CHECK(initializes == 0 && shutdowns == 0 && destroys == 1);
+
+  runner = lmflow_kernel_runner_new("c-fixture-lifecycle-skipped", 0, 0);
+  CHECK(runner != NULL);
+  CHECK(lmflow_kernel_runner_set_side_packet(
+            runner, "required", lmflow_packet_from_i64(1, 0)) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_initialize(runner) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_OK);
+  lmflow_kernel_runner_free(runner);
+  runner = NULL;
+  lmflow_c_fixture_lifecycle_counts(&initializes, &shutdowns, &destroys);
+  CHECK(initializes == 1 && shutdowns == 1 && destroys == 1);
+
+  CHECK(lmflow_c_fixture_register_lifecycle("c-fixture-lifecycle-failed", 1) ==
+        LMFLOW_OK);
+  runner = lmflow_kernel_runner_new("c-fixture-lifecycle-failed", 0, 0);
+  CHECK(runner != NULL);
+  CHECK(lmflow_kernel_runner_set_side_packet(
+            runner, "required", lmflow_packet_from_i64(1, 0)) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_initialize(runner) == LMFLOW_ERR_KERNEL);
+  CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_OK);
+  lmflow_kernel_runner_free(runner);
+  runner = NULL;
+  lmflow_c_fixture_lifecycle_counts(&initializes, &shutdowns, &destroys);
+  CHECK(initializes == 1 && shutdowns == 1 && destroys == 1);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  if (runner != NULL) lmflow_kernel_runner_free(runner);
   return LMFLOW_ERR_KERNEL;
 }
 

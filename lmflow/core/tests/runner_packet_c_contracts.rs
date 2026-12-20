@@ -1,0 +1,62 @@
+//! Native C ABI regressions for packet validation and KernelRunner contracts.
+
+use lmflow as _;
+use lmflow_c_abi_fixture as fixture;
+use std::sync::Mutex;
+
+// The fixture stores counters and callbacks in process-wide globals.
+static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn native_c_packet_read_accessors_reject_null_pointers() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(unsafe { fixture::packet_accessor_null_test() }, 0);
+}
+
+#[test]
+fn native_c_mutable_bytes_rejects_null_outputs_before_cow() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(unsafe { fixture::packet_mutable_bytes_null_test() }, 0);
+}
+
+#[test]
+fn native_c_mutable_buffer_detaches_before_adopted_release() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(
+        unsafe { fixture::packet_mutable_buffer_reentrant_test() },
+        0
+    );
+}
+
+#[test]
+fn native_c_clone_preserves_structurally_empty_packets() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(unsafe { fixture::packet_clone_empty_test() }, 0);
+}
+
+#[test]
+fn native_c_replacing_side_packet_allows_runner_reentry() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(unsafe { fixture::runner_side_packet_reentrant_test() }, 0);
+}
+
+#[test]
+fn native_c_shutdown_releases_pending_and_rejects_late_packets() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(
+        unsafe { fixture::runner_pending_and_post_shutdown_test() },
+        0
+    );
+}
+
+#[test]
+fn native_c_process_validates_raw_timestamps_before_callback() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(unsafe { fixture::runner_timestamp_test() }, 0);
+}
+
+#[test]
+fn native_c_shutdown_follows_initialize_attempt_exactly_once() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(unsafe { fixture::runner_lifecycle_test() }, 0);
+}

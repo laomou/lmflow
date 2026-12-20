@@ -16,10 +16,14 @@ use crate::runtime::GraphShared;
 use crate::status::{Error, Result};
 use crate::timestamp::Timestamp;
 
+/// Single-kernel test harness with the same explicit instance/run lifecycle as [`crate::graph::Graph`].
+///
+/// The host must externally serialize every operation on one runner, including destruction.
 pub struct KernelRunner {
     kernel: KernelInstance,
     contract: Contract,
     context: Context,
+    initialize_attempted: bool,
     initialized: bool,
     run_active: bool,
     shutdown: bool,
@@ -72,6 +76,7 @@ impl KernelRunner {
             kernel,
             contract,
             context,
+            initialize_attempted: false,
             initialized: false,
             run_active: false,
             shutdown: false,
@@ -94,7 +99,7 @@ impl KernelRunner {
     }
 
     pub fn set_options_json(&mut self, json: &str) -> Result<()> {
-        if self.initialized {
+        if self.shutdown || self.initialized {
             return Err(Error::State(
                 "kernel runner options must be set before initialize".into(),
             ));
@@ -105,17 +110,50 @@ impl KernelRunner {
         Ok(())
     }
 
+    /// Set or replace a side packet before successful initialization.
+    ///
+    /// Replacing a packet can drop its final reference. The C ABI defers that drop until its
+    /// mutable runner borrow has ended so a native release callback may reenter the runner.
     pub fn set_side_packet(&mut self, name: &str, packet: Packet) -> Result<()> {
+        let mut packet = Some(packet);
+        let replaced = self.set_side_packet_replacing(name, &mut packet)?;
+        drop(replaced);
+        Ok(())
+    }
+
+    /// Replace a side packet while leaving ownership of both the incoming and replaced packet in
+    /// the caller. The C ABI uses this to finish its mutable borrow before either packet is dropped:
+    /// a release callback may reenter the same runner through the C API.
+    pub(crate) fn set_side_packet_replacing(
+        &mut self,
+        name: &str,
+        packet: &mut Option<Packet>,
+    ) -> Result<Option<Packet>> {
+        self.ensure_accepting_packets()?;
         if self.initialized {
             return Err(Error::State(
                 "kernel runner side packets must be set before initialize".into(),
             ));
         }
-        Arc::make_mut(&mut self.context.side_packets).insert(name.into(), packet);
+        let packet = packet
+            .take()
+            .expect("set_side_packet_replacing requires an incoming packet");
+        Ok(Arc::make_mut(&mut self.context.side_packets).insert(name.into(), packet))
+    }
+
+    fn ensure_accepting_packets(&self) -> Result<()> {
+        if self.shutdown {
+            return Err(Error::State(
+                "kernel runner is shut down; build a new runner".into(),
+            ));
+        }
         Ok(())
     }
 
     /// Initialize instance-owned resources exactly once.
+    ///
+    /// A failed Initialize is still an attempted Initialize and therefore owes one Shutdown.
+    /// Missing required side packets fail before the attempt and owe no Shutdown.
     pub fn initialize(&mut self) -> Result<()> {
         if let Some(error) = &self.lifecycle_error {
             return Err(error.clone());
@@ -137,6 +175,7 @@ impl KernelRunner {
         }
         self.context.reset();
         self.context.input_ts = Timestamp::min();
+        self.initialize_attempted = true;
         let status = unsafe {
             self.kernel
                 .initialize(&mut self.context as *mut _ as *mut c_void)
@@ -145,7 +184,6 @@ impl KernelRunner {
             crate::invocation::finish(&mut self.context, &self.contract.output_types, status)
         {
             self.lifecycle_error = Some(error.clone());
-            self.initialized = true;
             self.pending_inputs.fill(None);
             let _ = self.shutdown();
             return Err(error);
@@ -191,8 +229,12 @@ impl KernelRunner {
     }
 
     /// Process inputs and move output into the queue without retaining a second packet reference.
+    ///
+    /// Input arity is validated before Initialize/BeginRun. Before Process, `timestamp` and the
+    /// effective timestamp of every present packet (UNSET inherits `timestamp`) must be legal
+    /// in-stream timestamps. Validation failures release the supplied inputs without calling the
+    /// kernel's Process callback.
     pub fn process(&mut self, inputs: Vec<Option<Packet>>, timestamp: Timestamp) -> Result<()> {
-        self.begin_run()?;
         if inputs.len() != self.context.inputs.len() {
             return Err(Error::InvalidArg(format!(
                 "kernel runner expected {} inputs, got {}",
@@ -200,6 +242,8 @@ impl KernelRunner {
                 inputs.len()
             )));
         }
+        self.begin_run()?;
+        Self::validate_process_timestamps(&inputs, timestamp)?;
         self.context.reset();
         self.context.inputs = inputs
             .into_iter()
@@ -233,7 +277,20 @@ impl KernelRunner {
         Ok(())
     }
 
+    /// Stage one input for the next Process call; rejected after Shutdown with [`Error::State`].
     pub fn add_input(&mut self, port: usize, packet: Packet) -> Result<()> {
+        let mut packet = Some(packet);
+        self.add_input_owned(port, &mut packet)
+    }
+
+    /// Stage an input without taking ownership until all validation has succeeded. The C ABI drops
+    /// any untaken packet only after releasing its mutable runner borrow.
+    pub(crate) fn add_input_owned(
+        &mut self,
+        port: usize,
+        packet: &mut Option<Packet>,
+    ) -> Result<()> {
+        self.ensure_accepting_packets()?;
         let slot = self
             .pending_inputs
             .get_mut(port)
@@ -243,10 +300,11 @@ impl KernelRunner {
                 "kernel runner input port {port} already has a packet for the next process call"
             )));
         }
-        *slot = Some(packet);
+        *slot = packet.take();
         Ok(())
     }
 
+    /// Process and clear all staged inputs using `timestamp` as the call timestamp.
     pub fn process_pending(&mut self, timestamp: Timestamp) -> Result<()> {
         let inputs = std::mem::take(&mut self.pending_inputs);
         let result = self.process(inputs, timestamp);
@@ -254,6 +312,9 @@ impl KernelRunner {
         result
     }
 
+    /// Pop the next queued output from Initialize, BeginRun, Process, or EndRun.
+    ///
+    /// Outputs remain queued across run boundaries. Output staged by Shutdown is discarded.
     pub fn try_output(&mut self, port: usize) -> Result<Option<Packet>> {
         self.outputs
             .get_mut(port)
@@ -297,33 +358,64 @@ impl KernelRunner {
     }
 
     /// Release instance-owned resources. Safe to call more than once.
+    ///
+    /// Pending inputs are cleared even when no run is active. Shutdown is invoked exactly once
+    /// if Initialize was attempted, including when that attempt failed.
     pub fn shutdown(&mut self) -> Result<CleanupReport> {
         if self.shutdown {
             return Ok(self.cleanup_report());
         }
+        self.pending_inputs.fill(None);
         if self.run_active {
             let _ = self.end_run(RunTermination::Normal);
         }
         self.context.reset();
         self.context.input_ts = Timestamp::done();
-        let status = unsafe {
-            self.kernel
-                .shutdown(&mut self.context as *mut _ as *mut c_void)
-        };
-        self.shutdown = true;
-        if let Err(error) =
-            crate::invocation::finish(&mut self.context, &self.contract.output_types, status)
-        {
-            self.context.shared.record_cleanup(
-                CleanupPhase::Shutdown,
-                Some("kernel_runner"),
-                self.kernel.kernel_name(),
-                error.clone(),
-            );
+        // Initialize may have failed after acquiring resources. That attempt still owes exactly
+        // one Shutdown, while a runner torn down before Initialize must not call it at all.
+        if self.initialize_attempted {
+            let status = unsafe {
+                self.kernel
+                    .shutdown(&mut self.context as *mut _ as *mut c_void)
+            };
+            if let Err(error) =
+                crate::invocation::finish(&mut self.context, &self.contract.output_types, status)
+            {
+                self.context.shared.record_cleanup(
+                    CleanupPhase::Shutdown,
+                    Some("kernel_runner"),
+                    self.kernel.kernel_name(),
+                    error.clone(),
+                );
+            }
         }
+        self.shutdown = true;
         // Shutdown ends the instance, not a run: its output cannot be published.
         self.context.discard_staging();
         Ok(self.cleanup_report())
+    }
+
+    fn validate_process_timestamps(inputs: &[Option<Packet>], timestamp: Timestamp) -> Result<()> {
+        if !timestamp.is_allowed_in_stream() {
+            return Err(Error::InvalidArg(format!(
+                "kernel runner process timestamp {timestamp} is not allowed in a stream"
+            )));
+        }
+        for (port, input) in inputs.iter().enumerate() {
+            if let Some(packet) = input {
+                let effective = if packet.timestamp() == Timestamp::unset() {
+                    timestamp
+                } else {
+                    packet.timestamp()
+                };
+                if !effective.is_allowed_in_stream() {
+                    return Err(Error::InvalidArg(format!(
+                        "kernel runner input port {port} timestamp {effective} is not allowed in a stream"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn enqueue_staging(&mut self) {

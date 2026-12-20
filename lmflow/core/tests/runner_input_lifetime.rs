@@ -32,8 +32,14 @@ impl Kernel for LifecycleOutput {
     fn initialize(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
         c.emit(0, Packet::from_i64(1).at(Timestamp(0)))
     }
+    fn begin_run(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+        c.emit(0, Packet::from_i64(2).at(Timestamp(1)))
+    }
     fn process(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
         c.forward(0, 0)
+    }
+    fn shutdown(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+        c.emit(0, Packet::from_i64(4).at(Timestamp(3)))
     }
     fn end_run(
         &mut self,
@@ -130,12 +136,18 @@ fn queue_only_outputs_cover_open_process_and_close_in_order() {
         .unwrap();
     runner.end_run(lmflow::RunTermination::Normal).unwrap();
     runner.end_run(lmflow::RunTermination::Normal).unwrap();
-    for value in 1..=3 {
+    // Queue the next BeginRun output before draining the previous run.
+    runner.begin_run().unwrap();
+    runner.shutdown().unwrap();
+    for value in [1, 2, 2, 3, 2, 3] {
         let packet = runner.try_output(0).unwrap().unwrap();
         assert_eq!(packet.as_i64(), Some(value));
         assert_eq!(packet.ref_count(), 1);
     }
-    assert!(runner.try_output(0).unwrap().is_none());
+    assert!(
+        runner.try_output(0).unwrap().is_none(),
+        "Shutdown staged output must be discarded"
+    );
 }
 
 #[test]

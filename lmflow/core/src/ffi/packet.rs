@@ -143,9 +143,14 @@ pub unsafe extern "C" fn lmflow_packet_clone(pkt: *const LMFlowPacket) -> LMFlow
         }
         let src = &*pkt;
         if src.owner.is_null() {
-            // 自建包尚未进入引擎,无引用计数可增 —— 不支持克隆
+            // A structurally empty packet owns no storage, so cloning it only
+            // copies the timestamp-bearing value. Non-empty foreign packets
+            // still have no engine reference count and cannot be cloned.
+            if src.payload.is_null() && src.drop_fn.is_none() {
+                return *src;
+            }
             last_error::set(
-                "lmflow_packet_clone can only be used on engine-held packets (owner non-null)",
+                "lmflow_packet_clone can only be used on engine-held packets (owner non-null) or structurally empty packets",
             );
             return LMFlowPacket::default();
         }
@@ -515,17 +520,23 @@ pub unsafe extern "C" fn lmflow_packet_as_bytes(
     data: *mut *const c_void,
     len: *mut usize,
 ) -> bool {
-    guard_val(false, || match peek_builtin(pkt) {
-        Some(Builtin::Bytes(v)) => {
-            if !data.is_null() {
-                *data = v.as_ptr() as *const c_void;
-            }
-            if !len.is_null() {
-                *len = v.len();
-            }
-            true
+    guard_val(false, || {
+        if pkt.is_null() {
+            last_error::set("lmflow_packet_as_bytes: pkt is null");
+            return false;
         }
-        _ => false,
+        if data.is_null() || len.is_null() {
+            last_error::set("lmflow_packet_as_bytes: data and len must be non-null");
+            return false;
+        }
+        match peek_builtin(pkt) {
+            Some(Builtin::Bytes(v)) => {
+                *data = v.as_ptr() as *const c_void;
+                *len = v.len();
+                true
+            }
+            _ => false,
+        }
     })
 }
 
@@ -533,14 +544,22 @@ macro_rules! as_scalar {
     ($name:ident, $variant:ident, $ty:ty) => {
         #[no_mangle]
         pub unsafe extern "C" fn $name(pkt: *const LMFlowPacket, out: *mut $ty) -> bool {
-            guard_val(false, || match peek_builtin(pkt) {
-                Some(Builtin::$variant(v)) => {
-                    if !out.is_null() {
-                        *out = *v;
-                    }
-                    true
+            guard_val(false, || {
+                if pkt.is_null() {
+                    last_error::set(concat!(stringify!($name), ": pkt is null"));
+                    return false;
                 }
-                _ => false,
+                if out.is_null() {
+                    last_error::set(concat!(stringify!($name), ": out is null"));
+                    return false;
+                }
+                match peek_builtin(pkt) {
+                    Some(Builtin::$variant(v)) => {
+                        *out = *v;
+                        true
+                    }
+                    _ => false,
+                }
             })
         }
     };
@@ -554,14 +573,22 @@ pub unsafe extern "C" fn lmflow_packet_as_str(
     pkt: *const LMFlowPacket,
     out: *mut *const c_char,
 ) -> bool {
-    guard_val(false, || match peek_builtin(pkt) {
-        Some(Builtin::Str(s)) => {
-            if !out.is_null() {
-                *out = s.as_ptr();
-            }
-            true
+    guard_val(false, || {
+        if pkt.is_null() {
+            last_error::set("lmflow_packet_as_str: pkt is null");
+            return false;
         }
-        _ => false,
+        if out.is_null() {
+            last_error::set("lmflow_packet_as_str: out is null");
+            return false;
+        }
+        match peek_builtin(pkt) {
+            Some(Builtin::Str(s)) => {
+                *out = s.as_ptr();
+                true
+            }
+            _ => false,
+        }
     })
 }
 
@@ -925,6 +952,15 @@ pub unsafe extern "C" fn lmflow_packet_as_buffer(
     })
 }
 
+unsafe fn restore_packet_after_mutation(pkt: *mut LMFlowPacket, packet: Packet) {
+    let restored = own_packet(packet);
+    // The release callback is allowed to reenter and replace the temporarily
+    // empty handle. Restore the mutated packet first, then release anything the
+    // callback left behind without creating an aliasing mutable reference.
+    let mut displaced = std::ptr::replace(pkt, restored);
+    lmflow_packet_drop(&mut displaced);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_packet_make_mutable_buffer(
     pkt: *mut LMFlowPacket,
@@ -939,14 +975,15 @@ pub unsafe extern "C" fn lmflow_packet_make_mutable_buffer(
         if pkt.is_null() {
             return fail(Error::InvalidArg("pkt is null".into()));
         }
-        let fp = &mut *pkt;
-        if fp.owner.is_null() {
+        if (*pkt).owner.is_null() {
             return fail(Error::InvalidArg(
                 "make_mutable requires a caller-owned packet (owner non-null); for a borrowed input packet, take_input first".into(),
             ));
         }
-        // 取回所有权 → CoW → 再交还
-        let mut p = take_packet(std::mem::take(fp));
+        // Detach through a raw pointer: CoW of a shared/readonly adopted buffer
+        // may invoke its final release callback, which can reenter this handle.
+        let detached = std::ptr::replace(pkt, LMFlowPacket::default());
+        let mut p = take_packet(detached);
         let r = match p.make_mutable_buffer() {
             Ok(view) => {
                 fill_buffer_view(out, view);
@@ -954,7 +991,7 @@ pub unsafe extern "C" fn lmflow_packet_make_mutable_buffer(
             }
             Err(e) => fail(e),
         };
-        *fp = own_packet(p);
+        restore_packet_after_mutation(pkt, p);
         r
     })
 }
@@ -969,27 +1006,28 @@ pub unsafe extern "C" fn lmflow_packet_make_mutable_bytes(
         if pkt.is_null() {
             return fail(Error::InvalidArg("pkt is null".into()));
         }
-        let fp = &mut *pkt;
-        if fp.owner.is_null() {
+        if data.is_null() || len.is_null() {
+            return fail(Error::InvalidArg(
+                "lmflow_packet_make_mutable_bytes: data and len must be non-null".into(),
+            ));
+        }
+        if (*pkt).owner.is_null() {
             return fail(Error::InvalidArg(
                 "make_mutable requires a caller-owned packet".into(),
             ));
         }
-        let mut p = take_packet(std::mem::take(fp));
+        let detached = std::ptr::replace(pkt, LMFlowPacket::default());
+        let mut p = take_packet(detached);
         let r = match p.make_mutable_builtin() {
             Ok(Builtin::Bytes(v)) => {
-                if !data.is_null() {
-                    *data = v.as_mut_ptr() as *mut c_void;
-                }
-                if !len.is_null() {
-                    *len = v.len();
-                }
+                *data = v.as_mut_ptr() as *mut c_void;
+                *len = v.len();
                 code::OK
             }
             Ok(_) => fail(Error::InvalidArg("this packet is not BYTES".into())),
             Err(e) => fail(e),
         };
-        *fp = own_packet(p);
+        restore_packet_after_mutation(pkt, p);
         r
     })
 }

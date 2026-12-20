@@ -61,14 +61,22 @@ pub unsafe extern "C" fn lmflow_kernel_runner_set_side_packet(
     packet: LMFlowPacket,
 ) -> i32 {
     guard(|| {
-        let owned = take_packet(packet);
-        let Some(handle) = runner_ref(p) else {
-            return fail(Error::InvalidArg("kernel runner handle is null".into()));
+        let mut owned = Some(take_packet(packet));
+        let replaced = {
+            let Some(handle) = runner_ref(p) else {
+                return fail(Error::InvalidArg("kernel runner handle is null".into()));
+            };
+            let Some(name) = cstr(name) else {
+                return fail(Error::InvalidArg("side packet name is null".into()));
+            };
+            handle.runner.set_side_packet_replacing(name, &mut owned)
         };
-        let Some(name) = cstr(name) else {
-            return fail(Error::InvalidArg("side packet name is null".into()));
-        };
-        to_status(handle.runner.set_side_packet(name, owned))
+        // The mutable runner borrow has ended. Releasing the displaced packet may invoke a
+        // native callback that reenters this same runner handle.
+        let result = replaced.as_ref().map(|_| ()).map_err(|error| error.clone());
+        drop(replaced);
+        drop(owned);
+        to_status(result)
     })
 }
 
@@ -79,11 +87,16 @@ pub unsafe extern "C" fn lmflow_kernel_runner_add_input(
     packet: LMFlowPacket,
 ) -> i32 {
     guard(|| {
-        let owned = take_packet(packet);
-        let Some(handle) = runner_ref(p) else {
-            return fail(Error::InvalidArg("kernel runner handle is null".into()));
+        let mut owned = Some(take_packet(packet));
+        let result = {
+            let Some(handle) = runner_ref(p) else {
+                return fail(Error::InvalidArg("kernel runner handle is null".into()));
+            };
+            handle.runner.add_input_owned(port, &mut owned)
         };
-        to_status(handle.runner.add_input(port, owned))
+        // Keep the transferred packet alive until the mutable runner borrow has ended.
+        drop(owned);
+        to_status(result)
     })
 }
 
