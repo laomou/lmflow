@@ -954,11 +954,17 @@ pub unsafe extern "C" fn lmflow_packet_as_buffer(
 
 unsafe fn restore_packet_after_mutation(pkt: *mut LMFlowPacket, packet: Packet) {
     let restored = own_packet(packet);
-    // The release callback is allowed to reenter and replace the temporarily
-    // empty handle. Restore the mutated packet first, then release anything the
-    // callback left behind without creating an aliasing mutable reference.
-    let mut displaced = std::ptr::replace(pkt, restored);
-    lmflow_packet_drop(&mut displaced);
+    loop {
+        // Keep the handle empty while releasing callback-written packets. A
+        // release callback may itself reenter and write another packet, whose
+        // drop callback must likewise never observe the packet being restored.
+        let mut displaced = std::ptr::replace(pkt, LMFlowPacket::default());
+        if displaced.payload.is_null() && displaced.owner.is_null() && displaced.drop_fn.is_none() {
+            *pkt = restored;
+            return;
+        }
+        lmflow_packet_drop(&mut displaced);
+    }
 }
 
 #[no_mangle]

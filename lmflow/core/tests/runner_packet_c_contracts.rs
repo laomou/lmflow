@@ -29,6 +29,15 @@ fn native_c_mutable_buffer_detaches_before_adopted_release() {
 }
 
 #[test]
+fn native_c_mutable_buffer_restoration_survives_nested_release_reentry() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(
+        unsafe { fixture::packet_mutable_buffer_nested_reentrant_test() },
+        0
+    );
+}
+
+#[test]
 fn native_c_clone_preserves_structurally_empty_packets() {
     let _guard = FIXTURE_LOCK.lock().unwrap();
     assert_eq!(unsafe { fixture::packet_clone_empty_test() }, 0);

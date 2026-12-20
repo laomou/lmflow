@@ -209,6 +209,15 @@ impl Kernel for SidePacketSource {
         ctx.source_done();
         Ok(())
     }
+
+    fn shutdown(&mut self, ctx: &mut KernelCtx) -> Result<()> {
+        event(format!(
+            "{}:shutdown:bias={}",
+            ctx.node_name(),
+            ctx.side_packet("bias").and_then(Packet::as_i64).unwrap()
+        ));
+        Ok(())
+    }
 }
 
 #[test]
@@ -216,6 +225,7 @@ fn side_packets_are_frozen_after_initialize_and_stay_consistent_across_reset() {
     let _test_guard = TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    events();
     register_kernel::<SidePacketSource>("SidePacketSource417").unwrap();
     let graph = Graph::from_yaml(
         r#"
@@ -233,6 +243,9 @@ output_ports: [out]
     graph.reset().unwrap();
     assert!(graph.set_side_packet("bias", Packet::from_i64(12)).is_err());
     assert!(graph.set_side_packet("late", Packet::from_i64(13)).is_err());
+    let cleanup = graph.shutdown().unwrap();
+    assert!(cleanup.failures.is_empty());
+    assert_eq!(events(), vec!["source:shutdown:bias=9"]);
 }
 
 #[derive(Default)]

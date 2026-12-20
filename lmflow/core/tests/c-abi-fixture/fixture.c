@@ -491,6 +491,91 @@ fail:
   return LMFLOW_ERR_KERNEL;
 }
 
+typedef struct {
+  LMFlowPacket *packet;
+  int first_calls;
+  int first_saw_empty;
+  int second_calls;
+  int second_saw_empty;
+  int second_reentered;
+  void *nested_payload;
+  unsigned char bytes[4];
+} NestedAdoptedReleaseState;
+
+static NestedAdoptedReleaseState *nested_adopted_release_state;
+
+static void nested_external_drop_reentrant(void *payload) {
+  NestedAdoptedReleaseState *state = nested_adopted_release_state;
+  ++state->second_calls;
+  state->second_saw_empty = packet_is_empty(state->packet);
+  state->second_reentered = 1;
+  lmflow_packet_drop(state->packet);
+  state->nested_payload = NULL;
+  free(payload);
+}
+
+static void adopted_release_writes_nested_packet(void *user_data) {
+  NestedAdoptedReleaseState *state = (NestedAdoptedReleaseState *)user_data;
+  ++state->first_calls;
+  state->first_saw_empty = packet_is_empty(state->packet);
+  state->packet->payload = state->nested_payload;
+  state->packet->type_id = 42;
+  state->packet->timestamp = 456;
+  state->packet->owner = NULL;
+  state->packet->drop_fn = nested_external_drop_reentrant;
+}
+
+LMFlowStatus lmflow_c_fixture_packet_mutable_buffer_nested_reentrant_test(void) {
+  LMFlowPacket packet = {0};
+  LMFlowBuffer buffer = {0};
+  LMFlowBuffer out = {0};
+  LMFlowBuffer check = {0};
+  NestedAdoptedReleaseState state = {0};
+  unsigned char *writable;
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  state.packet = &packet;
+  state.nested_payload = malloc(4);
+  CHECK(state.nested_payload != NULL);
+  nested_adopted_release_state = &state;
+  buffer.data = state.bytes;
+  buffer.ndim = 1;
+  buffer.shape[0] = 4;
+  buffer.strides[0] = 1;
+  buffer.dtype = LMFLOW_DTYPE_U8;
+  buffer.device = LMFLOW_DEVICE_CPU;
+  buffer.flags = LMFLOW_BUF_FLAG_READONLY;
+  packet = lmflow_packet_adopt_buffer(
+      &buffer, 123, adopted_release_writes_nested_packet, &state);
+  CHECK(packet.owner != NULL);
+  CHECK(lmflow_packet_make_mutable_buffer(&packet, &out) == LMFLOW_OK);
+  CHECK(state.first_calls == 1 && state.first_saw_empty);
+  CHECK(state.second_calls == 1 && state.second_saw_empty && state.second_reentered);
+  CHECK(packet.owner != NULL && !packet_is_empty(&packet));
+  CHECK(out.data != state.bytes && (out.flags & LMFLOW_BUF_FLAG_READONLY) == 0);
+  CHECK(lmflow_packet_as_buffer(&packet, &check));
+  CHECK(check.data == out.data);
+  writable = (unsigned char *)out.data;
+  writable[0] = 9;
+  CHECK(writable[0] == 9);
+  lmflow_packet_drop(&packet);
+  CHECK(packet_is_empty(&packet));
+  CHECK(state.first_calls == 1 && state.second_calls == 1);
+  nested_adopted_release_state = NULL;
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  lmflow_packet_drop(&packet);
+  nested_adopted_release_state = NULL;
+  free(state.nested_payload);
+  return LMFLOW_ERR_KERNEL;
+}
+
 LMFlowStatus lmflow_c_fixture_packet_clone_empty_test(void) {
   LMFlowPacket empty = {0};
   LMFlowPacket clone;
