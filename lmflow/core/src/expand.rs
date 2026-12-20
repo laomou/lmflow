@@ -731,6 +731,7 @@ output_ports: [b]
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires host filesystem access")]
     fn long_acyclic_include_chain_is_bounded() {
         let nonce = std::process::id();
         let dir = std::env::temp_dir().join(format!("lmflow-include-depth-{nonce}"));

@@ -763,9 +763,9 @@ output_ports: [out]
     let output = unsafe { ffi::lmflow_graph_add_poller(graph, c"out".as_ptr()) };
     assert!(!input.is_null() && !output.is_null());
     assert_eq!(unsafe { ffi::lmflow_graph_start(graph) }, 0);
-    let mut out_packet = std::mem::MaybeUninit::<LMFlowPacket>::zeroed();
+    let mut out_packet = LMFlowPacket::default();
     assert_eq!(
-        unsafe { ffi::lmflow_poller_try_next_status(output, out_packet.as_mut_ptr()) },
+        unsafe { ffi::lmflow_poller_try_next_status(output, &mut out_packet) },
         lmflow::status::code::WOULD_BLOCK
     );
     let input_packet = ffi::lmflow_packet_from_i64(3, 0);
@@ -773,12 +773,12 @@ output_ports: [out]
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         unsafe { ffi::lmflow_graph_pump_step(graph) };
-        let status = unsafe { ffi::lmflow_poller_try_next_status(output, out_packet.as_mut_ptr()) };
+        let status = unsafe { ffi::lmflow_poller_try_next_status(output, &mut out_packet) };
         if status == lmflow::status::code::OK {
             let mut value = 0;
-            assert!(unsafe { ffi::lmflow_packet_as_i64(&out_packet.assume_init(), &mut value) });
+            assert!(unsafe { ffi::lmflow_packet_as_i64(&out_packet, &mut value) });
             assert_eq!(value, 3);
-            let mut output_packet = unsafe { out_packet.assume_init() };
+            let mut output_packet = std::mem::take(&mut out_packet);
             unsafe { ffi::lmflow_packet_drop(&mut output_packet) };
             break;
         }
@@ -794,7 +794,7 @@ output_ports: [out]
         0
     );
     assert_eq!(
-        unsafe { ffi::lmflow_poller_try_next_status(output, out_packet.as_mut_ptr()) },
+        unsafe { ffi::lmflow_poller_try_next_status(output, &mut out_packet) },
         lmflow::status::code::CLOSED
     );
     unsafe {

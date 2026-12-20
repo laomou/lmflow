@@ -203,7 +203,7 @@ int main(void) {
   for (int i = 0; i < 10; ++i) {
     CHECK(lmflow_input_send(in, lmflow_packet_from_i64(i, i)));
 
-    LMFlowPacket out;
+    LMFlowPacket out{};
     LMFlowStatus poll_status = lmflow_poller_next_status(poller, &out);
     if (poll_status == LMFLOW_ERR_CLOSED) break;          /* normal stream end */
     if (poll_status != LMFLOW_OK) {
@@ -323,6 +323,8 @@ LMFlowStatus lmflow_graph_observe_ex(LMFlowGraph*, const char* port, bool observ
                                      void (*cb)(void* user, LMFlowPacket pkt), void* user);
 ```
 
+Every poller receive call requires an **empty** output slot: `payload`, `owner`, and `drop_fn` must be null/None. In C, use `LMFlowPacket out = {0};`; in C++, use `LMFlowPacket out{};`. A non-empty slot returns `LMFLOW_ERR_INVALID_ARG` without waiting, dequeuing, dropping, or modifying anything. `timestamp` and `type_id` are ignored when checking emptiness. Drop a received packet before reusing its slot.
+
 A packet from a poller is **transferred** to you — you must `lmflow_packet_drop` it. A packet handed
 to an observer callback is **borrowed** — you must not. The observer runs on whichever thread
 dispatched the packet, possibly a pool thread, so it must be thread-safe. Callbacks may request
@@ -339,7 +341,7 @@ pollers remain data-only so overflow policies such as `LATEST` cannot replace da
 
 ```c
 LMFlowPoller* events = lmflow_graph_add_poller_ex(graph, "out", true);
-LMFlowPacket event;
+LMFlowPacket event{};
 while (lmflow_poller_next_status(events, &event) == LMFLOW_OK) {
   if (event.payload == NULL) {
     printf("timestamp bound advanced to %lld\n", (long long)event.timestamp);

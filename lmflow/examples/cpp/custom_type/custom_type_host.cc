@@ -117,7 +117,7 @@ int main() {
     // 送一个 I64;detect 把它包成 Detection,report 再取回 id —— 值应原样穿过自定义类型的边。
     CHECK(lmflow_input_send(input, lmflow::Packet::FromI64(i).At(i).release()));
 
-    LMFlowPacket out;
+    LMFlowPacket out{};
     const LMFlowStatus status = lmflow_poller_next_status(poller, &out);
     if (status == LMFLOW_ERR_CLOSED) break;
     if (status != LMFLOW_OK) {

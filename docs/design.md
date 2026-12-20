@@ -163,6 +163,9 @@ pub struct Packet {
 | 引擎借出(`lmflow_ctx_input`、observer 回调) | 非空 | **借用**,不得 drop、不得跨回调留存 |
 | 引擎移交(`poller_next_status`、内建构造、`clone`) | 非空 | **调用方持有一份引用**,须 `emit`/`send` 或 `lmflow_packet_drop` |
 
+`poller_next_status` / `poller_try_next_status` / `poller_next_timeout` 的输出槽必须为空
+(`payload` / `owner` 为 NULL 且 `drop_fn` 为空);非空时返回 `INVALID_ARG`,不修改或释放旧包。
+
 多路分发(`Forward`/扇出)= `Arc::clone`,**不拷贝数据**。
 
 ### 3.2 数据类型模型:两条路

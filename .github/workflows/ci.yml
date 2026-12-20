@@ -246,7 +246,8 @@ jobs:
         run: RUSTFLAGS="-Zsanitizer=thread" timeout 1200 cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests
 
   # ASan / Miri:辅助排查,暂不作门禁(build-std + C++ 侧易有误报,
-  # Miri 也不完整支持线程与跨 FFI 的真实函数指针)。
+  # Miri 也不完整支持线程与跨 FFI 的真实函数指针)。失败仍会标记 job 失败,
+  # 只是不阻塞合并,避免 step 报错却显示绿色。
   sanitizers-extra:
     name: safety · asan/miri (advisory)
     runs-on: ubuntu-latest
@@ -259,10 +260,8 @@ jobs:
         with: { cache-targets: "false" }
       - name: ASan core
         run: RUSTFLAGS="-Zsanitizer=address" cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests
-        continue-on-error: true
       - name: Miri(专查 FFI 里的 unsafe)
         run: cargo +nightly miri test --lib
-        continue-on-error: true
 
   # ================================ bindings ================================
 
