@@ -307,7 +307,10 @@ class Context {
     std::lock_guard<std::mutex> guard(mapping_mutex_);
     const auto found = mapped_memory_.find(memory);
     if (found == mapped_memory_.end()) return;
-    std::lock_guard<std::mutex> mapped_guard(found->second->mutex);
+    // Keep the mapping alive until mapped_guard has unlocked its mutex. Erasing
+    // the last map entry can otherwise destroy the mutex while it is still held.
+    auto mapped = found->second;
+    std::lock_guard<std::mutex> mapped_guard(mapped->mutex);
     vkUnmapMemory(device_, memory);
     mapped_memory_.erase(found);
   }

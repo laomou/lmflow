@@ -71,6 +71,9 @@ to each GitHub Release.
   clear operations for long-lived hosts. Clearing serializes adapter dispatch, waits for queued work to
   finish, and only then releases compiled kernels/programs; failed waits preserve the cache for retry.
   Previously returned raw handles and program references become invalid after a successful clear.
+- **Vulkan mapped-memory teardown.** `Context::UnmapMemory` keeps the mapped-memory control block
+  alive until after its mutex is unlocked, preventing a use-after-free when the cache entry owns the
+  last reference.
 
 ## [0.5.0] — 2026-12-18
 
