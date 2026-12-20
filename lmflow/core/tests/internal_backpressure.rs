@@ -1117,7 +1117,11 @@ fn forced_termination_discards_end_run_output_in_every_close_path() {
         }
 
         let error = graph.wait_done_timeout(Duration::from_secs(2)).unwrap_err();
-        assert_eq!(error.code(), lmflow::status::code::CANCELLED, "mode {mode}");
+        assert_eq!(
+            error.code(),
+            lmflow::status::code::CANCELLED,
+            "mode {mode}: {error}"
+        );
         assert_eq!(FORCED_END_CALLS.load(Ordering::SeqCst), 1, "mode {mode}");
         assert_eq!(FORCED_SINK_CALLS.load(Ordering::SeqCst), 0, "mode {mode}");
     }

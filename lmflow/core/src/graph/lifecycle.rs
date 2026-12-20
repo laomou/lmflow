@@ -226,11 +226,13 @@ impl GraphInner {
 
         if force {
             self.discard_queued_inputs(n);
-        } else {
-            // Natural close has reached EndRun. Reserve that outcome so a cancel
-            // from EndRun or a concurrent host thread is late, but delay publishing
-            // Normal until output-close observers have run and can still claim a
-            // primary error.
+        } else if self.graph_inputs.iter().all(|&e| self.edges[e].is_closed()) {
+            // The whole graph is draining naturally. Reserve that outcome so a
+            // cancel from EndRun or a concurrent host thread is late, but delay
+            // publishing Normal until output-close observers have run and can still
+            // claim a primary error. A node may close while other graph inputs are
+            // still open; in that case cancellation must remain able to force the
+            // graph-wide close and discard staged EndRun output.
             self.shared.begin_normal_close();
         }
 
