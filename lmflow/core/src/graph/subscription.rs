@@ -444,8 +444,8 @@ impl OutputSubscription {
     }
 
     /// Validate one output batch without changing its timestamp history. Multi-output
-    /// flushes use this to preflight every sibling before publishing any of them.
-    #[cfg(any(debug_assertions, test))]
+    /// flushes use this to preflight every sibling before publishing any of them. This
+    /// runs in every build mode so Release cannot dispatch data behind a published bound.
     pub(super) fn validate_output_monotonic(
         &self,
         edge: &Edge,

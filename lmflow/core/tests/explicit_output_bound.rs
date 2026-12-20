@@ -33,6 +33,25 @@ impl Kernel for BoundOrLaterData {
     }
 }
 #[derive(Default)]
+struct BoundThenStaleData {
+    published_bound: bool,
+}
+impl Kernel for BoundThenStaleData {
+    fn get_contract(c: &mut KernelContract) {
+        c.input_any(0);
+        c.output_any(0);
+    }
+    fn process(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+        if self.published_bound {
+            c.emit(0, Packet::from_i64(9).at(Timestamp(9)))?;
+        } else {
+            c.set_next_bound(0, Timestamp(10))?;
+            self.published_bound = true;
+        }
+        Ok(())
+    }
+}
+#[derive(Default)]
 struct AttemptExplicitDone;
 impl Kernel for AttemptExplicitDone {
     fn get_contract(c: &mut KernelContract) {
@@ -61,6 +80,7 @@ fn register() {
     ONCE.call_once(|| {
         register_kernel::<EmitAndBound>("EmitAndBound").unwrap();
         register_kernel::<BoundOrLaterData>("BoundOrLaterData").unwrap();
+        register_kernel::<BoundThenStaleData>("BoundThenStaleData").unwrap();
         register_kernel::<AttemptExplicitDone>("AttemptExplicitDone").unwrap();
         register_kernel::<Join>("BoundJoin").unwrap();
     });
@@ -173,6 +193,51 @@ output_ports: [out]",
             (true, 21),
             (true, Timestamp::done().0),
         ]
+    );
+}
+
+#[test]
+fn data_behind_a_previously_published_bound_is_rejected_before_delivery() {
+    register();
+    let graph = Graph::from_yaml(
+        "executors: [{name: host, type: DelegatingExecutor}]\n\
+         nodes: [{kernel: BoundThenStaleData, executor: host, input_ports: [in], output_ports: [out]}]\n\
+         input_ports: [in]\n\
+         output_ports: [out]",
+    )
+    .unwrap();
+    let poller = graph.add_poller_with_timestamp_bounds("out").unwrap();
+    let ordinary = graph.add_poller("out").unwrap();
+    let observed = Arc::new(Mutex::new(vec![]));
+    let callback_seen = observed.clone();
+    graph
+        .observe_with_timestamp_bounds("out", move |p| {
+            callback_seen
+                .lock()
+                .unwrap()
+                .push((p.is_empty(), p.timestamp().0));
+        })
+        .unwrap();
+    graph.start().unwrap();
+    let input = graph.input("in").unwrap();
+    input.send(Packet::from_i64(0).at(Timestamp(0))).unwrap();
+    input.send(Packet::from_i64(1).at(Timestamp(1))).unwrap();
+    graph.close_all_inputs();
+
+    let error = graph.wait_done().unwrap_err().to_string();
+    assert!(
+        error.contains("emitted timestamp 9 behind published bound 10"),
+        "unexpected graph error: {error}"
+    );
+    assert!(drain(&ordinary).is_empty(), "stale data reached poller");
+    let events = drain(&poller);
+    assert!(
+        events.iter().all(|(empty, _)| *empty),
+        "stale data reached timestamp poller: {events:?}"
+    );
+    assert!(
+        observed.lock().unwrap().iter().all(|(empty, _)| *empty),
+        "stale data reached observer"
     );
 }
 
