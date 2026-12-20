@@ -4,10 +4,56 @@ use std::sync::Arc;
 
 use crate::mat::Mat;
 use crate::packet::{Packet, PacketBody};
-use crate::status::Error;
+use crate::status::{Error, Result};
 use crate::timestamp::Timestamp;
 
 use super::*;
+
+/// The handle always owns a `Mat`, except while `lmflow_mat_make_mutable_buffer`
+/// has temporarily detached it to run copy-on-write without a live Rust reference
+/// into caller-visible storage. Host release callbacks can reenter any Mat API
+/// during that window; they observe a busy handle instead of a dangling `Mat`.
+struct MatSlot {
+    value: Option<Mat>,
+    mutable_access: bool,
+}
+
+impl MatSlot {
+    fn new(value: Mat) -> Self {
+        Self {
+            value: Some(value),
+            mutable_access: false,
+        }
+    }
+
+    fn value(&self, api: &str) -> Result<&Mat> {
+        if self.mutable_access || self.value.is_none() {
+            return Err(Error::State(format!(
+                "{api}: mat is busy with a mutable operation"
+            )));
+        }
+        Ok(self.value.as_ref().expect("MatSlot value checked above"))
+    }
+}
+
+/// Restores the detached `Mat` on success, error, or unwind. The slot itself is
+/// never freed while this guard exists because reentrant `lmflow_mat_free`
+/// treats `mutable_access` as a no-op.
+struct MatMutationGuard {
+    slot: *mut MatSlot,
+    value: Option<Mat>,
+}
+
+impl Drop for MatMutationGuard {
+    fn drop(&mut self) {
+        // SAFETY: the handle was valid on entry and reentrant free cannot drop a
+        // busy slot. No other Rust reference to the slot is alive in this scope.
+        let slot = unsafe { &mut *self.slot };
+        debug_assert!(slot.value.is_none());
+        slot.value = self.value.take();
+        slot.mutable_access = false;
+    }
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_mat_new(
@@ -22,7 +68,7 @@ pub unsafe extern "C" fn lmflow_mat_new(
         }
         let dims = std::slice::from_raw_parts(shape, ndim as usize);
         match Mat::zeros(dims, dtype) {
-            Ok(mat) => Box::into_raw(Box::new(mat)) as *mut LMFlowMat,
+            Ok(mat) => Box::into_raw(Box::new(MatSlot::new(mat))) as *mut LMFlowMat,
             Err(error) => {
                 last_error::set(&format!("lmflow_mat_new: {error}"));
                 std::ptr::null_mut()
@@ -56,7 +102,7 @@ pub unsafe extern "C" fn lmflow_mat_from_packet(pkt: *mut LMFlowPacket) -> *mut 
         match Mat::from_packet_owned(packet) {
             Ok(mat) => {
                 drop(arc);
-                Box::into_raw(Box::new(mat)) as *mut LMFlowMat
+                Box::into_raw(Box::new(MatSlot::new(mat))) as *mut LMFlowMat
             }
             Err(error) => {
                 *source = own_packet(Packet::from_arc(arc, timestamp));
@@ -74,17 +120,31 @@ pub unsafe extern "C" fn lmflow_mat_clone(mat: *const LMFlowMat) -> *mut LMFlowM
             last_error::set("lmflow_mat_clone: mat is null");
             return std::ptr::null_mut();
         }
-        let value = &*(mat as *const Mat);
-        Box::into_raw(Box::new(value.clone())) as *mut LMFlowMat
+        let slot = &*(mat as *const MatSlot);
+        let value = match slot.value("lmflow_mat_clone") {
+            Ok(value) => value,
+            Err(error) => {
+                last_error::set(&error.to_string());
+                return std::ptr::null_mut();
+            }
+        };
+        Box::into_raw(Box::new(MatSlot::new(value.clone()))) as *mut LMFlowMat
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_mat_free(mat: *mut LMFlowMat) {
     guard_val((), || {
-        if !mat.is_null() {
-            drop(Box::from_raw(mat as *mut Mat));
+        if mat.is_null() {
+            return;
         }
+        let slot = &mut *(mat as *mut MatSlot);
+        if slot.mutable_access {
+            // A release callback may reenter free while CoW is detached. The
+            // mutation guard still needs this allocation, so defer the free.
+            return;
+        }
+        drop(Box::from_raw(mat as *mut MatSlot));
     });
 }
 
@@ -104,7 +164,11 @@ pub unsafe extern "C" fn lmflow_mat_as_buffer(
                 "lmflow_mat_as_buffer: out is null".into(),
             ));
         }
-        let value = &*(mat as *const Mat);
+        let slot = &*(mat as *const MatSlot);
+        let value = match slot.value("lmflow_mat_as_buffer") {
+            Ok(value) => value,
+            Err(error) => return fail(error),
+        };
         match value.view() {
             Ok(view) => {
                 fill_buffer_view(out, view.buffer_view());
@@ -131,7 +195,31 @@ pub unsafe extern "C" fn lmflow_mat_make_mutable_buffer(
                 "lmflow_mat_make_mutable_buffer: out is null".into(),
             ));
         }
-        let value = &mut *(mat as *mut Mat);
+
+        let slot_ptr = mat as *mut MatSlot;
+        // SAFETY: the caller owns a valid handle. The mutable slot borrow ends
+        // before `view_mut` can invoke a host release callback.
+        let slot = unsafe { &mut *slot_ptr };
+        if slot.mutable_access {
+            return fail(Error::State(
+                "lmflow_mat_make_mutable_buffer: mat is busy with a mutable operation".into(),
+            ));
+        }
+        let value = match slot.value.take() {
+            Some(value) => value,
+            None => {
+                return fail(Error::State(
+                    "lmflow_mat_make_mutable_buffer: mat is busy with a mutable operation".into(),
+                ));
+            }
+        };
+        slot.mutable_access = true;
+
+        let mut mutation = MatMutationGuard {
+            slot: slot_ptr,
+            value: Some(value),
+        };
+        let value = mutation.value.as_mut().expect("detached Mat is present");
         match value.view_mut() {
             Ok(view) => {
                 fill_buffer_view(out, view.buffer_view());
@@ -149,7 +237,13 @@ pub unsafe extern "C" fn lmflow_mat_to_packet(mat: *mut LMFlowMat) -> LMFlowPack
             last_error::set("lmflow_mat_to_packet: mat is null");
             return LMFlowPacket::default();
         }
-        let value = *Box::from_raw(mat as *mut Mat);
+        let slot = &mut *(mat as *mut MatSlot);
+        if slot.mutable_access || slot.value.is_none() {
+            last_error::set("lmflow_mat_to_packet: mat is busy with a mutable operation");
+            return LMFlowPacket::default();
+        }
+        let slot = Box::from_raw(mat as *mut MatSlot);
+        let value = slot.value.expect("MatSlot value checked above");
         own_packet(value.into_packet())
     })
 }

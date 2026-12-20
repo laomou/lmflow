@@ -938,6 +938,154 @@ fail:
   return LMFLOW_ERR_KERNEL;
 }
 
+/* Mat mutable-buffer acquisition detaches the Rust value before CoW can
+ * synchronously invoke an adopted-buffer release callback.  The callback below
+ * reenters every Mat entry point, including free, to prove the handle remains
+ * owned and usable throughout the mutation. */
+typedef struct {
+  LMFlowMat *mat;
+  int calls;
+  int reenter;
+  int clone_rejected;
+  int view_status;
+  int mutable_status;
+  int packet_empty;
+  unsigned char bytes[12];
+} MatReleaseState;
+
+static void mat_release_reentrant(void *user_data) {
+  MatReleaseState *state = (MatReleaseState *)user_data;
+  ++state->calls;
+  if (!state->reenter) return;
+  state->reenter = 0;
+
+  /* Free must not destroy the slot while the outer mutation guard still needs
+   * it.  The other operations must fail safely instead of observing a dangling
+   * or partially moved Mat. */
+  lmflow_mat_free(state->mat);
+  LMFlowMat *clone = lmflow_mat_clone(state->mat);
+  state->clone_rejected = clone == NULL;
+  if (clone != NULL) lmflow_mat_free(clone);
+
+  LMFlowBuffer view;
+  state->view_status = lmflow_mat_as_buffer(state->mat, &view);
+  LMFlowBuffer mutable_view;
+  state->mutable_status = lmflow_mat_make_mutable_buffer(state->mat, &mutable_view);
+  LMFlowPacket packet = lmflow_mat_to_packet(state->mat);
+  state->packet_empty = packet_is_empty(&packet);
+  if (packet.owner != NULL) lmflow_packet_drop(&packet);
+}
+
+static LMFlowMat *make_adopted_readonly_mat(MatReleaseState *state) {
+  LMFlowBuffer buffer = {0};
+  LMFlowPacket packet;
+  for (size_t i = 0; i < sizeof(state->bytes); ++i)
+    state->bytes[i] = (unsigned char)(i + 1);
+
+  buffer.data = state->bytes;
+  buffer.ndim = 3;
+  buffer.shape[0] = 2;
+  buffer.shape[1] = 3;
+  buffer.shape[2] = 2;
+  buffer.strides[0] = 6;
+  buffer.strides[1] = 2;
+  buffer.strides[2] = 1;
+  buffer.dtype = LMFLOW_DTYPE_U8;
+  buffer.flags = LMFLOW_BUF_FLAG_READONLY;
+  buffer.device = LMFLOW_DEVICE_CPU;
+  packet = lmflow_packet_adopt_buffer(&buffer, 123, mat_release_reentrant, state);
+  if (packet.owner == NULL) return NULL;
+  LMFlowMat *mat = lmflow_mat_from_packet(&packet);
+  if (mat == NULL) lmflow_packet_drop(&packet);
+  return mat;
+}
+
+LMFlowStatus lmflow_c_fixture_mat_cow_reentrant_test(void) {
+  MatReleaseState state = {0};
+  LMFlowMat *mat = make_adopted_readonly_mat(&state);
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  CHECK(mat != NULL);
+  state.mat = mat;
+  state.reenter = 1;
+  LMFlowBuffer out;
+  memset(&out, 0xa5, sizeof(out));
+  CHECK(lmflow_mat_make_mutable_buffer(mat, &out) == LMFLOW_OK);
+  CHECK((out.flags & LMFLOW_BUF_FLAG_READONLY) == 0);
+  CHECK(out.data != state.bytes);
+  CHECK(out.ndim == 3 && out.shape[0] == 2 && out.shape[1] == 3 &&
+        out.shape[2] == 2);
+  CHECK(state.calls == 1);
+  CHECK(state.reenter == 0);
+  CHECK(state.clone_rejected);
+  CHECK(state.view_status == LMFLOW_ERR_STATE);
+  CHECK(state.mutable_status == LMFLOW_ERR_STATE);
+  CHECK(state.packet_empty);
+
+  ((unsigned char *)out.data)[0] = 99;
+  CHECK(state.bytes[0] == 1);
+  LMFlowBuffer view;
+  CHECK(lmflow_mat_as_buffer(mat, &view) == LMFLOW_OK);
+  CHECK(view.data == out.data);
+  CHECK((view.flags & LMFLOW_BUF_FLAG_READONLY) != 0);
+  LMFlowMat *clone = lmflow_mat_clone(mat);
+  CHECK(clone != NULL);
+  lmflow_mat_free(clone);
+  lmflow_mat_free(mat);
+  mat = NULL;
+  CHECK(state.calls == 1);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  if (mat != NULL) lmflow_mat_free(mat);
+  return LMFLOW_ERR_KERNEL;
+}
+
+LMFlowStatus lmflow_c_fixture_mat_cow_failure_test(void (*arm_failure)(void)) {
+  MatReleaseState state = {0};
+  LMFlowMat *mat = make_adopted_readonly_mat(&state);
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  CHECK(mat != NULL);
+  state.mat = mat;
+  CHECK(arm_failure != NULL);
+  LMFlowBuffer out;
+  memset(&out, 0xa5, sizeof(out));
+  arm_failure();
+  CHECK(lmflow_mat_make_mutable_buffer(mat, &out) != LMFLOW_OK);
+  const char *error = lmflow_last_error();
+  CHECK(error != NULL && strstr(error, "cannot allocate") != NULL);
+  CHECK(state.calls == 0);
+
+  /* A failed CoW must restore the original adopted Mat and its ownership. */
+  LMFlowBuffer view;
+  CHECK(lmflow_mat_as_buffer(mat, &view) == LMFLOW_OK);
+  CHECK(view.data == state.bytes);
+  CHECK((view.flags & LMFLOW_BUF_FLAG_READONLY) != 0);
+  LMFlowMat *clone = lmflow_mat_clone(mat);
+  CHECK(clone != NULL);
+  lmflow_mat_free(clone);
+  CHECK(state.calls == 0);
+  lmflow_mat_free(mat);
+  mat = NULL;
+  CHECK(state.calls == 1);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  if (mat != NULL) lmflow_mat_free(mat);
+  return LMFLOW_ERR_KERNEL;
+}
+
 /* Failure fixture: node names select deterministic Initialize/BeginRun failures.
  * Every attempted cleanup callback also fails so the host must preserve all
  * failures without stopping best-effort cleanup or replacing the primary error. */

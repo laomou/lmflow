@@ -343,11 +343,12 @@ LMFlowPacket lmflow_packet_clone(const LMFlowPacket* pkt);
  *  - 引用数 == 1 → 原地返回可写视图,**零拷贝**;
  *  - 引用数 > 1  → 复制一份,*pkt 改为指向副本,再返回其可写视图。
  * 前置条件:pkt 必须为调用方所拥有(owner 非空),不能是借用的输入包。
- * 支持引擎分配或 adopt 的 BUFFER，以及其它引擎内建 payload。返回视图始终满足 dtype
- * 自然对齐。adopt 的可写 BUFFER 在独占时保持原始 strides 并原地修改；READONLY 或共享时
- * 复制成连续、对齐的引擎缓冲。复制共享或 READONLY adopt buffer 可能触发旧 buffer 的
- * release_fn:调用期间 *pkt 暂时为空,release_fn 可重入同一 pkt 句柄并观察到空包;成功或失败
- * 返回前都会恢复本次 CoW 的所有权(重入写入的 displaced 值会被释放)。
+ * 仅支持引擎分配或 adopt 的 BUFFER。Bytes payload 请使用 lmflow_packet_make_mutable_bytes();
+ * 其它内建或自定义 payload 不支持可写 BUFFER 视图。返回视图始终满足 dtype 自然对齐。
+ * adopt 的可写 BUFFER 在独占时保持原始 strides 并原地修改；READONLY 或共享时复制成连续、
+ * 对齐的引擎缓冲。复制共享或 READONLY adopt buffer 可能触发旧 buffer 的 release_fn:
+ * 调用期间 *pkt 暂时为空,release_fn 可重入同一 pkt 句柄并观察到空包;成功或失败返回前都会
+ * 恢复本次 CoW 的所有权(重入写入的 displaced 值会被释放)。
  * 对自定义 C++ payload 引擎只有 drop_fn、无从复制,返回 LMFLOW_ERR_INVALID_ARG。 */
 LMFlowStatus lmflow_packet_make_mutable_buffer(LMFlowPacket* pkt, LMFlowBuffer* out);
 LMFlowStatus lmflow_packet_make_mutable_bytes(LMFlowPacket* pkt, void** data, size_t* len);

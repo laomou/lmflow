@@ -7,6 +7,10 @@ unsafe extern "C" {
     pub fn lmflow_c_fixture_self_test() -> c_int;
     pub fn lmflow_c_fixture_packet_drop_external_reentrant_test() -> c_int;
     pub fn lmflow_c_fixture_packet_drop_adopted_reentrant_test() -> c_int;
+    pub fn lmflow_c_fixture_mat_cow_reentrant_test() -> c_int;
+    pub fn lmflow_c_fixture_mat_cow_failure_test(
+        arm_failure: Option<unsafe extern "C" fn()>,
+    ) -> c_int;
     pub fn lmflow_c_fixture_packet_accessor_null_test() -> c_int;
     pub fn lmflow_c_fixture_packet_mutable_bytes_null_test() -> c_int;
     pub fn lmflow_c_fixture_packet_mutable_buffer_reentrant_test() -> c_int;
@@ -71,6 +75,14 @@ pub unsafe fn packet_drop_external_reentrant_test() -> c_int {
 
 pub unsafe fn packet_drop_adopted_reentrant_test() -> c_int {
     unsafe { lmflow_c_fixture_packet_drop_adopted_reentrant_test() }
+}
+
+pub unsafe fn mat_cow_reentrant_test() -> c_int {
+    unsafe { lmflow_c_fixture_mat_cow_reentrant_test() }
+}
+
+pub unsafe fn mat_cow_failure_test(arm_failure: Option<unsafe extern "C" fn()>) -> c_int {
+    unsafe { lmflow_c_fixture_mat_cow_failure_test(arm_failure) }
 }
 
 pub unsafe fn packet_accessor_null_test() -> c_int {

@@ -59,6 +59,9 @@ int main() {
             "Mat view dimensions are wrong");
     require(mat.View().is_contiguous(), "new Mat must be contiguous");
 
+    // Valid exclusive-borrow sequence: finish every use of the mutable view
+    // before cloning.  Cloning while `writable` is live would violate the
+    // MutableMatView contract.
     {
       auto writable = mat.MutableView();
       require(!writable.readonly(), "mutable Mat view must be writable");
