@@ -537,8 +537,10 @@ impl KernelInstance {
         if self.internal.is_some() {
             return 0;
         }
-        let context = unsafe { &mut *(ctx as *mut Context) };
-        context.termination_kind = termination.termination_kind();
+        // Do not hold a `&mut Context` across the vtable call: Rust trampolines
+        // reborrow the same context while handling the callback.
+        let context = ctx as *mut Context;
+        unsafe { (*context).termination_kind = termination.termination_kind() };
         let error = termination
             .message()
             .map(|message| runtime::diagnostic_cstring(&message));
@@ -560,7 +562,7 @@ impl KernelInstance {
             },
             None => 0,
         };
-        context.callback_status(status)
+        unsafe { &mut *context }.callback_status(status)
     }
 
     /// Release instance-owned resources after every run has ended.
