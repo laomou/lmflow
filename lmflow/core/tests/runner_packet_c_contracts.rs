@@ -14,6 +14,12 @@ fn native_c_packet_read_accessors_reject_null_pointers() {
 }
 
 #[test]
+fn native_c_as_buffer_rejects_empty_and_non_buffer_packets() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(unsafe { fixture::packet_as_buffer_failure_test() }, 0);
+}
+
+#[test]
 fn native_c_mutable_bytes_rejects_null_outputs_before_cow() {
     let _guard = FIXTURE_LOCK.lock().unwrap();
     assert_eq!(unsafe { fixture::packet_mutable_bytes_null_test() }, 0);

@@ -409,6 +409,53 @@ fail:
   return LMFLOW_ERR_KERNEL;
 }
 
+LMFlowStatus lmflow_c_fixture_packet_as_buffer_failure_test(void) {
+  LMFlowPacket empty = {0};
+  LMFlowPacket non_buffer = lmflow_packet_from_i64(7, 0);
+  LMFlowBuffer buffer;
+  memset(&buffer, 0, sizeof(buffer));
+  buffer.data = (void *)0x1234;
+  const int64_t shape[LMFLOW_MAX_DIMS] = {3, 5, 7, 11, 13, 17, 19, 23};
+  const int64_t strides[LMFLOW_MAX_DIMS] = {2, 3, 5, 7, 11, 13, 17, 19};
+  memcpy(buffer.shape, shape, sizeof(shape));
+  memcpy(buffer.strides, strides, sizeof(strides));
+  buffer.ndim = LMFLOW_MAX_DIMS;
+  buffer.dtype = LMFLOW_DTYPE_F32;
+  buffer.flags = 0xabcd;
+  buffer.device = 9;
+  buffer.reserved[0] = 29;
+  buffer.reserved[1] = 31;
+  LMFlowBuffer original = buffer;
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  CHECK(empty.owner == NULL);
+  CHECK(non_buffer.owner != NULL);
+
+  CHECK(!lmflow_packet_as_buffer(NULL, &buffer));
+  CHECK(last_error_contains("lmflow_packet_as_buffer: pkt is null"));
+  CHECK(memcmp(&buffer, &original, sizeof(buffer)) == 0);
+
+  CHECK(!lmflow_packet_as_buffer(&empty, &buffer));
+  CHECK(last_error_contains("lmflow_packet_as_buffer: packet is empty"));
+  CHECK(memcmp(&buffer, &original, sizeof(buffer)) == 0);
+
+  CHECK(!lmflow_packet_as_buffer(&non_buffer, &buffer));
+  CHECK(last_error_contains("lmflow_packet_as_buffer: packet payload is not a BUFFER"));
+  CHECK(memcmp(&buffer, &original, sizeof(buffer)) == 0);
+
+  lmflow_packet_drop(&non_buffer);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  lmflow_packet_drop(&non_buffer);
+  return LMFLOW_ERR_KERNEL;
+}
+
 LMFlowStatus lmflow_c_fixture_packet_mutable_bytes_null_test(void) {
   const unsigned char bytes[3] = {1, 2, 3};
   LMFlowPacket packet = lmflow_packet_from_bytes(bytes, sizeof(bytes), 0);

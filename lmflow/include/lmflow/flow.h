@@ -317,8 +317,8 @@ typedef void (*LMFlowBufferReleaseFn)(void* user_data);
 LMFlowPacket lmflow_packet_adopt_buffer(const LMFlowBuffer* src, int64_t ts,
                                         LMFlowBufferReleaseFn release_fn, void* user_data);
 
-/* 取只读视图;非 BUFFER 包、pkt 或 out 为 NULL 时返回 false 并设置 lmflow_last_error。
- * 视图在包存活期间有效。
+/* 取只读视图;空包、非 BUFFER 包、pkt 或 out 为 NULL 时返回 false 并设置 lmflow_last_error,
+ * 且不修改 out。视图在包存活期间有效。
  * **只读契约**:payload 是引用计数共享的(扇出时多个下游持同一份),
  * 经本函数拿到的 data 不得写入 —— 要就地改写请走 lmflow_packet_make_mutable_buffer。 */
 bool lmflow_packet_as_buffer(const LMFlowPacket* pkt, LMFlowBuffer* out);
