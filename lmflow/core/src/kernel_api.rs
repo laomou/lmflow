@@ -109,7 +109,7 @@ impl KernelCtx<'_> {
     pub fn num_outputs(&self) -> usize {
         self.inner.out_ports.len()
     }
-    /// Borrow input packet `idx` (single-packet policies). Under the `batch` policy use
+    /// Borrow input packet `idx`. Under the `batch` policy this is item zero; use
     /// [`input_count`](Self::input_count) / [`input_at`](Self::input_at) to walk the batch.
     pub fn input(&self, idx: usize) -> Option<&Packet> {
         self.inner.input(idx)
@@ -122,8 +122,15 @@ impl KernelCtx<'_> {
     }
     /// Take ownership of an input packet — the first step to a copy-free mutation, since
     /// copy-on-write only avoids the copy when this is the sole reference.
+    /// Under the `batch` policy this removes item zero; use
+    /// [`take_input_at`](Self::take_input_at) for other items.
     pub fn take_input(&mut self, idx: usize) -> Packet {
         self.inner.take_input(idx)
+    }
+    /// Take ownership of item `k` from input port `idx`. Out-of-range ports/items return
+    /// an empty packet, and the remaining batch items retain their order.
+    pub fn take_input_at(&mut self, idx: usize, k: usize) -> Packet {
+        self.inner.take_input_at(idx, k)
     }
     /// The (aligned) timestamp of this activation.
     pub fn input_timestamp(&self) -> Timestamp {
@@ -141,8 +148,15 @@ impl KernelCtx<'_> {
         self.inner.emit(out_idx, pkt)
     }
     /// Zero-copy passthrough: forward input `in_idx` to output `out_idx`.
+    /// Under the `batch` policy this forwards item zero; use
+    /// [`forward_at`](Self::forward_at) for other items.
     pub fn forward(&mut self, in_idx: usize, out_idx: usize) -> Result<()> {
         self.inner.forward(in_idx, out_idx)
+    }
+    /// Zero-copy passthrough of item `k` from input `in_idx` to output `out_idx`.
+    /// Out-of-range ports/items return an error rather than silently dropping a batch item.
+    pub fn forward_at(&mut self, in_idx: usize, k: usize, out_idx: usize) -> Result<()> {
+        self.inner.forward_at(in_idx, k, out_idx)
     }
     /// Advance the downstream timestamp bound when producing nothing — otherwise consumers keep
     /// waiting for a packet that will never arrive.

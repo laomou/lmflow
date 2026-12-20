@@ -295,12 +295,23 @@ impl Edge {
         }
     }
 
-    pub(super) fn enter_ingress_close(&self, defer_if_busy: bool) -> Option<IngressGuard<'_>> {
+    pub(super) fn enter_ingress_close(
+        &self,
+        defer_if_busy: bool,
+        on_defer: impl FnOnce(),
+    ) -> Option<IngressGuard<'_>> {
         let current = std::thread::current().id();
         let mut state = self.ingress.lock().expect("ingress lock poisoned");
         state.closing = true;
         self.ingress_changed.notify_all();
-        if state.owner == Some(current) || (defer_if_busy && state.owner.is_some()) {
+        if state.owner == Some(current) {
+            return None;
+        }
+        if defer_if_busy && state.owner.is_some() {
+            // Record the close while still holding ingress. If the sender wins
+            // the race it will observe no owner and commit directly; otherwise
+            // its release path is guaranteed to find this durable record.
+            on_defer();
             return None;
         }
         while state.owner.is_some() {

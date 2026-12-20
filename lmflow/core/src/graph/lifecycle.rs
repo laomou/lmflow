@@ -208,6 +208,7 @@ impl GraphInner {
     pub(super) fn maybe_close(&self, n: NodeId) -> CloseAdvance {
         let node = &self.nodes[n];
         let force = self.shared.has_error() || self.shared.is_cancelled();
+        let generation = self.blocked_flush_generation.load(Ordering::Acquire);
 
         // 在锁下**认领**关流:并发时(宿主线程与工作线程可能同时到这里)
         // 只有一个线程能置位 close_started,从而保证算子的 Close 只被调用一次。
@@ -246,13 +247,17 @@ impl GraphInner {
                 node.kernel.kernel_name(),
                 error,
             );
+        } else if self.shared.has_error() || self.shared.is_cancelled() {
+            unsafe { node.ctx_slot(0) }.discard_staging();
         } else {
             match self.flush_staging(n, 0) {
                 Ok(true) => {}
                 Ok(false) => {
                     let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-                    sched.flushing = false;
-                    self.set_blocked_flush(n, &mut sched, BlockedFlush::EndRun);
+                    if self.park_blocked_flush(n, &mut sched, BlockedFlush::EndRun, generation) {
+                        drop(sched);
+                        return self.resume_blocked_close(n);
+                    }
                     return CloseAdvance::Blocked;
                 }
                 Err(error) => {
@@ -294,22 +299,51 @@ impl GraphInner {
             let _admission = self.admission()?;
         }
         self.close_edge(edge);
+        self.drain_deferred_input_closes();
         Ok(())
+    }
+
+    pub(super) fn drain_deferred_input_closes(&self) {
+        let deferred: Vec<EdgeId> = std::mem::take(
+            &mut *self
+                .deferred_input_closes
+                .lock()
+                .expect("deferred input close lock poisoned"),
+        )
+        .into_iter()
+        .collect();
+        for edge in deferred {
+            // The original callback may already have released its own ingress.
+            // A durable deferred close must remain nonblocking until the target
+            // owner releases it, rather than waiting here and stalling that owner.
+            self.close_edge_with_deferral(edge, true);
+        }
     }
 
     pub(super) fn close_edge(&self, edge: EdgeId) {
         let e = &self.edges[edge];
-        let _ingress = if e.is_graph_input {
-            // Callbacks dispatching different inputs must not wait on each
-            // other's ingress ownership. Each sender commits the requested
-            // close after its accepted packet has reached every consumer.
-            let defer_if_busy = self
+        // Callbacks dispatching different inputs must not wait on each other's
+        // ingress ownership. Each sender commits the requested close after its
+        // accepted packet has reached every consumer.
+        let defer_if_busy = e.is_graph_input
+            && self
                 .graph_inputs
                 .iter()
                 .any(|&input| self.edges[input].is_ingress_owner());
-            match e.enter_ingress_close(defer_if_busy) {
+        self.close_edge_with_deferral(edge, defer_if_busy);
+    }
+
+    fn close_edge_with_deferral(&self, edge: EdgeId, defer_if_busy: bool) {
+        let e = &self.edges[edge];
+        let _ingress = if e.is_graph_input {
+            match e.enter_ingress_close(defer_if_busy, || {
+                self.deferred_input_closes
+                    .lock()
+                    .expect("deferred input close lock poisoned")
+                    .insert(edge);
+            }) {
                 Some(guard) => Some(guard),
-                None => return, // The current dispatch completes this close.
+                None => return, // The current dispatch or a later drain completes this close.
             }
         } else {
             None
@@ -710,6 +744,11 @@ impl GraphInner {
         self.blocked_flush_nodes
             .lock()
             .expect("blocked flush lock poisoned")
+            .clear();
+        self.blocked_flush_generation.store(0, Ordering::Release);
+        self.deferred_input_closes
+            .lock()
+            .expect("deferred input close lock poisoned")
             .clear();
 
         // 3. 逐 Edge 复位。last_sent 必须回 unset() —— 否则单调性校验会拒掉下一轮

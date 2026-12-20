@@ -520,23 +520,27 @@ const char* lmflow_ctx_output_name(const LMFlowContext*, size_t idx);
 size_t lmflow_ctx_input_index(const LMFlowContext*, const char* name);
 size_t lmflow_ctx_output_index(const LMFlowContext*, const char* name);
 
+/* `batch` 策略下 input_is_empty/input/input_payload 均只查看第 0 项;其他项须用 input_at。 */
 bool lmflow_ctx_input_is_empty(const LMFlowContext*, size_t in_idx);
 /* 该输入口是否已终结:上游已关闭且队列已排空 —— 即「再也不会有数据了」。
  * 与 is_empty 的区别:is_empty 只说此刻没有,is_done 说的是永远不会再有。 */
 bool lmflow_ctx_input_is_done(const LMFlowContext*, size_t in_idx);
-LMFlowPacket lmflow_ctx_input(const LMFlowContext*, size_t in_idx); /* 借用,勿 drop */
+LMFlowPacket lmflow_ctx_input(const LMFlowContext*, size_t in_idx); /* 借用第 0 项,勿 drop */
 /* 本次调用某输入口的包数:单包策略恒 0/1;`batch` 策略为该批实际大小。 */
 size_t lmflow_ctx_input_count(const LMFlowContext*, size_t in_idx);
 /* 借用某输入口的第 k 个包(语义同 lmflow_ctx_input)。`batch` 策略下配合 input_count 遍历一批。 */
 LMFlowPacket lmflow_ctx_input_at(const LMFlowContext*, size_t in_idx, size_t k); /* 借用,勿 drop */
-/* 快路径:只要数据指针,省去按值返回整个结构体 */
+/* 快路径:只要第 0 项的数据指针,省去按值返回整个结构体 */
 const void* lmflow_ctx_input_payload(const LMFlowContext*, size_t in_idx);
 int64_t lmflow_ctx_input_timestamp(const LMFlowContext*);
 
-/* **取走**输入包:所有权移交调用方,该输入槽变空。
+/* **取走**输入包:所有权移交调用方,该项从批次移除。
+ * `batch` 策略下 take_input 只取第 0 项;其他项须用 take_input_at。
  * 这是 CoW 省拷贝路径的关键一步 —— 上下文不再持有引用,独占时 make_mutable 才能零拷贝。
- * 取走后须 emit/send 或 lmflow_packet_drop。对空槽调用返回空包。 */
+ * 取走后须 emit/send 或 lmflow_packet_drop。对空槽/越界项调用返回空包。 */
 LMFlowPacket lmflow_ctx_take_input(LMFlowContext*, size_t in_idx);
+/* 取走第 k 项;剩余项保持原相对顺序。调用方负责 emit/send 或 drop 返回的包。 */
+LMFlowPacket lmflow_ctx_take_input_at(LMFlowContext*, size_t in_idx, size_t k);
 
 /* emit/forward 失败会使本次 initialize/begin_run/process/end_run 调用失败，即使回调返回 OK；
  * 本次暂存的输出将被丢弃；process 失败按节点错误策略处理。 */
@@ -544,7 +548,10 @@ LMFlowPacket lmflow_ctx_take_input(LMFlowContext*, size_t in_idx);
  * stream timestamp; EndRun outputs require an explicit timestamp (activation is Done).
  * Invalid output timestamps fail the callback, even if it returns OK. */
 void lmflow_ctx_emit(LMFlowContext*, size_t out_idx, LMFlowPacket pkt);   /* 移交所有权 */
-void lmflow_ctx_forward(LMFlowContext*, size_t in_idx, size_t out_idx); /* 直通,复用同一 payload */
+/* `batch` 策略下 forward 只转发第 0 项;其他项须用 forward_at。 */
+void lmflow_ctx_forward(LMFlowContext*, size_t in_idx, size_t out_idx); /* 直通第 0 项,复用同一 payload */
+/* 直通第 k 项;空槽/越界项按 output failure 处理并使回调失败。 */
+void lmflow_ctx_forward_at(LMFlowContext*, size_t in_idx, size_t k, size_t out_idx);
 void lmflow_ctx_set_next_ts_bound(LMFlowContext*, size_t out_idx, int64_t bound);
 
 /* ---------- 算子的自我信息、日志与错误 ----------

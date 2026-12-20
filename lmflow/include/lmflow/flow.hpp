@@ -914,26 +914,34 @@ class Context {
   size_t InputIndex(const char* name) const { return lmflow_ctx_input_index(c_, name); }
   size_t OutputIndex(const char* name) const { return lmflow_ctx_output_index(c_, name); }
 
+  /// `batch` 策略下只检查第 0 项;其他项须用 InputAt。
   bool InputIsEmpty(size_t i) const { return lmflow_ctx_input_is_empty(c_, i); }
   /// 该口是否已终结(上游已关且排空,永远不会再有数据)。
   bool InputIsDone(size_t i) const { return lmflow_ctx_input_is_done(c_, i); }
+  /// 借用第 0 项;完整批次遍历请用 InputCount + InputAt。
   Packet Input(size_t i) const { return Packet::Borrow(lmflow_ctx_input(c_, i)); }
   /// 本次某输入口的包数(单包策略恒 0/1;`batch` 策略为该批大小)。
   size_t InputCount(size_t i) const { return lmflow_ctx_input_count(c_, i); }
   /// 借用某输入口的第 k 个包(`batch` 策略下配合 InputCount 遍历一批)。
   Packet InputAt(size_t i, size_t k) const { return Packet::Borrow(lmflow_ctx_input_at(c_, i, k)); }
   /* 快路径:已知类型时直取指针,省一次结构体按值返回 */
+  /// 只取第 0 项的数据指针;其他项请用 InputAt。
   template <typename T>
   const T* InputPtr(size_t i) const {
     return static_cast<const T*>(lmflow_ctx_input_payload(c_, i));
   }
   int64_t InputTimestamp() const { return lmflow_ctx_input_timestamp(c_); }
-  /// **取走**输入包(所有权移交,输入槽变空)。CoW 省拷贝的第一步。
+  /// **取走**第 0 项(所有权移交,该项从批次移除)。CoW 省拷贝的第一步。
   Packet TakeInput(size_t i) { return Packet::Adopt(lmflow_ctx_take_input(c_, i)); }
+  /// **取走**第 k 项;剩余项保持原相对顺序。
+  Packet TakeInputAt(size_t i, size_t k) { return Packet::Adopt(lmflow_ctx_take_input_at(c_, i, k)); }
 
   /// Unset timestamps inherit InputTimestamp(); EndRun outputs need an explicit legal timestamp.
   void Emit(size_t i, Packet p) { lmflow_ctx_emit(c_, i, p.release()); }
+  /// `batch` 策略下只转发第 0 项。
   void Forward(size_t in, size_t out) { lmflow_ctx_forward(c_, in, out); }
+  /// 零拷贝转发第 k 项;空槽/越界项使回调失败。
+  void ForwardAt(size_t in, size_t k, size_t out) { lmflow_ctx_forward_at(c_, in, k, out); }
   void SetNextTimestampBound(size_t i, int64_t bound) { lmflow_ctx_set_next_ts_bound(c_, i, bound); }
 
   /* ---- node options ---- */

@@ -255,6 +255,20 @@ class PyBatchSum(lmflow.Kernel):
         cc.emit(0, sum(cc.input_at(0, k).as_int() for k in range(n)))
 
 
+@lmflow.kernel("PyBatchIndexedOwnership")
+class PyBatchIndexedOwnership(lmflow.Kernel):
+    """Batch item-zero forwarding plus indexed ownership preserve order."""
+
+    def process(self, cc):
+        if cc.input_count(0) > 1:
+            middle = cc.take_input_at(0, 1)
+            cc.forward_at(0, 0, 0)
+            cc.emit(0, middle)
+            cc.forward_at(0, 1, 0)
+        else:
+            cc.forward_at(0, 0, 0)
+
+
 @lmflow.kernel("TYieldSource")
 class TYieldSource(lmflow.Kernel):
     def begin_run(self, cc):
@@ -1235,6 +1249,28 @@ output_ports: [out]
             g.wait_done(timeout=5.0)
             # 批 [1,2,3]=6、[4,5,6]=15,关流余 [7]=7
             self.assertEqual([p.as_int() for p in out], [6, 15, 7])
+
+    def test_batch_indexed_ownership_preserves_every_item(self):
+        with graph(
+            """
+nodes:
+  - name: b
+    kernel: PyBatchIndexedOwnership
+    input_ports: [in]
+    output_ports: [out]
+    input_policy: { type: batch, capacity: 3 }
+input_ports: [in]
+output_ports: [out]
+"""
+        ) as g:
+            out = g.add_poller("out")
+            g.start()
+            inp = g.input("in")
+            for i in range(1, 8):
+                inp.send(i, ts=i)
+            g.close_all_inputs()
+            g.wait_done(timeout=5.0)
+            self.assertEqual([p.as_int() for p in out], [1, 2, 3, 4, 5, 6, 7])
 
 # ---------------------------------------------------------------- numpy
 
