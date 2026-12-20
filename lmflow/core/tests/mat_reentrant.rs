@@ -45,6 +45,11 @@ extern "C" fn arm_allocation_failure() {
 }
 
 #[test]
+fn native_c_reentrant_mat_free_is_noop_until_mutable_operation_returns() {
+    assert_eq!(unsafe { fixture::mat_cow_reentrant_free_noop_test() }, 0);
+}
+
+#[test]
 fn native_c_mat_mutable_buffer_detaches_and_restores_ownership() {
     assert_eq!(unsafe { fixture::mat_cow_reentrant_test() }, 0);
     assert_eq!(

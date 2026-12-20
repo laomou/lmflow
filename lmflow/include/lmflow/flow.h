@@ -371,14 +371,17 @@ LMFlowMat* lmflow_mat_from_packet(LMFlowPacket* pkt);
 /* 引用计数 +1,共享同一 payload;后续可写访问按需 CoW。失败返回 NULL。 */
 LMFlowMat* lmflow_mat_clone(const LMFlowMat* mat);
 
-/* 释放 Mat。NULL 安全。 */
+/* 释放 Mat。NULL 安全。若在 lmflow_mat_make_mutable_buffer 的 CoW release_fn 中重入,
+ * 本次 free 是明确的 no-op:句柄保持存活,且不会在操作结束后自动销毁。调用方必须在操作
+ * 返回、且不再使用返回视图后再次调用 lmflow_mat_free。 */
 void lmflow_mat_free(LMFlowMat* mat);
 
 /* 取得只读视图。视图在 Mat 存活且未发生可写访问前有效;out 必须非空。 */
 LMFlowStatus lmflow_mat_as_buffer(const LMFlowMat* mat, LMFlowBuffer* out);
 
 /* 取得独占可写视图:独占时零拷贝,共享时先 CoW。成功后可写 out->data;视图在 Mat
- * 存活且未再次发生可写访问前有效。out 必须非空。 */
+ * 存活且未再次发生可写访问前有效。out 必须非空。CoW 释放旧 buffer 时 release_fn 可重入:
+ * clone/read/mutable/to-packet 返回忙错误,lmflow_mat_free 为 no-op(见其上注释)。 */
 LMFlowStatus lmflow_mat_make_mutable_buffer(LMFlowMat* mat, LMFlowBuffer* out);
 
 /* 消耗 Mat 并移交其底层 BUFFER Packet。成功返回 owner 非空的包,调用方须 drop/emit/send;

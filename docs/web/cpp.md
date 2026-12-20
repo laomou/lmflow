@@ -627,9 +627,12 @@ lmflow::Mat copy = image.Clone(); // valid: later mutation of either Mat trigger
 
 The C ABI has the same exclusive-borrow contract for `lmflow_mat_make_mutable_buffer`. Internally,
 adopted read-only or shared storage may be released while copy-on-write detaches the Mat. If that
-`release_fn` reenters the same Mat handle, clone/read/mutable/to-packet calls fail safely and
-`lmflow_mat_free` preserves the handle until mutation finishes. This reentrancy protection does not
-relax the caller's obligation to end an external mutable view before any other Mat access.
+`release_fn` reenters the same Mat handle, clone/read/mutable/to-packet calls fail safely. A reentrant
+`lmflow_mat_free` is a documented no-op: it neither destroys the handle nor schedules its destruction.
+The handle remains usable after `lmflow_mat_make_mutable_buffer` returns, and the caller must issue a
+second `lmflow_mat_free` after the operation returns and any returned view is no longer used. This
+reentrancy protection does not relax the caller's obligation to end an external mutable view before
+any other Mat access.
 
 `Mat::FromPacket` consumes an engine-owned `BUFFER` packet and releases it before throwing on
 failure; the underlying C function leaves the raw packet owned by its caller until conversion

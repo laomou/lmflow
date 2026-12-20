@@ -946,6 +946,7 @@ typedef struct {
   LMFlowMat *mat;
   int calls;
   int reenter;
+  int free_only;
   int clone_rejected;
   int view_status;
   int mutable_status;
@@ -958,6 +959,11 @@ static void mat_release_reentrant(void *user_data) {
   ++state->calls;
   if (!state->reenter) return;
   state->reenter = 0;
+
+  if (state->free_only) {
+    lmflow_mat_free(state->mat);
+    return;
+  }
 
   /* Free must not destroy the slot while the outer mutation guard still needs
    * it.  The other operations must fail safely instead of observing a dangling
@@ -1042,6 +1048,44 @@ LMFlowStatus lmflow_c_fixture_mat_cow_reentrant_test(void) {
   return LMFLOW_OK;
 
 fail:
+  if (mat != NULL) lmflow_mat_free(mat);
+  return LMFLOW_ERR_KERNEL;
+}
+
+LMFlowStatus lmflow_c_fixture_mat_cow_reentrant_free_noop_test(void) {
+  MatReleaseState state = {0};
+  LMFlowMat *mat = make_adopted_readonly_mat(&state);
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  CHECK(mat != NULL);
+  state.mat = mat;
+  state.reenter = 1;
+  state.free_only = 1;
+  LMFlowBuffer out;
+  memset(&out, 0xa5, sizeof(out));
+  CHECK(lmflow_mat_make_mutable_buffer(mat, &out) == LMFLOW_OK);
+  CHECK(state.calls == 1);
+  CHECK(state.reenter == 0);
+  CHECK(out.data != state.bytes);
+  CHECK((out.flags & LMFLOW_BUF_FLAG_READONLY) == 0);
+
+  /* The reentrant free was ignored, not deferred: the same handle is still
+   * usable after the outer mutation returns and must be freed explicitly. */
+  LMFlowBuffer view;
+  CHECK(lmflow_mat_as_buffer(mat, &view) == LMFLOW_OK);
+  CHECK(view.data == out.data);
+  lmflow_mat_free(mat);
+  mat = NULL;
+  CHECK(state.calls == 1);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  state.reenter = 0;
   if (mat != NULL) lmflow_mat_free(mat);
   return LMFLOW_ERR_KERNEL;
 }

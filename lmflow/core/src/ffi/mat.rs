@@ -140,8 +140,11 @@ pub unsafe extern "C" fn lmflow_mat_free(mat: *mut LMFlowMat) {
         }
         let slot = &mut *(mat as *mut MatSlot);
         if slot.mutable_access {
-            // A release callback may reenter free while CoW is detached. The
-            // mutation guard still needs this allocation, so defer the free.
+            // A release callback may reenter free while CoW is detached. This
+            // request is deliberately a no-op: the mutation guard still needs
+            // the slot, and destroying it at guard exit would invalidate the
+            // view returned to the caller. The caller must free again after the
+            // mutable operation returns and the returned view is no longer used.
             return;
         }
         drop(Box::from_raw(mat as *mut MatSlot));
