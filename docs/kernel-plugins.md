@@ -49,6 +49,8 @@ The engine uses the v5 C ABI (`LMFlowKernelVTable`, `lmflow_abi_version() == 5`)
 
 The loader requires plugin ABI 3 and rejects older or incompatible versions before the registration callback. Plugin ABI 3 registers only canonical v5 kernel vtables through `register_kernel`; the host validates its own core ABI marker before registration. The built-in Rust FileSource/FileSink kernels and the C++ helper use the same lifecycle.
 
+A present `create` callback must return a non-NULL instance pointer. Returning NULL reports construction failure and is rejected before any lifecycle callback or `destroy`; stateless kernels must set `create` to NULL. This enforces the existing v5 allocation contract rather than changing the vtable layout, callback signatures, exported symbols, or lifecycle ordering, so core ABI 5 and plugin ABI 3 are unchanged. Plugins that used a present `create` returning NULL as a stateless shortcut must set `create` to NULL and rebuild. Those old binaries still report ABI 5 and will fail at instance creation with ``kernel `<name>` create callback returned null``; the version marker cannot detect this migration. The bundled C++ helper and Python adapter already treat NULL as construction failure.
+
 ## Bundled C++ kernels
 
 When `LMFLOW_BUILD_CLI=ON`, the CLI contains only the Rust `FileSource` and `FileSink` host adapters;

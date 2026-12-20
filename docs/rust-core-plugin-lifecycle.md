@@ -65,7 +65,9 @@ These states must not be represented by one `opened` boolean or inferred from wo
 
 The canonical `LMFlowKernelVTable` and Rust `KernelVTable` have eight explicit lifecycle callbacks:
 
-- `create`: allocate the kernel object.
+- `create`: allocate the kernel object. When present, it must return a non-NULL instance pointer;
+  returning NULL reports construction failure and is rejected before any lifecycle callback or
+  `destroy`. Stateless kernels must set `create` to NULL.
 - `get_contract`: declare ports and required side packets.
 - `initialize`: initialize graph-instance resources once.
 - `begin_run`: reset/prepare per-run state before accepting data.
@@ -75,6 +77,8 @@ The canonical `LMFlowKernelVTable` and Rust `KernelVTable` have eight explicit l
 - `destroy`: destroy the language-level object after shutdown has been attempted.
 
 The Rust `Kernel` trait, `KernelRunner`, C++ `Kernel`, and Python `Kernel` expose matching semantics. There are no legacy Open/Process/Close adapters or alternate ABI paths.
+
+`create == NULL` is the only stateless representation in core ABI v5. The previous generic C path accepted a NULL result from a present `create` callback as if the callback had been omitted, but that behavior was inconsistent with the v5 allocation contract and with the C++ and Python adapters, which already treat NULL as construction failure. This change enforces the existing v5 callback semantics; it does not change the vtable layout, callback signatures, exported symbols, or lifecycle ordering, so core ABI remains 5 and plugin ABI remains 3. Plugins that used a present `create` returning NULL as a stateless shortcut must set `create` to NULL and rebuild. Such old binaries still report ABI 5, so the version marker cannot detect this migration; they now fail deterministically at instance creation with the error ``kernel `<name>` create callback returned null``. Plugins that used NULL to report allocation failure now fail earlier, before lifecycle callbacks.
 
 ### 3.3 Ordering and failure rules
 

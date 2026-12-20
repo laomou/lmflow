@@ -370,7 +370,9 @@ LMFlowStatus lmflow_mat_make_mutable_buffer(LMFlowMat* mat, LMFlowBuffer* out);
 LMFlowPacket lmflow_mat_to_packet(LMFlowMat* mat);
 
 /* ---------- 算子 vtable(C/C++ 提供,Rust 调用)----------
- * 除 process 外均可为 NULL。回调内不得让异常/panic 穿越边界。
+ * 除 process 外均可为 NULL。无状态算子必须将 create 置为 NULL;create 非 NULL 时必须返回
+ * 非 NULL 实例指针。返回 NULL 表示构造失败:引擎会在任何生命周期回调前拒绝该实例,且不会
+ * 调用 destroy。回调内不得让异常/panic 穿越边界。
  * Initialize 每个实例一次;BeginRun/EndRun 每个 run 一次;Shutdown 在最终销毁前一次。
  * Initialize、BeginRun、EndRun 可 emit;Shutdown 的输出被丢弃。 */
 typedef struct {
@@ -417,7 +419,9 @@ typedef struct {
   size_t align;
 } LMFlowTypeRegistration;
 
-/* 生命周期契约:仅 process 必填。Initialize 每个 Graph/KernelRunner 实例一次;BeginRun/EndRun
+/* 生命周期契约:仅 process 必填。create 为 NULL 时表示无状态算子,self 为 NULL;create
+ * 非 NULL 时必须返回非 NULL 实例指针,返回 NULL 表示构造失败,引擎会在任何生命周期回调前
+ * 拒绝该实例且不调用 destroy。Initialize 每个 Graph/KernelRunner 实例一次;BeginRun/EndRun
  * 每个 run 一次;Shutdown 在最终销毁前一次。Initialize、BeginRun、EndRun 可 emit;Shutdown 的
  * 输出被丢弃。宿主按尝试顺序逆序调用 Shutdown,包括 Initialize 失败的节点。BeginRun 失败
  * 后,所有已尝试 BeginRun 的节点先收到 EndRun,再进入 Shutdown。EndRun 失败不会替换不可变

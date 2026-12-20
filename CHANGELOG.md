@@ -23,6 +23,11 @@ to each GitHub Release.
 
 ### Fixed
 
+- **Kernel create failure handling.** A present C-vtable `create` callback returning NULL now fails
+  Graph/KernelRunner construction before any lifecycle callback or `destroy`; stateless kernels must
+  set `create` to NULL. Core ABI remains 5 because this enforces the existing v5 allocation contract
+  without changing layouts, signatures, exports, or lifecycle ordering. Plugins that used a
+  present-`create` NULL result as a stateless shortcut must migrate to `create = NULL` and rebuild.
 - **OpenCV CvView read-only contract.** `CvView` is explicitly documented as a zero-copy view that is
   read-only by caller discipline: `const cv::Mat` does not make pixel storage immutable, and writes
   through `data`, `const_cast`, or other mutable aliases can bypass copy-on-write. Writes must use

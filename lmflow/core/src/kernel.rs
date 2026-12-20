@@ -18,6 +18,8 @@ use crate::status::{Error, Result};
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KernelVTable {
+    /// Allocate one instance. `None` selects the stateless representation; `Some` must return a
+    /// non-null instance pointer, or instance construction fails before lifecycle callbacks.
     pub create: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     pub get_contract: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
     pub initialize: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
@@ -92,9 +94,11 @@ static REGISTRY: LazyLock<Mutex<BTreeMap<String, KernelReg>>> =
 ///   that violates callback expectations, for as long as the registration can be used.
 /// - Callbacks must obey the C ABI, must not unwind across the FFI boundary, and must only use
 ///   instance, factory and context pointers according to the engine's callback contract.
-/// - If `create` is present, it must return null or an instance pointer accepted by the other
-///   callbacks. A non-null instance must be released exactly once by `destroy` when that callback
-///   is present; otherwise it must require no engine-owned destruction.
+/// - If `create` is present, it must return a non-null instance pointer accepted by the other
+///   callbacks. Returning null reports construction failure; the engine rejects the instance
+///   before invoking any lifecycle callback and does not call `destroy`. Stateless kernels must
+///   set `create` to `None`. A non-null instance must be released exactly once by `destroy` when
+///   that callback is present; otherwise it must require no engine-owned destruction.
 /// - Callbacks must be safe for the concurrency the engine may use. In particular, a shared
 ///   factory or an instance executed with `max_in_flight > 1` can be accessed concurrently.
 ///
@@ -539,7 +543,8 @@ impl KernelInstance {
             // C strings cannot contain embedded NUL bytes. Keep the rest of the diagnostic
             // intact and make each NUL visible to the callback instead of replacing the whole
             // message with a generic placeholder.
-            std::ffi::CString::new(error.replace(' ', "\\0")).expect("embedded NUL must be escaped")
+            std::ffi::CString::new(error.replace('\0', "\\0"))
+                .expect("embedded NUL must be escaped")
         });
         let kind = match termination {
             RunTermination::Normal => 0,
