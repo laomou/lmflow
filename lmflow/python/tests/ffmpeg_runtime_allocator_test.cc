@@ -3,6 +3,7 @@
 
 #include <dlfcn.h>
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -30,13 +31,23 @@ void* ResolveDefaultSymbol(const char* name) {
   return ResolveSymbol(RTLD_DEFAULT, name);
 }
 
+std::string CanonicalPath(const char* path) {
+  char* resolved = ::realpath(path, nullptr);
+  Require(resolved != nullptr, std::string("could not resolve path ") + path +
+                                   ": " + std::strerror(errno));
+  std::string result(resolved);
+  std::free(resolved);
+  return result;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
     Require(argc >= 2,
             "usage: ffmpeg_runtime_allocator_test "
-            "<--check-allocator|--asan|--expect-internal-conflict <dso>");
+            "<--check-allocator [expected-libavutil]|--asan|"
+            "--expect-internal-conflict <dso>");
     const std::string mode = argv[1];
     Require(mode == "--check-allocator" || mode == "--asan" ||
                 mode == "--expect-internal-conflict",
@@ -81,7 +92,9 @@ int main(int argc, char** argv) {
       return 0;
     }
 
-    Require(argc == 2, "unexpected allocator test arguments");
+    Require((mode == "--check-allocator" && (argc == 2 || argc == 3)) ||
+                (mode == "--asan" && argc == 2),
+            "unexpected allocator test arguments");
     int (*allocator_owns)(void*) = nullptr;
     if (mode == "--check-allocator") {
       allocator_owns = reinterpret_cast<int (*)(void*)>(
@@ -95,6 +108,20 @@ int main(int argc, char** argv) {
     const bool loaded = lmflow::ffmpeg_runtime::Load();
     Require(loaded, std::string("FFmpeg runtime failed to load: ") +
                         lmflow::ffmpeg_runtime::LastError());
+
+    if (argc == 3) {
+      Dl_info provider{};
+      Require(
+          ::dladdr(reinterpret_cast<void*>(lmflow::ffmpeg_runtime::av_malloc),
+                   &provider) != 0 &&
+              provider.dli_fname != nullptr,
+          "could not identify the loaded libavutil provider");
+      const std::string expected = CanonicalPath(argv[2]);
+      const std::string actual = CanonicalPath(provider.dli_fname);
+      Require(actual == expected, "runtime loaded libavutil from " + actual +
+                                      " instead of the loader-cache entry " +
+                                      expected);
+    }
 
     constexpr size_t kAllocationSize = 4096;
     void* host_allocation = std::malloc(kAllocationSize);
@@ -110,7 +137,8 @@ int main(int argc, char** argv) {
     // is reported by ASan as an invalid free.
     lmflow::ffmpeg_runtime::av_free(host_allocation);
 
-    void* runtime_allocation = lmflow::ffmpeg_runtime::av_malloc(kAllocationSize);
+    void* runtime_allocation =
+        lmflow::ffmpeg_runtime::av_malloc(kAllocationSize);
     Require(runtime_allocation != nullptr, "runtime av_malloc failed");
     if (allocator_owns != nullptr) {
       Require(allocator_owns(runtime_allocation) == 1,

@@ -315,10 +315,16 @@ jobs:
           cmake --build build/python-ci --target \
             ffmpeg_runtime_isolation_test ffmpeg_runtime_allocator_test \
             ffmpeg_runtime_asan_test ffmpeg_runtime_constructor_test \
-            ffmpeg_runtime_elf_test -j
+            ffmpeg_runtime_elf_test ffmpeg_runtime_ld_cache_test -j
           ctest --test-dir build/python-ci \
-            -R '^ffmpeg_runtime_(isolation|allocator_host_conflict|allocator_cross_free|allocator_internal_conflict|constructor_conflict|elf_metadata|asan_cross_free)$' \
+            -R '^ffmpeg_runtime_(isolation|allocator_host_conflict|allocator_cross_free|allocator_internal_conflict|constructor_conflict|elf_metadata|ld_cache_metadata|asan_cross_free)$' \
             --output-on-failure
+      - name: FFmpeg loader-cache integration regression
+        run: |
+          sudo bash lmflow/python/tests/ffmpeg_runtime_loader_cache_integration_test.sh \
+            /opt/lmflow-ffmpeg/lib \
+            "$PWD/build/python-ci/lmflow/python/ffmpeg_runtime_allocator_test" \
+            "$PWD/build/python-ci/lmflow/python/liblmflow_ffmpeg_runtime_allocator.so"
       - name: Verify optional FFmpeg plugin loading
         run: |
           python - <<'PY'

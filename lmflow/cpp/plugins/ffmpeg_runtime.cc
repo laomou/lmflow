@@ -7,6 +7,7 @@
 #endif
 #include "ffmpeg_runtime.hpp"
 #include "ffmpeg_runtime_elf.h"
+#include "ffmpeg_runtime_ld_cache.h"
 
 #include <dlfcn.h>
 
@@ -75,6 +76,11 @@ std::vector<std::string> SearchDirectories() {
     }
   }
 #endif
+  return dirs;
+}
+
+std::vector<std::string> CommonSearchDirectories() {
+  std::vector<std::string> dirs;
   const char* common_dirs[] = {
       "/usr/local/lib",
       "/usr/local/lib64",
@@ -184,7 +190,10 @@ bool ShouldValidateHostSymbols(int flags) {
 
 void* OpenLibrary(const LibrarySpec& spec, int flags, std::string* attempted) {
   const std::string name = LibraryName(spec);
-  for (const auto& dir : SearchDirectories()) {
+  std::vector<std::string> dirs = SearchDirectories();
+  const std::vector<std::string> common_dirs = CommonSearchDirectories();
+  dirs.insert(dirs.end(), common_dirs.begin(), common_dirs.end());
+  for (const auto& dir : dirs) {
     const std::string path = dir + "/" + name;
     dlerror();
     if (void* handle = dlopen(path.c_str(), flags)) {
@@ -222,9 +231,9 @@ std::string FindLibraryFile(const LibrarySpec& spec, std::string* attempted) {
     if (attempted != nullptr) *attempted += path + "; ";
   }
 
-  // A library that is already loaded is safe to inspect through its link_map:
-  // RTLD_NOLOAD cannot run relocations or constructors. This also covers
-  // installations that are discoverable only through the system loader cache.
+  // A bare dlopen first reuses an object already loaded under the requested
+  // SONAME. RTLD_NOLOAD resolves only that already-loaded case; it cannot
+  // discover an unloaded library through the loader cache.
   dlerror();
   void* handle = dlopen(name.c_str(), RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL);
   if (handle != nullptr) {
@@ -239,6 +248,23 @@ std::string FindLibraryFile(const LibrarySpec& spec, std::string* attempted) {
     dlclose(handle);
   }
   (void)dlerror();
+
+  // glibc consults its cache after LD_LIBRARY_PATH and before the hard-coded
+  // defaults. Resolve the generic cache entry without running loader code.
+  std::string cached_path;
+  if (lmflow::ffmpeg_runtime::detail::FindLibraryInLoaderCache(
+          name, "/etc/ld.so.cache", &cached_path) &&
+      ::access(cached_path.c_str(), R_OK) == 0) {
+    return cached_path;
+  }
+  if (attempted != nullptr) *attempted += "loader cache; ";
+
+  for (const auto& dir : CommonSearchDirectories()) {
+    const std::string path = dir + "/" + name;
+    if (::access(path.c_str(), R_OK) == 0) return path;
+    if (attempted != nullptr) *attempted += path + "; ";
+  }
+
   return {};
 }
 
@@ -249,8 +275,7 @@ bool PreflightLibraries(std::vector<std::string>* paths, std::string* error) {
     std::string attempted;
     (*paths)[i] = FindLibraryFile(kLibraries[i], &attempted);
     if ((*paths)[i].empty()) {
-      missing += LibraryName(kLibraries[i]) + " (tried " + attempted +
-                 "loader cache); ";
+      missing += LibraryName(kLibraries[i]) + " (tried " + attempted + "); ";
     }
   }
 

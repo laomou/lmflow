@@ -85,7 +85,14 @@ validate all required symbols and ABI major versions, and retain the handles for
 lifetime. `lmflow.has_ffmpeg_kernels()` reports whether either plugin loaded;
 `lmflow.ffmpeg_kernel_load_error()` returns diagnostics, including partial-load failures.
 `LMFLOW_FFMPEG_LIBRARY_DIR` adds a nonstandard runtime search directory, while
-`LMFLOW_DISABLE_FFMPEG_KERNELS=1` skips loading entirely.
+`LMFLOW_DISABLE_FFMPEG_KERNELS=1` skips loading entirely. On glibc, the preflight
+resolves an already-loaded SONAME first, then the generic `/etc/ld.so.cache`
+entry, before falling back to the standard library directories. The cache is
+parsed directly because `RTLD_NOLOAD` can only reuse objects that are already
+loaded; it cannot discover an unloaded library registered through
+`/etc/ld.so.conf.d/`. A privileged Linux integration regression registers such a
+directory with `ldconfig`, clears both library-path overrides, and verifies that
+the runtime loads the cache-selected `libavutil` by its canonical path.
 
 On glibc, the loader uses `RTLD_DEEPBIND` only when no sanitizer runtime or allocator
 interposition is active. The support contract for AddressSanitizer and allocators preloaded

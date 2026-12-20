@@ -109,7 +109,8 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
     # into an ASan host, not only a loader compiled with ASan.
     add_library(ffmpeg_runtime_loader OBJECT
       "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime.cc"
-      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_elf.cc")
+      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_elf.cc"
+      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_ld_cache.cc")
     target_include_directories(ffmpeg_runtime_loader
       PUBLIC "${LMFLOW_SRC}" ${FFMPEG_INCLUDE_DIRS})
     target_compile_options(ffmpeg_runtime_loader PUBLIC ${FFMPEG_CFLAGS_OTHER})
@@ -285,6 +286,28 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
           "$<TARGET_FILE:lmflow_ffmpeg_runtime_elf_absolute_different>")
       set_tests_properties(ffmpeg_runtime_elf_metadata PROPERTIES
         LABELS "python;ffmpeg;loader;elf")
+
+      # Resolve unloaded libraries through the same glibc cache consulted by
+      # dlopen. Generate real new/old/compat caches with ldconfig, then verify
+      # malformed metadata fails closed instead of walking out of bounds.
+      add_executable(ffmpeg_runtime_ld_cache_test
+        tests/ffmpeg_runtime_ld_cache_test.cc
+        "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_ld_cache.cc")
+      target_include_directories(ffmpeg_runtime_ld_cache_test PRIVATE
+        "${LMFLOW_ROOT}")
+      add_library(lmflow_ffmpeg_runtime_cache_fixture MODULE
+        tests/fixtures/ffmpeg_runtime_cache_fixture.cc)
+      target_link_options(lmflow_ffmpeg_runtime_cache_fixture PRIVATE
+        "-Wl,-soname,liblmflow_ffmpeg_runtime_cache_fixture.so.1")
+      add_dependencies(ffmpeg_runtime_ld_cache_test
+        lmflow_ffmpeg_runtime_cache_fixture)
+      add_test(NAME ffmpeg_runtime_ld_cache_metadata
+        COMMAND "${Python_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/ffmpeg_runtime_ld_cache_metadata_test.py"
+          "$<TARGET_FILE:ffmpeg_runtime_ld_cache_test>"
+          "$<TARGET_FILE:lmflow_ffmpeg_runtime_cache_fixture>")
+      set_tests_properties(ffmpeg_runtime_ld_cache_metadata PROPERTIES
+        LABELS "python;ffmpeg;loader;ld-cache")
     endif()
 
     include(CheckCXXSourceCompiles)
