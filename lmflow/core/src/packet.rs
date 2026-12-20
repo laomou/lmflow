@@ -390,6 +390,41 @@ impl std::fmt::Debug for AlignedBytes {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_ALIGNED_ALLOCATION: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only guard that fails the next aligned buffer allocation of `len` bytes
+/// on the current thread. The guard clears an unconsumed request on drop.
+#[cfg(test)]
+pub(crate) struct FailNextAlignedAllocation {
+    len: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_aligned_allocation_for_test(len: usize) -> FailNextAlignedAllocation {
+    FAIL_NEXT_ALIGNED_ALLOCATION.with(|slot| {
+        assert!(
+            slot.replace(Some(len)).is_none(),
+            "a test-only aligned allocation failure is already armed"
+        );
+    });
+    FailNextAlignedAllocation { len }
+}
+
+#[cfg(test)]
+impl Drop for FailNextAlignedAllocation {
+    fn drop(&mut self) {
+        FAIL_NEXT_ALIGNED_ALLOCATION.with(|slot| {
+            if slot.get() == Some(self.len) {
+                slot.set(None);
+            }
+        });
+    }
+}
+
 impl AlignedBytes {
     pub(crate) const ALIGNMENT: usize = 8;
 
@@ -398,6 +433,21 @@ impl AlignedBytes {
     }
 
     fn alloc_uninit(len: usize) -> Option<Self> {
+        #[cfg(test)]
+        {
+            let fail = FAIL_NEXT_ALIGNED_ALLOCATION.with(|slot| {
+                if slot.get() == Some(len) {
+                    slot.set(None);
+                    true
+                } else {
+                    false
+                }
+            });
+            if fail {
+                return None;
+            }
+        }
+
         let layout = Self::layout_for(len)?;
         let (allocation, pool) = buffer_pool::allocate(layout)?;
         Some(Self {

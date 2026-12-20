@@ -1090,46 +1090,6 @@ fail:
   return LMFLOW_ERR_KERNEL;
 }
 
-LMFlowStatus lmflow_c_fixture_mat_cow_failure_test(void (*arm_failure)(void)) {
-  MatReleaseState state = {0};
-  LMFlowMat *mat = make_adopted_readonly_mat(&state);
-
-#define CHECK(expr) do { if (!(expr)) { \
-  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
-          lmflow_last_error()); \
-  goto fail; } } while (0)
-
-  CHECK(mat != NULL);
-  state.mat = mat;
-  CHECK(arm_failure != NULL);
-  LMFlowBuffer out;
-  memset(&out, 0xa5, sizeof(out));
-  arm_failure();
-  CHECK(lmflow_mat_make_mutable_buffer(mat, &out) != LMFLOW_OK);
-  const char *error = lmflow_last_error();
-  CHECK(error != NULL && strstr(error, "cannot allocate") != NULL);
-  CHECK(state.calls == 0);
-
-  /* A failed CoW must restore the original adopted Mat and its ownership. */
-  LMFlowBuffer view;
-  CHECK(lmflow_mat_as_buffer(mat, &view) == LMFLOW_OK);
-  CHECK(view.data == state.bytes);
-  CHECK((view.flags & LMFLOW_BUF_FLAG_READONLY) != 0);
-  LMFlowMat *clone = lmflow_mat_clone(mat);
-  CHECK(clone != NULL);
-  lmflow_mat_free(clone);
-  CHECK(state.calls == 0);
-  lmflow_mat_free(mat);
-  mat = NULL;
-  CHECK(state.calls == 1);
-#undef CHECK
-  return LMFLOW_OK;
-
-fail:
-  if (mat != NULL) lmflow_mat_free(mat);
-  return LMFLOW_ERR_KERNEL;
-}
-
 /* Failure fixture: node names select deterministic Initialize/BeginRun failures.
  * Every attempted cleanup callback also fails so the host must preserve all
  * failures without stopping best-effort cleanup or replacing the primary error. */

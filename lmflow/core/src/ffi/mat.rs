@@ -250,3 +250,64 @@ pub unsafe extern "C" fn lmflow_mat_to_packet(mat: *mut LMFlowMat) -> LMFlowPack
         own_packet(value.into_packet())
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::{c_void, CStr};
+
+    unsafe extern "C" fn count_release(user_data: *mut c_void) {
+        unsafe { *(user_data as *mut usize) += 1 };
+    }
+
+    #[test]
+    fn mutable_buffer_allocation_failure_restores_adopted_mat() {
+        let mut bytes = [0u8; 12];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = index as u8 + 1;
+        }
+        let source = LMFlowBuffer {
+            data: bytes.as_mut_ptr().cast(),
+            shape: [2, 3, 2, 0, 0, 0, 0, 0],
+            strides: [6, 2, 1, 0, 0, 0, 0, 0],
+            ndim: 3,
+            dtype: 0,
+            flags: BUF_FLAG_READONLY,
+            device: DEVICE_CPU,
+            reserved: [0; 2],
+        };
+        let mut releases = 0usize;
+        let mut packet = unsafe {
+            lmflow_packet_adopt_buffer(
+                &source,
+                123,
+                Some(count_release),
+                &mut releases as *mut usize as *mut c_void,
+            )
+        };
+        assert!(!packet.owner.is_null());
+        let mat = unsafe { lmflow_mat_from_packet(&mut packet) };
+        assert!(!mat.is_null());
+
+        let mut out = LMFlowBuffer::default();
+        let _failure = crate::packet::fail_next_aligned_allocation_for_test(bytes.len());
+        let status = unsafe { lmflow_mat_make_mutable_buffer(mat, &mut out) };
+        assert_ne!(status, code::OK);
+        assert_eq!(releases, 0);
+        let error = unsafe { CStr::from_ptr(last_error::get()) }.to_string_lossy();
+        assert!(error.contains("cannot allocate 12 buffer bytes"), "{error}");
+
+        let mut view = LMFlowBuffer::default();
+        assert_eq!(unsafe { lmflow_mat_as_buffer(mat, &mut view) }, code::OK);
+        assert_eq!(view.data, bytes.as_ptr() as *mut c_void);
+        assert_ne!(view.flags & BUF_FLAG_READONLY, 0);
+
+        let clone = unsafe { lmflow_mat_clone(mat) };
+        assert!(!clone.is_null());
+        unsafe {
+            lmflow_mat_free(clone);
+            lmflow_mat_free(mat);
+        }
+        assert_eq!(releases, 1);
+    }
+}
