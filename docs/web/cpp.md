@@ -448,7 +448,8 @@ void lmflow_packet_drop(LMFlowPacket* pkt);
 
 `drop` handles both owned forms correctly: with `owner != NULL` it returns the engine reference (the
 engine calls `drop_fn` when the count reaches zero); with `owner == NULL` it calls `drop_fn`
-directly. It zeroes the struct afterwards, so calling it twice is safe.
+directly. It zeroes the struct before invoking any release callback, so a callback that reenters
+`lmflow_packet_drop` observes an empty packet and calling `drop` twice is safe.
 
 A packet with `payload == NULL` is an empty packet — legal, and used to carry a pure timestamp.
 

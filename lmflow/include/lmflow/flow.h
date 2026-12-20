@@ -115,7 +115,8 @@ typedef struct {
  *   owner != NULL  —— 归还引擎引用(引用归零时引擎调 drop_fn);
  *   owner == NULL  —— 直接调用 drop_fn(未提交的自建包)。
  * **借用**得来的包(lmflow_ctx_input / observer 回调参数)不得调用本函数。
- * 调用后 pkt 字段被清零,可安全重复调用。 */
+ * pkt 字段会在任何 drop_fn / 最终 release_fn 之前清零,因此释放回调可重入本函数;
+ * 调用后 pkt 保持为空,可安全重复调用。 */
 void lmflow_packet_drop(LMFlowPacket* pkt);
 
 /* 可读的调试串,形如 "Packet{type=Buffer[3x224x224 f32], ts=42}"。

@@ -122,7 +122,9 @@ pub unsafe extern "C" fn lmflow_packet_drop(pkt: *mut LMFlowPacket) {
         if pkt.is_null() {
             return;
         }
-        let p = &mut *pkt;
+        // Detach before releasing: a final release callback may reenter
+        // lmflow_packet_drop on the same packet and must observe it as empty.
+        let p = std::mem::take(&mut *pkt);
         if !p.owner.is_null() {
             drop(Arc::from_raw(p.owner as *const PacketBody));
         } else if !p.payload.is_null() {
@@ -130,7 +132,6 @@ pub unsafe extern "C" fn lmflow_packet_drop(pkt: *mut LMFlowPacket) {
                 f(p.payload);
             }
         }
-        *p = LMFlowPacket::default();
     });
 }
 
