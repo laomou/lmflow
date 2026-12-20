@@ -638,6 +638,7 @@ input_ports: [in]
     assert_eq!(unsafe { lmflow::ffi::lmflow_graph_start(graph) }, 0);
     let packet = lmflow::ffi::lmflow_packet_from_i64(1, 0);
     assert_eq!(unsafe { lmflow::ffi::lmflow_input_send(input, packet) }, 0);
+    unsafe { lmflow::ffi::lmflow_input_free(input) };
     unsafe { lmflow::ffi::lmflow_graph_close_all_inputs(graph) };
     assert_eq!(
         unsafe { lmflow::ffi::lmflow_graph_wait_done_timeout(graph, 2_000) },
