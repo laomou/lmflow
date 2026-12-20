@@ -74,7 +74,7 @@ impl GraphInner {
         {
             let ctx = unsafe { node.ctx_slot(0) };
             ctx.reset();
-            ctx.termination_kind = self.shared.termination_kind();
+            ctx.termination_kind = self.shared.end_run_termination().termination_kind();
             ctx.input_ts = Timestamp::done();
         }
         let rc = self.call_kernel(n, 0, KernelPhase::EndRun);
@@ -240,7 +240,7 @@ impl GraphInner {
         {
             let ctx = unsafe { node.ctx_slot(0) };
             ctx.reset();
-            ctx.termination_kind = self.shared.termination_kind();
+            ctx.termination_kind = self.shared.end_run_termination().termination_kind();
             ctx.input_ts = Timestamp::done();
         }
         let rc = self.call_kernel(n, 0, KernelPhase::EndRun);

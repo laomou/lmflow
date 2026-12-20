@@ -850,10 +850,7 @@ impl GraphInner {
                 KernelPhase::BeginRun => node.kernel.begin_run(ctx_ptr),
                 KernelPhase::Process => node.kernel.process(ctx_ptr),
                 KernelPhase::EndRun => {
-                    let termination = self
-                        .shared
-                        .termination()
-                        .unwrap_or(crate::lifecycle::RunTermination::Normal);
+                    let termination = self.shared.end_run_termination();
                     node.kernel.end_run(ctx_ptr, &termination)
                 }
                 KernelPhase::Shutdown => node.kernel.shutdown(ctx_ptr),

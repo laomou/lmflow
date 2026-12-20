@@ -112,7 +112,7 @@ struct CleanupReport {
 }
 ```
 
-All EndRun callbacks for a run observe the same termination snapshot. When every graph input is closed and the graph is draining naturally, close reserves the Normal outcome before EndRun so cancellation from EndRun is late; a node closing while other graph inputs remain open does not make cancellation late. The immutable Normal claim is published only at lifecycle completion after output-close host callbacks have run, so an observer error reported during that close can still become the primary Error. Cleanup errors are reported separately. A late cancellation must not change an already-claimed normal/error termination reason, and a cleanup error must not replace the primary error.
+All EndRun callbacks for a run observe the same termination snapshot. The first EndRun freezes that snapshot: it uses an already-claimed primary termination, or the current cancellation state, or Normal if neither exists. Every later EndRun reuses the frozen value for both the Rust callback argument and the C context termination kind. When every graph input is closed and the graph is draining naturally, close reserves the Normal outcome before EndRun so cancellation from EndRun is late; a node closing while other graph inputs remain open does not make cancellation late. The immutable Normal claim is published only at lifecycle completion after output-close host callbacks have run, so an observer error reported during that close can still become the primary Error even though every EndRun already observed Normal. Cleanup errors are reported separately. A late cancellation must not change an already-claimed normal/error termination reason, and a cleanup error must not replace the primary error.
 
 ## 4. Run admission and quiescence
 

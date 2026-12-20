@@ -55,10 +55,17 @@ impl Gate {
         *self.released.lock().unwrap() = true;
         self.changed.notify_all();
     }
+
+    fn reset(&self) {
+        *self.entered.lock().unwrap() = false;
+        *self.released.lock().unwrap() = false;
+    }
 }
 
 static END_RUN_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static END_RUN_GATE: OnceLock<Gate> = OnceLock::new();
+static END_RUN_SNAPSHOT_GATE: OnceLock<Gate> = OnceLock::new();
+static END_RUN_SNAPSHOTS: Mutex<Vec<(String, RunTermination, i32)>> = Mutex::new(Vec::new());
 static SHUTDOWN_GATE: OnceLock<Gate> = OnceLock::new();
 
 fn shutdown_gate() -> &'static Gate {
@@ -67,6 +74,72 @@ fn shutdown_gate() -> &'static Gate {
 
 fn end_run_gate() -> &'static Gate {
     END_RUN_GATE.get_or_init(Gate::new)
+}
+
+fn end_run_snapshot_gate() -> &'static Gate {
+    END_RUN_SNAPSHOT_GATE.get_or_init(Gate::new)
+}
+
+fn record_end_run_snapshot(context: &KernelCtx, termination: RunTermination) {
+    END_RUN_SNAPSHOTS.lock().unwrap().push((
+        context.node_name().to_owned(),
+        termination,
+        context.termination_kind(),
+    ));
+}
+
+fn assert_end_run_snapshots(expected: RunTermination) {
+    let snapshots = END_RUN_SNAPSHOTS.lock().unwrap();
+    assert_eq!(snapshots.len(), 2, "{snapshots:?}");
+    let mut names: Vec<_> = snapshots.iter().map(|(name, _, _)| name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["sink", "source"], "{snapshots:?}");
+    for (name, termination, kind) in snapshots.iter() {
+        assert_eq!(termination, &expected, "{name} saw {termination:?}");
+        assert_eq!(
+            *kind,
+            expected.termination_kind(),
+            "{name} context kind does not match its callback"
+        );
+    }
+}
+
+#[derive(Default)]
+struct EndRunSnapshotSource;
+
+impl Kernel for EndRunSnapshotSource {
+    fn get_contract(contract: &mut KernelContract) {
+        contract.output_any(0);
+    }
+
+    fn process(&mut self, context: &mut KernelCtx) -> Result<()> {
+        context.source_done();
+        Ok(())
+    }
+
+    fn end_run(&mut self, context: &mut KernelCtx, termination: RunTermination) -> Result<()> {
+        record_end_run_snapshot(context, termination);
+        end_run_snapshot_gate().enter_and_wait();
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct EndRunSnapshotSink;
+
+impl Kernel for EndRunSnapshotSink {
+    fn get_contract(contract: &mut KernelContract) {
+        contract.input_any(0);
+    }
+
+    fn process(&mut self, _context: &mut KernelCtx) -> Result<()> {
+        Ok(())
+    }
+
+    fn end_run(&mut self, context: &mut KernelCtx, termination: RunTermination) -> Result<()> {
+        record_end_run_snapshot(context, termination);
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -208,6 +281,8 @@ fn register_test_items() {
         register_kernel::<BufferedErrorSource>("TerminationBufferedErrorSource").unwrap();
         register_kernel::<BufferedCancelSource>("TerminationBufferedCancelSource").unwrap();
         register_kernel::<BlockingShutdownSource>("TerminationBlockingShutdownSource").unwrap();
+        register_kernel::<EndRunSnapshotSource>("TerminationEndRunSnapshotSource").unwrap();
+        register_kernel::<EndRunSnapshotSink>("TerminationEndRunSnapshotSink").unwrap();
     });
 }
 
@@ -388,6 +463,85 @@ fn normal_termination_wins_over_cancel_from_end_run() {
     assert!(matches!(
         output.try_next_status().unwrap(),
         PollerStatus::Closed
+    ));
+}
+
+#[test]
+fn observer_error_does_not_rewrite_run_wide_end_run_snapshot() {
+    let _guard = test_lock();
+    register_test_items();
+    end_run_snapshot_gate().reset();
+    END_RUN_SNAPSHOTS.lock().unwrap().clear();
+    let graph = Graph::from_yaml(
+        r#"
+executors: [{name: pool, type: ThreadPoolExecutor, num_threads: 1}]
+nodes:
+  - {name: source, kernel: TerminationEndRunSnapshotSource, executor: pool, output_ports: [out]}
+  - {name: sink, kernel: TerminationEndRunSnapshotSink, executor: pool, input_ports: [out]}
+input_ports: []
+output_ports: [out]
+"#,
+    )
+    .unwrap();
+    graph
+        .observe_with_timestamp_bounds("out", |packet| {
+            assert!(packet.is_empty());
+            if packet.timestamp() == Timestamp::done() {
+                panic!("snapshot observer panic");
+            }
+        })
+        .unwrap();
+    graph.start().unwrap();
+    assert!(end_run_snapshot_gate().wait_until_entered(Duration::from_secs(2)));
+    end_run_snapshot_gate().release();
+
+    let wait_error = graph.wait_done_timeout(Duration::from_secs(2)).unwrap_err();
+    let wait_message = error_message(&wait_error);
+    assert!(
+        wait_message.contains("Rust observer panicked"),
+        "{wait_message}"
+    );
+    assert!(
+        wait_message.contains("snapshot observer panic"),
+        "{wait_message}"
+    );
+    assert_end_run_snapshots(RunTermination::Normal);
+    let RunTermination::Error(primary) = graph.termination().unwrap() else {
+        panic!("expected observer error termination");
+    };
+    assert!(error_message(&primary).contains("snapshot observer panic"));
+}
+
+#[test]
+fn cancellation_does_not_rewrite_run_wide_end_run_snapshot_during_partial_drain() {
+    let _guard = test_lock();
+    register_test_items();
+    end_run_snapshot_gate().reset();
+    END_RUN_SNAPSHOTS.lock().unwrap().clear();
+    let graph = Graph::from_yaml(
+        r#"
+executors: [{name: pool, type: ThreadPoolExecutor, num_threads: 1}]
+nodes:
+  - {name: source, kernel: TerminationEndRunSnapshotSource, executor: pool, output_ports: [mid]}
+  - {name: sink, kernel: TerminationEndRunSnapshotSink, executor: pool, input_ports: [mid, gate]}
+input_ports: [gate]
+output_ports: []
+"#,
+    )
+    .unwrap();
+    graph.start().unwrap();
+    assert!(end_run_snapshot_gate().wait_until_entered(Duration::from_secs(2)));
+    graph.cancel();
+    end_run_snapshot_gate().release();
+
+    assert!(matches!(
+        graph.wait_done_timeout(Duration::from_secs(2)),
+        Err(Error::Cancelled)
+    ));
+    assert_end_run_snapshots(RunTermination::Normal);
+    assert!(matches!(
+        graph.termination(),
+        Some(RunTermination::Cancelled)
     ));
 }
 

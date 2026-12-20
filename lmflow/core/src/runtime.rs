@@ -274,6 +274,11 @@ pub struct GraphShared {
     normal_closing: AtomicBool,
     /// First claimed immutable termination reason for the current run.
     termination: Mutex<Option<RunTermination>>,
+    /// Run-wide reason frozen by the first EndRun callback. This is deliberately
+    /// separate from the primary termination so later observer errors or a late
+    /// cancellation can still determine the final result without rewriting the
+    /// reason already observed by other EndRun callbacks.
+    end_run_termination: Mutex<Option<RunTermination>>,
     /// Cleanup failures are retained separately from the primary termination.
     cleanup: Mutex<CleanupReport>,
     /// 全局水位统计
@@ -305,6 +310,7 @@ impl GraphShared {
             cancelled: AtomicBool::new(false),
             normal_closing: AtomicBool::new(false),
             termination: Mutex::new(None),
+            end_run_termination: Mutex::new(None),
             cleanup: Mutex::new(CleanupReport::default()),
             total_queued: AtomicUsize::new(0),
             total_queued_bytes: AtomicU64::new(0),
@@ -339,7 +345,11 @@ impl GraphShared {
     /// 只应在图**静止**时调用(Terminated + is_idle,见 `GraphInner::reset`),故用
     /// `&self` + 内部可变即可,无并发。
     pub fn reset_run_state(&self) {
-        // Keep the same termination -> error lock order used by claims/readers.
+        // Keep the same end_run -> termination -> error lock order used by snapshots/readers.
+        *self
+            .end_run_termination
+            .lock()
+            .expect("end_run lock poisoned") = None;
         *self.termination.lock().expect("termination lock poisoned") = None;
         *self.error.lock().expect("error lock poisoned") = None;
         self.has_error.store(false, Ordering::SeqCst);
@@ -459,6 +469,32 @@ impl GraphShared {
             .lock()
             .expect("termination lock poisoned")
             .clone()
+    }
+
+    /// Freeze and return the run-wide reason observed by every EndRun callback.
+    ///
+    /// The first EndRun linearizes here. This snapshot is intentionally independent
+    /// from the primary termination claim: output-close observers run after EndRun,
+    /// so a later observer error or cancellation must still be able to determine the
+    /// final wait result without rewriting reasons already observed by callbacks.
+    pub fn end_run_termination(&self) -> RunTermination {
+        let mut snapshot = self
+            .end_run_termination
+            .lock()
+            .expect("end_run lock poisoned");
+        if let Some(termination) = snapshot.as_ref() {
+            return termination.clone();
+        }
+
+        let termination = self.termination().unwrap_or_else(|| {
+            if self.is_cancelled() {
+                RunTermination::Cancelled
+            } else {
+                RunTermination::Normal
+            }
+        });
+        *snapshot = Some(termination.clone());
+        termination
     }
 
     /// Result of the immutable termination claim. `None` means no claim has been
@@ -679,6 +715,45 @@ mod tests {
         cancelled.cancel();
         cancelled.record_error(Error::Kernel("later".into()));
         assert_eq!(cancelled.termination_kind(), TERMINATION_CANCELLED);
+    }
+
+    #[test]
+    fn end_run_snapshot_is_frozen_independently_of_final_termination() {
+        let s = shared();
+        assert_eq!(s.end_run_termination(), RunTermination::Normal);
+
+        s.cancel();
+        assert_eq!(s.end_run_termination(), RunTermination::Normal);
+        assert_eq!(s.termination(), Some(RunTermination::Cancelled));
+
+        s.reset_run_state();
+        s.record_error(Error::Kernel("primary".into()));
+        assert_eq!(
+            s.end_run_termination(),
+            RunTermination::Error(Error::Kernel("primary".into()))
+        );
+        s.cancel();
+        assert_eq!(
+            s.end_run_termination(),
+            RunTermination::Error(Error::Kernel("primary".into()))
+        );
+    }
+
+    #[test]
+    fn end_run_snapshot_reset_allows_a_new_run_reason() {
+        let s = shared();
+        s.cancel();
+        assert_eq!(s.end_run_termination(), RunTermination::Cancelled);
+
+        s.reset_run_state();
+        assert_eq!(s.end_run_termination(), RunTermination::Normal);
+
+        s.reset_run_state();
+        s.record_error(Error::Kernel("next-run".into()));
+        assert_eq!(
+            s.end_run_termination(),
+            RunTermination::Error(Error::Kernel("next-run".into()))
+        );
     }
 
     #[test]

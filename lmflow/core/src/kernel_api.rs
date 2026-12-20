@@ -103,6 +103,11 @@ impl KernelCtx<'_> {
     pub fn node_name(&self) -> &str {
         &self.inner.node_name
     }
+    /// Termination reason supplied to the current callback.
+    pub fn termination_kind(&self) -> i32 {
+        self.inner.termination_kind
+    }
+
     pub fn num_inputs(&self) -> usize {
         self.inner.in_ports.len()
     }
