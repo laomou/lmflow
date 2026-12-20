@@ -226,19 +226,21 @@ impl GraphInner {
                 self.basic_stats().then_some(&consumer.stats),
             );
             drop(sched);
-            let Some((depth, dropped, evicted)) = outcome else {
+            let Some((depth, dropped, evicted, cause)) = outcome else {
                 continue;
             };
-            // Dropping a foreign payload may reenter host code; do it only after
-            // releasing both the input queue and consumer scheduler locks.
-            drop(evicted);
             // 入队后,该口不会再来 <= 最后这个包时间戳的数据
             if let Some(last) = packets.last() {
                 input.advance_bound(last.timestamp().next_allowed_in_stream());
             }
+            // Publish the aggregate counter before releasing evicted payloads:
+            // a foreign destructor may reenter and inspect dropped_count.
             if dropped > 0 {
-                self.note_dropped(edge_id, dropped);
+                self.note_dropped(edge_id, dropped, cause);
             }
+            // Dropping a foreign payload may reenter host code; do it only after
+            // releasing both the input queue and consumer scheduler locks.
+            drop(evicted);
             self.warn_if_over_soft_limit(edge_id, depth);
         }
         if let Some(last) = packets.last() {
@@ -253,13 +255,24 @@ impl GraphInner {
     }
 
     /// 记录丢包。**绝不静默**:首次丢弃打 WARN,之后按指数退避,避免日志洪水。
-    pub(super) fn note_dropped(&self, edge_id: EdgeId, n: u64) {
+    pub(super) fn note_dropped(&self, edge_id: EdgeId, n: u64, cause: InputDropCause) {
         let e = &self.edges[edge_id];
         let before = e.dropped.fetch_add(n, Ordering::Relaxed); // 纯计数器
         let after = before + n;
         if before == 0 || after.is_power_of_two() {
+            let reason = match cause {
+                InputDropCause::FixedSize => {
+                    "due to the fixed_size policy (consumer can't keep up; observe with dropped_count)"
+                }
+                InputDropCause::FeedbackRegister => {
+                    "due to feedback-register eviction (latest-value register keeps only the newest packet; observe with dropped_count)"
+                }
+                InputDropCause::FeedbackRegisterClosed => {
+                    "due to feedback-register consumer closed (queued or late feedback was discarded; observe with dropped_count)"
+                }
+            };
             runtime::log_warn(&format!(
-                "edge `{}` has dropped {} packets total due to the fixed_size policy (consumer can't keep up; observe with dropped_count)",
+                "edge `{}` has dropped {} packets total {reason}",
                 e.name, after
             ));
         }

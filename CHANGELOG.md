@@ -29,6 +29,11 @@ to each GitHub Release.
 
 ### Fixed
 
+- **Feedback-register lifetime and diagnostics.** Feedback input queues are retired when their
+  consumer permanently closes, and late producer sends are discarded instead of refilling the
+  register. Payload release callbacks run outside graph locks after queue accounting and per-edge
+  dropped counters are updated. Drop warnings distinguish feedback-register eviction and closure
+  from the fixed-size input policy.
 - **Custom type object layouts.** Individual and plugin-batch type descriptor registration now reject
   sizes that are not a multiple of their alignment, in addition to the existing nonzero-size and
   power-of-two-alignment checks. Diagnostics identify the type, size, and alignment; failed batches

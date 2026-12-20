@@ -237,6 +237,29 @@ impl GraphInner {
             s.close_started = true;
         }
 
+        // Feedback registers never participate in readiness or termination, so a
+        // normal close can leave their latest value queued indefinitely. Retire
+        // them as soon as the consumer permanently closes; later producer sends
+        // observe the closed latch and are discarded instead of refilling it.
+        let mut retired_feedback = Vec::new();
+        for input in &node.input_ports {
+            if input.is_back_edge {
+                let (dropped, discarded) = input.retire_feedback(&self.shared);
+                retired_feedback.push((input.edge, dropped, discarded));
+            }
+        }
+        for &(edge, dropped, _) in &retired_feedback {
+            if dropped > 0 {
+                self.note_dropped(edge, dropped, InputDropCause::FeedbackRegisterClosed);
+            }
+        }
+        // Destructors may reenter the graph. All queue/scheduler locks are released
+        // and every affected edge counter is current before any payload is dropped.
+        drop(retired_feedback);
+        if node.input_ports.iter().any(|input| input.is_back_edge) {
+            self.notify_activity();
+        }
+
         if force {
             self.discard_queued_inputs(n);
         } else if self.graph_inputs.iter().all(|&e| self.edges[e].is_closed()) {
