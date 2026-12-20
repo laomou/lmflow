@@ -588,6 +588,13 @@ pub(super) enum ReserveOutcome {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InputDropCause {
+    FixedSize,
+    FeedbackRegister,
+    FeedbackRegisterClosed,
+}
+
 /// Single consumer input port: queue, byte/reservation accounting, backpressure stats,
 /// closure latch, and timestamp bound kept together for locality and invariant safety.
 pub(super) struct InputPort {
@@ -750,15 +757,15 @@ impl InputPort {
 
     /// Enqueue `packets` (evicting oldest if `lossy_cap` is `Some`). Returns `None` when
     /// cancellation/error is already set under the queue lock; otherwise returns
-    /// `Some((depth, dropped, evicted))` so the caller can drop `evicted` after releasing
-    /// any outer scheduler lock (R1).
+    /// `Some((depth, dropped, evicted, cause))` so the caller can account for the drop and
+    /// release `evicted` after every outer lock has been released (R1).
     pub(super) fn enqueue(
         &self,
         packets: &[Packet],
         lossy_cap: Option<usize>,
         shared: &GraphShared,
         node_stats: Option<&NodeStats>,
-    ) -> Option<(usize, u64, Vec<Packet>)> {
+    ) -> Option<(usize, u64, Vec<Packet>, InputDropCause)> {
         let mut dropped = 0u64;
         let mut evicted = Vec::new();
         let mut q = self.queue.lock().expect("queue lock poisoned");
@@ -768,6 +775,22 @@ impl InputPort {
         if shared.is_cancelled() || shared.has_error() {
             return None;
         }
+        // Feedback registers are retired as soon as their consumer permanently
+        // closes, even while a producer remains active. Reject late sends under
+        // the same queue lock so they cannot refill the retired register.
+        if self.is_back_edge && self.closed.load(Ordering::SeqCst) {
+            return Some((
+                q.len(),
+                packets.len() as u64,
+                evicted,
+                InputDropCause::FeedbackRegisterClosed,
+            ));
+        }
+        let cause = if self.is_back_edge {
+            InputDropCause::FeedbackRegister
+        } else {
+            InputDropCause::FixedSize
+        };
         for pkt in packets {
             // fixed_size / feedback: 满则丢最旧的。有意的有损策略，不阻塞上游。
             if let Some(cap) = lossy_cap {
@@ -795,7 +818,24 @@ impl InputPort {
         if let Some(stats) = node_stats {
             stats.peak_queue_depth.fetch_max(depth, Ordering::Relaxed);
         }
-        Some((depth, dropped, evicted))
+        Some((depth, dropped, evicted, cause))
+    }
+
+    /// Permanently retire a feedback register, returning queued packets for the
+    /// caller to account for and drop after releasing all graph locks.
+    pub(super) fn retire_feedback(&self, shared: &GraphShared) -> (u64, Vec<Packet>) {
+        let (dropped, discarded) = {
+            let mut queue = self.queue.lock().expect("queue lock poisoned");
+            self.closed.store(true, Ordering::SeqCst);
+            self.advance_bound(Timestamp::done());
+            let discarded: Vec<Packet> = std::mem::take(&mut *queue).into_iter().collect();
+            self.bytes.store(0, Ordering::SeqCst);
+            for packet in &discarded {
+                shared.on_dequeue(packet.byte_size());
+            }
+            (discarded.len() as u64, discarded)
+        };
+        (dropped, discarded)
     }
 
     /// Atomically check capacity + reserve `incoming` slots under the queue lock.
