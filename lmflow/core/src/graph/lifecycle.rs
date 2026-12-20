@@ -335,7 +335,7 @@ impl GraphInner {
 
     fn close_edge_with_deferral(&self, edge: EdgeId, defer_if_busy: bool) {
         let e = &self.edges[edge];
-        let _ingress = if e.is_graph_input {
+        let ingress = if e.is_graph_input {
             match e.enter_ingress_close(defer_if_busy, || {
                 self.deferred_input_closes
                     .lock()
@@ -349,6 +349,17 @@ impl GraphInner {
             None
         };
         self.close_edge_committed(edge);
+        // A concurrent closer may have recorded a deferral while this guard
+        // still owned the ingress. The edge is closed now, so discard that
+        // stale record only after releasing ownership; otherwise a later
+        // deferral could be inserted after the final drain.
+        drop(ingress);
+        if e.is_graph_input {
+            self.deferred_input_closes
+                .lock()
+                .expect("deferred input close lock poisoned")
+                .remove(&edge);
+        }
     }
 
     pub(super) fn close_edge_committed(&self, edge: EdgeId) {

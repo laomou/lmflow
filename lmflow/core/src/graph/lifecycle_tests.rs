@@ -372,6 +372,7 @@ fn finish_owned_ingress(inner: &GraphInner, edge: EdgeId, mut guard: IngressGuar
     if guard.release_unless_closing() {
         inner.close_edge_committed(edge);
     }
+    drop(guard);
     inner.drain_deferred_input_closes();
 }
 
@@ -428,6 +429,19 @@ fn callback_close_of_another_busy_input_is_completed_after_its_owner_releases() 
         assert_eq!(g.inner.edges[b].is_closed(), close_all);
         assert!(g.inner.deferred_input_closes.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn closing_an_input_clears_a_stale_deferred_record() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let g = two_input_graph();
+    let a = input_edge(&g, "a");
+    g.inner.deferred_input_closes.lock().unwrap().insert(a);
+
+    g.inner.close_edge(a);
+
+    assert!(g.inner.edges[a].is_closed());
+    assert!(g.inner.deferred_input_closes.lock().unwrap().is_empty());
 }
 
 #[test]
