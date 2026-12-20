@@ -85,7 +85,48 @@ validate all required symbols and ABI major versions, and retain the handles for
 lifetime. `lmflow.has_ffmpeg_kernels()` reports whether either plugin loaded;
 `lmflow.ffmpeg_kernel_load_error()` returns diagnostics, including partial-load failures.
 `LMFLOW_FFMPEG_LIBRARY_DIR` adds a nonstandard runtime search directory, while
-`LMFLOW_DISABLE_FFMPEG_KERNELS=1` skips loading entirely.
+`LMFLOW_DISABLE_FFMPEG_KERNELS=1` skips loading entirely. On glibc, the preflight
+resolves an already-loaded SONAME first, then the generic `/etc/ld.so.cache`
+entry, before falling back to the standard library directories. The cache is
+parsed directly because `RTLD_NOLOAD` can only reuse objects that are already
+loaded; it cannot discover an unloaded library registered through
+`/etc/ld.so.conf.d/`. A privileged Linux integration regression registers such a
+directory with `ldconfig`, clears both library-path overrides, and verifies that
+the runtime loads the cache-selected `libavutil` by its canonical path.
+
+On glibc, the loader uses `RTLD_DEEPBIND` only when no sanitizer runtime or allocator
+interposition is active. The support contract for AddressSanitizer and allocators preloaded
+through `LD_PRELOAD` (for example jemalloc or tcmalloc) requires ordinary symbol interposition
+across the host/FFmpeg allocation boundary **and no conflicting globally visible host FFmpeg
+symbols**. When interposition is active, the loader uses `RTLD_LOCAL` and preflights every
+selected FFmpeg file before any real `dlopen`. The preflight parses the ELF dynamic, symbol,
+hash, and symbol-version tables using bounds checked against the file's mapped `PT_LOAD`
+segments; malformed or unsupported metadata fails closed. It compares every defined,
+default-visibility or `STV_PROTECTED` `GLOBAL`/`WEAK` export, including internal and transitive
+references such as `av_log`, with the process-wide scope using the export's exact symbol version
+when one is present. Protected definitions bind references inside their defining object locally,
+but a dependent DSO's relocation can still bind a same-named host definition, so they receive
+the same conservative conflict check as default-visibility exports. Hidden and internal symbols
+are not externally preemptible and are excluded. Hidden-version defined exports are checked
+because glibc relocations can bind them to a host definition. The check also covers glibc's
+unversioned fallback in both directions: a versioned candidate export conflicts with an
+unversioned host definition, and an unversioned candidate export conflicts with a hidden
+versioned host definition. Exports with different versions are allowed, as are definitions
+already loaded from the same inode. Absolute (`SHN_ABS`) exports are accepted only when an
+existing host definition has the same address.
+
+Validation completes before relocations or constructors can call a conflicting host ABI.
+If a file cannot be inspected, or a conflicting host FFmpeg definition is found, the plugin
+fails to load explicitly rather than silently binding through the wrong library; remove the
+conflicting host FFmpeg symbols when using an interposed allocator or sanitizer. The ELF
+preflight and its GNU/SysV-hash, malformed-metadata, symbol-version, absolute-symbol,
+protected-symbol binding/conflict, and constructor-time regressions are Linux/glibc-specific.
+
+macOS does not use `RTLD_DEEPBIND`. Its dyld two-level namespace records the provider of each
+undefined symbol at link time instead of doing Linux-style global-symbol preemption, and
+`RTLD_LOCAL` keeps the selected FFmpeg dylibs out of the process-wide lookup scope. The same
+portable isolation regression runs in macOS CI: it preloads a conflicting host ABI, verifies
+that FFmpeg neither calls nor replaces those host symbols, and executes WAV/MP3/WAV graphs.
 
 If FFmpeg 7.x development files are not found during configuration, CMake warns and disables this
 option, producing a base extension without the media plugins.

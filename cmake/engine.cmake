@@ -313,10 +313,14 @@ if(LMFLOW_BUILD_SHARED_LIBS)
     _lmflow_add_python_ffmpeg_plugin(lmflow_ffmpeg_audio_plugin
       "${LMFLOW_SRC}/cpp/plugins/ffmpeg_audio.cc"
       "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime.cc"
+      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_elf.cc"
+      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_ld_cache.cc"
       ${_lmflow_python_audio_plugin_sources})
     _lmflow_add_python_ffmpeg_plugin(lmflow_ffmpeg_video_plugin
       "${LMFLOW_SRC}/cpp/plugins/ffmpeg_video.cc"
       "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime.cc"
+      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_elf.cc"
+      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_ld_cache.cc"
       ${_lmflow_python_video_plugin_sources})
   endif()
 
