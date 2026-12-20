@@ -1,6 +1,19 @@
 use super::scheduler::KernelPhase;
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    static SHUTDOWN_CANCEL_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn set_shutdown_cancel_hook(hook: Box<dyn FnOnce()>) {
+    SHUTDOWN_CANCEL_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(hook);
+    });
+}
+
 // Graph start, shutdown, reset, and wait state machine.
 
 impl Graph {
@@ -74,7 +87,7 @@ impl GraphInner {
         {
             let ctx = unsafe { node.ctx_slot(0) };
             ctx.reset();
-            ctx.termination_kind = self.shared.termination_kind();
+            ctx.termination_kind = self.shared.end_run_termination().termination_kind();
             ctx.input_ts = Timestamp::done();
         }
         let rc = self.call_kernel(n, 0, KernelPhase::EndRun);
@@ -226,13 +239,21 @@ impl GraphInner {
 
         if force {
             self.discard_queued_inputs(n);
+        } else if self.graph_inputs.iter().all(|&e| self.edges[e].is_closed()) {
+            // The whole graph is draining naturally. Reserve that outcome so a
+            // cancel from EndRun or a concurrent host thread is late, but delay
+            // publishing Normal until output-close observers have run and can still
+            // claim a primary error. A node may close while other graph inputs are
+            // still open; in that case cancellation must remain able to force the
+            // graph-wide close and discard staged EndRun output.
+            self.shared.begin_normal_close();
         }
 
         // 此刻 in_flight==0,所有槽空闲;Close 是串行的,用槽 0。
         {
             let ctx = unsafe { node.ctx_slot(0) };
             ctx.reset();
-            ctx.termination_kind = self.shared.termination_kind();
+            ctx.termination_kind = self.shared.end_run_termination().termination_kind();
             ctx.input_ts = Timestamp::done();
         }
         let rc = self.call_kernel(n, 0, KernelPhase::EndRun);
@@ -698,12 +719,39 @@ impl GraphInner {
         Ok(())
     }
 
+    /// Claim cancellation under the lifecycle state lock. `None` means the graph
+    /// already published `Terminated`; `Some(false)` means cancellation raced with
+    /// an in-flight start and start still owns active-work rollback.
+    pub(super) fn cancel_if_active(&self) -> Option<bool> {
+        let state = self.state.lock().expect("state lock poisoned");
+        if *state == State::Terminated {
+            return None;
+        }
+        self.shared.cancel();
+        Some(*state != State::Initialized)
+    }
+
+    pub(super) fn cancel(&self) {
+        if let Some(started) = self.cancel_if_active() {
+            // Only resume blocked flushes once start() has published Running. If
+            // cancel() raced with an in-flight start() that is still Initialized,
+            // start() owns the BlockedFlush::Initialize reservations and rolls them
+            // back without invoking EndRun.
+            self.cancel_active_work(started);
+        }
+    }
+
     pub(super) fn shutdown(&self) -> Result<crate::lifecycle::CleanupReport> {
         let _lifecycle = self.try_lifecycle_op("shutdown")?;
         let state = self.state();
         if matches!(state, State::Running | State::Draining) {
-            self.shared.cancel();
-            self.cancel_active_work(true);
+            #[cfg(test)]
+            SHUTDOWN_CANCEL_HOOK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+            self.cancel();
             // Cancellation is the expected primary termination for explicit
             // shutdown; all kernel cleanup still completes before returning.
             let _ = self.wait_done(None);
@@ -944,12 +992,11 @@ impl GraphInner {
         if self.all_nodes_closed() {
             self.set_state(State::Terminated);
         }
-        if self.shared.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        match self.shared.first_error() {
-            Some(e) => Err(e),
-            None => Ok(()),
+        match self.shared.termination_result() {
+            Some(result) => result,
+            None => Err(Error::State(
+                "graph completed without a terminal run claim".into(),
+            )),
         }
     }
 

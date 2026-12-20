@@ -116,7 +116,7 @@ pub mod trace;
 
 pub use graph::{
     DotView, Graph, Input, OutputEvent, Poller, PollerBackpressureStatsSnapshot, PollerOptions,
-    PollerOverflow, State, WatermarkBackpressureStatsSnapshot,
+    PollerOverflow, PollerStatus, State, WatermarkBackpressureStatsSnapshot,
 };
 pub use kernel_api::{register_kernel, Kernel, KernelContract, KernelCtx};
 pub use kernel_runner::KernelRunner;

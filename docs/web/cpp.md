@@ -233,6 +233,7 @@ LMFlowStatus lmflow_graph_init_from_yaml(LMFlowGraph*, const char* yaml);
 LMFlowStatus lmflow_graph_init_from_yaml_file(LMFlowGraph*, const char* path);
 LMFlowStatus lmflow_graph_start(LMFlowGraph*);
 LMFlowStatus lmflow_graph_reset(LMFlowGraph*);
+LMFlowStatus lmflow_graph_shutdown(LMFlowGraph*);
 void         lmflow_graph_free(LMFlowGraph*);
 ```
 
@@ -271,7 +272,14 @@ void         lmflow_graph_resume(LMFlowGraph*);
 ```
 
 `cancel` is cooperative. The engine has no way to preempt a kernel that is already running — see
-[Observability](#observability) for how to find out which node is stuck.
+[Observability](#observability) for how to find out which node is stuck. The first claimed
+Normal/Error/Cancelled termination is immutable: a late cancellation cannot replace an earlier normal
+or error result, and `wait_done` returns that claimed result. `pause` / `resume` are no-ops during
+start/reset/shutdown transitions, so an old run's control cannot leak into the next run.
+
+`lmflow_graph_shutdown` returns `LMFLOW_OK` on success, `LMFLOW_ERR_KERNEL` when the cleanup report
+contains EndRun/Shutdown failures, or the lifecycle error code when shutdown cannot proceed; the
+latter includes details in `lmflow_last_error()`.
 
 The C++ RAII wrapper keeps `start()` explicit: pollers, observers and side packets must be attached
 before kernel `Initialize()` / `BeginRun()` callbacks and source scheduling begin. It also provides two unambiguous
@@ -503,6 +511,11 @@ bool lmflow_packet_as_str(const LMFlowPacket*, const char** out);
 
 The `as_*` accessors return `false` on a type mismatch or an empty packet. Returned pointers stay
 valid as long as the packet does.
+
+The `lmflow_packet_metadata_*` getters likewise return `false` for a missing key or type mismatch.
+They also require a non-NULL output pointer: passing NULL returns `false`, leaves the caller's
+output untouched, and reports the failure through `lmflow_last_error()`. Use
+`lmflow_packet_has_metadata` when only key existence matters.
 
 **Why cross-language kernels are restricted to these.** An arbitrary C++ object is an opaque pointer
 to a Python or Rust kernel — it cannot be read, and the mistake only shows up at runtime, in a graph

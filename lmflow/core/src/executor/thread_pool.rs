@@ -23,9 +23,34 @@ struct QueuedTask {
 }
 
 struct DelayedTask {
-    deadline: Instant,
+    /// None means the remaining delay is beyond every representable Instant.
+    deadline: Option<Instant>,
+    /// Start of the current bounded deadline segment.
+    started_at: Instant,
+    /// Requested delay remaining at `started_at`. It is reduced by actual elapsed
+    /// time whenever a bounded segment matures.
+    remaining: Duration,
     enqueued_at: Option<Instant>,
     task: Task,
+}
+
+/// Split `delay` into a representable deadline segment and the remainder.
+///
+/// `Instant` has a platform-dependent finite horizon. Scheduling the remainder
+/// as another bounded segment preserves the caller's not-before guarantee
+/// instead of silently waking at the shortened segment deadline.
+fn bounded_deadline(now: Instant, delay: Duration) -> Option<(Instant, Duration)> {
+    if delay.is_zero() {
+        return Some((now, Duration::ZERO));
+    }
+    let mut segment = delay;
+    while !segment.is_zero() {
+        if let Some(deadline) = now.checked_add(segment) {
+            return (deadline > now).then_some((deadline, segment));
+        }
+        segment /= 2;
+    }
+    None
 }
 
 #[derive(Default)]
@@ -46,13 +71,32 @@ impl Shared {
         while queue
             .delayed
             .first()
-            .is_some_and(|delayed| delayed.deadline <= now)
+            .is_some_and(|delayed| delayed.deadline.is_some_and(|deadline| deadline <= now))
         {
-            let delayed = queue.delayed.remove(0);
-            queue.ready.push_back(QueuedTask {
-                enqueued_at: delayed.enqueued_at,
-                task: delayed.task,
-            });
+            let mut delayed = queue.delayed.remove(0);
+            delayed.remaining = delayed
+                .remaining
+                .saturating_sub(now.saturating_duration_since(delayed.started_at));
+            if delayed.remaining.is_zero() {
+                queue.ready.push_back(QueuedTask {
+                    enqueued_at: delayed.enqueued_at,
+                    task: delayed.task,
+                });
+                continue;
+            }
+
+            delayed.deadline =
+                bounded_deadline(now, delayed.remaining).map(|(deadline, _)| deadline);
+            delayed.started_at = now;
+            let index =
+                queue
+                    .delayed
+                    .partition_point(|queued| match (queued.deadline, delayed.deadline) {
+                        (Some(existing), Some(new)) => existing <= new,
+                        (Some(_), None) => true,
+                        _ => false,
+                    });
+            queue.delayed.insert(index, delayed);
         }
     }
 
@@ -71,12 +115,19 @@ impl Shared {
                 return None;
             }
             if let Some(delayed) = queue.delayed.first() {
-                let timeout = delayed.deadline.saturating_duration_since(now);
-                let (next, _) = self
-                    .cv
-                    .wait_timeout(queue, timeout)
-                    .unwrap_or_else(|error| error.into_inner());
-                queue = next;
+                if let Some(deadline) = delayed.deadline {
+                    let timeout = deadline.saturating_duration_since(now);
+                    let (next, _) = self
+                        .cv
+                        .wait_timeout(queue, timeout)
+                        .unwrap_or_else(|error| error.into_inner());
+                    queue = next;
+                } else {
+                    queue = self
+                        .cv
+                        .wait(queue)
+                        .unwrap_or_else(|error| error.into_inner());
+                }
             } else {
                 queue = self
                     .cv
@@ -288,21 +339,22 @@ impl ThreadPool {
             self.shared.stats.enqueued();
         } else {
             let now = Instant::now();
-            let mut bounded_delay = delay;
-            let deadline = loop {
-                if let Some(deadline) = now.checked_add(bounded_delay) {
-                    break deadline;
-                }
-                bounded_delay /= 2;
-            };
-            let index = queue
-                .delayed
-                .partition_point(|delayed| delayed.deadline <= deadline);
+            let deadline = bounded_deadline(now, delay).map(|(deadline, _)| deadline);
+            let index =
+                queue
+                    .delayed
+                    .partition_point(|delayed| match (delayed.deadline, deadline) {
+                        (Some(existing), Some(new)) => existing <= new,
+                        (Some(_), None) => true,
+                        _ => false,
+                    });
             let enqueued_at = self.shared.stats.full().then_some(now);
             queue.delayed.insert(
                 index,
                 DelayedTask {
                     deadline,
+                    started_at: now,
+                    remaining: delay,
                     enqueued_at,
                     task,
                 },
@@ -517,7 +569,9 @@ mod tests {
         let now = Instant::now();
         let mut queue = QueueState::default();
         queue.delayed.push(DelayedTask {
-            deadline: now,
+            deadline: Some(now),
+            started_at: now,
+            remaining: Duration::ZERO,
             enqueued_at: Some(now),
             task: Task::WakeSource(7, 1),
         });
@@ -528,6 +582,136 @@ mod tests {
         assert_eq!(shared.stats.queued(), 1);
         assert_eq!(queue.ready.len(), 1);
         assert_eq!(queue.ready[0].enqueued_at, Some(now));
+    }
+
+    #[test]
+    fn unrepresentable_source_delay_is_split_without_shortening() {
+        let now = Instant::now();
+        let delay = Duration::MAX;
+        assert!(now.checked_add(delay).is_none());
+
+        let (deadline, segment) = bounded_deadline(now, delay).expect("bounded deadline");
+
+        assert!(deadline > now);
+        assert!(segment < delay);
+        assert_eq!(delay - segment, delay.saturating_sub(segment));
+        assert!(segment > Duration::ZERO);
+    }
+
+    #[test]
+    fn submitted_unrepresentable_delay_is_not_shortened_across_segments() {
+        let pool = ThreadPool::new("test", 1, vec![], 0, StatsLevel::Full);
+        let delay = Duration::MAX;
+        assert!(pool.submit_source_wake_if(7, 1, delay, || true));
+
+        let mut queue = pool.shared.queue.lock().unwrap();
+        assert_eq!(queue.delayed.len(), 1);
+        assert_eq!(queue.delayed[0].remaining, delay);
+
+        let first_started_at = queue.delayed[0].started_at;
+        let first_deadline = queue.delayed[0].deadline.expect("first bounded deadline");
+        let first_segment = first_deadline.saturating_duration_since(first_started_at);
+        assert!(first_segment > Duration::ZERO);
+        assert!(first_segment < delay);
+
+        pool.shared.promote_due(&mut queue, first_deadline);
+
+        assert!(queue.ready.is_empty());
+        assert_eq!(queue.delayed.len(), 1);
+        assert_eq!(queue.delayed[0].remaining, delay - first_segment);
+        assert_eq!(queue.delayed[0].started_at, first_deadline);
+        let second_deadline = queue.delayed[0].deadline.expect("second bounded deadline");
+        assert!(second_deadline > first_deadline);
+        let second_segment = second_deadline.saturating_duration_since(first_deadline);
+
+        pool.shared.promote_due(&mut queue, second_deadline);
+
+        assert!(queue.ready.is_empty());
+        assert_eq!(queue.delayed.len(), 1);
+        assert_eq!(
+            queue.delayed[0].remaining,
+            delay - first_segment - second_segment
+        );
+        assert_eq!(pool.shared.stats.queued(), 1);
+    }
+
+    #[test]
+    fn delay_beyond_instant_horizon_parks_without_busy_looping() {
+        let mut now = Instant::now();
+        let mut steps = 0;
+        while let Some((deadline, _)) = bounded_deadline(now, Duration::MAX) {
+            assert!(deadline > now);
+            now = deadline;
+            steps += 1;
+            assert!(steps < 128, "failed to reach the instant horizon");
+        }
+        assert!(bounded_deadline(now, Duration::MAX).is_none());
+
+        let stats = ExecutorStats::new(StatsLevel::Full);
+        let shared = Shared {
+            queue: Mutex::new(QueueState::default()),
+            cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+            stats,
+        };
+        let mut queue = QueueState::default();
+        queue.delayed.push(DelayedTask {
+            deadline: Some(now),
+            started_at: now - Duration::from_secs(1),
+            remaining: Duration::MAX,
+            enqueued_at: Some(now - Duration::from_secs(1)),
+            task: Task::WakeSource(7, 1),
+        });
+        shared.stats.enqueued();
+
+        shared.promote_due(&mut queue, now);
+
+        assert!(queue.ready.is_empty());
+        assert_eq!(queue.delayed.len(), 1);
+        assert_eq!(queue.delayed[0].deadline, None);
+        assert_eq!(
+            queue.delayed[0].remaining,
+            Duration::MAX - Duration::from_secs(1)
+        );
+        assert_eq!(shared.stats.queued(), 1);
+    }
+
+    #[test]
+    fn overdue_segmented_source_delay_is_rearmed_until_fully_elapsed() {
+        let stats = ExecutorStats::new(StatsLevel::Full);
+        let shared = Shared {
+            queue: Mutex::new(QueueState::default()),
+            cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+            stats,
+        };
+        let now = Instant::now();
+        let mut queue = QueueState::default();
+        queue.delayed.push(DelayedTask {
+            deadline: Some(now),
+            started_at: now - Duration::from_millis(10),
+            remaining: Duration::from_secs(60),
+            enqueued_at: Some(now - Duration::from_millis(10)),
+            task: Task::WakeSource(7, 1),
+        });
+        shared.stats.enqueued();
+
+        shared.promote_due(&mut queue, now);
+
+        assert!(queue.ready.is_empty());
+        assert_eq!(queue.delayed.len(), 1);
+        assert!(queue.delayed[0].deadline.expect("rearmed deadline") > now);
+        assert!(queue.delayed[0].remaining < Duration::from_secs(60));
+        assert!(queue.delayed[0].remaining > Duration::from_secs(59));
+        assert_eq!(shared.stats.queued(), 1);
+
+        queue.delayed[0].deadline = Some(now);
+        queue.delayed[0].started_at = now - Duration::from_secs(61);
+        shared.promote_due(&mut queue, now);
+
+        assert_eq!(queue.ready.len(), 1);
+        assert!(queue.delayed.is_empty());
+        assert_eq!(shared.stats.queued(), 1);
     }
 
     #[test]

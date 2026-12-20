@@ -44,3 +44,51 @@ fn c_abi_metadata_str_rejects_embedded_nul_without_touching_out() {
 
     unsafe { lmflow_packet_drop(&mut ffi_packet) };
 }
+
+#[test]
+fn c_abi_metadata_getters_reject_null_outputs() {
+    use lmflow::ffi::{
+        lmflow_packet_metadata_bool, lmflow_packet_metadata_f64, lmflow_packet_metadata_i64,
+        lmflow_packet_metadata_str,
+    };
+
+    let mut packet = Packet::from_i64(7);
+    packet.set_metadata("count", 11_i64);
+    packet.set_metadata("score", 0.75_f64);
+    packet.set_metadata("valid", true);
+    packet.set_metadata("category", "person");
+    let mut ffi_packet = own_packet(packet);
+    let count = CString::new("count").unwrap();
+    let score = CString::new("score").unwrap();
+    let valid = CString::new("valid").unwrap();
+    let category = CString::new("category").unwrap();
+
+    macro_rules! check_null_output {
+        ($expected:literal, $call:expr) => {{
+            assert!(!$call);
+            let error = unsafe { CStr::from_ptr(lmflow_last_error()) }
+                .to_string_lossy()
+                .into_owned();
+            assert!(error.contains($expected), "unexpected last error: {error}");
+            assert!(error.contains("null"), "unexpected last error: {error}");
+        }};
+    }
+    check_null_output!("lmflow_packet_metadata_i64", unsafe {
+        lmflow_packet_metadata_i64(&ffi_packet, count.as_ptr(), std::ptr::null_mut())
+    });
+    check_null_output!("lmflow_packet_metadata_f64", unsafe {
+        lmflow_packet_metadata_f64(&ffi_packet, score.as_ptr(), std::ptr::null_mut())
+    });
+    check_null_output!("lmflow_packet_metadata_bool", unsafe {
+        lmflow_packet_metadata_bool(&ffi_packet, valid.as_ptr(), std::ptr::null_mut())
+    });
+    check_null_output!("lmflow_packet_metadata_str", unsafe {
+        lmflow_packet_metadata_str(&ffi_packet, category.as_ptr(), std::ptr::null_mut())
+    });
+
+    assert!(unsafe { lmflow_packet_has_metadata(&ffi_packet, count.as_ptr()) });
+    assert!(unsafe { lmflow_packet_has_metadata(&ffi_packet, score.as_ptr()) });
+    assert!(unsafe { lmflow_packet_has_metadata(&ffi_packet, valid.as_ptr()) });
+    assert!(unsafe { lmflow_packet_has_metadata(&ffi_packet, category.as_ptr()) });
+    unsafe { lmflow_packet_drop(&mut ffi_packet) };
+}

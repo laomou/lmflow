@@ -558,6 +558,7 @@ pub struct Graph {
 
 - 其它组合返回 **`LMFLOW_ERR_STATE`**(如 `start` 两次、未 `start` 就 `send`)。
 - `start` / `reset` 在**整个操作期间**(包括 `initialize` / `begin_run` 等用户回调)持有图级生命周期互斥令牌。并发或重入的 `start` / `reset`,以及在 `start` 进行期间调用 `set_side_packet` / `add_poller` / `observe`,都立即返回 `LMFLOW_ERR_STATE`,不会阻塞等待。生命周期令牌独立于状态锁与调度锁,只负责生命周期互斥,不改变各 API内部的锁顺序。
+- 生命周期状态锁、终止状态锁与错误锁的统一顺序为 `state -> termination -> error`。`cancel()` 在持有 `state` 时认领终止;正常完成也在持有 `state` 时认领 `Normal` 并发布 `Terminated`。二者共用同一临界区,既避免反向获取,也避免 `Normal` 已认领但 `Terminated` 尚未发布时取消把图标记为 cancelled。`cancel()`、`shutdown()` 与 owner teardown 都通过同一个取消入口先持有 `state` 再认领 `Cancelled`,因此零节点图的终止发布与 shutdown 取消也遵循同一同步协议。
 - **`add_poller` / `observe` 必须在 `start` 之前**,否则可能丢失已产出的包。
 - **重跑已支持**(§7.13):`Terminated` 后可 `reset` 复位重跑(保留算子实例);或 `free` 释放。
 
@@ -706,7 +707,7 @@ B 规则:**每个输入口都有 ≥1 包** → 取各口队首组成一次 `Pro
 
 **零输入节点 = source(生成型算子)**,由内核自产数据。它套不上上面的规则(空集「恒真」既会自旋、又会「空真即关」),故单独处理:
 - **就绪**:未自报完成即「可产出」;`try_claim` 给它一个单调递增的时间戳(认领序号),auto-`emit` 继承 → 下游单调。并发度受 `max_in_flight` 个槽约束;`finish` 后自我重挂续产。
-- **协作等待**:`source_yield(delay)` 表示“本次正常返回、暂时无数据，请至少 `delay` 后再调我”。本次输出先完成按序刷新并释放 context 槽，随后 Source 进入执行器延迟队列；等待期间不占 worker。`delay` 必须为有限非负值且换算成毫秒后可被 `uint64_t` 表示(边界 `2^64` 毫秒本身也不合法)；`delay=0` 是协作式让出，`source_done()` 与 yield 同时出现时以完成为准。非 Source 调用它是运行期错误。
+- **协作等待**:`source_yield(delay)` 表示“本次正常返回、暂时无数据，请至少 `delay` 后再调我”。本次输出先完成按序刷新并释放 context 槽，随后 Source 进入执行器延迟队列；等待期间不占 worker。`delay` 必须为有限非负值且换算成毫秒后可被 `uint64_t` 表示(边界 `2^64` 毫秒本身也不合法)；`delay=0` 是协作式让出，`source_done()` 与 yield 同时出现时以完成为准。非 Source 调用它是运行期错误。若 `delay` 超出平台 `Instant` 的可表示范围，执行器使用有界中间唤醒并累计真实剩余时长，不会提前唤醒或缩短请求；取消/复位仍按 generation 清除旧延迟任务。
 - **定速**:两条路。① 内核用 `source_yield(delay)` 表达外部数据暂不可用；② 声明式 `rate: N`(节点字段,Hz)保证相邻两次 `process` 至少隔 `1/N` 秒。`rate` 与显式 yield 共用延迟调度路径，取两者要求的较长等待，不在 worker 内 sleep。`rate` 只对源有效，且须为正的有限值。source **必须挂线程池执行器**(挂委托执行器仍可能由用户回调独占宿主线程，建图期拒绝)。
 - **阻塞边界**:引擎无法把一个已经阻塞在用户 `process()` 内的 Source 自动变成非阻塞；读 socket、等锁或自行 sleep 仍会占住当前 worker。需要共享小线程池时，内核必须采用 `source_yield` 或 `rate` 的协作式模型。采用协作模型后，多个 Source 可以共享单线程池，不再按 Source 数量拒绝建图。
 - **完成**:内核调 `source_done()` → 引擎停止再触发本节点、关其输出边(复用关流级联,§7.6)→ 下游收流 → 图正常终止。无限源(永不 `source_done`)由 host `cancel()` 停。
@@ -768,7 +769,7 @@ B 规则:**每个输入口都有 ≥1 包** → 取各口队首组成一次 `Pro
 计数与终止/复位状态。`Poller` (`src/graph/poller.rs`) 只是阻塞读取和类型化事件适配层;
 调度器、生命周期、诊断图与 C/Python 宿主都经过同一个订阅接口,不再分别解释订阅状态。
 注册表只在快照时持锁,阻塞 push 与宿主回调均在锁外执行。关闭边时,队列锁内先封住数据
-追加,再发布唯一的 `Done`,最后发布 closed 状态;已缓冲数据仍先于 EOF 提供。`reset` 保留
+追加,再发布唯一的 `Done`,最后发布 closed 状态;已缓冲数据仍先于 EOF 提供。Rust `Poller::try_next_status()` 明确区分 `Packet` / `Pending` / `Closed`;兼容接口 `try_next_result()` 的 `None` 同时覆盖暂时无包与 EOF,需要权威判定时使用前者。`reset` 保留
 Poller/Observer 句柄与注册关系,只清空队列、计数、边界历史和终止状态。模块级回归覆盖
 注册/注销、关闭后拒绝新订阅、缓冲数据排空、复位复用、回调内注册,以及 Block 生产者
 在关闭意图下解除阻塞。
@@ -911,21 +912,25 @@ Graphviz 生成 SVG 的完整循环。
 - **节点可关条件**:所有输入边 `closed` 且队列空 且 `!running`。
   → 调算子 `end_run`(零锁,R1,携带不可变终止原因)→ 标 `closed` → 关自己所有输出边 → 递归下游。最终图销毁时,所有尝试过 Initialize 的节点按逆尝试顺序各调用一次 `shutdown`。
 - 检查点:`finish(node)` 末尾 **和** 上游关流事件 —— 两处都要查,否则末尾节点可能永不关闭。
-- **终止判定**:`GraphState{ open_nodes, err }` + `Condvar`;节点关闭时 `open_nodes -= 1`,
-  归零则 `notify_all`。`wait_done` 等这个条件。
-- `poller_next_status`:所在边 `closed` 且队空 → 返回 `LMFLOW_ERR_CLOSED`;否则阻塞在 poller 自己的 condvar 上。
+- **终止声明**:`Normal` / `Error(primary)` / `Cancelled` 在同一把锁上执行 first-writer-wins;
+  首个 Error 与主错误文本在锁内一起发布,后续错误或清理失败不能替换。自然关流进入
+  `EndRun` 时先保留 Normal 完成路径(此时 cancel 已属迟到),但直到所有输出关闭回调执行完、
+  发布 `Terminated` 前才声明 `Normal`;因此关闭期间的宿主 observer 错误仍可成为首因。
+  零节点图同样在发布 `Terminated` 前声明一次 `Normal`。
+- **完成结果**:`wait_done` 与 Poller 的终态都从该不可变声明派生;Poller 先排空已缓冲包,
+  再返回 EOF/Cancelled/Error。迟到的 `cancel` 不能把已声明的 Normal/Error 改写成 Cancelled。
 - **`cancel` 不是抢占**:停止调度新任务、丢弃在途包、唤醒所有等待者,但**已在执行中的
   算子回调不会被中断**。故 `cancel` 返回后可能仍有一个算子在跑,须 `wait_done` 确认静止。
-- `cancel` **不关闭图输入边**。若 `cancel` 已在 `wait_done` 开始前返回,后续等待会完成强制关流
-  并返回 `Error::Cancelled`;若两者并发,等待可能先观察到输入仍开放并返回 `State`。需要确定性
-  取消结果的宿主应先 join 取消线程,再调用 `wait_done`。
+- `cancel` **不关闭图输入边**。若 Cancelled 赢得首个终止声明,后续等待完成强制关流并返回
+  `Error::Cancelled`;若 Normal/Error 已先声明,等待保留原结果。需要确定性取消结果的宿主
+  应先 join 取消线程,再调用 `wait_done`。
 
 ### 7.7 错误路径
 
 节点级策略 `on_error`(YAML 节点字段,默认 `abort`;未知值建图期明确报错,不静默):
 
 **`abort`(默认,历史行为)**
-- 算子返回非 0 → `record_error` → 置 `AtomicBool has_error`(快路径)+ 存首个错误(含文本)。
+- 算子返回非 0 → `record_error` 在同一个 first-writer-wins 临界区发布 `Error(primary)` 终止声明、`has_error` 与首个错误文本;日志在锁外写入。
 - **失败时丢弃该次的 staging**,不传播半成品输出。
 - 此后 `try_claim` 一律返回 false(停止调度)、`send` 返回错误、所有 poller 被唤醒返回 false、
   `wait_done` 返回该错误码,`lmflow_graph_last_error` 可取文本。
@@ -1269,7 +1274,7 @@ output_ports: [out]
 
 **前提**:图须 `Terminated` 且静止(`is_idle`,没有 worker 还在算子里),否则返回 `Error::State`。reset 先关闭 Run Admission 入口,等待旧代数的 send / Poller / wait 等租约全部退出,再推进 generation 并复位运行期状态;因此旧轮阻塞中的操作不能把数据提交或消费到新一轮。活 waiter 计数由所有者释放,reset 不把仍在等待的所有权强行清零。
 
-`reset` 与 `start` 共享图级生命周期互斥令牌。**不碰线程池**:worker 随图存活、park 后复用;shutdown + join 只发生在最终销毁。
+`reset` 与 `start` 共享图级生命周期互斥令牌。暂停/恢复也通过该令牌的读侧串行化:生命周期转换期间的控制是 no-op,旧轮 pause 不能泄漏到下一轮,reset 在发布 Initialized 前清除 pause。**不碰线程池**:worker 随图存活、park 后复用;shutdown + join 只发生在最终销毁。
 
 | 类 | 例 | reset 动作 |
 |---|---|---|

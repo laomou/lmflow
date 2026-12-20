@@ -21,6 +21,17 @@ pub struct Poller {
     inner: Arc<PollerInner>,
 }
 
+/// Explicit non-blocking poller result.
+#[derive(Debug)]
+pub enum PollerStatus {
+    /// A packet was available and has been removed from the queue.
+    Packet(Packet),
+    /// The stream is live and its queue is currently empty.
+    Pending,
+    /// The stream has closed and all buffered packets have been drained.
+    Closed,
+}
+
 /// A typed event from an output poller that observes timestamp bounds.
 #[derive(Clone, Debug)]
 pub enum OutputEvent {
@@ -108,12 +119,10 @@ impl Poller {
 
     fn closed_admission_error(&self, error: Error) -> Error {
         match error {
-            Error::Closed => self
-                .graph
-                .shared
-                .first_error()
-                .or_else(|| self.graph.shared.is_cancelled().then_some(Error::Cancelled))
-                .unwrap_or(Error::Closed),
+            Error::Closed => match self.graph.shared.termination_result() {
+                Some(Err(error)) => error,
+                _ => Error::Closed,
+            },
             error => error,
         }
     }
@@ -122,11 +131,8 @@ impl Poller {
         if let Some(packet) = self.inner.pop(&self.graph) {
             return Ok(Some(packet));
         }
-        if let Some(error) = self.graph.shared.first_error() {
-            return Err(error);
-        }
-        if self.graph.shared.is_cancelled() {
-            return Err(Error::Cancelled);
+        if let Some(result) = self.graph.shared.termination_result() {
+            result?;
         }
         if self.inner.closed.load(Ordering::SeqCst) {
             Ok(None)
@@ -200,11 +206,8 @@ impl Poller {
                     return Ok(Some(packet));
                 }
             }
-            if let Some(error) = self.graph.shared.first_error() {
-                return Err(error);
-            }
-            if self.graph.shared.is_cancelled() {
-                return Err(Error::Cancelled);
+            if let Some(result) = self.graph.shared.termination_result() {
+                result?;
             }
             if closed {
                 return Ok(None);
@@ -239,11 +242,28 @@ impl Poller {
         self.inner.pop(&self.graph)
     }
 
+    /// Compatibility non-blocking read. `Ok(None)` means either no packet is
+    /// currently available or the stream is closed; use
+    /// [`try_next_status`](Self::try_next_status) to distinguish these cases.
     pub fn try_next_result(&self) -> Result<Option<Packet>> {
+        self.try_next_status().map(|status| match status {
+            PollerStatus::Packet(packet) => Some(packet),
+            PollerStatus::Pending | PollerStatus::Closed => None,
+        })
+    }
+
+    /// Non-blocking read with an explicit distinction between a live empty queue
+    /// and terminal EOF. Buffered packets are always returned before cancellation,
+    /// error, or EOF. A cancellation/error claim is returned as `Err` only after
+    /// the queue has been drained.
+    pub fn try_next_status(&self) -> Result<PollerStatus> {
         let admission = match self.graph.admission() {
             Ok(admission) => admission,
             Err(Error::Closed) if self.graph.admission_final_closed() => {
-                return self.drain_after_final_close();
+                return self.drain_after_final_close().map(|packet| match packet {
+                    Some(packet) => PollerStatus::Packet(packet),
+                    None => PollerStatus::Closed,
+                });
             }
             Err(error) => return Err(self.closed_admission_error(error)),
         };
@@ -251,29 +271,31 @@ impl Poller {
             return Err(self.closed_admission_error(Error::Closed));
         }
         if let Some(packet) = self.inner.pop(&self.graph) {
-            return Ok(Some(packet));
+            return Ok(PollerStatus::Packet(packet));
         }
         if self.inner.closed.load(Ordering::SeqCst) {
             // Re-pop after closure, then check the terminal status just as the
             // blocking reader does: buffered output precedes errors/cancellation.
             if let Some(packet) = self.inner.pop(&self.graph) {
-                return Ok(Some(packet));
+                return Ok(PollerStatus::Packet(packet));
             }
         }
-        if let Some(error) = self.graph.shared.first_error() {
-            return Err(error);
+        if let Some(result) = self.graph.shared.termination_result() {
+            result?;
         }
-        if self.graph.shared.is_cancelled() {
-            return Err(Error::Cancelled);
+        if self.inner.closed.load(Ordering::SeqCst) {
+            Ok(PollerStatus::Closed)
+        } else {
+            Ok(PollerStatus::Pending)
         }
-        Ok(None)
     }
 
     /// 边是否已关闭 —— 即「**不会再有入队**」,**不等于**队列已排空。
     ///
     /// 单独用它判流结束会丢包:生产者可以在你读到 `false` 之后入队并关边。判流结束请用
-    /// `next()` / `next_result()` / `try_next_result()` 返回的 `Ok(None)`(它们已经包含了
-    /// 最终排空),或者显式写成 `is_closed() && is_empty()` —— 顺序不能反,先观察到 closed
+    /// `next()` / `next_result()` 返回的 `Ok(None)`(它们已经包含了最终排空),
+    /// [`try_next_status`](Self::try_next_status) 返回 [`PollerStatus::Closed`],
+    /// 或者显式写成 `is_closed() && is_empty()` —— 顺序不能反,先观察到 closed
     /// 为真才能保证随后的 `is_empty()` 是权威的。
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::SeqCst)

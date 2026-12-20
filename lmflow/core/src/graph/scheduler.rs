@@ -13,12 +13,35 @@ impl Drop for DelegatedRunningGuard<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TERMINATION_CLAIM_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 impl GraphInner {
     pub(super) fn state(&self) -> State {
         *self.state.lock().expect("state lock poisoned")
     }
     pub(super) fn set_state(&self, s: State) {
-        *self.state.lock().expect("state lock poisoned") = s;
+        // Lock order is lifecycle state -> termination state -> error. cancel()
+        // takes the same path while deciding whether cancellation is already late.
+        let mut state = self.state.lock().expect("state lock poisoned");
+        if s == State::Terminated {
+            // Lifecycle completion is the Normal linearization point. Every output
+            // close callback has run by now, so a host observer error can still win;
+            // an earlier cancel/error likewise remains the immutable terminal result.
+            self.shared
+                .claim_termination(crate::lifecycle::RunTermination::Normal);
+            #[cfg(test)]
+            TERMINATION_CLAIM_HOOK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+        }
+        *state = s;
+        drop(state);
         if s == State::Terminated {
             self.request_wakeup();
         }
@@ -843,9 +866,7 @@ impl GraphInner {
                 KernelPhase::BeginRun => node.kernel.begin_run(ctx_ptr),
                 KernelPhase::Process => node.kernel.process(ctx_ptr),
                 KernelPhase::EndRun => {
-                    let termination = self
-                        .shared
-                        .claim_termination(crate::lifecycle::RunTermination::Normal);
+                    let termination = self.shared.end_run_termination();
                     node.kernel.end_run(ctx_ptr, &termination)
                 }
                 KernelPhase::Shutdown => node.kernel.shutdown(ctx_ptr),
@@ -1143,6 +1164,101 @@ output_ports: [out]
         .unwrap();
         let inner = Arc::clone(&graph.inner);
         (graph, inner)
+    }
+
+    #[test]
+    fn terminal_state_publication_serializes_with_cancellation() {
+        let (graph, inner) = source_pool_graph();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let setter_inner = Arc::clone(&inner);
+        let setter = std::thread::spawn(move || {
+            TERMINATION_CLAIM_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }));
+            });
+            setter_inner.set_state(State::Terminated);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("terminal state claim did not reach the test hook");
+
+        // The Normal claim and Terminated publication must be one state-lock
+        // critical section. Otherwise cancel() can observe the stale nonterminal
+        // state and mark the graph cancelled after Normal has already won.
+        let state_was_held = inner.state.try_lock().is_err();
+        let cancel_graph = graph.snapshot();
+        let (cancel_started_tx, cancel_started_rx) = mpsc::channel();
+        let (cancel_done_tx, cancel_done_rx) = mpsc::channel();
+        let cancel = std::thread::spawn(move || {
+            cancel_started_tx.send(()).unwrap();
+            cancel_graph.cancel();
+            cancel_done_tx.send(()).unwrap();
+        });
+        cancel_started_rx.recv().unwrap();
+        let cancel_completed_while_claim_paused = cancel_done_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_ok();
+
+        release_tx.send(()).unwrap();
+        setter.join().unwrap();
+        cancel.join().unwrap();
+
+        assert!(
+            state_was_held,
+            "terminal state publication must hold the lifecycle state lock"
+        );
+        assert!(
+            !cancel_completed_while_claim_paused,
+            "cancellation must wait for terminal state publication"
+        );
+        assert_eq!(inner.state(), State::Terminated);
+        assert_eq!(
+            inner.shared.termination(),
+            Some(crate::lifecycle::RunTermination::Normal)
+        );
+        assert!(
+            !inner.shared.is_cancelled(),
+            "a cancellation after the Normal claim must not mark the graph cancelled"
+        );
+    }
+
+    #[test]
+    fn zero_node_shutdown_serializes_with_terminal_publication() {
+        let graph = Graph::from_yaml("nodes: []").unwrap();
+        graph.start().unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let shutdown_graph = graph.snapshot();
+        let shutdown = std::thread::spawn(move || {
+            crate::graph::lifecycle::set_shutdown_cancel_hook(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }));
+            shutdown_graph.shutdown().unwrap();
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("shutdown did not reach the cancellation entry");
+
+        // Publish the zero-node graph's Normal termination after shutdown has
+        // observed Running but before it requests cancellation.
+        graph.wait_done_timeout(Duration::from_secs(1)).unwrap();
+        release_tx.send(()).unwrap();
+        shutdown.join().unwrap();
+
+        assert_eq!(graph.state(), State::Terminated);
+        assert_eq!(
+            graph.termination(),
+            Some(crate::lifecycle::RunTermination::Normal)
+        );
+        assert!(
+            !graph.shared_for_inspection().is_cancelled(),
+            "shutdown must not mark an already-terminated zero-node graph cancelled"
+        );
     }
 
     #[test]

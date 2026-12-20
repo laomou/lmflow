@@ -129,6 +129,9 @@ LMFlowStatus lmflow_packet_set_metadata_i64(LMFlowPacket* pkt, const char* key, 
 LMFlowStatus lmflow_packet_set_metadata_f64(LMFlowPacket* pkt, const char* key, double value);
 LMFlowStatus lmflow_packet_set_metadata_bool(LMFlowPacket* pkt, const char* key, bool value);
 LMFlowStatus lmflow_packet_set_metadata_str(LMFlowPacket* pkt, const char* key, const char* value);
+/* Metadata getters require a non-NULL out pointer. A NULL out returns false,
+ * leaves the caller's output untouched, and reports the failure through
+ * lmflow_last_error(). A false return also covers a missing key or type mismatch. */
 bool lmflow_packet_metadata_i64(const LMFlowPacket* pkt, const char* key, int64_t* out);
 bool lmflow_packet_metadata_f64(const LMFlowPacket* pkt, const char* key, double* out);
 bool lmflow_packet_metadata_bool(const LMFlowPacket* pkt, const char* key, bool* out);
@@ -876,22 +879,27 @@ LMFlowStatus lmflow_graph_observe_ex(LMFlowGraph*, const char* port, bool observ
                                  void (*cb)(void* user, LMFlowPacket pkt), void* user);
 
 /* Shutdown cancels/drains the active run, invokes EndRun obligations, then Shutdown once per
- * attempted Initialize in reverse order. Concurrent use/free of the same raw handle is caller
- * misuse; Input/Poller handles retain Graph resources. */
+ * attempted Initialize in reverse order. Returns OK on success, LMFLOW_ERR_KERNEL when the
+ * cleanup report contains failures, or the lifecycle error code when shutdown itself cannot
+ * proceed (with details in lmflow_last_error()). Concurrent use/free of the same raw handle is
+ * caller misuse; Input/Poller handles retain Graph resources. */
 LMFlowStatus lmflow_graph_shutdown(LMFlowGraph*);
 /* Same thread-local JSON ownership rule as the runner report. */
 const char* lmflow_graph_cleanup_report_json(LMFlowGraph*);
-/* Same output/ownership rules as lmflow_kernel_runner_termination. */
+/* Same output/ownership rules as lmflow_kernel_runner_termination. The first claimed
+ * Normal/Error/Cancelled termination is immutable for the run, including zero-node graphs. */
 LMFlowStatus lmflow_graph_termination(
     LMFlowGraph*, uint32_t* kind_out, const char** error_out);
 
 /* ---------- 终止 ----------
  * cancel 的确切语义(**不是抢占**):停止调度新任务、丢弃在途包、唤醒所有等待者;
  * 已经在执行中的算子回调**不会被中断**,会自然跑完。因此 cancel 返回后可能仍有
- * 一个算子在跑,须 wait_done 才能确认全部静止。之后 wait_done 返回 LMFLOW_ERR_CANCELLED。 */
+ * 一个算子在跑,须 wait_done 才能确认全部静止。若 Cancelled 是首个终止声明,
+ * wait_done 返回 LMFLOW_ERR_CANCELLED;已经声明的 Normal/Error 不会被迟到取消改写。 */
 void lmflow_graph_cancel(LMFlowGraph*);
 
-/* 等待图跑完(所有输入已关闭且排空)。返回首个错误,或 OK。 */
+/* 等待图跑完(所有输入已关闭且排空)。返回该轮首个不可变终止声明:
+ * Normal 为 OK,Error 为首个主错误,Cancelled 为 LMFLOW_ERR_CANCELLED。 */
 LMFlowStatus lmflow_graph_wait_done(LMFlowGraph*);
 /* 带超时版本。算子逻辑有误(该产出未产出)会让图静止而非结束,
  * 无超时的等待就是永久挂起且无从诊断 —— 生产代码建议一律用本函数。
@@ -931,7 +939,8 @@ LMFlowStatus lmflow_graph_set_wakeup_callback(
     LMFlowGraph*, void (*cb)(void* user), void* user);
 
 /* 暂停 / 恢复调度(调试、限速用)。暂停期间已在执行的算子不受影响;
- * 送包仍会入队,只是不被调度。cancel 优先于 pause。 */
+ * 送包仍会入队,只是不被调度。cancel 优先于 pause。start/reset/shutdown 等生命周期
+ * 转换期间调用暂停或恢复是 no-op,旧轮控制不会泄漏到下一轮。 */
 void lmflow_graph_pause(LMFlowGraph*);
 void lmflow_graph_resume(LMFlowGraph*);
 
