@@ -602,10 +602,41 @@ lmflow::Mat image = lmflow::Mat::New(3, shape, LMFLOW_DTYPE_U8);
 lmflow::Packet packet = image.ToPacket(); // type_id == LMFLOW_TYPE_BUFFER
 ```
 
-`Mat::View` and `Mat::MutableView` are lightweight, non-owning views valid until the Mat is mutated
-or destroyed. `Mat::FromPacket` consumes an engine-owned `BUFFER` packet and releases it before
-throwing on failure; the underlying C function leaves the raw packet owned by its caller until
-conversion succeeds. The equivalent C functions are:
+`Mat::View` and `Mat::MutableView` are lightweight, non-owning views. A read-only view is valid
+until the Mat is mutated or destroyed. A mutable view is an **exclusive borrow**: while it is live,
+do not clone, convert, free, read, mutate, or otherwise access the same Mat, and do not let the
+view outlive the Mat. In particular, cloning while a mutable view is live is forbidden, even
+though ordinary clones share storage until the next mutation. Finish all writes and end the view's
+lifetime first. This sequence is forbidden:
+
+```cpp
+auto view = image.MutableView();
+auto copy = image.Clone(); // wrong: clone while exclusive mutable view is live
+```
+
+Finish the view first, then clone:
+
+```cpp
+{
+  auto view = image.MutableView();
+  auto* bytes = static_cast<uint8_t*>(view.data());
+  bytes[0] = 255;
+} // exclusive borrow ends here
+lmflow::Mat copy = image.Clone(); // valid: later mutation of either Mat triggers CoW
+```
+
+The C ABI has the same exclusive-borrow contract for `lmflow_mat_make_mutable_buffer`. Internally,
+adopted read-only or shared storage may be released while copy-on-write detaches the Mat. If that
+`release_fn` reenters the same Mat handle, clone/read/mutable/to-packet calls fail safely. A reentrant
+`lmflow_mat_free` is a documented no-op: it neither destroys the handle nor schedules its destruction.
+The handle remains usable after `lmflow_mat_make_mutable_buffer` returns, and the caller must issue a
+second `lmflow_mat_free` after the operation returns and any returned view is no longer used. This
+reentrancy protection does not relax the caller's obligation to end an external mutable view before
+any other Mat access.
+
+`Mat::FromPacket` consumes an engine-owned `BUFFER` packet and releases it before throwing on
+failure; the underlying C function leaves the raw packet owned by its caller until conversion
+succeeds. The equivalent C functions are:
 
 ```c
 LMFlowMat* lmflow_mat_new(int32_t ndim, const int64_t* shape, int32_t dtype);
@@ -628,8 +659,13 @@ LMFlowStatus lmflow_packet_make_mutable_buffer(LMFlowPacket* pkt, LMFlowBuffer* 
 LMFlowStatus lmflow_packet_make_mutable_bytes(LMFlowPacket* pkt, void** data, size_t* len);
 ```
 
-Payloads are immutable and shared; mutation goes through copy-on-write. **The rule that makes it
-actually zero-copy: take the input first, then make it mutable.**
+Payloads are immutable and shared; mutation goes through copy-on-write.
+`lmflow_packet_make_mutable_buffer` supports only engine-allocated or adopted `BUFFER` payloads;
+writable `BYTES` payloads must use `lmflow_packet_make_mutable_bytes`. Other builtin or custom
+payloads do not provide a writable `BUFFER` view.
+
+**The rule that makes buffer mutation actually zero-copy: take the input first, then make it
+mutable.**
 
 `lmflow_packet_clone` also accepts a structurally empty ownerless packet, preserving its timestamp
 and type without taking ownership of any allocation. An ownerless packet that still carries a

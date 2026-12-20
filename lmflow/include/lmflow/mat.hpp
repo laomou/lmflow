@@ -31,8 +31,9 @@ inline void CheckStatus(LMFlowStatus status, const char *fallback) {
 } // namespace mat_detail
 
 /* Non-owning view descriptor.  It remains valid only while the source Mat is
- * alive and is not mutated.  A mutable view must not be retained across another
- * Mat mutation. */
+ * alive and is not mutated.  A MutableMatView is an exclusive borrow: while it
+ * is live, do not clone, convert, free, read, mutate, or otherwise access the
+ * source Mat, and do not let the view outlive the Mat. */
 class MatView {
 public:
   MatView() : buffer_{} {}
@@ -82,6 +83,8 @@ private:
   LMFlowBuffer buffer_{};
 };
 
+/* Non-owning exclusive writable view.  Finish all accesses through this view
+ * before cloning or otherwise using the source Mat again. */
 class MutableMatView {
 public:
   MutableMatView() : buffer_{} {}
@@ -132,7 +135,7 @@ private:
 };
 
 /* Move-only owner of one Rust Mat.  Clone shares storage until either Mat is
- * mutated. */
+ * mutated.  Clone is forbidden while an exclusive mutable view is live. */
 class Mat {
 public:
   Mat() : handle_(nullptr) {}
@@ -186,6 +189,7 @@ public:
     return Mat(clone);
   }
 
+  /* Forbidden while a MutableMatView for this Mat is live. */
   MatView View() const {
     Require();
     LMFlowBuffer buffer{};
@@ -194,6 +198,8 @@ public:
     return MatView(buffer);
   }
 
+  /* The returned view exclusively borrows this Mat until the view is no
+   * longer used.  End the view's lifetime before Clone/View/ToPacket/free. */
   MutableMatView MutableView() {
     Require();
     LMFlowBuffer buffer{};
@@ -202,12 +208,14 @@ public:
     return MutableMatView(buffer);
   }
 
+  /* Forbidden while a MutableMatView for this Mat is live.  On failure this
+   * Mat retains ownership and remains usable. */
   Packet ToPacket() {
     Require();
     LMFlowPacket raw = lmflow_mat_to_packet(handle_);
-    handle_ = nullptr;
     if (!raw.owner)
       mat_detail::ThrowLastError("failed to convert Mat to BUFFER packet");
+    handle_ = nullptr;
     return Packet::Adopt(raw);
   }
 
