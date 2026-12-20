@@ -241,6 +241,10 @@ macro_rules! metadata_scalar {
             out: *mut $ty,
         ) -> bool {
             guard_val(false, || {
+                if out.is_null() {
+                    last_error::set(concat!(stringify!($name), " output pointer is null"));
+                    return false;
+                }
                 let Some(key) = cstr(key) else { return false };
                 let Some(body) = packet_body(pkt) else {
                     return false;
@@ -248,9 +252,7 @@ macro_rules! metadata_scalar {
                 let Some(MetadataValue::$variant(value)) = body.metadata.get(key) else {
                     return false;
                 };
-                if !out.is_null() {
-                    *out = *value;
-                }
+                *out = *value;
                 true
             })
         }
@@ -268,6 +270,10 @@ pub unsafe extern "C" fn lmflow_packet_metadata_str(
     out: *mut *const c_char,
 ) -> bool {
     guard_val(false, || {
+        if out.is_null() {
+            last_error::set("lmflow_packet_metadata_str output pointer is null");
+            return false;
+        }
         let Some(key) = cstr(key) else { return false };
         let Some(body) = packet_body(pkt) else {
             return false;
@@ -290,9 +296,7 @@ pub unsafe extern "C" fn lmflow_packet_metadata_str(
         }
         METADATA_STRING.with(|buffer| {
             *buffer.borrow_mut() = value;
-            if !out.is_null() {
-                *out = buffer.borrow().as_ptr();
-            }
+            *out = buffer.borrow().as_ptr();
         });
         true
     })

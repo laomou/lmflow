@@ -45,6 +45,7 @@ use node::*;
 pub use node::{DotView, State};
 pub use poller::{
     OutputEvent, Poller, PollerBackpressureStatsSnapshot, PollerOptions, PollerOverflow,
+    PollerStatus,
 };
 use subscription::{Observer, OutputSubscription};
 
@@ -425,11 +426,20 @@ impl GraphInner {
     }
 
     pub(super) fn pause(&self) {
+        // Controls from an old run must not cross a start/reset boundary. The
+        // lifecycle token is held for the whole transition, including callbacks;
+        // a control that loses the race is deliberately a no-op.
+        let Ok(_lifecycle) = self.lifecycle.try_read() else {
+            return;
+        };
         self.paused.store(true, Ordering::SeqCst);
     }
 
     /// 恢复调度,并重扫一遍就绪节点 —— 暂停期间到达的包否则会一直躺着。
     pub(super) fn resume(&self) {
+        let Ok(_lifecycle) = self.lifecycle.try_read() else {
+            return;
+        };
         self.paused.store(false, Ordering::SeqCst);
         for node in 0..self.nodes.len() {
             self.schedule_node(node);
@@ -690,10 +700,15 @@ impl Graph {
         self.inner.wait_until_idle(deadline_after(timeout))
     }
 
+    /// Pause scheduling for the current run. If a start/reset/shutdown transition
+    /// owns the lifecycle token, this is a no-op rather than leaking a stale
+    /// control into the next run.
     pub fn pause(&self) {
         self.inner.pause();
     }
 
+    /// Resume scheduling for the current run and rescan ready nodes. Like
+    /// [`Graph::pause`], this is a no-op during a lifecycle transition.
     pub fn resume(&self) {
         self.inner.resume();
     }

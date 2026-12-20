@@ -50,6 +50,7 @@ impl TestGate {
 
 static START_GATE: OnceLock<TestGate> = OnceLock::new();
 static RESET_GATE: OnceLock<TestGate> = OnceLock::new();
+static C_RESET_GATE: OnceLock<TestGate> = OnceLock::new();
 
 fn start_gate() -> &'static TestGate {
     START_GATE.get_or_init(TestGate::new)
@@ -57,6 +58,10 @@ fn start_gate() -> &'static TestGate {
 
 fn reset_gate() -> &'static TestGate {
     RESET_GATE.get_or_init(TestGate::new)
+}
+
+fn c_reset_gate() -> &'static TestGate {
+    C_RESET_GATE.get_or_init(TestGate::new)
 }
 
 const CUSTOM_TYPE_NAME: &str = "lmflow.test.LifecycleExclusivityPayload";
@@ -85,6 +90,20 @@ impl Kernel for BlockingOpen {
 }
 
 #[derive(Default)]
+struct PauseResetPassThrough;
+
+impl Kernel for PauseResetPassThrough {
+    fn get_contract(contract: &mut KernelContract) {
+        contract.input_any(0);
+        contract.output_any(0);
+    }
+
+    fn process(&mut self, context: &mut KernelCtx) -> lmflow::Result<()> {
+        context.forward(0, 0)
+    }
+}
+
+#[derive(Default)]
 struct TypedPassThrough;
 
 impl Kernel for TypedPassThrough {
@@ -98,6 +117,15 @@ impl Kernel for TypedPassThrough {
     }
 }
 
+unsafe extern "C" fn drop_box(pointer: *mut c_void) {
+    drop(Box::from_raw(pointer as *mut u8));
+}
+
+unsafe extern "C" fn c_blocking_drop(pointer: *mut c_void) {
+    c_reset_gate().enter_and_wait();
+    drop_box(pointer);
+}
+
 unsafe extern "C" fn blocking_drop(pointer: *mut c_void) {
     reset_gate().enter_and_wait();
     drop(Box::from_raw(pointer as *mut u8));
@@ -108,6 +136,7 @@ fn register_test_items() {
     ONCE.call_once(|| {
         register_kernel::<BlockingOpen>("LifecycleBlockingOpen").unwrap();
         register_kernel::<TypedPassThrough>("LifecycleTypedPassThrough").unwrap();
+        register_kernel::<PauseResetPassThrough>("LifecyclePauseResetPassThrough").unwrap();
         register_type_descriptor(custom_type_id(), CUSTOM_TYPE_NAME, 1, 1).unwrap();
     });
 }
@@ -218,6 +247,11 @@ fn reset_is_exclusive_while_dropping_poller_payloads() {
     assert!(!output.is_empty());
     assert_eq!(graph.state(), State::Terminated);
 
+    // A control issued for the old run must not survive reset. Keep the graph
+    // paused while reset is inside its exclusive lifecycle section.
+    graph.pause();
+    assert!(graph.is_paused());
+
     let first = thread::spawn({
         let graph = graph.clone();
         move || graph.reset()
@@ -236,15 +270,124 @@ fn reset_is_exclusive_while_dropping_poller_payloads() {
     });
     let second_reset = receiver.recv_timeout(Duration::from_secs(1));
 
+    graph.pause();
+    graph.resume();
+    assert!(
+        graph.is_paused(),
+        "resume must not mutate paused state while reset owns the lifecycle token"
+    );
+
     reset_gate().release();
     first.join().unwrap().unwrap();
     second.join().unwrap();
 
     assert_lifecycle_error(second_reset.expect("second reset blocked on the lifecycle token"));
     assert_eq!(graph.state(), State::Initialized);
+    assert!(!graph.is_paused(), "reset must clear the old run pause");
 
     graph.start().unwrap();
+    let pointer = Box::into_raw(Box::new(1u8)) as *mut c_void;
+    let packet =
+        unsafe { Packet::from_foreign(pointer, custom_type_id(), Some(drop_box)) }.at(Timestamp(0));
+    graph.input("in").unwrap().send(packet).unwrap();
     graph.close_all_inputs();
     graph.wait_done_timeout(Duration::from_secs(2)).unwrap();
-    assert!(output.try_next().is_none());
+    assert!(
+        output.try_next().is_some(),
+        "the next run must not inherit pause"
+    );
+}
+
+#[test]
+fn c_abi_pause_resume_do_not_cross_reset_generation() {
+    use lmflow::ffi::{
+        lmflow_graph_add_poller, lmflow_graph_close_all_inputs, lmflow_graph_free,
+        lmflow_graph_init_from_yaml, lmflow_graph_input, lmflow_graph_new, lmflow_graph_pause,
+        lmflow_graph_reset, lmflow_graph_resume, lmflow_graph_start,
+        lmflow_graph_wait_done_timeout, lmflow_input_free, lmflow_input_send, lmflow_packet_as_i64,
+        lmflow_packet_drop, lmflow_packet_from_i64, lmflow_poller_free,
+        lmflow_poller_try_next_status, own_packet, LMFlowPacket,
+    };
+    use std::ffi::CString;
+
+    register_test_items();
+    let yaml = CString::new(
+        r#"
+executors: [{name: host, type: DelegatingExecutor}]
+nodes:
+  - {name: pass, kernel: LifecyclePauseResetPassThrough, executor: host, input_ports: [in], output_ports: [out]}
+input_ports: [in]
+output_ports: [out]
+"#,
+    )
+    .unwrap();
+    let graph = lmflow_graph_new();
+    assert!(!graph.is_null());
+    assert_eq!(
+        unsafe { lmflow_graph_init_from_yaml(graph, yaml.as_ptr()) },
+        0
+    );
+    let input = unsafe { lmflow_graph_input(graph, c"in".as_ptr()) };
+    let output = unsafe { lmflow_graph_add_poller(graph, c"out".as_ptr()) };
+    assert!(!input.is_null() && !output.is_null());
+    assert_eq!(unsafe { lmflow_graph_start(graph) }, 0);
+
+    let pointer = Box::into_raw(Box::new(0u8)) as *mut c_void;
+    let packet = unsafe { Packet::from_foreign(pointer, custom_type_id(), Some(c_blocking_drop)) }
+        .at(Timestamp(0));
+    let packet = own_packet(packet);
+    assert_eq!(unsafe { lmflow_input_send(input, packet) }, 0);
+    unsafe { lmflow_graph_close_all_inputs(graph) };
+    assert_eq!(unsafe { lmflow_graph_wait_done_timeout(graph, 2_000) }, 0);
+
+    // Pause belongs to the completed generation. Reset must clear it, and
+    // controls issued while reset owns the lifecycle token must be ignored.
+    unsafe { lmflow_graph_pause(graph) };
+    let graph_address = graph as usize;
+    let (sender, receiver) = mpsc::channel();
+    let reset = thread::spawn(move || {
+        let status = unsafe { lmflow_graph_reset(graph_address as *mut lmflow::ffi::LMFlowGraph) };
+        let _ = sender.send(status);
+    });
+    assert!(
+        c_reset_gate().wait_until_entered(Duration::from_secs(2)),
+        "C reset did not reach the foreign payload destructor"
+    );
+    unsafe {
+        lmflow_graph_pause(graph);
+        lmflow_graph_resume(graph);
+    }
+    c_reset_gate().release();
+    reset.join().unwrap();
+    assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(), 0);
+
+    unsafe { lmflow_input_free(input) };
+    let input = unsafe { lmflow_graph_input(graph, c"in".as_ptr()) };
+    assert!(!input.is_null());
+    assert_eq!(unsafe { lmflow_graph_start(graph) }, 0);
+    let packet = lmflow_packet_from_i64(9, 0);
+    assert_eq!(unsafe { lmflow_input_send(input, packet) }, 0);
+    unsafe { lmflow_graph_close_all_inputs(graph) };
+    assert_eq!(unsafe { lmflow_graph_wait_done_timeout(graph, 2_000) }, 0);
+
+    let mut out = std::mem::MaybeUninit::<LMFlowPacket>::zeroed();
+    assert_eq!(
+        unsafe { lmflow_poller_try_next_status(output, out.as_mut_ptr()) },
+        0
+    );
+    let mut value = 0;
+    assert!(unsafe { lmflow_packet_as_i64(&out.assume_init(), &mut value) });
+    assert_eq!(value, 9);
+    let mut new_packet = unsafe { out.assume_init() };
+    unsafe { lmflow_packet_drop(&mut new_packet) };
+    assert_eq!(
+        unsafe { lmflow_poller_try_next_status(output, out.as_mut_ptr()) },
+        lmflow::status::code::CLOSED
+    );
+
+    unsafe {
+        lmflow_poller_free(output);
+        lmflow_input_free(input);
+        lmflow_graph_free(graph);
+    }
 }

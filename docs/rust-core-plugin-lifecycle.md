@@ -112,7 +112,7 @@ struct CleanupReport {
 }
 ```
 
-All EndRun callbacks for a run observe the same termination snapshot. Cleanup errors are reported separately. A late cancellation must not change an already-claimed normal/error termination reason, and a cleanup error must not replace the primary error.
+All EndRun callbacks for a run observe the same termination snapshot. Natural close reserves the Normal outcome before EndRun so cancellation from EndRun is late, but the immutable Normal claim is published only at lifecycle completion after output-close host callbacks have run; an observer error reported during that close can still become the primary Error. Cleanup errors are reported separately. A late cancellation must not change an already-claimed normal/error termination reason, and a cleanup error must not replace the primary error.
 
 ## 4. Run admission and quiescence
 

@@ -186,15 +186,18 @@ pub unsafe extern "C" fn lmflow_graph_wait_until_idle_timeout(g: *mut LMFlowGrap
 pub unsafe extern "C" fn lmflow_graph_shutdown(g: *mut LMFlowGraph) -> i32 {
     guard(|| {
         with_graph(g, |graph| {
-            graph.shutdown().map_or(code::OK, |report| {
-                if report.is_empty() {
-                    code::OK
-                } else {
+            match graph.shutdown() {
+                Ok(report) if report.is_empty() => code::OK,
+                Ok(_) => {
                     // The primary termination remains available through termination; status
                     // exposes that cleanup occurred while JSON retains every failure.
                     code::KERNEL
                 }
-            })
+                Err(error) => {
+                    last_error::set(&error.to_string());
+                    error.code()
+                }
+            }
         })
     })
 }

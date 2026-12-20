@@ -322,7 +322,7 @@ output_ports: [out]
 }
 
 #[test]
-fn cancel_clears_a_long_source_yield_and_allows_reset() {
+fn cancel_clears_an_unrepresentable_source_yield_and_allows_reset() {
     #[derive(Default)]
     struct YieldOnce {
         calls: usize,
@@ -331,7 +331,7 @@ fn cancel_clears_a_long_source_yield_and_allows_reset() {
         fn process(&mut self, cc: &mut KernelCtx) -> lmflow::Result<()> {
             if self.calls == 0 {
                 self.calls += 1;
-                cc.source_yield(Duration::from_secs(60));
+                cc.source_yield(Duration::MAX);
             } else {
                 cc.source_done();
             }
@@ -352,7 +352,7 @@ fn cancel_clears_a_long_source_yield_and_allows_reset() {
             graph.wait_done_timeout(Duration::from_millis(500)),
             Err(lmflow::Error::Cancelled)
         ),
-        "cancel must not wait for the 60-second source delay"
+        "cancel must not wait for the unrepresentable source delay"
     );
 
     graph.reset().unwrap();

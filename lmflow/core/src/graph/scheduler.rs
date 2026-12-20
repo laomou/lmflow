@@ -18,6 +18,13 @@ impl GraphInner {
         *self.state.lock().expect("state lock poisoned")
     }
     pub(super) fn set_state(&self, s: State) {
+        if s == State::Terminated {
+            // Lifecycle completion is the Normal linearization point. Every output
+            // close callback has run by now, so a host observer error can still win;
+            // an earlier cancel/error likewise remains the immutable terminal result.
+            self.shared
+                .claim_termination(crate::lifecycle::RunTermination::Normal);
+        }
         *self.state.lock().expect("state lock poisoned") = s;
         if s == State::Terminated {
             self.request_wakeup();
@@ -838,7 +845,8 @@ impl GraphInner {
                 KernelPhase::EndRun => {
                     let termination = self
                         .shared
-                        .claim_termination(crate::lifecycle::RunTermination::Normal);
+                        .termination()
+                        .unwrap_or(crate::lifecycle::RunTermination::Normal);
                     node.kernel.end_run(ctx_ptr, &termination)
                 }
                 KernelPhase::Shutdown => node.kernel.shutdown(ctx_ptr),

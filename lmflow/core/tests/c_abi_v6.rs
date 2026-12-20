@@ -2,8 +2,9 @@
 //! as C and calls only the public headers; it never reconstructs a Rust vtable.
 
 use lmflow::ffi::{
-    lmflow_ctx_set_error, lmflow_ctx_source_done, lmflow_kernel_abi_version,
-    lmflow_register_kernel, LMFlowContext, LMFlowKernelRegistration, LMFlowKernelVTable,
+    lmflow_ctx_set_error, lmflow_ctx_source_done, lmflow_ctx_source_yield,
+    lmflow_kernel_abi_version, lmflow_register_kernel, LMFlowContext, LMFlowKernelRegistration,
+    LMFlowKernelVTable,
 };
 use lmflow::{Graph, KernelRunner, Packet, State, Timestamp};
 use lmflow_c_abi_fixture as fixture;
@@ -12,6 +13,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Mutex,
 };
+use std::time::{Duration, Instant};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -202,6 +204,85 @@ output_ports: [out]
             "shutdown"
         ]
     );
+}
+
+static MAX_DELAY_PROCESS_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn max_delay_source_process(_: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
+    if MAX_DELAY_PROCESS_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+        unsafe { lmflow_ctx_source_yield(ctx, u64::MAX) };
+    } else {
+        unsafe { lmflow_ctx_source_done(ctx) };
+    }
+    0
+}
+
+unsafe extern "C" fn max_delay_end_run(
+    _: *mut c_void,
+    _: *mut LMFlowContext,
+    _: u32,
+    _: *const std::ffi::c_char,
+) -> i32 {
+    0
+}
+
+#[test]
+fn native_c_unrepresentable_source_yield_cancels_and_does_not_leak_after_reset() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    MAX_DELAY_PROCESS_CALLS.store(0, Ordering::SeqCst);
+    let vtable = LMFlowKernelVTable {
+        create: None,
+        get_contract: None,
+        initialize: Some(lifecycle_noop),
+        begin_run: Some(lifecycle_noop),
+        process: Some(max_delay_source_process),
+        end_run: Some(max_delay_end_run),
+        shutdown: Some(lifecycle_noop),
+        destroy: None,
+    };
+    let name = CString::new("c-max-delay-source-regression").unwrap();
+    assert_eq!(
+        unsafe { lmflow_register_kernel(name.as_ptr(), &vtable, std::ptr::null_mut()) },
+        0
+    );
+    let graph = Graph::from_yaml(
+        r#"
+nodes:
+  - { name: source, kernel: c-max-delay-source-regression, output_ports: [out] }
+output_ports: [out]
+"#,
+    )
+    .unwrap();
+
+    graph.start().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while MAX_DELAY_PROCESS_CALLS.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "C source process callback did not run"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(
+        MAX_DELAY_PROCESS_CALLS.load(Ordering::SeqCst),
+        1,
+        "the maximum millisecond delay must not be treated as immediate"
+    );
+
+    graph.cancel();
+    assert!(matches!(
+        graph.wait_done_timeout(Duration::from_millis(500)),
+        Err(lmflow::Error::Cancelled)
+    ));
+    graph.reset().unwrap();
+    graph.start().unwrap();
+    graph
+        .wait_done_timeout(Duration::from_millis(500))
+        .expect("the delayed C source wake must not leak into the reset run");
+    assert_eq!(MAX_DELAY_PROCESS_CALLS.load(Ordering::SeqCst), 2);
 }
 
 #[test]

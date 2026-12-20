@@ -269,6 +269,9 @@ pub struct GraphShared {
     error_c: CStrArena,
     has_error: AtomicBool,
     cancelled: AtomicBool,
+    /// Set once natural EndRun/close propagation begins. Cancellation after this
+    /// point is late; the immutable Normal claim is published at Terminated.
+    normal_closing: AtomicBool,
     /// First claimed immutable termination reason for the current run.
     termination: Mutex<Option<RunTermination>>,
     /// Cleanup failures are retained separately from the primary termination.
@@ -300,6 +303,7 @@ impl GraphShared {
             error_c: CStrArena::default(),
             has_error: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            normal_closing: AtomicBool::new(false),
             termination: Mutex::new(None),
             cleanup: Mutex::new(CleanupReport::default()),
             total_queued: AtomicUsize::new(0),
@@ -319,15 +323,11 @@ impl GraphShared {
 
     pub fn record_error(&self, e: Error) {
         let msg = e.to_string();
-        self.claim_termination(RunTermination::Error(e.clone()));
-        let mut slot = self.error.lock().expect("error lock poisoned");
-        if slot.is_none() {
-            *slot = Some(e);
-            self.has_error.store(true, Ordering::SeqCst);
-            drop(slot); // 先解锁再打日志:日志回调不得在持锁时调用
+        let (_, claimed) = self.claim_termination_inner(RunTermination::Error(e));
+        if claimed {
+            // The primary error was published together with its termination claim.
             log(LOG_ERROR, &msg);
         } else {
-            drop(slot);
             log(LOG_WARN, &format!("(subsequent error, ignored) {msg}"));
         }
     }
@@ -339,10 +339,12 @@ impl GraphShared {
     /// 只应在图**静止**时调用(Terminated + is_idle,见 `GraphInner::reset`),故用
     /// `&self` + 内部可变即可,无并发。
     pub fn reset_run_state(&self) {
+        // Keep the same termination -> error lock order used by claims/readers.
+        *self.termination.lock().expect("termination lock poisoned") = None;
         *self.error.lock().expect("error lock poisoned") = None;
         self.has_error.store(false, Ordering::SeqCst);
         self.cancelled.store(false, Ordering::SeqCst);
-        *self.termination.lock().expect("termination lock poisoned") = None;
+        self.normal_closing.store(false, Ordering::SeqCst);
         *self.cleanup.lock().expect("cleanup lock poisoned") = CleanupReport::default();
         self.total_queued.store(0, Ordering::Relaxed);
         self.total_queued_bytes.store(0, Ordering::Relaxed);
@@ -388,6 +390,14 @@ impl GraphShared {
     }
 
     pub fn first_error(&self) -> Option<Error> {
+        // Lock order is always termination -> error. An Error claim publishes its
+        // primary error before releasing the termination lock, so readers cannot
+        // observe Error(A) from termination() and Error(B) from here.
+        let termination = self.termination.lock().expect("termination lock poisoned");
+        if let Some(RunTermination::Error(error)) = &*termination {
+            return Some(error.clone());
+        }
+        drop(termination);
         self.error.lock().expect("error lock poisoned").clone()
     }
 
@@ -403,18 +413,45 @@ impl GraphShared {
 
     // ---- 取消 ----
 
+    /// Reserve the natural completion path before EndRun begins. The public
+    /// termination snapshot is still unpublished until every output close callback
+    /// has had a chance to report a primary error.
+    pub fn begin_normal_close(&self) {
+        self.normal_closing.store(true, Ordering::Release);
+    }
+
+    /// Record a cancellation request and attempt to claim termination. The
+    /// request flag remains observable even when an earlier terminal claim wins.
+    /// Once natural close has begun, cancellation is late and cannot replace the
+    /// Normal result that will be published at lifecycle completion.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        if self.normal_closing.load(Ordering::Acquire) {
+            return;
+        }
         self.claim_termination(RunTermination::Cancelled);
     }
 
     /// Claim the run termination once. Later error/cancellation/normal claims are ignored.
+    /// Error and its primary error text are published under the same lock.
     pub fn claim_termination(&self, termination: RunTermination) -> RunTermination {
+        self.claim_termination_inner(termination).0
+    }
+
+    fn claim_termination_inner(&self, termination: RunTermination) -> (RunTermination, bool) {
         let mut slot = self.termination.lock().expect("termination lock poisoned");
-        if slot.is_none() {
-            *slot = Some(termination.clone());
+        if matches!(termination, RunTermination::Cancelled) {
+            self.cancelled.store(true, Ordering::SeqCst);
         }
-        slot.clone().expect("termination was just claimed")
+        if slot.is_none() {
+            if let RunTermination::Error(error) = &termination {
+                *self.error.lock().expect("error lock poisoned") = Some(error.clone());
+                self.has_error.store(true, Ordering::SeqCst);
+            }
+            *slot = Some(termination.clone());
+            let claimed = slot.clone().expect("termination was just claimed");
+            return (claimed, true);
+        }
+        (slot.clone().expect("termination was just claimed"), false)
     }
 
     pub fn termination(&self) -> Option<RunTermination> {
@@ -422,6 +459,16 @@ impl GraphShared {
             .lock()
             .expect("termination lock poisoned")
             .clone()
+    }
+
+    /// Result of the immutable termination claim. `None` means no claim has been
+    /// published yet; later cancellation/errors must not rewrite an existing claim.
+    pub fn termination_result(&self) -> Option<crate::Result<()>> {
+        self.termination().map(|termination| match termination {
+            RunTermination::Normal => Ok(()),
+            RunTermination::Error(error) => Err(error),
+            RunTermination::Cancelled => Err(Error::Cancelled),
+        })
     }
 
     pub fn record_cleanup(
@@ -574,6 +621,45 @@ mod tests {
         assert!(s.has_error());
         // 首因不被覆盖 —— 后续错误往往是首因的连锁反应
         assert!(s.first_error().unwrap().to_string().contains("first"));
+    }
+
+    #[test]
+    fn concurrent_error_claims_publish_one_primary_error() {
+        use std::sync::{Arc, Barrier};
+
+        for _ in 0..128 {
+            let shared = Arc::new(shared());
+            let barrier = Arc::new(Barrier::new(3));
+            let mut workers = Vec::new();
+            for message in ["concurrent-alpha", "concurrent-beta"] {
+                let shared = Arc::clone(&shared);
+                let barrier = Arc::clone(&barrier);
+                workers.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    shared.record_error(Error::Kernel(message.into()));
+                }));
+            }
+            barrier.wait();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+
+            let primary = shared
+                .first_error()
+                .expect("error claim must publish primary");
+            match shared
+                .termination()
+                .expect("error claim must publish termination")
+            {
+                RunTermination::Error(error) => {
+                    assert_eq!(error.to_string(), primary.to_string());
+                }
+                other => panic!("expected error termination, got {other:?}"),
+            }
+            assert!(shared
+                .termination_result()
+                .is_some_and(|result| result.is_err()));
+        }
     }
 
     #[test]

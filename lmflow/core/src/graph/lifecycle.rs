@@ -225,6 +225,12 @@ impl GraphInner {
 
         if force {
             self.discard_queued_inputs(n);
+        } else {
+            // Natural close has reached EndRun. Reserve that outcome so a cancel
+            // from EndRun or a concurrent host thread is late, but delay publishing
+            // Normal until output-close observers have run and can still claim a
+            // primary error.
+            self.shared.begin_normal_close();
         }
 
         // 此刻 in_flight==0,所有槽空闲;Close 是串行的,用槽 0。
@@ -894,12 +900,11 @@ impl GraphInner {
         if self.all_nodes_closed() {
             self.set_state(State::Terminated);
         }
-        if self.shared.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        match self.shared.first_error() {
-            Some(e) => Err(e),
-            None => Ok(()),
+        match self.shared.termination_result() {
+            Some(result) => result,
+            None => Err(Error::State(
+                "graph completed without a terminal run claim".into(),
+            )),
         }
     }
 
