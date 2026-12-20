@@ -146,6 +146,14 @@ impl GraphInner {
             if let Some(error) = self.shared.first_error() {
                 return Err(error);
             }
+            // Reject disabled/reserved/unregistered payload types before committing
+            // timestamp history or exposing the packet to any host subscriber.
+            crate::packet::validate_type_id(pkt.type_id()).map_err(|error| {
+                Error::InvalidArg(format!(
+                    "graph input port `{}` carries an invalid type: {error}",
+                    self.edges[edge].name
+                ))
+            })?;
             // 时间戳单调性:图输入口强制校验(ADR #23)
             self.check_input_monotonic(edge, &pkt)?;
             if self.full_stats() {

@@ -143,24 +143,31 @@ fn packet_carrying_host_object_is_rejected_at_runtime() {
     }
     // PassThrough 声明的是 any —— 正是漏网最可能发生的配置
     let graph = common::graph_from_yaml(&one_node("PassThrough")).unwrap();
-    graph.add_poller("out").unwrap();
+    let poller = graph.add_poller("out").unwrap();
     graph.start().unwrap();
 
     let ptr = Box::into_raw(Box::new(1i64)) as *mut std::ffi::c_void;
     let pkt =
         unsafe { Packet::from_foreign(ptr, type_id::HOST_OBJECT, Some(drop_i64)) }.at(Timestamp(0));
-    graph.input("in").unwrap().send(pkt).unwrap();
-    graph.close_all_inputs();
-
-    let msg = graph.wait_done().unwrap_err().to_string();
+    let msg = graph
+        .input("in")
+        .unwrap()
+        .send(pkt)
+        .unwrap_err()
+        .to_string();
     assert!(
-        msg.contains("HOST_OBJECT") && msg.contains("not enabled"),
-        "any 端口也必须拒掉带 HOST_OBJECT 的包: {msg}"
+        msg.contains("graph input port `in`")
+            && msg.contains("HOST_OBJECT")
+            && msg.contains("not enabled"),
+        "any 端口也必须在派发前拒掉带 HOST_OBJECT 的包: {msg}"
     );
     assert!(
         msg.contains("LMFLOW_TYPE_BUFFER"),
         "同样要给替代方案: {msg}"
     );
+    assert!(poller.try_next().is_none(), "非法包不得到达 poller");
+    graph.close_all_inputs();
+    graph.wait_done().unwrap();
 }
 
 /// 对照:同一张 any 端口的图,换成正常的内建类型就该通过 ——

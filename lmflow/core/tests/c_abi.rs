@@ -3147,6 +3147,108 @@ fn observer_receives_packets() {
 }
 
 #[test]
+fn graph_input_rejects_invalid_types_before_poller_and_observer() {
+    static OBSERVED: AtomicUsize = AtomicUsize::new(0);
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn on_packet(_user: *mut c_void, _packet: LMFlowPacket) {
+        OBSERVED.fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe extern "C" fn drop_tracked(pointer: *mut c_void) {
+        DROPS.fetch_add(1, Ordering::SeqCst);
+        drop(Box::from_raw(pointer as *mut i32));
+    }
+
+    OBSERVED.store(0, Ordering::SeqCst);
+    DROPS.store(0, Ordering::SeqCst);
+    unsafe {
+        let graph = lmflow_graph_new();
+        assert!(!graph.is_null());
+        // No node consumes this edge: it goes directly from graph input to graph output.
+        let yaml = cs("nodes: []\ninput_ports: [in]\noutput_ports: [in]\n");
+        assert_eq!(
+            lmflow_graph_init_from_yaml(graph, yaml.as_ptr()),
+            0,
+            "{}",
+            last_error()
+        );
+        let port = cs("in");
+        let poller = lmflow_graph_add_poller(graph, port.as_ptr());
+        assert!(!poller.is_null(), "{}", last_error());
+        assert_eq!(
+            lmflow_graph_observe(graph, port.as_ptr(), Some(on_packet), std::ptr::null_mut()),
+            0,
+            "{}",
+            last_error()
+        );
+        assert_eq!(lmflow_graph_start(graph), 0, "{}", last_error());
+        let input = lmflow_graph_input(graph, port.as_ptr());
+        assert!(!input.is_null(), "{}", last_error());
+
+        let unregistered_name = c"lmflow.test.GraphInputUnregistered";
+        let unregistered_id = lmflow_type_id(unregistered_name.as_ptr());
+        for (id, expected) in [
+            (type_id::HOST_OBJECT, "LMFLOW_TYPE_HOST_OBJECT"),
+            (8, "reserved"),
+            (15, "reserved"),
+            (unregistered_id, "unregistered custom type id"),
+        ] {
+            let mut packet = make_int_packet(1, 0);
+            packet.type_id = id;
+            packet.drop_fn = Some(drop_tracked);
+            assert_ne!(lmflow_input_send(input, packet), 0);
+            let message = last_error();
+            assert!(
+                message.contains("graph input port `in` carries an invalid type"),
+                "{message}"
+            );
+            assert!(message.contains(expected), "{message}");
+        }
+        assert_eq!(DROPS.load(Ordering::SeqCst), 4);
+        assert_eq!(OBSERVED.load(Ordering::SeqCst), 0);
+        let mut empty = LMFlowPacket::default();
+        assert_eq!(
+            lmflow_poller_try_next_status(poller, &mut empty),
+            lmflow::status::code::WOULD_BLOCK
+        );
+
+        assert_eq!(
+            lmflow_input_send(input, lmflow_packet_from_i64(42, 0)),
+            0,
+            "{}",
+            last_error()
+        );
+        let mut packet = LMFlowPacket::default();
+        assert_eq!(lmflow_poller_next_status(poller, &mut packet), 0);
+        assert_eq!(packet.type_id, type_id::I64);
+        lmflow_packet_drop(&mut packet);
+
+        let custom_name = c"lmflow.test.GraphInputValidCustomC";
+        let custom_id = lmflow_type_id(custom_name.as_ptr());
+        assert_eq!(
+            lmflow_register_type_descriptor(custom_id, custom_name.as_ptr(), 4, 4),
+            0,
+            "{}",
+            last_error()
+        );
+        let mut custom = make_int_packet(7, 1);
+        custom.type_id = custom_id;
+        custom.drop_fn = Some(drop_tracked);
+        assert_eq!(lmflow_input_send(input, custom), 0, "{}", last_error());
+        assert_eq!(lmflow_poller_next_status(poller, &mut packet), 0);
+        assert_eq!(packet.type_id, custom_id);
+        lmflow_packet_drop(&mut packet);
+
+        assert_eq!(OBSERVED.load(Ordering::SeqCst), 2);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 5);
+        lmflow_graph_close_all_inputs(graph);
+        assert_eq!(lmflow_graph_wait_done(graph), 0, "{}", last_error());
+        lmflow_input_free(input);
+        lmflow_poller_free(poller);
+        lmflow_graph_free(graph);
+    }
+}
+
+#[test]
 fn timestamp_bound_subscriptions_receive_empty_packets_and_done() {
     common::register_test_kernels();
 

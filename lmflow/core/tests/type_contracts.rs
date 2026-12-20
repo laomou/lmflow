@@ -186,15 +186,19 @@ output_ports: [out]
     let pointer = Box::into_raw(Box::new(7i64)) as *mut std::ffi::c_void;
     let packet =
         unsafe { Packet::from_foreign(pointer, 0xdead_beef, Some(drop_i64)) }.at(Timestamp(0));
-    graph.input("in").unwrap().send(packet).unwrap();
-    graph.close_all_inputs();
-
-    let message = graph.wait_done().unwrap_err().to_string();
-    assert!(message.contains("unregistered custom type id"), "{message}");
+    let message = graph
+        .input("in")
+        .unwrap()
+        .send(packet)
+        .unwrap_err()
+        .to_string();
     assert!(
-        message.contains("dynamic") && message.contains("in"),
+        message.contains("graph input port `in`")
+            && message.contains("unregistered custom type id"),
         "{message}"
     );
+    graph.close_all_inputs();
+    graph.wait_done().unwrap();
 }
 
 #[test]
