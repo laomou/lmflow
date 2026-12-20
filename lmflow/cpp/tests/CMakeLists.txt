@@ -88,7 +88,7 @@ add_dependencies(mat_test flow_engine)
 add_test(NAME mat_test COMMAND mat_test)
 
 # ---- Real-DSO plugin staging/rollback tests ----
-# These fixtures exercise the production ABI v2 staging contract and the process-lifetime
+# These fixtures exercise the production ABI v3 plugin / v6 core staging contract and the process-lifetime
 # library policy without depending on CLI discovery.
 set(_plugin_tx_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/plugin_tx_fixtures")
 file(MAKE_DIRECTORY "${_plugin_tx_fixture_dir}")
@@ -120,6 +120,8 @@ target_compile_definitions(lmflow_plugin_tx_valid_c PRIVATE
   LMFLOW_TX_PLUGIN_TYPE_NAME="lmflow.test.plugin.tx_valid_c_type")
 lmflow_add_plugin_tx_fixture(lmflow_plugin_partial_fail
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_partial_fail.cc")
+lmflow_add_plugin_tx_fixture(lmflow_plugin_core_mismatch
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_core_mismatch.cc")
 
 add_executable(plugin_batch_test plugin_batch_test.cc)
 target_include_directories(plugin_batch_test PRIVATE "${LMFLOW_SRC}/include")
@@ -129,7 +131,8 @@ add_test(NAME plugin_batch_rollback_recovery
   COMMAND plugin_batch_test
           "$<TARGET_FILE:lmflow_plugin_tx_valid>"
           "$<TARGET_FILE:lmflow_plugin_tx_valid_b>"
-          "$<TARGET_FILE:lmflow_plugin_partial_fail>")
+          "$<TARGET_FILE:lmflow_plugin_partial_fail>"
+          "$<TARGET_FILE:lmflow_plugin_core_mismatch>")
 set_tests_properties(plugin_batch_rollback_recovery PROPERTIES LABELS "plugins")
 
 # Compile the same native loader used by the Python extension, then run each scenario in a
@@ -144,18 +147,22 @@ set(_python_loader_fixture_args
   "$<TARGET_FILE:lmflow_plugin_tx_valid>"
   "$<TARGET_FILE:lmflow_plugin_tx_valid_b>"
   "$<TARGET_FILE:lmflow_plugin_tx_valid_c>"
-  "$<TARGET_FILE:lmflow_plugin_partial_fail>")
+  "$<TARGET_FILE:lmflow_plugin_partial_fail>"
+  "$<TARGET_FILE:lmflow_plugin_core_mismatch>")
 add_test(NAME python_plugin_loader_success
   COMMAND python_plugin_loader_test success ${_python_loader_fixture_args})
 add_test(NAME python_plugin_loader_required_failure
   COMMAND python_plugin_loader_test required_failure ${_python_loader_fixture_args})
+add_test(NAME python_plugin_loader_core_abi_mismatch
+  COMMAND python_plugin_loader_test core_abi_mismatch ${_python_loader_fixture_args})
 if(NOT WIN32)
   add_test(NAME python_plugin_loader_optional_failure
     COMMAND python_plugin_loader_test optional_failure ${_python_loader_fixture_args})
 endif()
 set(_python_loader_tests
   python_plugin_loader_success
-  python_plugin_loader_required_failure)
+  python_plugin_loader_required_failure
+  python_plugin_loader_core_abi_mismatch)
 if(NOT WIN32)
   list(APPEND _python_loader_tests python_plugin_loader_optional_failure)
 endif()
@@ -223,6 +230,15 @@ if(LMFLOW_BUILD_CLI)
     RUNTIME_OUTPUT_DIRECTORY "${_plugin_fixture_dir}")
   target_include_directories(lmflow_plugin_abi_mismatch PRIVATE "${LMFLOW_SRC}/include")
 
+  add_library(lmflow_plugin_cli_core_mismatch MODULE
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_core_mismatch.cc")
+  set_target_properties(lmflow_plugin_cli_core_mismatch PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "lmflow_plugin_cli_core_mismatch"
+    LIBRARY_OUTPUT_DIRECTORY "${_plugin_fixture_dir}"
+    RUNTIME_OUTPUT_DIRECTORY "${_plugin_fixture_dir}")
+  target_include_directories(lmflow_plugin_cli_core_mismatch PRIVATE "${LMFLOW_SRC}/include")
+
   add_library(lmflow_plugin_missing_symbol MODULE
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_missing_symbol.cc")
   set_target_properties(lmflow_plugin_missing_symbol PROPERTIES
@@ -236,8 +252,8 @@ if(LMFLOW_BUILD_CLI)
   # the native dylib suffix. Keep fixture names consistent with host discovery.
   if(APPLE)
     set_property(TARGET lmflow_plugin_fixture lmflow_plugin_other
-                 lmflow_plugin_abi_mismatch lmflow_plugin_missing_symbol
-                 APPEND PROPERTY SUFFIX ".dylib")
+                 lmflow_plugin_abi_mismatch lmflow_plugin_cli_core_mismatch
+                 lmflow_plugin_missing_symbol APPEND PROPERTY SUFFIX ".dylib")
   endif()
 
   if(WIN32)
@@ -295,6 +311,7 @@ if(LMFLOW_BUILD_CLI)
             "-DOTHER_PLUGIN=$<TARGET_FILE:lmflow_plugin_other>"
             "-DMISMATCH_PLUGIN=$<TARGET_FILE:lmflow_plugin_abi_mismatch>"
             "-DMISSING_SYMBOL_PLUGIN=$<TARGET_FILE:lmflow_plugin_missing_symbol>"
+            "-DCORE_MISMATCH_PLUGIN=$<TARGET_FILE:lmflow_plugin_cli_core_mismatch>"
             "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/plugin_cli_test"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/plugin_cli_test.cmake")
   set_tests_properties(kernel_plugin_cli PROPERTIES LABELS "cli;plugins")

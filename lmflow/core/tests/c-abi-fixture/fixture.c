@@ -292,6 +292,7 @@ static LMFlowKernelVTable fixture_plugin = {
     NULL, NULL, NULL, NULL, fixture_noop_process, NULL, NULL, NULL};
 
 uint32_t lmflow_kernel_plugin_abi_version(void) { return LMFLOW_KERNEL_PLUGIN_ABI_VERSION; }
+uint32_t lmflow_kernel_plugin_core_abi_version(void) { return LMFLOW_ABI_VERSION; }
 
 LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {
   if (api == NULL || api->struct_size < sizeof(LMFlowKernelPluginApi) ||

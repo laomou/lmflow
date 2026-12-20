@@ -112,11 +112,17 @@ void RetainLibrary(const std::string &path, Staging *staging) {
 
   auto abi_version = reinterpret_cast<AbiVersionFn>(
       FindSymbol(handle, "lmflow_kernel_plugin_abi_version"));
-  auto register_fn = reinterpret_cast<RegisterFn>(
-      FindSymbol(handle, "lmflow_kernel_plugin_register"));
-  Require(abi_version && register_fn, "missing plugin entry points in " + path);
+  Require(abi_version, "missing plugin ABI entry point in " + path);
   Require(abi_version() == LMFLOW_KERNEL_PLUGIN_ABI_VERSION,
           "ABI mismatch in " + path);
+  auto core_abi_version = reinterpret_cast<AbiVersionFn>(
+      FindSymbol(handle, "lmflow_kernel_plugin_core_abi_version"));
+  Require(core_abi_version, "missing plugin core ABI entry point in " + path);
+  Require(core_abi_version() == LMFLOW_ABI_VERSION,
+          "core ABI mismatch in " + path);
+  auto register_fn = reinterpret_cast<RegisterFn>(
+      FindSymbol(handle, "lmflow_kernel_plugin_register"));
+  Require(register_fn, "missing plugin register entry point in " + path);
 
   g_plugin_error.clear();
   LMFlowKernelPluginApi api{};
@@ -135,8 +141,14 @@ void RetainLibrary(const std::string &path, Staging *staging) {
 bool LoadPluginBatch(const std::vector<std::string> &paths,
                      std::string *error) {
   Staging staging;
-  for (const auto &path : paths)
-    RetainLibrary(path, &staging);
+  try {
+    for (const auto &path : paths)
+      RetainLibrary(path, &staging);
+  } catch (const std::exception &exception) {
+    if (error)
+      *error = exception.what();
+    return false;
+  }
 
   std::vector<LMFlowKernelRegistration> kernels;
   kernels.reserve(staging.kernels.size());
@@ -200,12 +212,21 @@ void ExpectRuns(const char *kernel_name) {
 
 int main(int argc, char **argv) {
   try {
-    Require(argc == 4,
-            "usage: plugin_batch_test <tx_valid> <tx_valid_b> <partial_fail>");
+    Require(argc == 5,
+            "usage: plugin_batch_test <tx_valid> <tx_valid_b> <partial_fail> "
+            "<core_mismatch>");
     const std::string tx_valid = argv[1];
     const std::string tx_valid_b = argv[2];
     const std::string partial_fail = argv[3];
+    const std::string core_mismatch = argv[4];
     std::string error;
+
+    // Plugin ABI 3 is shared by core ABI v5 and v6. The loader must reject the
+    // legacy core requirement before register (which deliberately returns OK).
+    Require(!LoadPluginBatch({core_mismatch}, &error),
+            "core ABI v5 plugin must be rejected before registration");
+    Require(error.find("core ABI mismatch") != std::string::npos,
+            "unexpected core ABI diagnostic: " + error);
 
     // A callback-level duplicate forces atomic batch validation to fail after
     // callbacks staged a type and two same-named kernels. Nothing may leak from

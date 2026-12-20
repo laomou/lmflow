@@ -3,7 +3,7 @@
  *
  * 公开调用走 include/flow.h 这一层 C ABI,和 C++ 算子走同一条路 ——
  * 引擎对「算子是什么语言写的」一无所知。绑定另用两个仓内私有符号获取图身份与
- * 关闭状态;它们不进入稳定 flow.h / C ABI v5。
+ * 关闭状态;它们不进入稳定 flow.h / C ABI v6。
  *
  * 三件必须处理对的事:
  *
@@ -48,7 +48,7 @@
 #include "python_callback.h"
 
 // In-repository binding interface. These symbols are intentionally absent from the
-// stable public flow.h / C ABI v5; only this bundled adapter may call them.
+// stable public flow.h / C ABI v6; only this bundled adapter may call them.
 extern "C" LMFlowStatus lmflow_internal_graph_close(LMFlowGraph* graph);
 extern "C" int lmflow_internal_is_graph_callback(LMFlowGraph* graph);
 

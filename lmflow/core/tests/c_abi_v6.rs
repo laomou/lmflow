@@ -1,4 +1,4 @@
-//! Native C conformance for the explicit v5 lifecycle. The fixture is compiled
+//! Native C conformance for the explicit v6 lifecycle. The fixture is compiled
 //! as C and calls only the public headers; it never reconstructs a Rust vtable.
 
 use lmflow::ffi::{
@@ -9,16 +9,16 @@ use lmflow::{Graph, KernelRunner, Packet, State, Timestamp};
 use lmflow_c_abi_fixture as fixture;
 use std::ffi::{c_void, CStr, CString};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Mutex,
 };
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
-fn native_c_layout_matches_rust_v5_abi() {
-    assert_eq!(lmflow::ffi::ABI_VERSION, 5);
-    assert_eq!(lmflow_kernel_abi_version(), 5);
+fn native_c_layout_matches_rust_v6_abi() {
+    assert_eq!(lmflow::ffi::ABI_VERSION, 6);
+    assert_eq!(lmflow_kernel_abi_version(), 6);
     assert_eq!(
         unsafe { fixture::table_size() } as usize,
         std::mem::size_of::<lmflow::ffi::LMFlowKernelVTable>(),
@@ -412,5 +412,147 @@ fn native_c_kernel_runner_failed_begin_run_cleans_up_once() {
             "end_run",
             "shutdown_released_resource"
         ]
+    );
+}
+
+static NULL_CREATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+static NULL_CREATE_LIFECYCLE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn null_create(_: *mut c_void) -> *mut c_void {
+    NULL_CREATE_CALLS.fetch_add(1, Ordering::SeqCst);
+    std::ptr::null_mut()
+}
+
+unsafe extern "C" fn null_create_lifecycle(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
+    NULL_CREATE_LIFECYCLE_CALLS.fetch_add(1, Ordering::SeqCst);
+    0
+}
+
+unsafe extern "C" fn null_create_process(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
+    NULL_CREATE_LIFECYCLE_CALLS.fetch_add(1, Ordering::SeqCst);
+    0
+}
+
+unsafe extern "C" fn null_create_end_run(
+    _: *mut c_void,
+    _: *mut LMFlowContext,
+    _: u32,
+    _: *const std::ffi::c_char,
+) -> i32 {
+    NULL_CREATE_LIFECYCLE_CALLS.fetch_add(1, Ordering::SeqCst);
+    0
+}
+
+unsafe extern "C" fn null_create_destroy(_: *mut c_void) {
+    NULL_CREATE_LIFECYCLE_CALLS.fetch_add(1, Ordering::SeqCst);
+}
+
+#[test]
+fn native_c_null_create_is_rejected_before_any_lifecycle_callback() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    NULL_CREATE_CALLS.store(0, Ordering::SeqCst);
+    NULL_CREATE_LIFECYCLE_CALLS.store(0, Ordering::SeqCst);
+    let vtable = LMFlowKernelVTable {
+        create: Some(null_create),
+        get_contract: None,
+        initialize: Some(null_create_lifecycle),
+        begin_run: Some(null_create_lifecycle),
+        process: Some(null_create_process),
+        end_run: Some(null_create_end_run),
+        shutdown: Some(null_create_lifecycle),
+        destroy: Some(null_create_destroy),
+    };
+    let name = CString::new("c-null-create-regression").unwrap();
+    assert_eq!(
+        unsafe { lmflow_register_kernel(name.as_ptr(), &vtable, std::ptr::null_mut()) },
+        0
+    );
+
+    let runner_error = KernelRunner::new("c-null-create-regression", 0, 0)
+        .err()
+        .expect("null create must fail");
+    assert!(
+        runner_error
+            .to_string()
+            .contains("create callback returned null"),
+        "runner error: {runner_error}"
+    );
+    assert_eq!(NULL_CREATE_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(NULL_CREATE_LIFECYCLE_CALLS.load(Ordering::SeqCst), 0);
+
+    let graph_error = Graph::from_yaml(
+        r#"
+nodes:
+  - { name: source, kernel: c-null-create-regression }
+"#,
+    )
+    .unwrap_err();
+    assert!(
+        graph_error
+            .to_string()
+            .contains("create callback returned null"),
+        "graph error: {graph_error}"
+    );
+    assert_eq!(NULL_CREATE_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(NULL_CREATE_LIFECYCLE_CALLS.load(Ordering::SeqCst), 0);
+}
+
+static END_RUN_CAPTURE: Mutex<Option<(u32, Vec<u8>)>> = Mutex::new(None);
+
+unsafe extern "C" fn capture_end_run_termination(
+    _: *mut c_void,
+    _: *mut LMFlowContext,
+    kind: u32,
+    error: *const std::ffi::c_char,
+) -> i32 {
+    let message = if error.is_null() {
+        Vec::new()
+    } else {
+        unsafe { CStr::from_ptr(error) }.to_bytes().to_vec()
+    };
+    *END_RUN_CAPTURE.lock().unwrap() = Some((kind, message));
+    0
+}
+
+unsafe extern "C" fn lifecycle_noop(_: *mut c_void, _: *mut LMFlowContext) -> i32 {
+    0
+}
+
+#[test]
+fn native_c_end_run_receives_embedded_nul_as_visible_escape() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *END_RUN_CAPTURE.lock().unwrap() = None;
+    let vtable = LMFlowKernelVTable {
+        create: None,
+        get_contract: None,
+        initialize: Some(lifecycle_noop),
+        begin_run: Some(lifecycle_noop),
+        process: Some(lifecycle_noop),
+        end_run: Some(capture_end_run_termination),
+        shutdown: Some(lifecycle_noop),
+        destroy: None,
+    };
+    let name = CString::new("c-embedded-nul-regression").unwrap();
+    assert_eq!(
+        unsafe { lmflow_register_kernel(name.as_ptr(), &vtable, std::ptr::null_mut()) },
+        0
+    );
+
+    let original = lmflow::RunTermination::Error(lmflow::Error::Kernel("bad\0错误".into()));
+    let mut runner = KernelRunner::new("c-embedded-nul-regression", 0, 0).unwrap();
+    runner.initialize().unwrap();
+    runner.begin_run().unwrap();
+    runner.end_run(original.clone()).unwrap();
+    assert_eq!(runner.termination(), Some(original));
+    runner.shutdown().unwrap();
+    drop(runner);
+
+    assert_eq!(
+        *END_RUN_CAPTURE.lock().unwrap(),
+        Some((1, "bad\\0错误".as_bytes().to_vec()))
     );
 }

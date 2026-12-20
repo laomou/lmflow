@@ -29,9 +29,6 @@ mod reverse_sleep_kernel {
     pub static MAX_CONCURRENCY: AtomicUsize = AtomicUsize::new(0);
     pub static CUR_CONCURRENCY: AtomicUsize = AtomicUsize::new(0);
 
-    unsafe extern "C" fn create(_f: *mut c_void) -> *mut c_void {
-        std::ptr::null_mut() // 无状态
-    }
     unsafe extern "C" fn process(_self: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
         let cur = CUR_CONCURRENCY.fetch_add(1, Ordering::SeqCst) + 1;
         MAX_CONCURRENCY.fetch_max(cur, Ordering::SeqCst);
@@ -53,7 +50,7 @@ mod reverse_sleep_kernel {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             let vt = lmflow::ffi::LMFlowKernelVTable {
-                create: Some(create),
+                create: None,
                 get_contract: None,
                 initialize: None,
                 begin_run: None,

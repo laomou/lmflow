@@ -125,24 +125,22 @@ class TestCallbackExceptionIsolation(unittest.TestCase):
                                 )
                     self.assert_fault_consumed()
 
-    def test_create_failure_returns_null_instead_of_crossing_abi(self):
+    def test_create_failure_is_rejected_before_runner_construction(self):
         for kind, _ in FAULTS:
             with self.subTest(kind=kind):
                 _native._arm_callback_fault("create", kind)
-                with self.assertRaisesRegex(lmflow.KernelError, "instance is null"):
-                    with lmflow.KernelRunner(
+                with self.assertRaisesRegex(RuntimeError, "create callback returned null"):
+                    lmflow.KernelRunner(
                         "TrampolineFaultKernel", input_ports=1, output_ports=0
-                    ) as runner:
-                        runner.begin_run()
+                    )
                 self.assert_fault_consumed()
 
-    def test_python_create_failure_returns_null_instead_of_crossing_abi(self):
+    def test_python_create_failure_is_rejected_before_runner_construction(self):
         with mock.patch.object(sys, "unraisablehook") as unraisablehook:
-            with self.assertRaisesRegex(lmflow.KernelError, "instance is null"):
-                with lmflow.KernelRunner(
+            with self.assertRaisesRegex(RuntimeError, "create callback returned null"):
+                lmflow.KernelRunner(
                     "TrampolineBrokenCreateKernel", input_ports=1, output_ports=0
-                ) as runner:
-                    runner.begin_run()
+                )
             unraisablehook.assert_called()
 
     def test_python_contract_failure_sets_engine_error(self):

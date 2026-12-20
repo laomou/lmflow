@@ -28,7 +28,7 @@ extern "C" {
  * 动态链接时 header 与 .so 版本不一致会导致结构体布局错乱。
  * 宿主启动时应校验 lmflow_abi_version() == LMFLOW_ABI_VERSION;
  * lmflow_graph_new 内部亦会校验,不匹配返回 NULL 并置错误。 */
-#define LMFLOW_ABI_VERSION 5u
+#define LMFLOW_ABI_VERSION 6u
 uint32_t lmflow_abi_version(void);
 
 /* ---------- 状态码 ---------- */
@@ -370,7 +370,9 @@ LMFlowStatus lmflow_mat_make_mutable_buffer(LMFlowMat* mat, LMFlowBuffer* out);
 LMFlowPacket lmflow_mat_to_packet(LMFlowMat* mat);
 
 /* ---------- 算子 vtable(C/C++ 提供,Rust 调用)----------
- * 除 process 外均可为 NULL。回调内不得让异常/panic 穿越边界。
+ * 除 process 外均可为 NULL。无状态算子必须将 create 置为 NULL;create 非 NULL 时必须返回
+ * 非 NULL 实例指针。返回 NULL 表示构造失败:引擎会在任何生命周期回调前拒绝该实例,且不会
+ * 调用 destroy。回调内不得让异常/panic 穿越边界。
  * Initialize 每个实例一次;BeginRun/EndRun 每个 run 一次;Shutdown 在最终销毁前一次。
  * Initialize、BeginRun、EndRun 可 emit;Shutdown 的输出被丢弃。 */
 typedef struct {
@@ -417,7 +419,9 @@ typedef struct {
   size_t align;
 } LMFlowTypeRegistration;
 
-/* 生命周期契约:仅 process 必填。Initialize 每个 Graph/KernelRunner 实例一次;BeginRun/EndRun
+/* 生命周期契约:仅 process 必填。create 为 NULL 时表示无状态算子,self 为 NULL;create
+ * 非 NULL 时必须返回非 NULL 实例指针,返回 NULL 表示构造失败,引擎会在任何生命周期回调前
+ * 拒绝该实例且不调用 destroy。Initialize 每个 Graph/KernelRunner 实例一次;BeginRun/EndRun
  * 每个 run 一次;Shutdown 在最终销毁前一次。Initialize、BeginRun、EndRun 可 emit;Shutdown 的
  * 输出被丢弃。宿主按尝试顺序逆序调用 Shutdown,包括 Initialize 失败的节点。BeginRun 失败
  * 后,所有已尝试 BeginRun 的节点先收到 EndRun,再进入 Shutdown。EndRun 失败不会替换不可变
@@ -425,8 +429,9 @@ typedef struct {
  *
  * create/get_contract/initialize/begin_run/process/shutdown 的 Context 仅在回调期间有效。
  * factory 是进程生命周期存储。end_run 接收不可变 kind(0 正常,1 错误,2 取消)以及 kind 1
- * 时借用的 NUL 结尾 UTF-8 错误文本,其余情况 error 为 NULL;文本仅在回调期间有效。异常或
- * panic 不得穿越 C 边界。回调不得销毁自身的 Graph 或 KernelRunner。 */
+ * 时借用的 NUL 结尾 UTF-8 错误文本,其余情况 error 为 NULL;文本仅在回调期间有效。
+ * kind 1 的文本若含内嵌 NUL,会在 C ABI 边界转义为可见的两字符 \0。
+ * 异常或 panic 不得穿越 C 边界。回调不得销毁自身的 Graph 或 KernelRunner。 */
 
 /* 注册算子。同名重复注册返回 LMFLOW_ERR_INVALID_ARG。
  * 生命周期:引擎在本调用内**按值拷贝** *vt 的内容,返回后不再引用该指针 ——

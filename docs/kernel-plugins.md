@@ -45,9 +45,11 @@ rejected.
 
 ## Kernel ABI
 
-The engine uses the v5 C ABI (`LMFlowKernelVTable`, `lmflow_abi_version() == 5`) exclusively. Its callbacks are `create/get_contract/initialize/begin_run/process/end_run/shutdown/destroy`; Initialize is once per instance, BeginRun/EndRun occur once per run, and Shutdown is once at final teardown.
+The engine uses the v6 C ABI (`LMFlowKernelVTable`, `lmflow_abi_version() == 6`) exclusively. Its callbacks are `create/get_contract/initialize/begin_run/process/end_run/shutdown/destroy`; Initialize is once per instance, BeginRun/EndRun occur once per run, and Shutdown is once at final teardown.
 
-The loader requires plugin ABI 3 and rejects older or incompatible versions before the registration callback. Plugin ABI 3 registers only canonical v5 kernel vtables through `register_kernel`; the host validates its own core ABI marker before registration. The built-in Rust FileSource/FileSink kernels and the C++ helper use the same lifecycle.
+The loader requires plugin ABI 3 and core ABI 6. Every plugin must export `lmflow_kernel_plugin_core_abi_version()` returning `LMFLOW_ABI_VERSION`; the CLI and Python loaders call it after checking plugin ABI 3 and before resolving or invoking `lmflow_kernel_plugin_register()`. Plugins that omit this export or report any core ABI other than 6 are rejected before registration or any kernel callback. Plugin ABI 3 is unchanged because the registration API layout and callback contract are unchanged; core ABI 6 is an intentional binary break. The built-in Rust FileSource/FileSink kernels and the C++ helper use the same lifecycle.
+
+A present `create` callback must return a non-NULL instance pointer. Returning NULL reports construction failure and is rejected before any lifecycle callback or `destroy`; stateless kernels must set `create` to NULL. Core ABI 6 makes this allocation contract explicit. Plugins built for core ABI 5 must be rebuilt against the v6 headers and host; they are rejected during loading rather than interpreted through a compatibility adapter. Plugins that used a present `create` returning NULL as a stateless shortcut must set `create` to NULL. The bundled C++ helper and Python adapter already treat NULL as construction failure.
 
 ## Bundled C++ kernels
 
@@ -178,7 +180,7 @@ through the host callbacks.
 
 `flow.hpp` hides the per-plugin registration queue and API state from dynamic symbol lookup. This keeps
 independent plugins from sharing inline function-local state through ELF symbol interposition. Keep those
-internals hidden when applying custom visibility flags; only the two C entry points need default visibility.
+internals hidden when applying custom visibility flags; only the three C entry points need default visibility.
 
 ### Platform link requirements
 
@@ -202,10 +204,11 @@ plugins into separate processes when they need incompatible same-named DLLs.
 
 ## ABI and failure behavior
 
-- A plugin exports `lmflow_kernel_plugin_abi_version()` and
+- A plugin exports `lmflow_kernel_plugin_abi_version()`,
+  `lmflow_kernel_plugin_core_abi_version()`, and
   `lmflow_kernel_plugin_register(const LMFlowKernelPluginApi*)`.
 - Plugin ABI **3** is the only supported plugin ABI. Registration callbacks are synchronous and thread-affine: plugins submit every kernel/type registration on the entry point's calling thread before returning. The host validates `struct_size` and the exact ABI version before calling registration, then atomically publishes the staged batch.
-- The host supplies a `core_abi_version` marker function; plugins require it to equal `LMFLOW_ABI_VERSION` before registering kernels. The marker is not a plugin export.
+- Core ABI **6** is the only supported core ABI. The required plugin core-version query lets the loader reject an incompatible plugin before resolving or invoking its registration entry point. The host also supplies a `core_abi_version` marker function for defense in depth inside the registration API.
 - The API contains kernel registration, custom type registration, and an optional error callback.
   The C++ helper validates the API struct size/version and uses the callbacks only while flushing
   registrations during the entrypoint. Its RegisterType<T>() helper may lazily register a type
@@ -217,7 +220,7 @@ plugins into separate processes when they need incompatible same-named DLLs.
   when registration fails; the CLI exits without attempting unsafe unload. The lower-level batch
   C API copies descriptors and function pointers, not executable code: any host using it directly
   must keep the DSO and factory storage alive while registered kernels may still be used.
-- Plugin ABI and core ABI markers are independent. Plugin ABI 3 requires core ABI 5, reported by both `lmflow_abi_version()` and `lmflow_kernel_abi_version()`. Incompatible combinations are rejected before vtable callbacks.
+- Plugin ABI and core ABI markers are independent. Plugin ABI 3 requires core ABI 6, reported by the plugin query and by both host functions `lmflow_abi_version()` and `lmflow_kernel_abi_version()`. Incompatible combinations are rejected before registration and before any vtable callback.
 
 ## Trust boundary
 

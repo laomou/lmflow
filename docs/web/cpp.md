@@ -94,7 +94,7 @@ audio/video kernels as plugins against FFmpeg development libraries installed on
 
 ```c
 #if 0 /* illustrative */
-#define LMFLOW_ABI_VERSION 5u
+#define LMFLOW_ABI_VERSION 6u
 #endif
 uint32_t lmflow_abi_version(void);
 ```
@@ -868,10 +868,13 @@ typedef struct {
 LMFlowStatus lmflow_register_kernel(const char* name, const LMFlowKernelVTable* vt, void* factory);
 ```
 
-Only `process` is required; the rest may be `NULL`. The engine copies `*vt` **by value** during
-the call, so `vt` may be a stack temporary — it does not need static storage. The `factory`
-pointer, by contrast, is retained in the process-lifetime registry (passed back to
-`create`/`get_contract` on every instantiation), so it must remain valid for the process lifetime. No exception or panic may cross these callbacks.
+Only `process` is required; the rest may be `NULL`. A stateless kernel must set `create` to
+`NULL`. When `create` is present it must return a non-NULL instance pointer; returning `NULL`
+reports a construction failure and is rejected before any lifecycle callback or `destroy`. The
+engine copies `*vt` **by value** during the call, so `vt` may be a stack temporary — it does not need
+static storage. The `factory` pointer, by contrast, is retained in the process-lifetime registry
+(passed back to `create`/`get_contract` on every instantiation), so it must remain valid for the
+process lifetime. No exception or panic may cross these callbacks.
 
 Every `Context` and `Contract` method shown above has a plain C counterpart: `lmflow_ctx_input`,
 `lmflow_ctx_emit`, `lmflow_ctx_option_i64`, `lmflow_contract_input_set_type`, and so on.

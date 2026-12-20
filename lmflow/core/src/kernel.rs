@@ -18,6 +18,8 @@ use crate::status::{Error, Result};
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KernelVTable {
+    /// Allocate one instance. `None` selects the stateless representation; `Some` must return a
+    /// non-null instance pointer, or instance construction fails before lifecycle callbacks.
     pub create: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     pub get_contract: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
     pub initialize: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
@@ -80,7 +82,39 @@ pub(crate) fn registry_write_guard() -> RwLockWriteGuard<'static, ()> {
 static REGISTRY: LazyLock<Mutex<BTreeMap<String, KernelReg>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-pub fn register_kernel(
+/// Register a raw C-ABI kernel vtable under `name`.
+///
+/// The vtable is copied into the registry. Prefer
+/// [`kernel_api::register_kernel`](crate::kernel_api::register_kernel) for Rust kernels.
+///
+/// # Safety
+/// - The callback code referenced by `vtable` must remain loaded and valid for as long as the
+///   registration can be used (currently the process lifetime).
+/// - `factory` must be null or point to storage that remains valid, and is not mutated in a way
+///   that violates callback expectations, for as long as the registration can be used.
+/// - Callbacks must obey the C ABI, must not unwind across the FFI boundary, and must only use
+///   instance, factory and context pointers according to the engine's callback contract.
+/// - If `create` is present, it must return a non-null instance pointer accepted by the other
+///   callbacks. Returning null reports construction failure; the engine rejects the instance
+///   before invoking any lifecycle callback and does not call `destroy`. Stateless kernels must
+///   set `create` to `None`. A non-null instance must be released exactly once by `destroy` when
+///   that callback is present; otherwise it must require no engine-owned destruction.
+/// - Callbacks must be safe for the concurrency the engine may use. In particular, a shared
+///   factory or an instance executed with `max_in_flight > 1` can be accessed concurrently.
+///
+/// # Examples
+/// Raw registration requires an explicit unsafe block:
+/// ```compile_fail,E0133
+/// use lmflow::kernel::{register_kernel, KernelLanguage, KernelVTable};
+/// # fn main() {
+/// let vtable = KernelVTable {
+///     create: None, get_contract: None, initialize: None, begin_run: None,
+///     process: None, end_run: None, shutdown: None, destroy: None,
+/// };
+/// register_kernel("raw", vtable, std::ptr::null_mut(), KernelLanguage::C);
+/// # }
+/// ```
+pub unsafe fn register_kernel(
     name: &str,
     vtable: KernelVTable,
     factory: *mut c_void,
@@ -112,24 +146,65 @@ pub fn register_kernel(
     Ok(())
 }
 
-pub fn register(name: &str, vtable: KernelVTable, factory: *mut c_void) -> Result<()> {
-    register_kernel(name, vtable, factory, KernelLanguage::Unknown)
+/// Register a raw kernel with unknown implementation language.
+///
+/// # Safety
+/// See [`register_kernel`].
+///
+/// ```compile_fail,E0133
+/// use lmflow::kernel::{register, KernelVTable};
+/// # fn main() {
+/// let vtable = KernelVTable {
+///     create: None, get_contract: None, initialize: None, begin_run: None,
+///     process: None, end_run: None, shutdown: None, destroy: None,
+/// };
+/// register("raw", vtable, std::ptr::null_mut());
+/// # }
+/// ```
+pub unsafe fn register(name: &str, vtable: KernelVTable, factory: *mut c_void) -> Result<()> {
+    unsafe { register_kernel(name, vtable, factory, KernelLanguage::Unknown) }
 }
 
-pub fn register_with_language(
+/// Register a raw kernel with an explicit implementation language.
+///
+/// # Safety
+/// See [`register_kernel`].
+///
+/// ```compile_fail,E0133
+/// use lmflow::kernel::{register_with_language, KernelLanguage, KernelVTable};
+/// # fn main() {
+/// let vtable = KernelVTable {
+///     create: None, get_contract: None, initialize: None, begin_run: None,
+///     process: None, end_run: None, shutdown: None, destroy: None,
+/// };
+/// register_with_language("raw", vtable, std::ptr::null_mut(), KernelLanguage::C);
+/// # }
+/// ```
+pub unsafe fn register_with_language(
     name: &str,
     vtable: KernelVTable,
     factory: *mut c_void,
     language: KernelLanguage,
 ) -> Result<()> {
-    register_kernel(name, vtable, factory, language)
+    unsafe { register_kernel(name, vtable, factory, language) }
 }
 
 /// Atomically publish a plugin's kernel and custom-type registrations.
 ///
 /// The type registry lock is acquired before the kernel registry lock. All descriptors and
 /// kernel names are validated before either registry is mutated, so a failed batch is invisible.
-pub fn register_plugin_batch(
+///
+/// # Safety
+/// Every entry must satisfy the callback-code, factory, instance-ownership, ABI and concurrency
+/// requirements of [`register_kernel`]. Type names and descriptors are copied by this call.
+///
+/// ```compile_fail,E0133
+/// use lmflow::kernel::register_plugin_batch;
+/// # fn main() {
+/// register_plugin_batch(Vec::new(), Vec::new());
+/// # }
+/// ```
+pub unsafe fn register_plugin_batch(
     kernels: Vec<(String, KernelVTable, *mut c_void, KernelLanguage)>,
     types: Vec<(u64, String, usize, usize)>,
 ) -> Result<()> {
@@ -262,7 +337,15 @@ impl KernelInstance {
         let reg = lookup(kernel_name).ok_or_else(|| not_registered(kernel_name))?;
         let self_ptr = match reg.vtable.create {
             // 安全性:create 由算子侧提供,契约是返回可传给其它回调的实例指针。
-            Some(f) => unsafe { f(reg.factory) },
+            Some(f) => {
+                let self_ptr = unsafe { f(reg.factory) };
+                if self_ptr.is_null() {
+                    return Err(Error::Kernel(format!(
+                        "kernel `{kernel_name}` create callback returned null"
+                    )));
+                }
+                self_ptr
+            }
             None => std::ptr::null_mut(), // 无状态算子
         };
         Ok(Self {
@@ -457,8 +540,11 @@ impl KernelInstance {
         let context = unsafe { &mut *(ctx as *mut Context) };
         context.termination_kind = termination.termination_kind();
         let error = termination.message().map(|error| {
-            std::ffi::CString::new(error)
-                .unwrap_or_else(|_| std::ffi::CString::new("invalid error text").unwrap())
+            // C strings cannot contain embedded NUL bytes. Keep the rest of the diagnostic
+            // intact and make each NUL visible to the callback instead of replacing the whole
+            // message with a generic placeholder.
+            std::ffi::CString::new(error.replace('\0', "\\0"))
+                .expect("embedded NUL must be escaped")
         });
         let kind = match termination {
             RunTermination::Normal => 0,
@@ -853,7 +939,8 @@ mod tests {
             shutdown: None,
             destroy: None,
         };
-        let err = register("__no_process__", vt, std::ptr::null_mut()).unwrap_err();
+        // SAFETY: the vtable has no callbacks and the factory is null.
+        let err = unsafe { register("__no_process__", vt, std::ptr::null_mut()) }.unwrap_err();
         assert!(err.to_string().contains("process"), "{err}");
     }
 
@@ -887,15 +974,18 @@ mod tests {
         let type_name = "lmflow.test.PluginBatchAtomicSuccess";
         let type_id = crate::packet::fnv1a_type_id(type_name);
 
-        register_plugin_batch(
-            vec![(
-                kernel_name.to_string(),
-                batch_test_vtable(),
-                std::ptr::null_mut(),
-                KernelLanguage::Cpp,
-            )],
-            vec![(type_id, type_name.to_string(), 8, 8)],
-        )
+        // SAFETY: the vtable contains only a static callback and the factory is null.
+        unsafe {
+            register_plugin_batch(
+                vec![(
+                    kernel_name.to_string(),
+                    batch_test_vtable(),
+                    std::ptr::null_mut(),
+                    KernelLanguage::Cpp,
+                )],
+                vec![(type_id, type_name.to_string(), 8, 8)],
+            )
+        }
         .unwrap();
 
         assert!(lookup(kernel_name).is_some());
@@ -910,23 +1000,29 @@ mod tests {
         let existing_name = "__plugin_batch_atomic_existing_test__";
         let staged_type_name = "lmflow.test.PluginBatchAtomicRollback";
         let staged_type_id = crate::packet::fnv1a_type_id(staged_type_name);
-        register_with_language(
-            existing_name,
-            batch_test_vtable(),
-            std::ptr::null_mut(),
-            KernelLanguage::Cpp,
-        )
-        .unwrap();
-
-        let error = register_plugin_batch(
-            vec![(
-                existing_name.to_string(),
+        // SAFETY: the vtable contains only a static callback and the factory is null.
+        unsafe {
+            register_with_language(
+                existing_name,
                 batch_test_vtable(),
                 std::ptr::null_mut(),
                 KernelLanguage::Cpp,
-            )],
-            vec![(staged_type_id, staged_type_name.to_string(), 8, 8)],
-        )
+            )
+        }
+        .unwrap();
+
+        // SAFETY: the vtable contains only a static callback and the factory is null.
+        let error = unsafe {
+            register_plugin_batch(
+                vec![(
+                    existing_name.to_string(),
+                    batch_test_vtable(),
+                    std::ptr::null_mut(),
+                    KernelLanguage::Cpp,
+                )],
+                vec![(staged_type_id, staged_type_name.to_string(), 8, 8)],
+            )
+        }
         .unwrap_err();
 
         assert!(error.to_string().contains("already registered"));

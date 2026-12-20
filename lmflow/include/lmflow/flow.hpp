@@ -1017,7 +1017,7 @@ struct KernelAdapter {
   static void* create(void*) {
     // 构造函数可能抛(如打开设备失败)—— 绝不能让 C++ 异常穿越 extern "C" 回到
     // Rust 引擎(那是 UB;Rust 的 catch_unwind 也接不住 C++ 异常)。失败返回 nullptr,
-    // 随后各生命周期回调会因 self==nullptr 返回错误,图随即失败(与 Python 端一致)。
+    // 引擎会在任何生命周期回调前拒绝该实例(与 Python 端一致)。
     try {
       return new T();
     } catch (...) {
