@@ -815,6 +815,95 @@ fail:
   return LMFLOW_ERR_KERNEL;
 }
 
+static LMFlowKernelVTable bound_fixture;
+static int64_t fixture_bound_value;
+static int fixture_bound_emit_data;
+static char fixture_bound_error[512];
+
+static void *bound_create(void *factory) {
+  (void)factory;
+  fixture_bound_error[0] = '\0';
+  return calloc(1, sizeof(int));
+}
+
+static void bound_get_contract(void *factory, LMFlowContract *contract) {
+  (void)factory;
+  lmflow_contract_output_set_type(contract, 0, LMFLOW_TYPE_I64);
+}
+
+static LMFlowStatus bound_process(void *self, LMFlowContext *ctx) {
+  (void)self;
+  if (fixture_bound_emit_data) {
+    lmflow_ctx_emit(ctx, 0, lmflow_packet_from_i64(1, 20));
+  }
+  lmflow_ctx_set_next_ts_bound(ctx, 0, fixture_bound_value);
+  snprintf(fixture_bound_error, sizeof(fixture_bound_error), "%s",
+           lmflow_last_error());
+  return LMFLOW_OK;
+}
+
+static void bound_destroy(void *self) {
+  free(self);
+}
+
+LMFlowStatus lmflow_c_fixture_runner_bound_test(void) {
+  const int64_t invalid_bounds[] = {
+      LMFLOW_TS_UNSET, LMFLOW_TS_UNSTARTED, LMFLOW_TS_DONE};
+  const int64_t valid_bounds[] = {
+      LMFLOW_TS_PRE_STREAM, LMFLOW_TS_MIN, 10, LMFLOW_TS_MAX,
+      LMFLOW_TS_POST_STREAM, LMFLOW_TS_ONE_OVER_POST_STREAM};
+  size_t i;
+  LMFlowKernelRunner *runner = NULL;
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s (bound error: %s)\n", \
+          __LINE__, #expr, lmflow_last_error(), fixture_bound_error); \
+  goto fail; } } while (0)
+
+  bound_fixture.create = bound_create;
+  bound_fixture.get_contract = bound_get_contract;
+  bound_fixture.process = bound_process;
+  bound_fixture.destroy = bound_destroy;
+  CHECK(lmflow_register_kernel_with_language(
+            "c-fixture-bounds", &bound_fixture, NULL, LMFLOW_KERNEL_LANGUAGE_C) ==
+        LMFLOW_OK);
+
+  fixture_bound_emit_data = 0;
+  for (i = 0; i < sizeof(invalid_bounds) / sizeof(invalid_bounds[0]); ++i) {
+    fixture_bound_value = invalid_bounds[i];
+    runner = lmflow_kernel_runner_new("c-fixture-bounds", 0, 1);
+    CHECK(runner != NULL);
+    CHECK(lmflow_kernel_runner_process(runner, 0) == LMFLOW_ERR_KERNEL);
+    CHECK(strstr(fixture_bound_error, "invalid bound") != NULL);
+    lmflow_kernel_runner_free(runner);
+    runner = NULL;
+  }
+
+  for (i = 0; i < sizeof(valid_bounds) / sizeof(valid_bounds[0]); ++i) {
+    fixture_bound_value = valid_bounds[i];
+    runner = lmflow_kernel_runner_new("c-fixture-bounds", 0, 1);
+    CHECK(runner != NULL);
+    CHECK(lmflow_kernel_runner_process(runner, 0) == LMFLOW_OK);
+    lmflow_kernel_runner_free(runner);
+    runner = NULL;
+  }
+
+  fixture_bound_emit_data = 1;
+  fixture_bound_value = 10;
+  runner = lmflow_kernel_runner_new("c-fixture-bounds", 0, 1);
+  CHECK(runner != NULL);
+  CHECK(lmflow_kernel_runner_process(runner, 0) == LMFLOW_ERR_KERNEL);
+  CHECK(strstr(fixture_bound_error, "precedes last emitted packet timestamp 20") !=
+        NULL);
+#undef CHECK
+  lmflow_kernel_runner_free(runner);
+  return LMFLOW_OK;
+
+fail:
+  if (runner != NULL) lmflow_kernel_runner_free(runner);
+  return LMFLOW_ERR_KERNEL;
+}
+
 static int lifecycle_initializes;
 static int lifecycle_shutdowns;
 static int lifecycle_destroys;

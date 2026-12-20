@@ -872,6 +872,13 @@ whenever a missing option means the kernel cannot work.
 `SetNextTimestampBound` matters more than it looks: a node that consumes a packet and emits nothing
 must advance the downstream bound, or consumers keep waiting for data that will never come.
 
+Legal explicit bounds run from `LMFLOW_TS_PRE_STREAM` through
+`LMFLOW_TS_ONE_OVER_POST_STREAM`. `UNSET` and `UNSTARTED` do not describe stream progress, and
+`DONE` is reserved for actual edge closure. A bound cannot precede data already staged on that output,
+and after setting a bound the kernel cannot emit an earlier packet. Duplicate or non-advancing bounds
+are ignored unless they contradict staged data; invalid calls fail the callback even when it returns
+`LMFLOW_OK`.
+
 ## Ports: names versus tags
 
 Two independent identifiers, deliberately kept apart:

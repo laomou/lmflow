@@ -252,3 +252,45 @@ pub unsafe extern "C" fn lmflow_kernel_runner_termination(
         code::OK
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::RunTermination;
+    use crate::status::Result;
+    use crate::{register_kernel, Kernel, KernelCtx};
+
+    #[derive(Default)]
+    struct DiagnosticProbe;
+
+    impl Kernel for DiagnosticProbe {
+        fn process(&mut self, _context: &mut KernelCtx) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn termination_getter_escapes_embedded_nul_diagnostics() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| register_kernel::<DiagnosticProbe>("DiagnosticProbe").unwrap());
+        let mut runner = KernelRunner::new("DiagnosticProbe", 0, 0).unwrap();
+        runner.begin_run().unwrap();
+        let original = RunTermination::Error(crate::Error::Kernel("bad\0错误".into()));
+        runner.end_run(original.clone()).unwrap();
+        assert_eq!(runner.termination(), Some(original));
+        let handle =
+            Box::into_raw(Box::new(KernelRunnerHandle { runner })) as *mut LMFlowKernelRunner;
+        let mut kind = u32::MAX;
+        let mut message = std::ptr::null();
+        assert_eq!(
+            unsafe { lmflow_kernel_runner_termination(handle, &mut kind, &mut message) },
+            code::OK
+        );
+        assert_eq!(kind, TERMINATION_ERROR);
+        let message = unsafe { std::ffi::CStr::from_ptr(message) }
+            .to_str()
+            .unwrap();
+        assert_eq!(message, "bad\\0错误");
+        unsafe { lmflow_kernel_runner_free(handle) };
+    }
+}

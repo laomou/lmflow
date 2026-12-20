@@ -29,6 +29,14 @@ to each GitHub Release.
 
 ### Fixed
 
+- **Embedded-NUL diagnostics.** Rust-originated diagnostic text now escapes each embedded NUL as the
+  visible two-character sequence `\0` instead of truncating it or substituting an empty C string.
+  The shared policy covers EndRun errors, Graph/KernelRunner termination getters,
+  `lmflow_graph_last_error`, `lmflow_last_error`, and text/log diagnostic exports.
+- **Explicit output timestamp bounds.** Rust and C now reject `Unset`, `Unstarted`, and `Done` bounds;
+  `OneOverPostStream` remains legal. Bounds cannot precede staged data or later output. Release
+  builds also reject an advancing bound behind previously emitted data, while duplicate/non-advancing
+  bounds retain their ignore behavior and `Done` is published only by actual edge closure.
 - **Packet and KernelRunner C contract hardening.** Null packet accessor/CoW outputs are rejected before
   mutation; CoW detaches the handle before adopted-buffer release callbacks so they may reenter safely;
   structurally empty ownerless packets clone with their timestamp. KernelRunner validates Process arity

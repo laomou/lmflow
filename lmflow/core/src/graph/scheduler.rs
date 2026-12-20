@@ -242,7 +242,13 @@ impl GraphInner {
             self.warn_if_over_soft_limit(edge_id, depth);
         }
         if let Some(last) = packets.last() {
-            self.publish_bound(edge_id, last.timestamp().next_allowed_in_stream());
+            let timestamp = last.timestamp();
+            // Debug/test builds commit during the all-output preflight. Release
+            // builds must retain the same history before a later explicit bound
+            // can be checked against data emitted by this dispatch.
+            #[cfg(not(any(debug_assertions, test)))]
+            edge.subscription.commit_output_monotonic(edge, timestamp);
+            self.publish_bound(edge_id, timestamp.next_allowed_in_stream());
         }
     }
 

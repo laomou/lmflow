@@ -117,7 +117,7 @@ pub unsafe extern "C" fn lmflow_graph_dump(g: *mut LMFlowGraph) -> *const c_char
         }
         let text = graph_of(g).map_or_else(|| "(uninitialized)".to_string(), |gr| gr.dump());
         BUF.with(|b| {
-            *b.borrow_mut() = std::ffi::CString::new(text).unwrap_or_default();
+            *b.borrow_mut() = runtime::diagnostic_cstring(&text);
             b.borrow().as_ptr()
         })
     })
@@ -152,7 +152,7 @@ pub unsafe extern "C" fn lmflow_graph_to_dot_view(g: *mut LMFlowGraph, view: i32
             |gr| gr.to_dot_with_view(view),
         );
         BUF.with(|b| {
-            *b.borrow_mut() = std::ffi::CString::new(text).unwrap_or_default();
+            *b.borrow_mut() = runtime::diagnostic_cstring(&text);
             b.borrow().as_ptr()
         })
     })
@@ -175,7 +175,7 @@ pub unsafe extern "C" fn lmflow_graph_to_chrome_trace(g: *mut LMFlowGraph) -> *c
             |gr| gr.to_chrome_trace(),
         );
         BUF.with(|b| {
-            *b.borrow_mut() = std::ffi::CString::new(text).unwrap_or_default();
+            *b.borrow_mut() = runtime::diagnostic_cstring(&text);
             b.borrow().as_ptr()
         })
     })

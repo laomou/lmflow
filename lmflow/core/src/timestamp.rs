@@ -62,6 +62,15 @@ impl Timestamp {
         self >= Self::pre_stream() && self <= Self::post_stream()
     }
 
+    /// Whether this is a legal explicit output timestamp bound.
+    ///
+    /// Bounds cover the ordinary stream range plus `PreStream` and the terminal
+    /// `OneOverPostStream` marker. `Done` is reserved for actual edge closure;
+    /// `Unset` and `Unstarted` never describe stream progress.
+    pub fn is_allowed_as_stream_bound(self) -> bool {
+        self >= Self::pre_stream() && self <= Self::one_over_post_stream()
+    }
+
     /// The next timestamp after this one that may legally appear in a stream.
     ///
     /// Nothing may follow `PreStream`, so that case returns `OneOverPostStream`.

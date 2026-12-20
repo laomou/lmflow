@@ -78,7 +78,7 @@ pub(super) fn store_thread_string(value: String) -> *const c_char {
     }
     RESPONSE.with(|slot| {
         let mut slot = slot.borrow_mut();
-        *slot = std::ffi::CString::new(value).unwrap_or_default();
+        *slot = crate::runtime::diagnostic_cstring(&value);
         slot.as_ptr()
     })
 }

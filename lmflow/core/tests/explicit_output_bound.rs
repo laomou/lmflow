@@ -10,8 +10,38 @@ impl Kernel for EmitAndBound {
     }
     fn process(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
         c.forward(0, 0)?;
-        c.set_next_bound(0, Timestamp(10)).unwrap();
+        c.set_next_bound(0, Timestamp(10))
+    }
+}
+#[derive(Default)]
+struct BoundOrLaterData {
+    emitted_bound: bool,
+}
+impl Kernel for BoundOrLaterData {
+    fn get_contract(c: &mut KernelContract) {
+        c.input_any(0);
+        c.output_any(0);
+    }
+    fn process(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+        if self.emitted_bound {
+            c.emit(0, Packet::from_i64(42).at(Timestamp(20)))?;
+        } else {
+            c.set_next_bound(0, Timestamp(10))?;
+            self.emitted_bound = true;
+        }
         Ok(())
+    }
+}
+#[derive(Default)]
+struct AttemptExplicitDone;
+impl Kernel for AttemptExplicitDone {
+    fn get_contract(c: &mut KernelContract) {
+        c.input_any(0);
+        c.output_any(0);
+    }
+    fn process(&mut self, c: &mut KernelCtx) -> lmflow::Result<()> {
+        assert!(c.set_next_bound(0, Timestamp::done()).is_err());
+        c.forward(0, 0)
     }
 }
 #[derive(Default)]
@@ -30,6 +60,8 @@ fn register() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         register_kernel::<EmitAndBound>("EmitAndBound").unwrap();
+        register_kernel::<BoundOrLaterData>("BoundOrLaterData").unwrap();
+        register_kernel::<AttemptExplicitDone>("AttemptExplicitDone").unwrap();
         register_kernel::<Join>("BoundJoin").unwrap();
     });
 }
@@ -43,8 +75,8 @@ fn drain(poller: &lmflow::Poller) -> Vec<(bool, i64)> {
 #[test]
 fn data_then_explicit_bound_reaches_pollers_and_observers_monotonically() {
     register();
-    // Greater, equal, and lower explicit bounds relative to the implicit data bound.
-    for ts in [0, 9, 20] {
+    // The explicit bound advances, equals, or duplicates the implicit data bound.
+    for ts in [0, 9] {
         let graph = Graph::from_yaml(
             "executors: [{name: host, type: DelegatingExecutor}]
 nodes: [{kernel: EmitAndBound, executor: host, input_ports: [in], output_ports: [out]}]
@@ -113,4 +145,86 @@ output_ports: [out]",
     graph.close_input("left").unwrap();
     graph.wait_done().unwrap();
     assert!(drain(&output).is_empty());
+}
+
+#[test]
+fn explicit_bound_does_not_lose_a_later_legal_packet() {
+    register();
+    let graph = Graph::from_yaml(
+        "executors: [{name: host, type: DelegatingExecutor}]
+nodes: [{kernel: BoundOrLaterData, executor: host, input_ports: [in], output_ports: [out]}]
+input_ports: [in]
+output_ports: [out]",
+    )
+    .unwrap();
+    let poller = graph.add_poller_with_timestamp_bounds("out").unwrap();
+    graph.start().unwrap();
+    let input = graph.input("in").unwrap();
+    input.send(Packet::from_i64(1).at(Timestamp(0))).unwrap();
+    input.send(Packet::from_i64(2).at(Timestamp(1))).unwrap();
+    graph.close_all_inputs();
+    graph.wait_done().unwrap();
+
+    assert_eq!(
+        drain(&poller),
+        vec![
+            (true, 10),
+            (false, 20),
+            (true, 21),
+            (true, Timestamp::done().0),
+        ]
+    );
+}
+
+#[test]
+fn kernel_cannot_publish_done_before_the_output_edge_actually_closes() {
+    register();
+    let graph = Graph::from_yaml(
+        "executors: [{name: host, type: DelegatingExecutor}]
+nodes: [{kernel: AttemptExplicitDone, executor: host, input_ports: [in], output_ports: [out]}]
+input_ports: [in]
+output_ports: [out]",
+    )
+    .unwrap();
+    let poller = graph.add_poller_with_timestamp_bounds("out").unwrap();
+    graph.start().unwrap();
+    graph
+        .input("in")
+        .unwrap()
+        .send(Packet::from_i64(7).at(Timestamp(0)))
+        .unwrap();
+    graph.close_all_inputs();
+    graph.wait_done().unwrap();
+
+    assert_eq!(
+        drain(&poller),
+        vec![(false, 0), (true, 1), (true, Timestamp::done().0),]
+    );
+}
+
+#[test]
+fn bound_below_data_staged_in_the_same_invocation_is_rejected() {
+    register();
+    let graph = Graph::from_yaml(
+        "executors: [{name: host, type: DelegatingExecutor}]
+nodes: [{kernel: EmitAndBound, executor: host, input_ports: [in], output_ports: [out]}]
+input_ports: [in]
+output_ports: [out]",
+    )
+    .unwrap();
+    graph.start().unwrap();
+    graph
+        .input("in")
+        .unwrap()
+        .send(Packet::from_i64(7).at(Timestamp(20)))
+        .unwrap();
+    let error = graph
+        .wait_done_timeout(std::time::Duration::from_secs(5))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("precedes last emitted packet timestamp 20"),
+        "{error}"
+    );
 }

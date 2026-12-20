@@ -324,7 +324,7 @@ pub unsafe extern "C" fn lmflow_graph_last_error(g: *mut LMFlowGraph) -> *const 
     guard_val(c"".as_ptr(), || {
         let error = graph_of(g)
             .and_then(|gr| gr.last_error())
-            .and_then(|msg| std::ffi::CString::new(msg).ok())
+            .map(|message| runtime::diagnostic_cstring(&message))
             .unwrap_or_default();
         GRAPH_ERROR.with(|buffer| {
             let mut buffer = buffer.borrow_mut();

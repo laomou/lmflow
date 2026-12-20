@@ -165,6 +165,11 @@ impl KernelCtx<'_> {
     }
     /// Advance the downstream timestamp bound when producing nothing — otherwise consumers keep
     /// waiting for a packet that will never arrive.
+    ///
+    /// Legal bounds are `PreStream..=OneOverPostStream`. `Done` is reserved for actual edge
+    /// closure, while `Unset` and `Unstarted` are not stream progress. A bound cannot precede
+    /// staged output, and later output cannot precede a pending bound. Duplicate/non-advancing
+    /// bounds are ignored unless they contradict staged data.
     pub fn set_next_bound(&mut self, out_idx: usize, bound: Timestamp) -> Result<()> {
         self.inner.set_next_bound(out_idx, bound)
     }
