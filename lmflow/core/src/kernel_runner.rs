@@ -235,15 +235,37 @@ impl KernelRunner {
     /// in-stream timestamps. Validation failures release the supplied inputs without calling the
     /// kernel's Process callback.
     pub fn process(&mut self, inputs: Vec<Option<Packet>>, timestamp: Timestamp) -> Result<()> {
-        if inputs.len() != self.context.inputs.len() {
+        let mut released = Vec::new();
+        let result = self.process_deferring_releases(inputs, timestamp, &mut released);
+        drop(released);
+        result
+    }
+
+    /// Process inputs while returning ownership of every released input to the caller. The C ABI
+    /// keeps those packets alive until its mutable runner borrow has ended, so native release
+    /// callbacks may reenter the same runner handle.
+    fn process_deferring_releases(
+        &mut self,
+        inputs: Vec<Option<Packet>>,
+        timestamp: Timestamp,
+        released: &mut Vec<Packet>,
+    ) -> Result<()> {
+        let input_count = inputs.len();
+        if input_count != self.context.inputs.len() {
+            released.extend(inputs.into_iter().flatten());
             return Err(Error::InvalidArg(format!(
-                "kernel runner expected {} inputs, got {}",
-                self.context.inputs.len(),
-                inputs.len()
+                "kernel runner expected {} inputs, got {input_count}",
+                self.context.inputs.len()
             )));
         }
-        self.begin_run()?;
-        Self::validate_process_timestamps(&inputs, timestamp)?;
+        if let Err(error) = self.begin_run() {
+            released.extend(inputs.into_iter().flatten());
+            return Err(error);
+        }
+        if let Err(error) = Self::validate_process_timestamps(&inputs, timestamp) {
+            released.extend(inputs.into_iter().flatten());
+            return Err(error);
+        }
         self.context.reset();
         self.context.inputs = inputs
             .into_iter()
@@ -261,7 +283,7 @@ impl KernelRunner {
         if let Err(error) =
             crate::invocation::check_inputs(&self.context, &self.contract.input_types)
         {
-            self.context.clear_inputs();
+            self.take_inputs_for_release(released);
             return Err(match error {
                 Error::Kernel(message) => Error::InvalidArg(message),
                 other => other,
@@ -271,10 +293,20 @@ impl KernelRunner {
             self.kernel
                 .process(&mut self.context as *mut _ as *mut c_void)
         };
-        self.context.clear_inputs();
+        self.take_inputs_for_release(released);
         crate::invocation::finish(&mut self.context, &self.contract.output_types, status)?;
         self.enqueue_staging();
         Ok(())
+    }
+
+    fn take_inputs_for_release(&mut self, released: &mut Vec<Packet>) {
+        for slot in &mut self.context.inputs {
+            if let Some(packet) = slot.take() {
+                released.push(packet);
+            }
+        }
+        // Preserve clear_inputs' batch cleanup without dropping any input packet here.
+        self.context.clear_inputs();
     }
 
     /// Stage one input for the next Process call; rejected after Shutdown with [`Error::State`].
@@ -306,10 +338,22 @@ impl KernelRunner {
 
     /// Process and clear all staged inputs using `timestamp` as the call timestamp.
     pub fn process_pending(&mut self, timestamp: Timestamp) -> Result<()> {
-        let inputs = std::mem::take(&mut self.pending_inputs);
-        let result = self.process(inputs, timestamp);
-        self.pending_inputs = (0..self.context.inputs.len()).map(|_| None).collect();
+        let (result, released) = self.process_pending_deferring_releases(timestamp);
+        drop(released);
         result
+    }
+
+    /// Process staged inputs and return every released input to the caller. Pending slots are
+    /// restored before returning so the C ABI can release packets after ending its mutable borrow.
+    pub(crate) fn process_pending_deferring_releases(
+        &mut self,
+        timestamp: Timestamp,
+    ) -> (Result<()>, Vec<Packet>) {
+        let inputs = std::mem::take(&mut self.pending_inputs);
+        let mut released = Vec::new();
+        let result = self.process_deferring_releases(inputs, timestamp, &mut released);
+        self.pending_inputs = (0..self.context.inputs.len()).map(|_| None).collect();
+        (result, released)
     }
 
     /// Pop the next queued output from Initialize, BeginRun, Process, or EndRun.

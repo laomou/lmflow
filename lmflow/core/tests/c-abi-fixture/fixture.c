@@ -219,12 +219,16 @@ typedef struct {
   int reentered;
   int runner_reentered;
   LMFlowStatus runner_status;
+  int stage_input;
+  int stage_reentered;
+  LMFlowStatus stage_status;
+  LMFlowPacket staged;
+  unsigned char bytes[4];
 } ExternalDropState;
 
 static ExternalDropState *external_drop_state;
 
-static void external_drop_reentrant(void *payload) {
-  ExternalDropState *state = external_drop_state;
+static void external_drop_reentered(ExternalDropState *state) {
   ++state->calls;
   state->saw_empty = state->packet != NULL && packet_is_empty(state->packet);
   if (state->saw_empty) {
@@ -238,7 +242,21 @@ static void external_drop_reentrant(void *payload) {
         state->runner, &kind, &error);
     state->runner_reentered = 1;
   }
+  if (state->stage_input) {
+    state->staged = lmflow_packet_from_i64(9, LMFLOW_TS_UNSET);
+    state->stage_status = lmflow_kernel_runner_add_input(
+        state->runner, 0, state->staged);
+    state->stage_reentered = 1;
+  }
+}
+
+static void external_drop_reentrant(void *payload) {
+  external_drop_reentered(external_drop_state);
   free(payload);
+}
+
+static void process_adopted_release(void *user_data) {
+  external_drop_reentered((ExternalDropState *)user_data);
 }
 
 LMFlowStatus lmflow_c_fixture_packet_drop_external_reentrant_test(void) {
@@ -931,6 +949,188 @@ fail:
   if (runner != NULL) lmflow_kernel_runner_free(runner);
   external_drop_state = NULL;
   return LMFLOW_ERR_KERNEL;
+}
+
+static uint64_t process_release_contract_type = LMFLOW_TYPE_I64;
+static int process_release_process_calls;
+static int process_release_fail_process;
+
+static void *process_release_create(void *factory) {
+  (void)factory;
+  return calloc(1, sizeof(int));
+}
+
+static void process_release_get_contract(void *factory, LMFlowContract *contract) {
+  (void)factory;
+  lmflow_contract_input_set_type(contract, 0, process_release_contract_type);
+}
+
+static LMFlowStatus process_release_begin(void *self, LMFlowContext *ctx) {
+  (void)self;
+  (void)ctx;
+  return LMFLOW_OK;
+}
+
+static LMFlowStatus process_release_process(void *self, LMFlowContext *ctx) {
+  (void)self;
+  (void)ctx;
+  ++process_release_process_calls;
+  if (process_release_fail_process) {
+    lmflow_ctx_set_error(ctx, "process release fixture failed");
+    return LMFLOW_ERR_KERNEL;
+  }
+  return LMFLOW_OK;
+}
+
+static LMFlowStatus process_release_shutdown(void *self, LMFlowContext *ctx) {
+  (void)self;
+  (void)ctx;
+  return LMFLOW_OK;
+}
+
+static void process_release_destroy(void *self) { free(self); }
+
+typedef enum {
+  PROCESS_RELEASE_CALL_TIMESTAMP,
+  PROCESS_RELEASE_PACKET_TIMESTAMP,
+  PROCESS_RELEASE_FOREIGN_TYPE,
+  PROCESS_RELEASE_CONTRACT,
+  PROCESS_RELEASE_SUCCESS,
+  PROCESS_RELEASE_PROCESS_FAILURE
+} ProcessReleaseMode;
+
+static LMFlowStatus run_process_release_case(int adopted,
+                                               ProcessReleaseMode mode) {
+  LMFlowKernelRunner *runner = NULL;
+  LMFlowPacket packet = {0};
+  LMFlowBuffer buffer = {0};
+  ExternalDropState state = {0};
+  LMFlowStatus expected = LMFLOW_OK;
+  int expected_process_calls = 1;
+  int transferred = 0;
+  int64_t call_timestamp = 0;
+  int64_t packet_timestamp = 0;
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  process_release_contract_type =
+      adopted ? LMFLOW_TYPE_BUFFER : LMFLOW_TYPE_I64;
+  process_release_process_calls = 0;
+  process_release_fail_process = 0;
+  switch (mode) {
+    case PROCESS_RELEASE_CALL_TIMESTAMP:
+      call_timestamp = LMFLOW_TS_UNSET;
+      expected = LMFLOW_ERR_INVALID_ARG;
+      expected_process_calls = 0;
+      break;
+    case PROCESS_RELEASE_PACKET_TIMESTAMP:
+      packet_timestamp = LMFLOW_TS_UNSTARTED;
+      expected = LMFLOW_ERR_INVALID_ARG;
+      expected_process_calls = 0;
+      break;
+    case PROCESS_RELEASE_FOREIGN_TYPE:
+      expected = LMFLOW_ERR_INVALID_ARG;
+      expected_process_calls = 0;
+      break;
+    case PROCESS_RELEASE_CONTRACT:
+      process_release_contract_type = LMFLOW_TYPE_STR;
+      expected = LMFLOW_ERR_INVALID_ARG;
+      expected_process_calls = 0;
+      break;
+    case PROCESS_RELEASE_SUCCESS:
+      break;
+    case PROCESS_RELEASE_PROCESS_FAILURE:
+      process_release_fail_process = 1;
+      expected = LMFLOW_ERR_KERNEL;
+      break;
+  }
+
+  runner = lmflow_kernel_runner_new("c-fixture-process-release", 1, 0);
+  CHECK(runner != NULL);
+  memset(&state, 0, sizeof(state));
+  state.runner = runner;
+  state.stage_input = 1;
+  if (adopted) {
+    buffer.data = state.bytes;
+    buffer.ndim = 1;
+    buffer.shape[0] = 4;
+    buffer.strides[0] = 1;
+    buffer.dtype = LMFLOW_DTYPE_U8;
+    buffer.device = LMFLOW_DEVICE_CPU;
+    packet = lmflow_packet_adopt_buffer(
+        &buffer, packet_timestamp, process_adopted_release, &state);
+    CHECK(packet.owner != NULL);
+  } else {
+    make_external_packet(&packet, &state, 7);
+    packet.timestamp = packet_timestamp;
+    packet.type_id = mode == PROCESS_RELEASE_FOREIGN_TYPE
+                         ? 42
+                         : LMFLOW_TYPE_I64;
+    external_drop_state = &state;
+  }
+  state.packet = NULL;
+  CHECK(lmflow_kernel_runner_add_input(runner, 0, packet) == LMFLOW_OK);
+  transferred = 1;
+  CHECK(lmflow_kernel_runner_process(runner, call_timestamp) == expected);
+  CHECK(state.calls == 1);
+  CHECK(state.runner_reentered);
+  CHECK(state.runner_status == LMFLOW_ERR_WOULD_BLOCK);
+  CHECK(state.stage_reentered);
+  if (state.stage_status != LMFLOW_OK) {
+    fprintf(stderr, "C fixture failed at line %d: stage status %d: %s\n", __LINE__,
+            (int)state.stage_status, lmflow_last_error());
+    goto fail;
+  }
+  CHECK(process_release_process_calls == expected_process_calls);
+
+  state.stage_input = 0;
+  state.runner = NULL;
+  lmflow_kernel_runner_free(runner);
+  runner = NULL;
+  external_drop_state = NULL;
+  CHECK(state.calls == 1);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  state.stage_input = 0;
+  state.runner = NULL;
+  if (!transferred) lmflow_packet_drop(&packet);
+  if (runner != NULL) lmflow_kernel_runner_free(runner);
+  external_drop_state = NULL;
+  return LMFLOW_ERR_KERNEL;
+}
+
+LMFlowStatus lmflow_c_fixture_runner_process_input_reentrant_test(void) {
+  LMFlowKernelVTable table = {process_release_create, process_release_get_contract,
+                              NULL, process_release_begin,
+                              process_release_process, NULL,
+                              process_release_shutdown, process_release_destroy};
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  return LMFLOW_ERR_KERNEL; } } while (0)
+
+  CHECK(lmflow_register_kernel_with_language(
+            "c-fixture-process-release", &table, NULL, LMFLOW_KERNEL_LANGUAGE_C) ==
+        LMFLOW_OK);
+  CHECK(run_process_release_case(0, PROCESS_RELEASE_CALL_TIMESTAMP) == LMFLOW_OK);
+  CHECK(run_process_release_case(0, PROCESS_RELEASE_PACKET_TIMESTAMP) == LMFLOW_OK);
+  CHECK(run_process_release_case(0, PROCESS_RELEASE_FOREIGN_TYPE) == LMFLOW_OK);
+  CHECK(run_process_release_case(0, PROCESS_RELEASE_CONTRACT) == LMFLOW_OK);
+  CHECK(run_process_release_case(0, PROCESS_RELEASE_SUCCESS) == LMFLOW_OK);
+  CHECK(run_process_release_case(0, PROCESS_RELEASE_PROCESS_FAILURE) == LMFLOW_OK);
+  CHECK(run_process_release_case(1, PROCESS_RELEASE_CALL_TIMESTAMP) == LMFLOW_OK);
+  CHECK(run_process_release_case(1, PROCESS_RELEASE_PACKET_TIMESTAMP) == LMFLOW_OK);
+  CHECK(run_process_release_case(1, PROCESS_RELEASE_CONTRACT) == LMFLOW_OK);
+  CHECK(run_process_release_case(1, PROCESS_RELEASE_SUCCESS) == LMFLOW_OK);
+  CHECK(run_process_release_case(1, PROCESS_RELEASE_PROCESS_FAILURE) == LMFLOW_OK);
+#undef CHECK
+  return LMFLOW_OK;
 }
 
 static int fixture_events_contain(int64_t code) {

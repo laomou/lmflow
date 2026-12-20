@@ -109,13 +109,18 @@ pub unsafe extern "C" fn lmflow_kernel_runner_process(
     timestamp: i64,
 ) -> i32 {
     guard(|| {
-        let Some(handle) = runner_ref(p) else {
-            return fail(Error::InvalidArg("kernel runner handle is null".into()));
+        let (result, released) = {
+            let Some(handle) = runner_ref(p) else {
+                return fail(Error::InvalidArg("kernel runner handle is null".into()));
+            };
+            handle
+                .runner
+                .process_pending_deferring_releases(crate::timestamp::Timestamp(timestamp))
         };
-        match handle
-            .runner
-            .process_pending(crate::timestamp::Timestamp(timestamp))
-        {
+        // Every consumed input has been removed from the runner. Native release callbacks may now
+        // safely reenter this handle, including on validation and Process failure paths.
+        drop(released);
+        match result {
             Ok(_) => code::OK,
             Err(error) => fail(error),
         }

@@ -885,7 +885,9 @@ LMFlowStatus lmflow_kernel_runner_add_input(
  * 的 input_ports 完全一致;数量不符时返回 LMFLOW_ERR_INVALID_ARG,且不会触发 initialize/begin_run。
  * timestamp 以及每个非空输入包的有效 timestamp 都必须是 PreStream..=PostStream(含端点):
  * UNSET 包继承调用 timestamp,显式合法 timestamp 原样保留,空包也参与校验。非法值返回
- * LMFLOW_ERR_INVALID_ARG,不调用 Process 并释放本次输入;不要求单调递增。 */
+ * LMFLOW_ERR_INVALID_ARG,不调用 Process 并释放本次输入;不要求单调递增。
+ * 本次 Process 消费的所有 staged 输入都在释放内部可变借用后销毁（包括校验和 Process 失败），
+ * 因此其 drop/release 回调可以重入同一个 runner 句柄。 */
 LMFlowStatus lmflow_kernel_runner_process(LMFlowKernelRunner*, int64_t timestamp);
 /* 非阻塞读取 initialize/begin_run/process/end_run 产生的输出;暂无输出返回 LMFLOW_ERR_WOULD_BLOCK。
  * 输出按回调顺序排队并可跨 run 边界保留;shutdown 暂存的输出被丢弃。
