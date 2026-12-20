@@ -94,7 +94,7 @@ audio/video kernels as plugins against FFmpeg development libraries installed on
 
 ```c
 #if 0 /* illustrative */
-#define LMFLOW_ABI_VERSION 5u
+#define LMFLOW_ABI_VERSION 6u
 #endif
 uint32_t lmflow_abi_version(void);
 ```

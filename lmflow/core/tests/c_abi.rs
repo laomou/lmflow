@@ -1130,7 +1130,7 @@ input_ports: [in]
 fn abi_version_and_handshake() {
     assert_eq!(
         lmflow_abi_version(),
-        5,
+        6,
         "matches LMFLOW_ABI_VERSION in include/flow.h"
     );
 }

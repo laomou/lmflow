@@ -1,4 +1,4 @@
-//! Native C conformance for the explicit v5 lifecycle. The fixture is compiled
+//! Native C conformance for the explicit v6 lifecycle. The fixture is compiled
 //! as C and calls only the public headers; it never reconstructs a Rust vtable.
 
 use lmflow::ffi::{
@@ -16,9 +16,9 @@ use std::sync::{
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
-fn native_c_layout_matches_rust_v5_abi() {
-    assert_eq!(lmflow::ffi::ABI_VERSION, 5);
-    assert_eq!(lmflow_kernel_abi_version(), 5);
+fn native_c_layout_matches_rust_v6_abi() {
+    assert_eq!(lmflow::ffi::ABI_VERSION, 6);
+    assert_eq!(lmflow_kernel_abi_version(), 6);
     assert_eq!(
         unsafe { fixture::table_size() } as usize,
         std::mem::size_of::<lmflow::ffi::LMFlowKernelVTable>(),

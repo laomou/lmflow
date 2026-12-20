@@ -2,7 +2,8 @@ cmake_minimum_required(VERSION 3.18)
 
 if(NOT DEFINED CLI OR NOT DEFINED PLUGIN OR NOT DEFINED OTHER_PLUGIN
    OR NOT DEFINED MISMATCH_PLUGIN
-   OR NOT DEFINED MISSING_SYMBOL_PLUGIN OR NOT DEFINED TEST_DIR)
+   OR NOT DEFINED MISSING_SYMBOL_PLUGIN OR NOT DEFINED CORE_MISMATCH_PLUGIN
+   OR NOT DEFINED TEST_DIR)
   message(FATAL_ERROR "plugin CLI test requires CLI and plugin fixture paths")
 endif()
 
@@ -15,12 +16,14 @@ set(_work "${TEST_DIR}/work")
 set(_plugin_dir "${TEST_DIR}/plugins")
 set(_mismatch_dir "${TEST_DIR}/mismatch")
 set(_missing_symbol_dir "${TEST_DIR}/missing-symbol")
+set(_core_mismatch_dir "${TEST_DIR}/core-mismatch")
 set(_duplicate_dir "${TEST_DIR}/duplicate")
 
 file(REMOVE_RECURSE "${TEST_DIR}")
 file(MAKE_DIRECTORY "${_default_bin}/kernels" "${_env_bin}" "${_cwd_bin}"
                     "${_failure_bin}" "${_work}" "${_plugin_dir}"
-                    "${_mismatch_dir}" "${_missing_symbol_dir}" "${_duplicate_dir}")
+                    "${_mismatch_dir}" "${_missing_symbol_dir}"
+                     "${_core_mismatch_dir}" "${_duplicate_dir}")
 file(COPY "${CLI}" DESTINATION "${_default_bin}")
 file(COPY "${CLI}" DESTINATION "${_env_bin}")
 file(COPY "${CLI}" DESTINATION "${_cwd_bin}")
@@ -30,11 +33,13 @@ get_filename_component(_plugin_name "${PLUGIN}" NAME)
 get_filename_component(_other_name "${OTHER_PLUGIN}" NAME)
 get_filename_component(_mismatch_name "${MISMATCH_PLUGIN}" NAME)
 get_filename_component(_missing_symbol_name "${MISSING_SYMBOL_PLUGIN}" NAME)
+get_filename_component(_core_mismatch_name "${CORE_MISMATCH_PLUGIN}" NAME)
 file(COPY "${PLUGIN}" DESTINATION "${_default_bin}/kernels")
 file(COPY "${OTHER_PLUGIN}" DESTINATION "${_default_bin}/kernels")
 file(COPY "${PLUGIN}" DESTINATION "${_plugin_dir}")
 file(COPY "${MISMATCH_PLUGIN}" DESTINATION "${_mismatch_dir}")
 file(COPY "${MISSING_SYMBOL_PLUGIN}" DESTINATION "${_missing_symbol_dir}")
+file(COPY "${CORE_MISMATCH_PLUGIN}" DESTINATION "${_core_mismatch_dir}")
 file(COPY "${PLUGIN}" DESTINATION "${_duplicate_dir}")
 configure_file("${PLUGIN}" "${_duplicate_dir}/copy-${_plugin_name}" COPYONLY)
 
@@ -199,6 +204,9 @@ _expect_failure("${_failure_bin}/${_cli_name}" "${_mismatch_dir}"
                 "ABI version 1, incompatible with required version 3" "${_work}")
 _expect_failure("${_failure_bin}/${_cli_name}" "${_missing_symbol_dir}"
                 "does not export lmflow_kernel_plugin_register" "${_work}")
+_expect_failure("${_failure_bin}/${_cli_name}" "${_core_mismatch_dir}"
+                 "requires core ABI version 5, incompatible with host core ABI version 6"
+                 "${_work}")
 _expect_failure("${_failure_bin}/${_cli_name}" "${_duplicate_dir}"
                 "(registered more than once|already registered)" "${_work}")
 

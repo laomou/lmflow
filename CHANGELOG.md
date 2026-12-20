@@ -12,11 +12,13 @@ to each GitHub Release.
 
 ### Changed
 
-- **V5-only kernel lifecycle and C ABI.** `LMFlowKernelVTable` now contains only
-  `create/get_contract/initialize/begin_run/process/end_run/shutdown/destroy`. Core ABI is 5 and
-  plugin ABI 3 is the sole supported plugin version. The previous C ABI v4, plugin ABI v2,
-  Rust Open/Close adapters, and dual-mode CLI path are removed. C++, Python, Graph, KernelRunner,
-  manual Block, and bundled kernels use the same explicit instance/run lifecycle.
+- **V6-only kernel lifecycle and C ABI.** `LMFlowKernelVTable` contains only
+  `create/get_contract/initialize/begin_run/process/end_run/shutdown/destroy`. Core ABI is 6 and
+  plugin ABI 3 is the sole supported plugin registration version. Every plugin must export
+  `lmflow_kernel_plugin_core_abi_version()`; loaders reject missing or non-v6 queries before
+  registration or any kernel callback. Core ABI 5 plugins are no longer supported and must be
+  rebuilt against the v6 headers and host. C++, Python, Graph, KernelRunner, manual Block, and
+  bundled kernels use the same explicit instance/run lifecycle.
 - **Lifecycle reporting.** Run termination is immutable; EndRun/Shutdown failures are available
   separately through JSON cleanup reports. Owning Graph destruction performs deterministic Shutdown
   even when caller-owned Input/Poller handles remain alive.
@@ -25,9 +27,9 @@ to each GitHub Release.
 
 - **Kernel create failure handling.** A present C-vtable `create` callback returning NULL now fails
   Graph/KernelRunner construction before any lifecycle callback or `destroy`; stateless kernels must
-  set `create` to NULL. Core ABI remains 5 because this enforces the existing v5 allocation contract
-  without changing layouts, signatures, exports, or lifecycle ordering. Plugins that used a
-  present-`create` NULL result as a stateless shortcut must migrate to `create = NULL` and rebuild.
+  set `create` to NULL. This allocation contract is part of the intentional core ABI 6 break;
+  ABI v5 plugins must be rebuilt rather than loaded through a compatibility path. Plugins that
+  used a present-`create` NULL result as a stateless shortcut must migrate to `create = NULL`.
 - **OpenCV CvView read-only contract.** `CvView` is explicitly documented as a zero-copy view that is
   read-only by caller discipline: `const cv::Mat` does not make pixel storage immutable, and writes
   through `data`, `const_cast`, or other mutable aliases can bypass copy-on-write. Writes must use

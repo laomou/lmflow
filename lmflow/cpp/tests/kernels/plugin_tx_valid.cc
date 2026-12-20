@@ -62,6 +62,10 @@ LMFLOW_PLUGIN_EXPORT uint32_t lmflow_kernel_plugin_abi_version(void) {
   return LMFLOW_KERNEL_PLUGIN_ABI_VERSION;
 }
 
+LMFLOW_PLUGIN_EXPORT uint32_t lmflow_kernel_plugin_core_abi_version(void) {
+  return LMFLOW_ABI_VERSION;
+}
+
 LMFLOW_PLUGIN_EXPORT LMFlowStatus
 lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {
   if (!api || api->struct_size < sizeof(LMFlowKernelPluginApi) ||

@@ -3,3 +3,9 @@
 __declspec(dllexport)
 #endif
 extern "C" unsigned int lmflow_kernel_plugin_abi_version() { return 3; }
+#if defined(_WIN32)
+__declspec(dllexport)
+#endif
+extern "C" unsigned int lmflow_kernel_plugin_core_abi_version() {
+  return 6;
+}

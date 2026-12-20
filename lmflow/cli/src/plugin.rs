@@ -357,6 +357,42 @@ fn load_one(path: &Path) -> Result<bool, String> {
         ));
     }
 
+    // Plugin ABI and core ABI are independent. Require the plugin to declare the core ABI it
+    // was built against before resolving register, so an incompatible v5 plugin cannot enter its
+    // registration callback (or any kernel callback) merely because plugin ABI 3 is unchanged.
+    let core_abi_version = unsafe {
+        *library
+            .get::<AbiVersionFn>(b"lmflow_kernel_plugin_core_abi_version\0")
+            .map_err(|error| {
+                format!(
+                    "kernel plugin {} does not export lmflow_kernel_plugin_core_abi_version: {error}",
+                    path.display()
+                )
+            })?
+    };
+    let core_version = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        core_abi_version()
+    }))
+    .map_err(|_| {
+        format!(
+            "kernel plugin {} panicked while reporting its core ABI version",
+            path.display()
+        )
+    })?;
+    if core_version != lmflow::ffi::ABI_VERSION {
+        return Err(format!(
+            "kernel plugin {} requires core ABI version {core_version}, incompatible with host core ABI version {}",
+            path.display(),
+            lmflow::ffi::ABI_VERSION
+        ));
+    }
+    if lmflow::ffi::lmflow_kernel_abi_version() != lmflow::ffi::ABI_VERSION {
+        return Err(format!(
+            "kernel plugin {} requested incompatible core ABI",
+            path.display()
+        ));
+    }
+
     let register = unsafe {
         *library
             .get::<RegisterFn>(b"lmflow_kernel_plugin_register\0")
@@ -367,15 +403,6 @@ fn load_one(path: &Path) -> Result<bool, String> {
                 )
             })?
     };
-
-    // Plugin ABI and core ABI are independent. The plugin receives a host-owned marker
-    // function; no plugin-supplied symbol or version can weaken this check.
-    if lmflow::ffi::lmflow_kernel_abi_version() != lmflow::ffi::ABI_VERSION {
-        return Err(format!(
-            "kernel plugin {} requested incompatible core ABI",
-            path.display()
-        ));
-    }
 
     last_error::take();
     PLUGIN_ERROR.with(|slot| *slot.borrow_mut() = None);
@@ -658,16 +685,17 @@ mod tests {
 #include "lmflow/flow.h"
 #include "lmflow/plugin.h"
 static LMFlowStatus process(void *self, LMFlowContext *ctx) { (void)self; (void)ctx; return LMFLOW_OK; }
-static LMFlowKernelVTable v5 = { NULL, NULL, NULL, NULL, process, NULL, NULL, NULL };
+static LMFlowKernelVTable v6 = { NULL, NULL, NULL, NULL, process, NULL, NULL, NULL };
 "#;
         let success_source = format!(
             r#"{prefix}
 uint32_t lmflow_kernel_plugin_abi_version(void) {{ return LMFLOW_KERNEL_PLUGIN_ABI_VERSION; }}
+uint32_t lmflow_kernel_plugin_core_abi_version(void) {{ return LMFLOW_ABI_VERSION; }}
 LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {{
   if (api == NULL || api->struct_size < sizeof(*api) || api->abi_version != 3 ||
       api->core_abi_version == NULL || api->core_abi_version() != LMFLOW_ABI_VERSION) return LMFLOW_ERR_ABI;
-  if (api->register_kernel("c-plugin-loaded-first", &v5, NULL, LMFLOW_KERNEL_LANGUAGE_C) != LMFLOW_OK) return LMFLOW_ERR_INVALID_ARG;
-  if (api->register_kernel("c-plugin-loaded-second", &v5, NULL, LMFLOW_KERNEL_LANGUAGE_C) != LMFLOW_OK) return LMFLOW_ERR_INVALID_ARG;
+  if (api->register_kernel("c-plugin-loaded-first", &v6, NULL, LMFLOW_KERNEL_LANGUAGE_C) != LMFLOW_OK) return LMFLOW_ERR_INVALID_ARG;
+  if (api->register_kernel("c-plugin-loaded-second", &v6, NULL, LMFLOW_KERNEL_LANGUAGE_C) != LMFLOW_OK) return LMFLOW_ERR_INVALID_ARG;
   return LMFLOW_OK;
 }}
 "#
@@ -687,9 +715,10 @@ LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {{
         let failed_source = format!(
             r#"{prefix}
 uint32_t lmflow_kernel_plugin_abi_version(void) {{ return LMFLOW_KERNEL_PLUGIN_ABI_VERSION; }}
+uint32_t lmflow_kernel_plugin_core_abi_version(void) {{ return LMFLOW_ABI_VERSION; }}
 uint32_t retained_probe(void) {{ return 417u; }}
 LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {{
-  if (api->register_kernel("c-plugin-failed-staged", &v5, NULL, LMFLOW_KERNEL_LANGUAGE_C) != LMFLOW_OK) return LMFLOW_ERR_INVALID_ARG;
+  if (api->register_kernel("c-plugin-failed-staged", &v6, NULL, LMFLOW_KERNEL_LANGUAGE_C) != LMFLOW_OK) return LMFLOW_ERR_INVALID_ARG;
   return LMFLOW_ERR_KERNEL;
 }}
 "#
@@ -739,7 +768,71 @@ LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {
         assert_eq!(
             unsafe { (*calls.expect("rejected DSO is retained"))() },
             0,
-            "ABI 3 loading must reject an old plugin before its register callback"
+            "plugin ABI mismatch must reject before the register callback"
+        );
+        drop(libraries);
+
+        let legacy_core_source = r#"
+#include "lmflow/flow.h"
+#include "lmflow/plugin.h"
+uint32_t lmflow_kernel_plugin_abi_version(void) { return LMFLOW_KERNEL_PLUGIN_ABI_VERSION; }
+uint32_t lmflow_kernel_plugin_core_abi_version(void) { return 5u; }
+static int register_calls;
+int legacy_core_register_calls(void) { return register_calls; }
+LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {
+  (void)api;
+  ++register_calls;
+  return LMFLOW_OK;
+}
+"#;
+        let legacy_core = compile_plugin("legacy-core-v5", legacy_core_source);
+        let error = load_one(&legacy_core).unwrap_err();
+        assert!(
+            error.contains("requires core ABI version 5")
+                && error.contains("host core ABI version 6"),
+            "{error}"
+        );
+        let libraries = PLUGIN_MANAGER.get().unwrap().lock().unwrap();
+        let calls = libraries.libraries.iter().find_map(|library| unsafe {
+            library
+                .get::<unsafe extern "C" fn() -> i32>(b"legacy_core_register_calls\0")
+                .ok()
+        });
+        assert_eq!(
+            unsafe { (*calls.expect("rejected v5 DSO is retained"))() },
+            0,
+            "core ABI mismatch must reject before the register callback"
+        );
+        drop(libraries);
+
+        let missing_core_source = r#"
+#include "lmflow/flow.h"
+#include "lmflow/plugin.h"
+uint32_t lmflow_kernel_plugin_abi_version(void) { return LMFLOW_KERNEL_PLUGIN_ABI_VERSION; }
+static int register_calls;
+int missing_core_register_calls(void) { return register_calls; }
+LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {
+  (void)api;
+  ++register_calls;
+  return LMFLOW_OK;
+}
+"#;
+        let missing_core = compile_plugin("missing-core-abi", missing_core_source);
+        let error = load_one(&missing_core).unwrap_err();
+        assert!(
+            error.contains("does not export lmflow_kernel_plugin_core_abi_version"),
+            "{error}"
+        );
+        let libraries = PLUGIN_MANAGER.get().unwrap().lock().unwrap();
+        let calls = libraries.libraries.iter().find_map(|library| unsafe {
+            library
+                .get::<unsafe extern "C" fn() -> i32>(b"missing_core_register_calls\0")
+                .ok()
+        });
+        assert_eq!(
+            unsafe { (*calls.expect("rejected legacy DSO is retained"))() },
+            0,
+            "a missing core ABI export must reject before the register callback"
         );
     }
 }

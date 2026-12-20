@@ -271,17 +271,6 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
       if (!spec.optional) throw std::runtime_error(g_base_error);
       continue;
     }
-    RegisterFunction register_plugin = ResolvePluginSymbol<RegisterFunction>(
-        handle, "lmflow_kernel_plugin_register", path, &plugin_error);
-    if (register_plugin == nullptr) {
-      if (spec.optional) {
-        AppendFfmpegError(plugin_error);
-      } else {
-        g_base_error = plugin_error;
-      }
-      if (!spec.optional) throw std::runtime_error(g_base_error);
-      continue;
-    }
     if (abi_version() != LMFLOW_KERNEL_PLUGIN_ABI_VERSION) {
       plugin_error = path + " has an incompatible LMFlow plugin ABI version";
       if (spec.optional) {
@@ -290,6 +279,47 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
         g_base_error = plugin_error;
       }
 
+      if (!spec.optional) throw std::runtime_error(g_base_error);
+      continue;
+    }
+
+    // Plugin ABI 3 is unchanged by the core ABI v6 break. Check the plugin's independent core
+    // ABI declaration before resolving register so a v5 plugin cannot run registration or any
+    // kernel callback in a v6 host.
+    AbiFunction core_abi_version = ResolvePluginSymbol<AbiFunction>(
+        handle, "lmflow_kernel_plugin_core_abi_version", path, &plugin_error);
+    if (core_abi_version == nullptr) {
+      if (spec.optional) {
+        AppendFfmpegError(plugin_error);
+      } else {
+        g_base_error = plugin_error;
+      }
+      if (!spec.optional) throw std::runtime_error(g_base_error);
+      continue;
+    }
+    const uint32_t plugin_core_abi = core_abi_version();
+    if (plugin_core_abi != LMFLOW_ABI_VERSION) {
+      plugin_error = path + " requires core ABI version " +
+                     std::to_string(plugin_core_abi) +
+                     ", incompatible with host core ABI version " +
+                     std::to_string(LMFLOW_ABI_VERSION);
+      if (spec.optional) {
+        AppendFfmpegError(plugin_error);
+      } else {
+        g_base_error = plugin_error;
+      }
+      if (!spec.optional) throw std::runtime_error(g_base_error);
+      continue;
+    }
+
+    RegisterFunction register_plugin = ResolvePluginSymbol<RegisterFunction>(
+        handle, "lmflow_kernel_plugin_register", path, &plugin_error);
+    if (register_plugin == nullptr) {
+      if (spec.optional) {
+        AppendFfmpegError(plugin_error);
+      } else {
+        g_base_error = plugin_error;
+      }
       if (!spec.optional) throw std::runtime_error(g_base_error);
       continue;
     }

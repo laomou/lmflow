@@ -192,6 +192,24 @@ void TestRequiredFailure(const std::string &partial_fail) {
   ExpectAbsent("lmflow.test.plugin.partial_type", "PluginPartialFirst");
 }
 
+void TestCoreAbiMismatch(const std::string &core_mismatch) {
+  TempDirectory directory;
+  CopyPlugin(core_mismatch, directory.path / BasePluginName());
+
+  bool threw = false;
+  try {
+    lmflow::LoadKernelPlugins(directory.path.string(), false);
+  } catch (const std::runtime_error &error) {
+    threw = true;
+    const std::string message = error.what();
+    Require(message.find("requires core ABI version 5") != std::string::npos,
+            "missing legacy core ABI diagnostic: " + message);
+    Require(message.find("host core ABI version 6") != std::string::npos,
+            "missing host core ABI diagnostic: " + message);
+  }
+  Require(threw, "core ABI v5 plugin must be rejected before registration");
+}
+
 #if !defined(_WIN32)
 void TestOptionalFailure(const std::string &tx_valid,
                          const std::string &partial_fail) {
@@ -220,17 +238,20 @@ void TestOptionalFailure(const std::string &tx_valid,
 
 int main(int argc, char **argv) {
   try {
-    Require(argc == 6, "usage: python_plugin_loader_test <mode> <tx_valid> "
-                       "<tx_valid_b> <tx_valid_c> <partial_fail>");
+    Require(argc == 7, "usage: python_plugin_loader_test <mode> <tx_valid> "
+                       "<tx_valid_b> <tx_valid_c> <partial_fail> <core_mismatch>");
     const std::string mode = argv[1];
     const std::string tx_valid = argv[2];
     const std::string tx_valid_b = argv[3];
     const std::string tx_valid_c = argv[4];
     const std::string partial_fail = argv[5];
+    const std::string core_mismatch = argv[6];
     if (mode == "success") {
       TestSuccess(tx_valid, tx_valid_b, tx_valid_c);
     } else if (mode == "required_failure") {
       TestRequiredFailure(partial_fail);
+    } else if (mode == "core_abi_mismatch") {
+      TestCoreAbiMismatch(core_mismatch);
     } else if (mode == "optional_failure") {
 #if defined(_WIN32)
       Require(false, "optional plugin mode is unavailable on Windows");

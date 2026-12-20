@@ -14,7 +14,7 @@ use super::*;
 
 // ---------------------------------------------------------------- 算子注册
 
-/// Instance/run lifecycle table for C ABI version 5.
+/// Instance/run lifecycle table for C ABI version 6.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LMFlowKernelVTable {

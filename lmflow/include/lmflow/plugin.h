@@ -3,9 +3,10 @@
  *
  * A plugin is a shared library loaded by the lmflow CLI. It exports:
  *   uint32_t lmflow_kernel_plugin_abi_version(void);
+ *   uint32_t lmflow_kernel_plugin_core_abi_version(void);
  *   LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi* api);
  *
- * The host validates the plugin ABI version before calling register. Registration callbacks are
+ * The host validates both ABI versions before calling register. Registration callbacks are
  * valid only during that call on the calling thread: the plugin must submit every kernel/type
  * registration synchronously before returning. The host stages and atomically publishes the batch.
  */
@@ -30,8 +31,10 @@ extern "C" {
 
 #define LMFLOW_KERNEL_PLUGIN_ABI_VERSION 3u
 
-/* Plugin ABI and core ABI versions are independent. core_abi_version is a host-owned marker
- * function, not a plugin export; plugins must call it and require LMFLOW_ABI_VERSION. */
+/* Plugin ABI and core ABI versions are independent. The host calls the plugin's
+ * lmflow_kernel_plugin_core_abi_version() export and requires LMFLOW_ABI_VERSION before
+ * resolving or calling register. The api->core_abi_version field remains a host-owned marker
+ * function that plugins must also call and require to equal LMFLOW_ABI_VERSION. */
 typedef struct LMFlowKernelPluginApi {
   /* Size of this struct in bytes. Must be at least sizeof(LMFlowKernelPluginApi). */
   uint32_t struct_size;
@@ -47,6 +50,9 @@ typedef struct LMFlowKernelPluginApi {
 } LMFlowKernelPluginApi;
 
 LMFLOW_PLUGIN_EXPORT uint32_t lmflow_kernel_plugin_abi_version(void);
+/* Core ABI required by this plugin. Loaders reject missing or incompatible exports before
+ * resolving or invoking lmflow_kernel_plugin_register. */
+LMFLOW_PLUGIN_EXPORT uint32_t lmflow_kernel_plugin_core_abi_version(void);
 LMFLOW_PLUGIN_EXPORT LMFlowStatus lmflow_kernel_plugin_register(
     const LMFlowKernelPluginApi* api);
 
