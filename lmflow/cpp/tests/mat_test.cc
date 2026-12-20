@@ -4,6 +4,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace {
@@ -12,6 +13,25 @@ int g_tracked_destructions = 0;
 struct TrackedPacketValue {
   ~TrackedPacketValue() { ++g_tracked_destructions; }
 };
+
+struct ReentrantToPacketState {
+  lmflow::Mat *mat = nullptr;
+  int release_calls = 0;
+  int conversion_failures = 0;
+  std::string error;
+};
+
+void release_reentrant_to_packet(void *user_data) {
+  auto *state = static_cast<ReentrantToPacketState *>(user_data);
+  ++state->release_calls;
+  try {
+    auto packet = state->mat->ToPacket();
+    (void)packet;
+  } catch (const std::runtime_error &error) {
+    ++state->conversion_failures;
+    state->error = error.what();
+  }
+}
 
 void require(bool condition, const char *message) {
   if (!condition)
@@ -156,6 +176,55 @@ int main() {
                 LMFLOW_ERR_INVALID_ARG,
             "null mutable Mat must be rejected");
     lmflow_mat_free(raw);
+
+    unsigned char adopted_bytes[12];
+    for (int i = 0; i < 12; ++i)
+      adopted_bytes[i] = static_cast<unsigned char>(i + 1);
+    LMFlowBuffer adopted{};
+    adopted.data = adopted_bytes;
+    adopted.shape[0] = 2;
+    adopted.shape[1] = 3;
+    adopted.shape[2] = 2;
+    adopted.strides[0] = 6;
+    adopted.strides[1] = 2;
+    adopted.strides[2] = 1;
+    adopted.ndim = 3;
+    adopted.dtype = LMFLOW_DTYPE_U8;
+    adopted.flags = LMFLOW_BUF_FLAG_READONLY;
+    adopted.device = LMFLOW_DEVICE_CPU;
+
+    ReentrantToPacketState reentrant;
+    auto adopted_packet = lmflow::Packet::AdoptBuffer(
+        adopted, release_reentrant_to_packet, &reentrant);
+    auto reentrant_mat = lmflow::Mat::FromPacket(std::move(adopted_packet));
+    reentrant.mat = &reentrant_mat;
+    {
+      auto writable = reentrant_mat.MutableView();
+      require(!writable.readonly(), "adopted Mat must detach on mutation");
+      static_cast<unsigned char *>(writable.data())[0] = 77;
+    }
+    require(reentrant.release_calls == 1,
+            "CoW must release the adopted buffer exactly once");
+    require(reentrant.conversion_failures == 1,
+            "reentrant ToPacket must fail while the Mat is mutating");
+    require(reentrant.error.find("busy with a mutable operation") !=
+                std::string::npos,
+            "reentrant ToPacket must report the busy Mat");
+    require(!reentrant_mat.empty(),
+            "failed reentrant ToPacket must preserve Mat ownership");
+    {
+      auto view = reentrant_mat.View();
+      require(view.data() != adopted_bytes,
+              "Mat must own the detached buffer after CoW");
+      require(static_cast<const unsigned char *>(view.data())[0] == 77,
+              "Mat must remain usable after reentrant ToPacket fails");
+    }
+    LMFlowMat *reentrant_handle = reentrant_mat.release();
+    require(reentrant_handle != nullptr,
+            "Mat must retain a freeable handle after reentrant ToPacket fails");
+    lmflow_mat_free(reentrant_handle);
+    require(reentrant.release_calls == 1,
+            "freeing the detached Mat must not release the old buffer again");
 
     std::cout << "mat_test passed\n";
     return 0;

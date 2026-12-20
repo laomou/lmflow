@@ -208,13 +208,14 @@ public:
     return MutableMatView(buffer);
   }
 
-  /* Forbidden while a MutableMatView for this Mat is live. */
+  /* Forbidden while a MutableMatView for this Mat is live.  On failure this
+   * Mat retains ownership and remains usable. */
   Packet ToPacket() {
     Require();
     LMFlowPacket raw = lmflow_mat_to_packet(handle_);
-    handle_ = nullptr;
     if (!raw.owner)
       mat_detail::ThrowLastError("failed to convert Mat to BUFFER packet");
+    handle_ = nullptr;
     return Packet::Adopt(raw);
   }
 
