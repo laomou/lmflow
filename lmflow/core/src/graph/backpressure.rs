@@ -241,7 +241,15 @@ impl GraphInner {
         observed: u64,
     ) -> bool {
         self.set_blocked_flush(n, sched, kind);
-        if observed != self.blocked_flush_generation.load(Ordering::Acquire) {
+        let input_generation_changed = match sched.blocked_input_generation.take() {
+            Some((consumer, port, generation)) => {
+                self.nodes[consumer].input_ports[port].capacity_generation() != generation
+            }
+            None => false,
+        };
+        if observed != self.blocked_flush_generation.load(Ordering::Acquire)
+            || input_generation_changed
+        {
             self.clear_blocked_flush(n, sched);
             true
         } else {
@@ -318,8 +326,11 @@ impl GraphInner {
         self.scan_blocked_flushes();
     }
 
-    /// Rollback must wake other producers without generating a wakeup that
-    /// would make this producer retry its own failed reservation forever.
+    /// Rollback wakes already-parked producers directly. Producers that have
+    /// observed `Full` but have not parked yet are handled by the per-input
+    /// capacity epoch captured in `NodeSched::blocked_input_generation`; unlike a
+    /// global generation bump, that cannot make the failing producer retry its
+    /// own unchanged input forever.
     pub(super) fn resume_blocked_flushes_after_rollback(&self) {
         self.scan_blocked_flushes();
     }
@@ -473,7 +484,7 @@ impl GraphInner {
             reservations
         };
         if self.shared.is_cancelled() || self.shared.has_error() {
-            self.release_internal_reservations(&reservations);
+            self.release_internal_reservations_after_rollback(&reservations);
             unsafe { node.ctx_slot(slot) }.discard_staging();
             self.resume_blocked_flushes_after_rollback();
             return Ok(true);
@@ -511,7 +522,7 @@ impl GraphInner {
                         self.nodes[n].name, message
                     )));
                     self.notify_activity();
-                    self.release_internal_reservations(&reservations);
+                    self.release_internal_reservations_after_rollback(&reservations);
                     self.resume_blocked_flushes();
                     return Ok(true);
                 }
@@ -572,7 +583,7 @@ impl GraphInner {
                     continue;
                 };
                 if count > capacity {
-                    self.release_internal_reservations(&reservations);
+                    self.release_internal_reservations_after_rollback(&reservations);
                     self.resume_blocked_flushes_after_rollback();
                     return Err(Error::Kernel(format!(
                         "node `{}` emits a batch of {count} packets to edge `{}`, exceeding consumer \
@@ -587,7 +598,16 @@ impl GraphInner {
                     )));
                 }
                 match input.try_reserve(capacity, count) {
-                    ReserveOutcome::Full { queued, reserved } => {
+                    ReserveOutcome::Full {
+                        queued,
+                        reserved,
+                        generation,
+                    } => {
+                        self.nodes[producer]
+                            .sched
+                            .lock()
+                            .expect("scheduler lock poisoned")
+                            .blocked_input_generation = Some((consumer, port, generation));
                         self.mark_input_queue_blocked(InputQueueBlockContext {
                             producer,
                             consumer,
@@ -597,7 +617,7 @@ impl GraphInner {
                             reserved,
                             incoming: count,
                         });
-                        self.release_internal_reservations(&reservations);
+                        self.release_internal_reservations_after_rollback(&reservations);
                         self.resume_blocked_flushes_after_rollback();
                         return Ok(None);
                     }
@@ -619,6 +639,16 @@ impl GraphInner {
         for reservation in reservations {
             self.nodes[reservation.node].input_ports[reservation.port]
                 .release_reservation(reservation.packets);
+        }
+    }
+
+    pub(super) fn release_internal_reservations_after_rollback(
+        &self,
+        reservations: &[InputQueueReservation],
+    ) {
+        for reservation in reservations {
+            self.nodes[reservation.node].input_ports[reservation.port]
+                .release_reservation_after_rollback(reservation.packets);
         }
     }
 
@@ -915,6 +945,121 @@ mod blocked_flush_tests {
                 .front()
                 .and_then(Packet::as_i64);
             assert_eq!(queued, Some(2));
+        }
+    }
+
+    #[test]
+    fn rollback_between_full_observation_and_parking_cannot_be_lost() {
+        register_probe();
+        for kind in [
+            BlockedFlush::Initialize,
+            BlockedFlush::Invocation { slot: 0, ok: true },
+            BlockedFlush::EndRun,
+        ] {
+            let graph = Graph::from_yaml(
+                r#"
+                nodes:
+                  - {name: a, kernel: BlockedFlushProbe, output_ports: [y]}
+                  - {name: b, kernel: BlockedFlushProbe, output_ports: [x]}
+                  - {name: sink_x, kernel: BlockedFlushProbe, input_ports: [x], input_queues: {packets: 2}}
+                  - {name: sink_y, kernel: BlockedFlushProbe, input_ports: [y], input_queues: {packets: 1}}
+                "#,
+            )
+            .unwrap();
+            let inner = &graph.inner;
+            let a = node_id(inner, "a");
+            let b = node_id(inner, "b");
+            let sink_x = node_id(inner, "sink_x");
+            let sink_y = node_id(inner, "sink_y");
+            let ax = edge_id(inner, "x");
+            let ay = edge_id(inner, "y");
+
+            inner.nodes[sink_x].input_ports[0]
+                .enqueue(
+                    &[Packet::from_i64(1).at(Timestamp(1))],
+                    None,
+                    &inner.shared,
+                    None,
+                )
+                .unwrap();
+            inner.nodes[sink_y].input_ports[0]
+                .enqueue(
+                    &[Packet::from_i64(2).at(Timestamp(2))],
+                    None,
+                    &inner.shared,
+                    None,
+                )
+                .unwrap();
+
+            std::thread::scope(|scope| {
+                // Block A after it reserves X but before it observes Y as Full. This
+                // forces the exact rollback interleaving without timing-dependent sleeps.
+                let y_queue = inner.nodes[sink_y].input_ports[0].queue.lock().unwrap();
+                let a_thread = scope.spawn(|| {
+                    inner
+                        .reserve_internal_capacity(a, &[(ax, 1), (ay, 1)])
+                        .unwrap()
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while inner.nodes[sink_x].input_ports[0].reserved() == 0 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "producer did not reserve the earlier edge"
+                    );
+                    std::thread::yield_now();
+                }
+
+                stage_one(inner, b, 0, 3);
+                let observed = inner.blocked_flush_generation.load(Ordering::Acquire);
+                assert!(!inner.flush_staging(b, 0).unwrap());
+
+                // A now observes Y as Full and rolls back X after B observed Full on X
+                // but before B publishes its blocked marker.
+                drop(y_queue);
+                assert!(a_thread.join().unwrap().is_none());
+                assert_eq!(inner.nodes[sink_x].input_ports[0].reserved(), 0);
+
+                // A's own failed port did not gain capacity, so it must park rather than
+                // recursively retrying the reservation that just failed.
+                let (retry, blocked) = {
+                    let mut sched = inner.nodes[a].sched.lock().unwrap();
+                    sched.flushing = true;
+                    let retry = inner.park_blocked_flush(a, &mut sched, kind, observed);
+                    let blocked = sched.blocked_flush.is_some();
+                    inner.clear_blocked_flush(a, &mut sched);
+                    sched.flushing = false;
+                    (retry, blocked)
+                };
+                assert!(!retry);
+                assert!(blocked);
+
+                // B observed X before the rollback. No dequeue or unrelated resume occurs;
+                // the per-input epoch alone must make its raced park retry immediately.
+                let (retry, blocked, flushing) = {
+                    let mut sched = inner.nodes[b].sched.lock().unwrap();
+                    sched.flushing = true;
+                    let retry = inner.park_blocked_flush(b, &mut sched, kind, observed);
+                    let blocked = sched.blocked_flush.is_some();
+                    let flushing = sched.flushing;
+                    if !retry {
+                        inner.clear_blocked_flush(b, &mut sched);
+                        sched.flushing = false;
+                    }
+                    (retry, blocked, flushing)
+                };
+                assert!(retry);
+                assert!(!blocked);
+                assert!(flushing);
+                assert!(inner.flush_staging(b, 0).unwrap());
+                assert_eq!(inner.nodes[sink_x].input_ports[0].queue_len(), 2);
+                let queued = inner.nodes[sink_x].input_ports[0]
+                    .queue
+                    .lock()
+                    .unwrap()
+                    .back()
+                    .and_then(Packet::as_i64);
+                assert_eq!(queued, Some(3));
+            });
         }
     }
 }
