@@ -95,7 +95,8 @@ if(LMFLOW_BUILD_OPENCL_ADAPTER AND LMFLOW_BUILD_TESTS
       "LINKER:--wrap=clFinish"
       "LINKER:--wrap=clReleaseEvent"
       "LINKER:--wrap=clEnqueueMapBuffer"
-      "LINKER:--wrap=clEnqueueUnmapMemObject")
+      "LINKER:--wrap=clEnqueueUnmapMemObject"
+      "LINKER:--wrap=pthread_mutex_lock")
     add_test(NAME lmflow_opencl_failure_test COMMAND lmflow_opencl_failure_test)
   endif()
 

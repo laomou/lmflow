@@ -169,7 +169,8 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
       "LINKER:--wrap=vkBeginCommandBuffer"
       "LINKER:--wrap=vkEndCommandBuffer"
       "LINKER:--wrap=vkQueueSubmit"
-      "LINKER:--wrap=vkWaitSemaphores")
+      "LINKER:--wrap=vkWaitSemaphores"
+      "LINKER:--wrap=pthread_mutex_lock")
     add_test(NAME lmflow_vulkan_exception_test COMMAND lmflow_vulkan_exception_test)
     set_tests_properties(lmflow_vulkan_exception_test PROPERTIES SKIP_RETURN_CODE 77)
 

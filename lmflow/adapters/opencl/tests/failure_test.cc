@@ -3,6 +3,7 @@
 #include <lmflow/opencl.hpp>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -14,6 +15,7 @@
 #include <iostream>
 #include <mutex>
 #include <new>
+#include <pthread.h>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -81,6 +83,14 @@ std::condition_variable g_enqueue_gate_cv;
 bool g_enqueue_gate_enabled = false;
 bool g_enqueue_gate_entered = false;
 bool g_enqueue_gate_released = false;
+
+std::mutex g_dispatch_lock_gate_mutex;
+std::condition_variable g_dispatch_lock_gate_cv;
+std::atomic<bool> g_dispatch_lock_gate_enabled{false};
+thread_local bool g_dispatch_lock_gate_active = false;
+std::atomic<pthread_mutex_t *> g_dispatch_lock_target{nullptr};
+bool g_dispatch_lock_gate_entered = false;
+bool g_dispatch_lock_gate_released = false;
 
 void ArmNextAllocation() { g.fail_next_allocation = 1; }
 
@@ -352,49 +362,74 @@ void TestKernelCacheEnqueueClearCriticalSection() {
                                          [] { return g_enqueue_gate_entered; });
   }
 
-  std::promise<void> clear_started;
-  auto clear_started_future = clear_started.get_future();
-  std::promise<void> clear_done;
-  auto clear_future = clear_done.get_future();
-  std::thread clear_thread([&] {
-    clear_started.set_value();
-    try {
-      static_cast<void>(context->ClearKernelCache());
-    } catch (...) {
-      clear_error = std::current_exception();
-    }
-    clear_done.set_value();
-  });
+  pthread_mutex_t *dispatch_mutex = context->enqueue_mutex().native_handle();
+  bool dispatch_was_locked = false;
+  bool dispatch_lock_entered = false;
+  std::thread clear_thread;
 
-  const auto clear_started_status =
-      clear_started_future.wait_for(std::chrono::seconds(5));
+  if (entered) {
+    const int trylock_result = ::pthread_mutex_trylock(dispatch_mutex);
+    dispatch_was_locked = trylock_result == EBUSY;
+    if (trylock_result == 0)
+      ::pthread_mutex_unlock(dispatch_mutex);
+
+    {
+      std::lock_guard<std::mutex> guard(g_dispatch_lock_gate_mutex);
+      g_dispatch_lock_gate_entered = false;
+      g_dispatch_lock_gate_released = false;
+    }
+    g_dispatch_lock_target.store(dispatch_mutex, std::memory_order_release);
+    g_dispatch_lock_gate_enabled.store(true, std::memory_order_release);
+
+    clear_thread = std::thread([&] {
+      g_dispatch_lock_gate_active = true;
+      try {
+        static_cast<void>(context->ClearKernelCache());
+      } catch (...) {
+        clear_error = std::current_exception();
+      }
+      g_dispatch_lock_gate_active = false;
+    });
+
+    {
+      std::unique_lock<std::mutex> lock(g_dispatch_lock_gate_mutex);
+      dispatch_lock_entered =
+          g_dispatch_lock_gate_cv.wait_for(lock, std::chrono::seconds(5),
+                                           [] { return g_dispatch_lock_gate_entered; });
+    }
+  }
 
   // Enqueue is blocked inside clEnqueueNDRangeKernel while holding
-  // enqueue_mutex_. Clear must not be able to finish in that state.
-  const auto clear_status =
-      clear_future.wait_for(std::chrono::milliseconds(1000));
-
+  // enqueue_mutex_. Clear is held at its real pthread_mutex_lock call for that
+  // mutex. Release Enqueue first, then allow Clear to acquire the mutex.
   {
     std::lock_guard<std::mutex> guard(g_enqueue_gate_mutex);
     g_enqueue_gate_released = true;
   }
   g_enqueue_gate_cv.notify_all();
   enqueue_thread.join();
-  clear_thread.join();
+  if (clear_thread.joinable()) {
+    {
+      std::lock_guard<std::mutex> guard(g_dispatch_lock_gate_mutex);
+      g_dispatch_lock_gate_released = true;
+    }
+    g_dispatch_lock_gate_cv.notify_all();
+    clear_thread.join();
+  }
   {
     std::lock_guard<std::mutex> guard(g_enqueue_gate_mutex);
     g_enqueue_gate_enabled = false;
   }
+  g_dispatch_lock_gate_enabled.store(false, std::memory_order_release);
+  g_dispatch_lock_target.store(nullptr, std::memory_order_release);
 
   CHECK(entered);
-  CHECK(clear_started_status == std::future_status::ready);
-  CHECK(clear_status == std::future_status::timeout);
+  CHECK(dispatch_was_locked);
+  CHECK(dispatch_lock_entered);
   if (enqueue_error)
     std::rethrow_exception(enqueue_error);
   if (clear_error)
     std::rethrow_exception(clear_error);
-  CHECK(clear_future.wait_for(std::chrono::seconds(0)) ==
-        std::future_status::ready);
 
   auto output = lmflow::ocl::Enqueue(input, lmflow::ocl::DispatchSpec{}, source,
                                      entry, [](cl_kernel) {});
@@ -446,6 +481,22 @@ void operator delete[](void *memory, std::size_t) noexcept {
 }
 
 extern "C" {
+
+extern int __real_pthread_mutex_lock(pthread_mutex_t *mutex);
+
+int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex) {
+  // Gate only the Clear thread. Enqueue output destruction may lock the same
+  // dispatch mutex after submission and must remain free to finish.
+  if (g_dispatch_lock_gate_active &&
+      g_dispatch_lock_gate_enabled.load(std::memory_order_acquire) &&
+      mutex == g_dispatch_lock_target.load(std::memory_order_acquire)) {
+    std::unique_lock<std::mutex> lock(g_dispatch_lock_gate_mutex);
+    g_dispatch_lock_gate_entered = true;
+    g_dispatch_lock_gate_cv.notify_all();
+    g_dispatch_lock_gate_cv.wait(lock, [] { return g_dispatch_lock_gate_released; });
+  }
+  return __real_pthread_mutex_lock(mutex);
+}
 
 cl_int CL_API_CALL __wrap_clGetPlatformIDs(cl_uint num_entries,
                                            cl_platform_id *platforms,
