@@ -18,15 +18,27 @@ fi
 ffmpeg_lib_dir=$(realpath "$1")
 allocator_test=$(realpath "$2")
 allocator_dso=$(realpath "$3")
-cache_dir=$(mktemp -d /tmp/lmflow-ffmpeg-loader-cache-XXXXXX)
-conf_file=/etc/ld.so.conf.d/lmflow-ffmpeg-loader-cache-test.conf
+cache_dir=
+conf_file=
 
 cleanup() {
-  rm -f "${conf_file}"
-  rm -rf "${cache_dir}"
-  ldconfig
+  if [[ -n ${conf_file} ]]; then
+    rm -f -- "${conf_file}"
+  fi
+  if [[ -n ${cache_dir} ]]; then
+    rm -rf -- "${cache_dir}"
+  fi
+  if [[ -n ${conf_file} ]]; then
+    ldconfig
+  fi
 }
 trap cleanup EXIT
+
+cache_dir=$(mktemp -d /tmp/lmflow-ffmpeg-loader-cache-XXXXXX)
+# mktemp creates the file atomically, so concurrent runs and pre-existing system
+# configuration cannot be overwritten or removed by this test.
+conf_file=$(mktemp --suffix=.conf \
+  /etc/ld.so.conf.d/lmflow-ffmpeg-loader-cache-test-XXXXXX)
 
 shopt -s nullglob
 library_names=(libavutil libswresample libswscale libavcodec libavformat libavdevice)
