@@ -1025,4 +1025,57 @@ mod tests {
         assert!(lookup(existing_name).is_some());
         assert!(crate::packet::type_descriptor(staged_type_id).is_none());
     }
+
+    #[test]
+    fn plugin_batch_impossible_layout_publishes_neither_registry() {
+        let kernel_name = "__plugin_batch_invalid_layout_test__";
+        let valid_type_name = "lmflow.test.PluginBatchInvalidLayoutValid";
+        let invalid_type_name = "lmflow.test.PluginBatchInvalidLayoutInvalid";
+        let valid_type_id = crate::packet::fnv1a_type_id(valid_type_name);
+        let invalid_type_id = crate::packet::fnv1a_type_id(invalid_type_name);
+
+        // SAFETY: the vtable contains only a static callback and the factory is null.
+        let register_batch = |invalid_size| unsafe {
+            register_plugin_batch(
+                vec![(
+                    kernel_name.to_string(),
+                    batch_test_vtable(),
+                    std::ptr::null_mut(),
+                    KernelLanguage::Cpp,
+                )],
+                vec![
+                    (valid_type_id, valid_type_name.to_string(), 8, 8),
+                    (
+                        invalid_type_id,
+                        invalid_type_name.to_string(),
+                        invalid_size,
+                        8,
+                    ),
+                ],
+            )
+        };
+
+        let error = register_batch(9).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(invalid_type_name), "{message}");
+        assert!(message.contains("size=9"), "{message}");
+        assert!(message.contains("align=8"), "{message}");
+        assert!(message.contains("multiple of alignment"), "{message}");
+        assert!(crate::packet::type_descriptor(valid_type_id).is_none());
+        assert!(crate::packet::type_descriptor(invalid_type_id).is_none());
+        assert!(lookup(kernel_name).is_none());
+
+        register_batch(16).unwrap();
+        assert_eq!(
+            crate::packet::type_descriptor(valid_type_id).unwrap().size,
+            8
+        );
+        assert_eq!(
+            crate::packet::type_descriptor(invalid_type_id)
+                .unwrap()
+                .size,
+            16
+        );
+        assert!(lookup(kernel_name).is_some());
+    }
 }

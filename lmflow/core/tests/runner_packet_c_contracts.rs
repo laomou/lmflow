@@ -71,6 +71,12 @@ fn native_c_set_next_bound_rejects_sentinels_and_staged_data_regression() {
 }
 
 #[test]
+fn native_c_type_descriptors_reject_impossible_layout_atomically() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(unsafe { fixture::type_layout_validation_test() }, 0);
+}
+
+#[test]
 fn native_c_shutdown_follows_initialize_attempt_exactly_once() {
     let _guard = FIXTURE_LOCK.lock().unwrap();
     assert_eq!(unsafe { fixture::runner_lifecycle_test() }, 0);

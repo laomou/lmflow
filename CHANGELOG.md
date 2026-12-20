@@ -29,6 +29,10 @@ to each GitHub Release.
 
 ### Fixed
 
+- **Custom type object layouts.** Individual and plugin-batch type descriptor registration now reject
+  sizes that are not a multiple of their alignment, in addition to the existing nonzero-size and
+  power-of-two-alignment checks. Diagnostics identify the type, size, and alignment; failed batches
+  publish neither type descriptors nor kernels.
 - **Embedded-NUL diagnostics.** Rust-originated diagnostic text now escapes each embedded NUL as the
   visible two-character sequence `\0` instead of truncating it or substituting an empty C string.
   The shared policy covers EndRun errors, Graph/KernelRunner termination getters,
