@@ -42,7 +42,9 @@ to each GitHub Release.
   builds also reject an advancing bound behind previously emitted data, while duplicate/non-advancing
   bounds retain their ignore behavior and `Done` is published only by actual edge closure.
 - **Packet and KernelRunner C contract hardening.** Null packet accessor/CoW outputs are rejected before
-  mutation; CoW detaches the handle before adopted-buffer release callbacks so they may reenter safely;
+  mutation, and `lmflow_packet_as_buffer` reports empty or non-BUFFER packets through `lmflow_last_error`
+  without modifying the output descriptor; CoW detaches the handle before adopted-buffer release
+  callbacks so they may reenter safely;
   structurally empty ownerless packets clone with their timestamp. KernelRunner validates Process arity
   and stream timestamps before callbacks, tracks Initialize attempts for exactly-once Shutdown, clears
   pending inputs on explicit Shutdown, rejects late packet/options mutations with `State`, preserves side

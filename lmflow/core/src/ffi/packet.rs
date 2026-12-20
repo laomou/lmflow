@@ -941,14 +941,17 @@ pub unsafe extern "C" fn lmflow_packet_as_buffer(
             return false;
         }
         if pkt.is_null() {
+            last_error::set("lmflow_packet_as_buffer: pkt is null");
             return false;
         }
         let packet = &*pkt;
         if packet.owner.is_null() {
+            last_error::set("lmflow_packet_as_buffer: packet is empty");
             return false;
         }
         let payload = (*(packet.owner as *const PacketBody)).payload.as_ref();
         let Some(view) = payload.buffer_view() else {
+            last_error::set("lmflow_packet_as_buffer: packet payload is not a BUFFER");
             return false;
         };
         fill_buffer_view(out, view);
