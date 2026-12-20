@@ -604,7 +604,7 @@ mod tests {
                     rollback_type_id,
                     rollback_type.to_str().unwrap().into(),
                     8,
-                    8
+                    8,
                 )],
             )
         }
