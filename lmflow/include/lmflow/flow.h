@@ -157,7 +157,8 @@ const char* lmflow_packet_metadata_key_at(const LMFlowPacket* pkt, size_t index)
  *  MSVC 不同),需要跨工具链互通时用 LMFLOW_DECLARE_TYPE_NAME 显式指定稳定名。
  *
  *  自定义类型必须注册完整描述符。type_id 必须等于稳定名经 lmflow_type_id() 计算的值；
- *  同一 id/name 的冲突声明会失败。 */
+ *  size 必须非零,align 必须是非零的 2 的幂,且 size 必须是 align 的整数倍(完整 C/C++
+ *  对象布局的必要条件)。同一 id/name 的冲突声明也会失败。 */
 uint64_t lmflow_type_id(const char* stable_name); /* 失败返回 0，并设置 lmflow_last_error */
 LMFlowStatus lmflow_register_type_descriptor(
     uint64_t type_id, const char* name, size_t size, size_t align);

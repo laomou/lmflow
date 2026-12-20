@@ -1273,6 +1273,70 @@ void lmflow_c_fixture_failure_events(int64_t *out, size_t capacity, size_t *coun
   *count = n;
 }
 
+static int check_layout_error(const char *name, size_t size, size_t align) {
+  const char *error = lmflow_last_error();
+  char expected[64];
+  if (error == NULL) return 1;
+  snprintf(expected, sizeof(expected), "size=%zu", size);
+  if (strstr(error, name) == NULL || strstr(error, expected) == NULL) return 1;
+  snprintf(expected, sizeof(expected), "align=%zu", align);
+  if (strstr(error, expected) == NULL) return 1;
+  return strstr(error, "multiple of alignment") == NULL;
+}
+
+static LMFlowStatus layout_test_process(void *self, LMFlowContext *ctx) {
+  (void)self;
+  (void)ctx;
+  return LMFLOW_OK;
+}
+
+int lmflow_c_fixture_type_layout_validation_test(void) {
+  const char *single_names[2] = {
+      "lmflow.test.CImpossibleLayoutNine", "lmflow.test.CImpossibleLayoutOne"};
+  const size_t single_sizes[2] = {9, 1};
+  LMFlowKernelVTable table = {
+      NULL, NULL, NULL, NULL, layout_test_process, NULL, NULL, NULL};
+  LMFlowKernelRegistration kernel = {
+      "__c_plugin_invalid_layout_test__", &table, NULL, LMFLOW_KERNEL_LANGUAGE_C};
+  const char *valid_name = "lmflow.test.CPluginBatchLayoutValid";
+  const char *invalid_name = "lmflow.test.CPluginBatchLayoutInvalid";
+  uint64_t valid_id = lmflow_type_id(valid_name);
+  uint64_t invalid_id = lmflow_type_id(invalid_name);
+  LMFlowTypeRegistration types[2] = {
+      {valid_id, valid_name, 8, 8}, {invalid_id, invalid_name, 9, 8}};
+
+  if (valid_id < 16 || invalid_id < 16) return 1;
+  for (size_t i = 0; i < 2; ++i) {
+    uint64_t id = lmflow_type_id(single_names[i]);
+    if (id < 16) return 1;
+    if (lmflow_register_type_descriptor(id, single_names[i], single_sizes[i], 8) !=
+        LMFLOW_ERR_INVALID_ARG) return 1;
+    if (check_layout_error(single_names[i], single_sizes[i], 8) != 0) return 1;
+    if (lmflow_type_size(id) != 0 || lmflow_type_align(id) != 0) return 1;
+    if (lmflow_register_type_descriptor(id, single_names[i], 16, 8) != LMFLOW_OK) return 1;
+    if (lmflow_type_size(id) != 16 || lmflow_type_align(id) != 8) return 1;
+  }
+
+  if (lmflow_register_plugin_batch(&kernel, 1, types, 2) != LMFLOW_ERR_INVALID_ARG) return 1;
+  if (check_layout_error(invalid_name, 9, 8) != 0) return 1;
+  if (lmflow_type_size(valid_id) != 0 || lmflow_type_align(valid_id) != 0 ||
+      lmflow_type_size(invalid_id) != 0 || lmflow_type_align(invalid_id) != 0) return 1;
+  LMFlowKernelRunner *runner = lmflow_kernel_runner_new(kernel.name, 0, 0);
+  if (runner != NULL) {
+    lmflow_kernel_runner_free(runner);
+    return 1;
+  }
+
+  types[1].size = 16;
+  if (lmflow_register_plugin_batch(&kernel, 1, types, 2) != LMFLOW_OK) return 1;
+  if (lmflow_type_size(valid_id) != 8 || lmflow_type_align(valid_id) != 8 ||
+      lmflow_type_size(invalid_id) != 16 || lmflow_type_align(invalid_id) != 8) return 1;
+  runner = lmflow_kernel_runner_new(kernel.name, 0, 0);
+  if (runner == NULL) return 1;
+  lmflow_kernel_runner_free(runner);
+  return 0;
+}
+
 uint32_t lmflow_c_fixture_table_size(void) { return (uint32_t)sizeof(LMFlowKernelVTable); }
 uint32_t lmflow_c_fixture_registration_size(void) { return (uint32_t)sizeof(LMFlowKernelRegistration); }
 uint32_t lmflow_c_fixture_api_size(void) { return (uint32_t)sizeof(LMFlowKernelPluginApi); }

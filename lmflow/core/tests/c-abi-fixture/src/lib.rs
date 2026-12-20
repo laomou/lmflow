@@ -19,6 +19,7 @@ unsafe extern "C" {
     pub fn lmflow_c_fixture_runner_timestamp_test() -> c_int;
     pub fn lmflow_c_fixture_runner_bound_test() -> c_int;
     pub fn lmflow_c_fixture_runner_lifecycle_test() -> c_int;
+    pub fn lmflow_c_fixture_type_layout_validation_test() -> c_int;
     pub fn lmflow_c_fixture_process_timestamps(call: *mut i64, input: *mut i64);
     pub fn lmflow_c_fixture_lifecycle_counts(
         initializes: *mut c_int,
@@ -122,6 +123,10 @@ pub unsafe fn runner_bound_test() -> c_int {
 
 pub unsafe fn runner_lifecycle_test() -> c_int {
     unsafe { lmflow_c_fixture_runner_lifecycle_test() }
+}
+
+pub unsafe fn type_layout_validation_test() -> c_int {
+    unsafe { lmflow_c_fixture_type_layout_validation_test() }
 }
 
 pub unsafe fn table_size() -> c_uint {

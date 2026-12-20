@@ -981,7 +981,9 @@ LMFLOW_DECLARE_TYPE_NAME(MyDetection, "myproj.MyDetection");
 ```
 
 Every custom type is registered as one complete descriptor: stable name, size, and alignment.
-The numeric id is not an independent choice; it must equal `lmflow_type_id(stable_name)`.
+The size must be nonzero, the alignment must be a nonzero power of two, and the size must be a
+multiple of the alignment, as required for a complete C/C++ object layout. The numeric id is not an
+independent choice; it must equal `lmflow_type_id(stable_name)`.
 `Packet::Make<T>`, `Contract::InputSet<T>`, and `Contract::OutputSet<T>` perform this registration
 automatically. Plain C hosts register explicitly:
 

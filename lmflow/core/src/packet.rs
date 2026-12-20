@@ -165,7 +165,21 @@ struct TypeRegistry {
 static TYPE_REGISTRY: std::sync::LazyLock<std::sync::Mutex<TypeRegistry>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(TypeRegistry::default()));
 
+fn validate_type_layout(name: &str, size: usize, align: usize) -> Result<()> {
+    if size == 0 || align == 0 || !align.is_power_of_two() || !size.is_multiple_of(align) {
+        return Err(Error::InvalidArg(format!(
+            "custom type `{name}` has invalid layout: size={size}, align={align}; \
+             size must be nonzero, alignment must be a nonzero power of two, and \
+             size must be a multiple of alignment"
+        )));
+    }
+    Ok(())
+}
+
 /// Strictly register a custom type's stable name and ABI layout.
+///
+/// `size` must be nonzero, `align` must be a nonzero power of two, and `size` must be a multiple
+/// of `align`, as required for a complete C/C++ object layout.
 ///
 /// Re-registering the exact same descriptor is idempotent. Reusing an id or name for a different
 /// layout is rejected so a hash collision or inconsistent declaration cannot silently pass the
@@ -181,11 +195,7 @@ pub fn register_type_descriptor(id: u64, name: &str, size: usize, align: usize) 
             "custom type name must not be empty".into(),
         ));
     }
-    if size == 0 || align == 0 || !align.is_power_of_two() {
-        return Err(Error::InvalidArg(format!(
-            "custom type `{name}` has invalid layout: size={size}, align={align}"
-        )));
-    }
+    validate_type_layout(name, size, align)?;
     let expected_id = fnv1a_type_id(name);
     if id != expected_id {
         return Err(Error::InvalidArg(format!(
@@ -244,17 +254,13 @@ where
                 "custom type id {id} is reserved; custom ids must be >= 16"
             )));
         }
-        if descriptor.name.is_empty()
-            || descriptor.size == 0
-            || descriptor.align == 0
-            || !descriptor.align.is_power_of_two()
-            || fnv1a_type_id(&descriptor.name) != *id
-        {
+        if descriptor.name.is_empty() || fnv1a_type_id(&descriptor.name) != *id {
             return Err(Error::InvalidArg(format!(
                 "custom type `{}` has an invalid identity or layout",
                 descriptor.name
             )));
         }
+        validate_type_layout(&descriptor.name, descriptor.size, descriptor.align)?;
         if let Some(previous_id) = staged_by_name.insert(descriptor.name.clone(), *id) {
             if previous_id != *id {
                 return Err(Error::InvalidArg(format!(
@@ -1898,6 +1904,26 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains(name), "{message}");
         assert!(message.contains(&expected.to_string()), "{message}");
+    }
+
+    #[test]
+    fn strict_type_registration_rejects_impossible_object_layout() {
+        for (name, size) in [
+            ("lmflow.test.ImpossibleLayoutNine", 9),
+            ("lmflow.test.ImpossibleLayoutOne", 1),
+        ] {
+            let id = fnv1a_type_id(name);
+            let error = register_type_descriptor(id, name, size, 8).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(name), "{message}");
+            assert!(message.contains(&format!("size={size}")), "{message}");
+            assert!(message.contains("align=8"), "{message}");
+            assert!(message.contains("multiple of alignment"), "{message}");
+            assert!(type_descriptor(id).is_none());
+
+            register_type_descriptor(id, name, 16, 8).unwrap();
+            assert_eq!(type_descriptor(id).unwrap().size, 16);
+        }
     }
 
     #[test]
