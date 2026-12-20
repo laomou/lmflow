@@ -359,6 +359,28 @@ LMFlowStatus lmflow_c_fixture_packet_accessor_null_test(void) {
   CHECK(!lmflow_packet_as_bytes(&packet, &data, NULL));
   CHECK(data == (const void *)1 && last_error_contains("non-null"));
 
+  LMFlowBuffer buffer;
+  memset(&buffer, 0, sizeof(buffer));
+  buffer.data = (void *)0x1234;
+  const int64_t shape[LMFLOW_MAX_DIMS] = {3, 5, 7, 11, 13, 17, 19, 23};
+  const int64_t strides[LMFLOW_MAX_DIMS] = {2, 3, 5, 7, 11, 13, 17, 19};
+  memcpy(buffer.shape, shape, sizeof(shape));
+  memcpy(buffer.strides, strides, sizeof(strides));
+  buffer.ndim = LMFLOW_MAX_DIMS;
+  buffer.dtype = LMFLOW_DTYPE_F32;
+  buffer.flags = 0xabcd;
+  buffer.device = 9;
+  buffer.reserved[0] = 29;
+  buffer.reserved[1] = 31;
+  LMFlowBuffer original = buffer;
+
+  CHECK(!lmflow_packet_as_buffer(NULL, &buffer));
+  CHECK(last_error_contains("lmflow_packet_as_buffer: pkt is null"));
+  CHECK(memcmp(&buffer, &original, sizeof(buffer)) == 0);
+  CHECK(!lmflow_packet_as_buffer(&packet, NULL));
+  CHECK(last_error_contains("lmflow_packet_as_buffer: out is null"));
+  CHECK(memcmp(&buffer, &original, sizeof(buffer)) == 0);
+
   CHECK(!lmflow_packet_as_i64(NULL, &integer));
   CHECK(integer == 77 && last_error_contains("pkt is null"));
   CHECK(!lmflow_packet_as_i64(&packet, NULL));

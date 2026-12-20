@@ -941,6 +941,7 @@ pub unsafe extern "C" fn lmflow_packet_as_buffer(
             return false;
         }
         if pkt.is_null() {
+            last_error::set("lmflow_packet_as_buffer: pkt is null");
             return false;
         }
         let packet = &*pkt;

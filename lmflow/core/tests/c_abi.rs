@@ -1705,6 +1705,32 @@ fn buffer_alloc_view_and_cow() {
 }
 
 #[test]
+fn as_buffer_rejects_null_packet_without_mutating_output() {
+    let mut out = LMFlowBuffer {
+        data: 0x1234 as *mut c_void,
+        shape: [3, 5, 7, 11, 13, 17, 19, 23],
+        strides: [2, 3, 5, 7, 11, 13, 17, 19],
+        ndim: 8,
+        dtype: 7,
+        flags: 0xabcd,
+        device: 9,
+        reserved: [29, 31],
+    };
+    let original = out;
+
+    assert!(!unsafe { lmflow_packet_as_buffer(std::ptr::null(), &mut out) });
+    assert!(unsafe { last_error() }.contains("lmflow_packet_as_buffer: pkt is null"));
+    assert_eq!(out.data, original.data);
+    assert_eq!(out.shape, original.shape);
+    assert_eq!(out.strides, original.strides);
+    assert_eq!(out.ndim, original.ndim);
+    assert_eq!(out.dtype, original.dtype);
+    assert_eq!(out.flags, original.flags);
+    assert_eq!(out.device, original.device);
+    assert_eq!(out.reserved, original.reserved);
+}
+
+#[test]
 fn buffer_view_apis_reject_null_output_without_mutating_packet() {
     unsafe {
         let shape = [2i64, 3];
