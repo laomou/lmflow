@@ -425,8 +425,9 @@ typedef struct {
  *
  * create/get_contract/initialize/begin_run/process/shutdown 的 Context 仅在回调期间有效。
  * factory 是进程生命周期存储。end_run 接收不可变 kind(0 正常,1 错误,2 取消)以及 kind 1
- * 时借用的 NUL 结尾 UTF-8 错误文本,其余情况 error 为 NULL;文本仅在回调期间有效。异常或
- * panic 不得穿越 C 边界。回调不得销毁自身的 Graph 或 KernelRunner。 */
+ * 时借用的 NUL 结尾 UTF-8 错误文本,其余情况 error 为 NULL;文本仅在回调期间有效。
+ * kind 1 的文本若含内嵌 NUL,会在 C ABI 边界转义为可见的两字符 \0。
+ * 异常或 panic 不得穿越 C 边界。回调不得销毁自身的 Graph 或 KernelRunner。 */
 
 /* 注册算子。同名重复注册返回 LMFLOW_ERR_INVALID_ARG。
  * 生命周期:引擎在本调用内**按值拷贝** *vt 的内容,返回后不再引用该指针 ——

@@ -83,12 +83,17 @@ unsafe fn register_kernel_impl(
         if vt.is_null() {
             return fail(Error::InvalidArg(format!("kernel `{n}` vtable is null")));
         }
-        to_status(crate::kernel::register_kernel(
-            n,
-            convert(*vt),
-            factory,
-            language,
-        ))
+        // SAFETY: the public C entry point requires vt to point to a valid table for this call;
+        // register_kernel_impl checked it is non-null. Callback code and factory storage are
+        // retained by the C caller/plugin contract for the registration lifetime.
+        unsafe {
+            to_status(crate::kernel::register_kernel(
+                n,
+                convert(*vt),
+                factory,
+                language,
+            ))
+        }
     })
 }
 
@@ -140,7 +145,19 @@ fn convert(v: LMFlowKernelVTable) -> crate::kernel::KernelVTable {
 ///
 /// Rust host wrapper for converting the public C vtable layout before atomic publication.
 /// C callers use lmflow_register_plugin_batch; both paths share the same core transaction.
-pub fn register_plugin_batch(
+///
+/// # Safety
+/// Every kernel entry must satisfy the callback-code, factory, instance-ownership, ABI and
+/// concurrency requirements of [`crate::kernel::register_kernel`]. The vtable values and strings
+/// are copied, but callback code and factory storage must outlive use of the registration.
+///
+/// ```compile_fail,E0133
+/// use lmflow::ffi::register_plugin_batch;
+/// # fn main() {
+/// register_plugin_batch(Vec::new(), Vec::new());
+/// # }
+/// ```
+pub unsafe fn register_plugin_batch(
     kernels: Vec<(String, LMFlowKernelVTable, *mut c_void, u32)>,
     types: Vec<(u64, String, usize, usize)>,
 ) -> crate::status::Result<()> {
@@ -160,7 +177,9 @@ pub fn register_plugin_batch(
         };
         converted.push((name, convert(vtable), factory, language));
     }
-    crate::kernel::register_plugin_batch(converted, types)
+    // SAFETY: this unsafe wrapper's caller guarantees the same callback/factory lifetime and
+    // instance contracts required by the core raw registration API.
+    unsafe { crate::kernel::register_plugin_batch(converted, types) }
 }
 
 /// One kernel registration entry used by the host-side plugin batch API.
@@ -244,7 +263,9 @@ pub unsafe extern "C" fn lmflow_register_plugin_batch(
             staged_types.push((entry.type_id, name.to_string(), entry.size, entry.align));
         }
 
-        to_status(register_plugin_batch(staged_kernels, staged_types))
+        // SAFETY: the C entry point borrows valid registration arrays for this call; callback
+        // code and factory storage must remain valid for the registration lifetime.
+        unsafe { to_status(register_plugin_batch(staged_kernels, staged_types)) }
     })
 }
 

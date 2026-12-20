@@ -422,5 +422,8 @@ pub fn register_kernel<T: Kernel + Send>(name: &str) -> Result<()> {
         shutdown: Some(tramp_shutdown::<T>),
         destroy: Some(tramp_destroy::<T>),
     };
-    crate::kernel::register_kernel(name, vt, std::ptr::null_mut(), KernelLanguage::Rust)
+    // SAFETY: the trampolines are static C-ABI callbacks with panic guards, the factory is null,
+    // and T is 'static + Send. Graph construction rejects max_in_flight > 1 for this adapter, so
+    // its &mut self callbacks are serialized.
+    unsafe { crate::kernel::register_kernel(name, vt, std::ptr::null_mut(), KernelLanguage::Rust) }
 }

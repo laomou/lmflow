@@ -426,8 +426,10 @@ pub fn load_kernel_plugins() -> Result<PluginLibraries, String> {
     }
 
     let staging = staging_guard.finish();
-    lmflow::ffi::register_plugin_batch(staging.kernels, staging.types)
-        .map_err(|error| format!("failed to publish plugin registration batch: {error}"))?;
+    // SAFETY: every staged vtable/factory came from a plugin DSO retained by PluginManager for
+    // process lifetime, and the plugin ABI requires its callbacks and factory storage to stay valid.
+    let staged = unsafe { lmflow::ffi::register_plugin_batch(staging.kernels, staging.types) };
+    staged.map_err(|error| format!("failed to publish plugin registration batch: {error}"))?;
     Ok(PluginLibraries)
 }
 
@@ -581,7 +583,9 @@ mod tests {
         assert_eq!(staged.kernels.len(), 2);
         assert_eq!(staged.types.len(), 1);
 
-        lmflow::ffi::register_plugin_batch(staged.kernels.clone(), staged.types.clone()).unwrap();
+        // SAFETY: the test vtable contains only a static callback and a null factory.
+        unsafe { lmflow::ffi::register_plugin_batch(staged.kernels.clone(), staged.types.clone()) }
+            .unwrap();
         assert!(lookup(first.to_str().unwrap()).is_some());
         assert!(lookup(second.to_str().unwrap()).is_some());
         assert!(type_descriptor(type_id).is_some());
@@ -589,18 +593,21 @@ mod tests {
         let rollback_new = CString::new("__cli_atomic_rollback_new__").unwrap();
         let rollback_type = CString::new("lmflow.test.CliRollbackBatch").unwrap();
         let rollback_type_id = lmflow::packet::fnv1a_type_id(rollback_type.to_str().unwrap());
-        assert!(lmflow::ffi::register_plugin_batch(
-            vec![
-                (rollback_new.to_str().unwrap().into(), vtable, null_mut(), 4),
-                (first.to_str().unwrap().into(), vtable, null_mut(), 4),
-            ],
-            vec![(
-                rollback_type_id,
-                rollback_type.to_str().unwrap().into(),
-                8,
-                8
-            )],
-        )
+        // SAFETY: both entries use the same static callback and a null factory.
+        assert!(unsafe {
+            lmflow::ffi::register_plugin_batch(
+                vec![
+                    (rollback_new.to_str().unwrap().into(), vtable, null_mut(), 4),
+                    (first.to_str().unwrap().into(), vtable, null_mut(), 4),
+                ],
+                vec![(
+                    rollback_type_id,
+                    rollback_type.to_str().unwrap().into(),
+                    8,
+                    8
+                )],
+            )
+        }
         .is_err());
         assert!(
             lookup(first.to_str().unwrap()).is_some(),
@@ -671,7 +678,9 @@ LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {{
         assert!(lookup("c-plugin-loaded-first").is_none());
         assert!(lookup("c-plugin-loaded-second").is_none());
         let staged = success_guard.finish();
-        lmflow::ffi::register_plugin_batch(staged.kernels, staged.types).unwrap();
+        // SAFETY: the compiled plugin DSO is retained for process lifetime and its static
+        // callbacks use a null factory.
+        unsafe { lmflow::ffi::register_plugin_batch(staged.kernels, staged.types) }.unwrap();
         assert!(lookup("c-plugin-loaded-first").is_some());
         assert!(lookup("c-plugin-loaded-second").is_some());
 

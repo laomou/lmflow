@@ -14,10 +14,6 @@ mod parallel_pass_through {
     };
     use std::ffi::{c_void, CString};
 
-    unsafe extern "C" fn create(_factory: *mut c_void) -> *mut c_void {
-        std::ptr::null_mut()
-    }
-
     unsafe extern "C" fn process(_self: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
         // C ABI kernels are explicitly responsible for thread safety. This stateless
         // pass-through can be invoked concurrently by max_in_flight > 1 slots.
@@ -29,7 +25,7 @@ mod parallel_pass_through {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
             let vt = LMFlowKernelVTable {
-                create: Some(create),
+                create: None,
                 get_contract: None,
                 initialize: None,
                 begin_run: None,
