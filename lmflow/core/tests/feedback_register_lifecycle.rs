@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use lmflow::packet::{fnv1a_type_id, register_type_descriptor};
 use lmflow::{
-    register_kernel, Graph, Kernel, KernelCtx, Packet, Result, RunTermination, Timestamp,
+    register_kernel, Graph, Kernel, KernelContract, KernelCtx, Packet, Result, RunTermination,
+    Timestamp,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,6 +49,20 @@ impl Kernel for FeedbackBurst {
 }
 
 #[derive(Default)]
+struct MixedDropSink;
+
+impl Kernel for MixedDropSink {
+    fn get_contract(contract: &mut KernelContract) {
+        contract.input_any(0);
+        contract.input_any(1);
+    }
+
+    fn process(&mut self, _context: &mut KernelCtx) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
 struct LateFeedbackProducer;
 
 impl Kernel for LateFeedbackProducer {
@@ -76,6 +91,7 @@ fn init() {
         common::register_test_kernels();
         register_kernel::<FeedbackPass>("FeedbackRegisterPass").unwrap();
         register_kernel::<FeedbackBurst>("FeedbackRegisterBurst").unwrap();
+        register_kernel::<MixedDropSink>("MixedDropSink").unwrap();
         register_kernel::<LateFeedbackProducer>("FeedbackRegisterLateProducer").unwrap();
         register_kernel::<LateFeedbackConsumer>("FeedbackRegisterLateConsumer").unwrap();
         register_type_descriptor(fnv1a_type_id(FOREIGN_TYPE), FOREIGN_TYPE, 1, 1).unwrap();
@@ -373,4 +389,288 @@ fn feedback_eviction_diagnostic_names_the_register_policy() {
 
     graph.close_all_inputs();
     graph.wait_done_timeout(TIMEOUT).unwrap();
+}
+
+fn mixed_drop_graph(feedback_first: bool) -> Graph {
+    let feedback = r#"
+  - name: feedback
+    kernel: MixedDropSink
+    executor: host
+    input_ports: [data, gate]
+    output_ports: []
+    back_edges: [data]
+"#;
+    let fixed = r#"
+  - name: fixed
+    kernel: MixedDropSink
+    executor: host
+    input_ports: [data, gate]
+    output_ports: []
+    input_policy: { type: fixed_size, capacity: 1 }
+"#;
+    let consumers = if feedback_first {
+        format!("{feedback}{fixed}")
+    } else {
+        format!("{fixed}{feedback}")
+    };
+    Graph::from_yaml(&format!(
+        r#"
+executors:
+  - {{ name: host, type: DelegatingExecutor }}
+nodes:
+{consumers}
+input_ports: [data, gate]
+"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn mixed_consumer_diagnostics_separate_edge_total_from_current_cause() {
+    let _test_guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    init();
+    let _log_guard = LogCallbackGuard::install();
+
+    for feedback_first in [true, false] {
+        FEEDBACK_LOGS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        let graph = mixed_drop_graph(feedback_first);
+        graph.start().unwrap();
+        let input = graph.input("data").unwrap();
+        input.send(Packet::from_i64(0).at(Timestamp(0))).unwrap();
+        input.send(Packet::from_i64(1).at(Timestamp(1))).unwrap();
+
+        assert_eq!(graph.dropped_count("data"), Some(2));
+        let messages = FEEDBACK_LOGS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let drop_messages: Vec<_> = messages
+            .iter()
+            .filter(|message| message.contains("edge `data`") && message.contains("dropped"))
+            .collect();
+        assert_eq!(drop_messages.len(), 2, "drop diagnostics: {messages:?}");
+
+        let causes = if feedback_first {
+            ["feedback-register eviction", "fixed_size policy"]
+        } else {
+            ["fixed_size policy", "feedback-register eviction"]
+        };
+        for (index, (message, cause)) in drop_messages.iter().zip(causes).enumerate() {
+            let (aggregate, current) = message.split_once(';').unwrap_or_else(|| {
+                panic!("drop diagnostic conflates edge total and cause: {message}")
+            });
+            assert_eq!(
+                aggregate,
+                format!("edge `data` has dropped {} packets total", index + 1)
+            );
+            assert!(
+                current.starts_with(" this event dropped 1 packet "),
+                "current increment is not explicit: {message}"
+            );
+            assert!(current.contains(cause), "wrong current cause: {message}");
+            assert!(
+                !current.contains(" total"),
+                "cause repeats aggregate: {message}"
+            );
+        }
+        drop(messages);
+
+        graph.close_all_inputs();
+        graph.wait_done_timeout(TIMEOUT).unwrap();
+    }
+}
+
+#[test]
+fn close_retirement_and_multi_packet_burst_diagnostics_match_event_and_count() {
+    let _test_guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    init();
+    let _log_guard = LogCallbackGuard::install();
+
+    // 1) Mixed consumers on an internal producer output edge: consumer-close retirement
+    //    (maybe_close, not dispatch) followed by a FixedSize eviction on the next send.
+    LATE_CONSUMER_CLOSED.store(false, Ordering::SeqCst);
+    let close_graph = Graph::from_yaml(
+        r#"
+executors:
+  - { name: host, type: DelegatingExecutor }
+nodes:
+  - name: producer
+    kernel: FeedbackRegisterLateProducer
+    executor: host
+    input_ports: [go]
+    output_ports: [out]
+  - name: fixed
+    kernel: MixedDropSink
+    executor: host
+    input_ports: [out, gate_fixed]
+    output_ports: []
+    input_policy: { type: fixed_size, capacity: 1 }
+  - name: feedback
+    kernel: FeedbackRegisterLateConsumer
+    executor: host
+    input_ports: [gate_fb, out]
+    output_ports: []
+    back_edges: [out]
+input_ports: [go, gate_fixed, gate_fb]
+"#,
+    )
+    .unwrap();
+    close_graph.start().unwrap();
+    close_graph
+        .input("gate_fb")
+        .unwrap()
+        .send(Packet::from_i64(0).at(Timestamp(0)))
+        .unwrap();
+    close_graph.wait_until_idle_timeout(TIMEOUT).unwrap();
+    close_graph
+        .input("go")
+        .unwrap()
+        .send(Packet::from_i64(0).at(Timestamp(0)))
+        .unwrap();
+    close_graph.wait_until_idle_timeout(TIMEOUT).unwrap();
+    assert_eq!(close_graph.dropped_count("out"), Some(0));
+
+    close_graph.close_input("gate_fb").unwrap();
+    wait_for_late_consumer_close(&close_graph);
+    assert_eq!(close_graph.dropped_count("out"), Some(1));
+
+    close_graph
+        .input("go")
+        .unwrap()
+        .send(Packet::from_i64(1).at(Timestamp(1)))
+        .unwrap();
+    close_graph.wait_until_idle_timeout(TIMEOUT).unwrap();
+    assert_eq!(close_graph.dropped_count("out"), Some(3));
+
+    {
+        let messages = FEEDBACK_LOGS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let drop_messages: Vec<_> = messages
+            .iter()
+            .filter(|message| message.contains("edge `out`") && message.contains("dropped"))
+            .collect();
+        assert_eq!(drop_messages.len(), 2, "drop diagnostics: {messages:?}");
+
+        let (agg1, cur1) = drop_messages[0].split_once(';').unwrap();
+        assert_eq!(agg1, "edge `out` has dropped 1 packets total");
+        assert!(
+            cur1.starts_with(" this event dropped 1 packet "),
+            "close retirement increment mismatch: {}",
+            drop_messages[0]
+        );
+        assert!(
+            cur1.contains("feedback-register consumer closed"),
+            "close retirement cause mismatch: {}",
+            drop_messages[0]
+        );
+        assert!(
+            !drop_messages[0].contains("this dispatch"),
+            "close retirement mislabeled as dispatch: {}",
+            drop_messages[0]
+        );
+
+        let (agg2, cur2) = drop_messages[1].split_once(';').unwrap();
+        assert_eq!(agg2, "edge `out` has dropped 2 packets total");
+        assert!(
+            cur2.starts_with(" this event dropped 1 packet "),
+            "fixed_size increment mismatch: {}",
+            drop_messages[1]
+        );
+        assert!(
+            cur2.contains("fixed_size policy"),
+            "fixed_size cause mismatch: {}",
+            drop_messages[1]
+        );
+    }
+
+    close_graph.close_all_inputs();
+    close_graph.wait_done_timeout(TIMEOUT).unwrap();
+
+    // 2) Internal producer burst emitting 2 packets per invocation into mixed consumers,
+    //    exercising a multi-packet increment (n = 2) when aggregate reaches 4.
+    FEEDBACK_LOGS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+    let burst_graph = Graph::from_yaml(
+        r#"
+executors:
+  - { name: host, type: DelegatingExecutor }
+nodes:
+  - name: producer
+    kernel: FeedbackRegisterBurst
+    executor: host
+    input_ports: [go]
+    output_ports: [out]
+  - name: fixed
+    kernel: MixedDropSink
+    executor: host
+    input_ports: [out, gate]
+    output_ports: []
+    input_policy: { type: fixed_size, capacity: 1 }
+  - name: feedback
+    kernel: MixedDropSink
+    executor: host
+    input_ports: [out, gate]
+    output_ports: []
+    back_edges: [out]
+input_ports: [go, gate]
+"#,
+    )
+    .unwrap();
+    burst_graph.start().unwrap();
+    burst_graph
+        .input("go")
+        .unwrap()
+        .send(Packet::from_i64(0).at(Timestamp(0)))
+        .unwrap();
+    burst_graph.wait_until_idle_timeout(TIMEOUT).unwrap();
+    burst_graph
+        .input("go")
+        .unwrap()
+        .send(Packet::from_i64(1).at(Timestamp(10)))
+        .unwrap();
+    burst_graph.wait_until_idle_timeout(TIMEOUT).unwrap();
+    assert_eq!(burst_graph.dropped_count("out"), Some(6));
+
+    {
+        let messages = FEEDBACK_LOGS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let drop_messages: Vec<_> = messages
+            .iter()
+            .filter(|message| message.contains("edge `out`") && message.contains("dropped"))
+            .collect();
+        assert_eq!(drop_messages.len(), 3, "drop diagnostics: {messages:?}");
+
+        let expected = [
+            (
+                "edge `out` has dropped 1 packets total",
+                " this event dropped 1 packet ",
+                "fixed_size policy",
+            ),
+            (
+                "edge `out` has dropped 2 packets total",
+                " this event dropped 1 packet ",
+                "feedback-register eviction",
+            ),
+            (
+                "edge `out` has dropped 4 packets total",
+                " this event dropped 2 packets ",
+                "fixed_size policy",
+            ),
+        ];
+        for (message, (exp_agg, exp_inc, exp_cause)) in drop_messages.iter().zip(expected) {
+            let (agg, cur) = message.split_once(';').unwrap();
+            assert_eq!(agg, exp_agg, "{message}");
+            assert!(cur.starts_with(exp_inc), "{message}");
+            assert!(cur.contains(exp_cause), "{message}");
+        }
+    }
+
+    burst_graph.close_all_inputs();
+    burst_graph.wait_done_timeout(TIMEOUT).unwrap();
 }

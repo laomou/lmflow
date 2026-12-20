@@ -32,8 +32,9 @@ to each GitHub Release.
 - **Feedback-register lifetime and diagnostics.** Feedback input queues are retired when their
   consumer permanently closes, and late producer sends are discarded instead of refilling the
   register. Payload release callbacks run outside graph locks after queue accounting and per-edge
-  dropped counters are updated. Drop warnings distinguish feedback-register eviction and closure
-  from the fixed-size input policy.
+  dropped counters are updated. Drop warnings state the aggregate edge total separately from the
+  current drop increment and distinguish feedback-register eviction and closure from the
+  fixed-size input policy.
 - **KernelRunner output ownership.** `lmflow_kernel_runner_try_next` now rejects a non-empty
   output slot before consuming queued output. The previous packet is neither overwritten nor
   released, and the queue remains unchanged; callers pass an initialized empty slot such as
