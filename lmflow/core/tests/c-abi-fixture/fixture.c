@@ -183,6 +183,127 @@ fail:
   return LMFLOW_ERR_KERNEL;
 }
 
+/* Packet drop must detach and clear the caller's struct before invoking either
+ * an external drop_fn or the final adopted-buffer release_fn.  The callbacks
+ * below only reenter after observing an empty packet so a regression fails with
+ * a normal assertion instead of cascading into a double free. */
+static int packet_is_empty(const LMFlowPacket *packet) {
+  return packet->payload == NULL && packet->type_id == 0 &&
+         packet->timestamp == LMFLOW_TS_UNSET && packet->owner == NULL &&
+         packet->drop_fn == NULL;
+}
+
+typedef struct {
+  LMFlowPacket *packet;
+  int calls;
+  int saw_empty;
+  int reentered;
+} ExternalDropState;
+
+static ExternalDropState *external_drop_state;
+
+static void external_drop_reentrant(void *payload) {
+  ExternalDropState *state = external_drop_state;
+  ++state->calls;
+  state->saw_empty = packet_is_empty(state->packet);
+  if (state->saw_empty) {
+    state->reentered = 1;
+    lmflow_packet_drop(state->packet);
+  }
+  free(payload);
+}
+
+LMFlowStatus lmflow_c_fixture_packet_drop_external_reentrant_test(void) {
+  LMFlowPacket packet;
+  ExternalDropState state = {0};
+  int *payload = malloc(sizeof(*payload));
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  CHECK(payload != NULL);
+  *payload = 42;
+  state.packet = &packet;
+  external_drop_state = &state;
+  packet.payload = payload;
+  packet.type_id = 42;
+  packet.timestamp = 123;
+  packet.owner = NULL;
+  packet.drop_fn = external_drop_reentrant;
+
+  lmflow_packet_drop(&packet);
+  external_drop_state = NULL;
+
+  CHECK(state.calls == 1);
+  CHECK(state.saw_empty);
+  CHECK(state.reentered);
+  CHECK(packet_is_empty(&packet));
+  lmflow_packet_drop(&packet);
+  CHECK(state.calls == 1);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  external_drop_state = NULL;
+  if (payload != NULL && state.calls == 0) free(payload);
+  return LMFLOW_ERR_KERNEL;
+}
+
+typedef struct {
+  LMFlowPacket *packet;
+  int calls;
+  int saw_empty;
+  int reentered;
+  unsigned char bytes[4];
+} AdoptedReleaseState;
+
+static void adopted_release_reentrant(void *user_data) {
+  AdoptedReleaseState *state = (AdoptedReleaseState *)user_data;
+  ++state->calls;
+  state->saw_empty = packet_is_empty(state->packet);
+  if (state->saw_empty) {
+    state->reentered = 1;
+    lmflow_packet_drop(state->packet);
+  }
+}
+
+LMFlowStatus lmflow_c_fixture_packet_drop_adopted_reentrant_test(void) {
+  LMFlowPacket packet;
+  LMFlowBuffer buffer = {0};
+  AdoptedReleaseState state = {0};
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  state.packet = &packet;
+  buffer.data = state.bytes;
+  buffer.ndim = 1;
+  buffer.shape[0] = 4;
+  buffer.strides[0] = 1;
+  buffer.dtype = LMFLOW_DTYPE_U8;
+  buffer.device = LMFLOW_DEVICE_CPU;
+  packet = lmflow_packet_adopt_buffer(&buffer, 123, adopted_release_reentrant, &state);
+  CHECK(packet.owner != NULL);
+
+  lmflow_packet_drop(&packet);
+
+  CHECK(state.calls == 1);
+  CHECK(state.saw_empty);
+  CHECK(state.reentered);
+  CHECK(packet_is_empty(&packet));
+  lmflow_packet_drop(&packet);
+  CHECK(state.calls == 1);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  return LMFLOW_ERR_KERNEL;
+}
+
 /* Failure fixture: node names select deterministic Initialize/BeginRun failures.
  * Every attempted cleanup callback also fails so the host must preserve all
  * failures without stopping best-effort cleanup or replacing the primary error. */

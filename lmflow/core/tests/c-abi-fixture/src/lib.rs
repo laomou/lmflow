@@ -5,6 +5,8 @@ use std::ffi::{c_char, c_int, c_uint, c_void};
 
 unsafe extern "C" {
     pub fn lmflow_c_fixture_self_test() -> c_int;
+    pub fn lmflow_c_fixture_packet_drop_external_reentrant_test() -> c_int;
+    pub fn lmflow_c_fixture_packet_drop_adopted_reentrant_test() -> c_int;
     pub fn lmflow_c_fixture_register(name: *const c_char) -> c_int;
     pub fn lmflow_c_fixture_register_failure(name: *const c_char, fail_initialize: c_int) -> c_int;
     pub fn lmflow_c_fixture_failure_events(out: *mut i64, capacity: usize, count: *mut usize);
@@ -42,6 +44,14 @@ pub unsafe fn failure_events() -> Vec<i64> {
 
 pub unsafe fn self_test() -> c_int {
     unsafe { lmflow_c_fixture_self_test() }
+}
+
+pub unsafe fn packet_drop_external_reentrant_test() -> c_int {
+    unsafe { lmflow_c_fixture_packet_drop_external_reentrant_test() }
+}
+
+pub unsafe fn packet_drop_adopted_reentrant_test() -> c_int {
+    unsafe { lmflow_c_fixture_packet_drop_adopted_reentrant_test() }
 }
 
 pub unsafe fn table_size() -> c_uint {
