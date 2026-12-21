@@ -19,10 +19,16 @@ lmflow-install/
 
 ```bash
 lmflow kernels --json
+lmflow kernels --json --contracts
 lmflow check-config graph.yaml --json
 lmflow run graph.yaml --json
-LMFLOW_KERNEL_PATH=/opt/lmflow-plugins lmflow kernels --json
+LMFLOW_KERNEL_PATH=/opt/lmflow-plugins lmflow kernels --json --contracts
 ```
+
+Pass `--contracts` to `lmflow kernels` (with or without `--json`) to statically probe each
+registered kernel's declared input/output port indices or tags, payload types (concrete built-ins,
+registered custom types, or `any`), dynamic/variadic port patterns, and `required_side_packets`
+without instantiating any kernel.
 
 `check-config`, `run`, and `kernels` load plugins. `--help` and `--version` do not. Discovery is
 non-recursive, scans the executable-adjacent directory before `LMFLOW_KERNEL_PATH`, sorts paths

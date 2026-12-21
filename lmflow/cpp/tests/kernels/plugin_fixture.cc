@@ -2,6 +2,12 @@
 #include "lmflow/plugin.hpp"
 
 #include <cstdint>
+#include <stdexcept>
+
+struct PluginMeta {
+  int64_t tag;
+};
+LMFLOW_DECLARE_TYPE_NAME(PluginMeta, "lmflow.test.PluginMeta")
 
 namespace {
 
@@ -53,10 +59,57 @@ class PluginTypedSinkKernel : public lmflow::Kernel {
   }
 };
 
+class PluginTaggedSideKernel : public lmflow::Kernel {
+ public:
+  static void GetContract(lmflow::Contract& contract) {
+    const size_t video = contract.InputId("VIDEO", 0);
+    if (video != LMFLOW_INVALID_ID) {
+      contract.InputSetBuiltin(video, LMFLOW_TYPE_BUFFER);
+    }
+    const size_t meta = contract.OutputId("META", 0);
+    if (meta != LMFLOW_INVALID_ID) {
+      contract.OutputSet<PluginMeta>(meta);
+    }
+    contract.RequireSidePacket("calibration");
+  }
+
+  lmflow::Status Process(lmflow::Context&) override {
+    return lmflow::Status::Ok();
+  }
+};
+
+class PluginDynamicFanoutKernel : public lmflow::Kernel {
+ public:
+  static void GetContract(lmflow::Contract& contract) {
+    contract.InputSetAny(0);
+    for (size_t i = 0; i < contract.NumOutputs(); ++i) {
+      contract.OutputSetBuiltin(i, LMFLOW_TYPE_I64);
+    }
+  }
+
+  lmflow::Status Process(lmflow::Context&) override {
+    return lmflow::Status::Ok();
+  }
+};
+
+class PluginBrokenContractKernel : public lmflow::Kernel {
+ public:
+  static void GetContract(lmflow::Contract&) {
+    throw std::runtime_error("plugin fixture broken contract");
+  }
+
+  lmflow::Status Process(lmflow::Context&) override {
+    return lmflow::Status::Ok();
+  }
+};
+
 }  // namespace
 
 LMFLOW_REGISTER_KERNEL_AS(PluginScaleKernel, "PluginScale")
 LMFLOW_REGISTER_KERNEL_AS(PluginTypedSourceKernel, "PluginTypedSource")
 LMFLOW_REGISTER_KERNEL_AS(PluginTypedSinkKernel, "PluginTypedSink")
+LMFLOW_REGISTER_KERNEL_AS(PluginTaggedSideKernel, "PluginTaggedSide")
+LMFLOW_REGISTER_KERNEL_AS(PluginDynamicFanoutKernel, "PluginDynamicFanout")
+LMFLOW_REGISTER_KERNEL_AS(PluginBrokenContractKernel, "PluginBrokenContract")
 
 LMFLOW_DEFINE_KERNEL_PLUGIN()

@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 
 use lmflow::config::StatsLevel;
 use lmflow::config::{GraphConfig, GraphPlan};
-use lmflow::kernel::{lookup, registered_names};
+use lmflow::kernel::{
+    lookup, probe_kernel_contract, registered_names, ContractPortInfo, ContractProbeStatus,
+    KernelContractInfo,
+};
 use lmflow::packet::type_id;
 use lmflow::runtime::{set_log_callback, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_WARN};
 use lmflow::{
@@ -35,7 +38,7 @@ fn is_user_visible_kernel(name: &str) -> bool {
 }
 
 fn usage() -> &'static str {
-    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]\n       lmflow kernels [--json]\n       lmflow --help | --version"
+    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]\n       lmflow kernels [--json] [--contracts]\n       lmflow --help | --version"
 }
 
 fn help() -> &'static str {
@@ -45,13 +48,15 @@ fn help() -> &'static str {
            Parse, expand, and validate a graph without instantiating kernels or starting threads.\n  \
        run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]\n      \
            Build and run a self-contained graph. FileSource/FileSink read and write I64 lines.\n  \
-       kernels [--json]\n      \
+       kernels [--json] [--contracts]\n      \
            List registered kernels and their implementation language.\n      \
-            Loads plugins from kernels/ next to the executable and LMFLOW_KERNEL_PATH.\n\n\
+           Pass --contracts to statically probe declared ports and required side packets.\n      \
+           Loads plugins from kernels/ next to the executable and LMFLOW_KERNEL_PATH.\n\n\
      Options:\n  \
        -h, --help         Show this help\n  \
        -V, --version      Show the version\n  \
        --json             Emit machine-readable JSON on stdout\n  \
+       --contracts        Include static port/side-packet contracts (kernels only)\n  \
        --dot              Emit Graphviz DOT (check-config only)\n  \
        --trace <path>     Write Chrome Trace JSON after execution (run only)\n  \
        --diag-dot <path>  Write diagnostic Graphviz DOT after execution (run only)\n  \
@@ -637,32 +642,148 @@ fn check_config(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn contract_port_json(port: &ContractPortInfo) -> Value {
+    let mut map = serde_json::Map::new();
+    if let Some(index) = port.index {
+        map.insert("index".into(), json!(index));
+    }
+    if let Some(tag) = &port.tag {
+        map.insert("tag".into(), json!(tag));
+    }
+    if let Some(tag_index) = port.tag_index {
+        map.insert("tag_index".into(), json!(tag_index));
+    }
+    map.insert("type".into(), json!(port.type_name));
+    map.insert("type_id".into(), json!(port.type_id));
+    map.insert("optional".into(), json!(port.optional));
+    map.insert("variadic".into(), json!(port.variadic));
+    Value::Object(map)
+}
+
+fn contract_json(contract: &KernelContractInfo) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("status".into(), json!(contract.status.as_str()));
+    map.insert(
+        "inputs".into(),
+        Value::Array(contract.inputs.iter().map(contract_port_json).collect()),
+    );
+    map.insert(
+        "outputs".into(),
+        Value::Array(contract.outputs.iter().map(contract_port_json).collect()),
+    );
+    map.insert("inputs_dynamic".into(), json!(contract.inputs_dynamic));
+    map.insert("outputs_dynamic".into(), json!(contract.outputs_dynamic));
+    map.insert(
+        "required_side_packets".into(),
+        json!(contract.required_side_packets),
+    );
+    if let Some(error) = &contract.error {
+        map.insert("error".into(), json!(error));
+    }
+    Value::Object(map)
+}
+
+fn format_contract_port(port: &ContractPortInfo) -> String {
+    let mut label = if let Some(tag) = &port.tag {
+        if port.variadic {
+            format!("{tag}...")
+        } else {
+            format!("{tag}:{}", port.tag_index.unwrap_or(0))
+        }
+    } else {
+        let idx = port.index.unwrap_or(0);
+        if port.variadic {
+            format!("{idx}...")
+        } else {
+            idx.to_string()
+        }
+    };
+    if port.optional {
+        label.push('?');
+    }
+    format!("{label}:{}", port.type_name)
+}
+
+fn format_contract_summary(contract: &KernelContractInfo) -> String {
+    match contract.status {
+        ContractProbeStatus::Undeclared => "[undeclared]".to_string(),
+        ContractProbeStatus::Error => format!(
+            "[error: {}]",
+            contract
+                .error
+                .as_deref()
+                .unwrap_or("unknown contract error")
+        ),
+        ContractProbeStatus::Declared | ContractProbeStatus::Dynamic => {
+            let inputs: Vec<String> = contract.inputs.iter().map(format_contract_port).collect();
+            let outputs: Vec<String> = contract.outputs.iter().map(format_contract_port).collect();
+            let mut parts = vec![
+                format!("in=[{}]", inputs.join(", ")),
+                format!("out=[{}]", outputs.join(", ")),
+            ];
+            if !contract.required_side_packets.is_empty() {
+                parts.push(format!(
+                    "side=[{}]",
+                    contract.required_side_packets.join(", ")
+                ));
+            }
+            if contract.status == ContractProbeStatus::Dynamic {
+                parts.push("[dynamic]".to_string());
+            }
+            parts.join(" ")
+        }
+    }
+}
+
 fn list_kernels(args: &[String]) -> ExitCode {
-    if args.len() > 1 || (args.len() == 1 && args[0] != "--json") {
-        eprintln!("{}", usage());
-        return ExitCode::from(2);
+    let mut json_output = false;
+    let mut include_contracts = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" if !json_output => json_output = true,
+            "--contracts" if !include_contracts => include_contracts = true,
+            _ => {
+                eprintln!("{}", usage());
+                return ExitCode::from(2);
+            }
+        }
     }
     if let Err(error) = register_file_kernels() {
-        return report_error(
-            "kernels",
-            None,
-            args.first().is_some_and(|arg| arg == "--json"),
-            &error,
-            1,
-        );
+        return report_error("kernels", None, json_output, &error, 1);
     }
 
-    let kernels: Vec<Value> = registered_names()
+    let names: Vec<String> = registered_names()
         .into_iter()
         .filter(|name| is_user_visible_kernel(name))
-        .map(|name| {
-            let language = lookup(&name)
-                .map(|registration| registration.language.label().to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            json!({ "name": name, "language": language })
-        })
         .collect();
-    if args.first().map(String::as_str) == Some("--json") {
+    if json_output {
+        let kernels: Vec<Value> = names
+            .into_iter()
+            .map(|name| {
+                let language = lookup(&name)
+                    .map(|registration| registration.language.label().to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let mut entry = serde_json::Map::new();
+                entry.insert("name".into(), json!(name));
+                entry.insert("language".into(), json!(language));
+                if include_contracts {
+                    let contract = match probe_kernel_contract(&name) {
+                        Ok(info) => contract_json(&info),
+                        Err(error) => json!({
+                            "status": "error",
+                            "inputs": [],
+                            "outputs": [],
+                            "inputs_dynamic": false,
+                            "outputs_dynamic": false,
+                            "required_side_packets": [],
+                            "error": error.to_string(),
+                        }),
+                    };
+                    entry.insert("contract".into(), contract);
+                }
+                Value::Object(entry)
+            })
+            .collect();
         println!(
             "{}",
             json!({
@@ -671,12 +792,19 @@ fn list_kernels(args: &[String]) -> ExitCode {
             })
         );
     } else {
-        for kernel in kernels {
-            println!(
-                "{:<24} {}",
-                kernel["name"].as_str().unwrap_or_default(),
-                kernel["language"].as_str().unwrap_or_default()
-            );
+        for name in names {
+            let language = lookup(&name)
+                .map(|registration| registration.language.label())
+                .unwrap_or("unknown");
+            if include_contracts {
+                let summary = match probe_kernel_contract(&name) {
+                    Ok(info) => format_contract_summary(&info),
+                    Err(error) => format!("[error: {error}]"),
+                };
+                println!("{name:<24} {language:<6} {summary}");
+            } else {
+                println!("{name:<24} {language}");
+            }
         }
     }
     ExitCode::SUCCESS

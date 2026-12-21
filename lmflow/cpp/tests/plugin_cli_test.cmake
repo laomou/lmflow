@@ -109,10 +109,41 @@ endfunction()
 
 # Default discovery: kernels/ next to the executable.
 _expect_success("${_default_bin}/${_cli_name}" "${_work}" _out _err kernels --json)
-foreach(_name PluginScale PluginOther PluginTypedSource PluginTypedSink PluginExtraSource)
+foreach(_name PluginScale PluginOther PluginTypedSource PluginTypedSink PluginTaggedSide PluginDynamicFanout PluginBrokenContract PluginExtraSource)
   string(FIND "${_out}" "\"${_name}\"" _position)
   if(_position EQUAL -1)
     message(FATAL_ERROR "default discovery did not list ${_name}: ${_out}${_err}")
+  endif()
+endforeach()
+
+# Static contract probing works across C++ plugins (custom types, tags, side packets, dynamic, and error isolation).
+_expect_success("${_default_bin}/${_cli_name}" "${_work}" _contracts_json _err kernels --json --contracts)
+foreach(_needle
+    "\"name\":\"PluginTaggedSide\""
+    "\"tag\":\"VIDEO\""
+    "\"tag\":\"META\""
+    "\"type\":\"lmflow.test.PluginMeta\""
+    "\"required_side_packets\":[\"calibration\"]"
+    "\"name\":\"PluginDynamicFanout\""
+    "\"outputs_dynamic\":true"
+    "\"variadic\":true"
+    "\"name\":\"PluginBrokenContract\""
+    "\"status\":\"error\""
+    "plugin fixture broken contract")
+  string(FIND "${_contracts_json}" "${_needle}" _position)
+  if(_position EQUAL -1)
+    message(FATAL_ERROR "kernels --json --contracts missing ${_needle}: ${_contracts_json}${_err}")
+  endif()
+endforeach()
+string(FIND "${_contracts_json}" "PluginValue" _pv_pos)
+if(_pv_pos EQUAL -1)
+  message(FATAL_ERROR "PluginTypedSource/Sink did not resolve custom PluginValue type name: ${_contracts_json}")
+endif()
+_expect_success("${_default_bin}/${_cli_name}" "${_work}" _contracts_text _err kernels --contracts)
+foreach(_needle "PluginTaggedSide" "VIDEO:0:Buffer" "META:0:lmflow.test.PluginMeta" "side=[calibration]" "PluginDynamicFanout" "[dynamic]" "[error: plugin fixture broken contract]")
+  string(FIND "${_contracts_text}" "${_needle}" _position)
+  if(_position EQUAL -1)
+    message(FATAL_ERROR "kernels --contracts text output missing ${_needle}: ${_contracts_text}${_err}")
   endif()
 endforeach()
 

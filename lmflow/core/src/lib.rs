@@ -118,6 +118,9 @@ pub use graph::{
     DotView, Graph, Input, OutputEvent, Poller, PollerBackpressureStatsSnapshot, PollerOptions,
     PollerOverflow, PollerStatus, State, WatermarkBackpressureStatsSnapshot,
 };
+pub use kernel::{
+    probe_kernel_contract, ContractPortInfo, ContractProbeStatus, KernelContractInfo,
+};
 pub use kernel_api::{register_kernel, Kernel, KernelContract, KernelCtx};
 pub use kernel_runner::KernelRunner;
 pub use lifecycle::{CleanupFailure, CleanupPhase, CleanupReport, RunTermination};

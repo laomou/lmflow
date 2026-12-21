@@ -16,6 +16,20 @@ if(NOT kernels_stdout MATCHES "\"name\":\"ScaleKernel\"" OR
   message(FATAL_ERROR "C++ ScaleKernel missing from kernel discovery: ${kernels_stdout}")
 endif()
 
+execute_process(
+  COMMAND "${CLI}" kernels --json --contracts
+  RESULT_VARIABLE contracts_result
+  OUTPUT_VARIABLE contracts_stdout
+  ERROR_VARIABLE contracts_stderr)
+if(NOT contracts_result EQUAL 0)
+  message(FATAL_ERROR "lmflow kernels --json --contracts failed (${contracts_result}): ${contracts_stderr}")
+endif()
+if(NOT contracts_stdout MATCHES "\"name\":\"ScaleKernel\"" OR
+   NOT contracts_stdout MATCHES "\"name\":\"SplitKernel\"" OR
+   NOT contracts_stdout MATCHES "\"outputs_dynamic\":true")
+  message(FATAL_ERROR "Bundled C++ kernel contracts missing expected ScaleKernel/SplitKernel details: ${contracts_stdout}")
+endif()
+
 if(PLUGIN_MODE)
   # The same CLI without its adjacent kernels/ pack exposes only the Rust host adapters.
   set(_isolated_dir "${CMAKE_CURRENT_BINARY_DIR}/cli_without_plugins")
