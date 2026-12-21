@@ -332,6 +332,16 @@ input closure, including closing all inputs: when the callback is dispatching a 
 closure of any busy input is deferred until its accepted packet has finished dispatching.
 Other graph reentry from observers is unsupported; perform blocking waits outside callbacks.
 
+There is no observer-unregister operation. `lmflow_graph_reset` preserves registrations, so a later
+run may invoke the same callback again. Keep the callback code (including its containing dynamic
+module) and the storage referenced by `user` alive until the graph is finally freed. Before
+`lmflow_graph_free` returns, the engine stops admitting observer callbacks, waits for callbacks
+already executing, and destroys the registrations. Only after `lmflow_graph_free` returns may the
+host unload the callback module or release/reuse `user`. `lmflow_graph_shutdown` performs final
+kernel shutdown but does not remove observer registrations; free the graph before reclaiming the
+callback or `user` after shutdown. Retaining Input or Poller handles does not extend this lifetime
+and does not re-enable callbacks after teardown.
+
 Pass `observe_timestamp_bounds=true` to either `_ex` function to also receive timestamp-bound
 events. A bound event is an empty packet (`payload == NULL`) whose `timestamp` means no later data
 packet on that output can have a timestamp below that value. Bounds are monotonic, follow the data
@@ -449,8 +459,16 @@ three forms, and what you must do differs in each:
 | Form | Where it comes from | Your obligation |
 |---|---|---|
 | **Host-created** (`owner == NULL`) | you filled the struct in yourself, or a `lmflow_packet_from_*` constructor | the engine adopts it when you submit it; if you never submit it, `lmflow_packet_drop` it |
-| **Borrowed** | `lmflow_ctx_input`, `lmflow_ctx_input_at`, an observer callback argument, `lmflow_ctx_side_packet` | **never** drop it, and never let it outlive the callback |
-| **Transferred** | `lmflow_poller_next_status`, `_try_next_status`, `_next_timeout`, `lmflow_ctx_take_input`, `lmflow_ctx_take_input_at` | you **must** `lmflow_packet_drop` it, or it leaks |
+| **Borrowed** | `lmflow_ctx_input`, `lmflow_ctx_input_at`, `lmflow_ctx_side_packet`, an observer callback argument | **never** drop it or let it outlive the callback/Context; clone it before transferring ownership |
+| **Transferred** | `lmflow_poller_next_status`, `_try_next_status`, `_next_timeout`, `lmflow_kernel_runner_try_next`, `lmflow_ctx_take_input`, `lmflow_ctx_take_input_at`, `lmflow_packet_clone` | you **must** `lmflow_packet_drop` it, or it leaks |
+
+A borrowed packet must **not** be passed directly to an ownership-consuming C API such as
+`lmflow_input_send`, `lmflow_input_try_send`, `lmflow_graph_add_packet`,
+`lmflow_graph_set_side_packet`, `lmflow_kernel_runner_add_input`,
+`lmflow_kernel_runner_set_side_packet`, or `lmflow_ctx_emit`. Call `lmflow_packet_clone` first and
+transfer the owned clone; the original borrowed handle remains valid only for its documented
+callback/Context lifetime. The C++ `flow.hpp` facade is different: `Packet::release` retains a
+borrowed payload automatically before transfer, so C++ callers do not need an explicit clone.
 
 Under the `batch` policy, `input` / `input_is_empty` / `input_payload` / `take_input` / `forward`
 address item zero only. Use `input_at(i, k)` to borrow another item, `take_input_at(i, k)` to
@@ -737,6 +755,11 @@ only once; BeginRun/EndRun output is emitted for each run and obeys internal que
 `KernelRunner` follows the same contract, including implicit Initialize/BeginRun when needed.
 Its `try_next` queue can return Initialize output once, then BeginRun/Process/EndRun output in run
 order. Queued output may remain available across run boundaries; Shutdown output is discarded.
+The raw C `lmflow_kernel_runner_try_next` output pointer must be non-NULL and point to an
+initialized, structurally empty `LMFlowPacket` (`payload == NULL`, `owner == NULL`,
+`drop_fn == NULL`; for example, `LMFlowPacket out = {0};`). Passing `NULL` or a non-empty slot
+returns `LMFLOW_ERR_INVALID_ARG` without modifying or releasing the old packet and without consuming
+the next queued output; timestamp/type metadata alone does not make a slot non-empty.
 Resetting a graph keeps initialized instances and runs BeginRun/EndRun again without rerunning
 Initialize.
 
@@ -755,10 +778,11 @@ without invoking Process, and no monotonicity between valid packets is required.
 `add_input` and `set_side_packet` return a State error; repeated Shutdown is idempotent and drops
 pending inputs even when no run is active.
 
-The C ABI function `lmflow_kernel_runner_set_side_packet` consumes the supplied packet on every return
-path, including an invalid runner handle or side-packet name; callers must not drop it after the
-call. A replaced packet is released only after the mutable runner borrow has ended, so its release
-callback may safely re-enter the same runner.
+The C ABI functions `lmflow_kernel_runner_set_side_packet` and `lmflow_kernel_runner_add_input`
+consume the supplied packet on every return path, including an invalid runner handle or side-packet
+name; callers must not drop it after the call, and must clone any borrowed packet with
+`lmflow_packet_clone` first. A replaced side packet is released only after the mutable runner borrow
+has ended, so its release callback may safely re-enter the same runner.
 
 ```cpp
 #include "lmflow/flow.hpp"

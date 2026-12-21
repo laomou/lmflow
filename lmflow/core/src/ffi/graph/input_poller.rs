@@ -202,19 +202,6 @@ unsafe fn poller_ref<'a>(p: *mut LMFlowPoller) -> Option<&'a Poller> {
     }
 }
 
-unsafe fn require_empty_output(out: *mut LMFlowPacket) -> Result<(), Error> {
-    if out.is_null() {
-        return Err(Error::InvalidArg("output packet pointer is null".into()));
-    }
-    let packet = &*out;
-    if !packet.owner.is_null() || !packet.payload.is_null() || packet.drop_fn.is_some() {
-        return Err(Error::InvalidArg(
-            "output packet must be empty before receiving".into(),
-        ));
-    }
-    Ok(())
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_poller_dropped_count(p: *mut LMFlowPoller) -> u64 {
     guard_val(0, || poller_ref(p).map_or(0, Poller::dropped_count))

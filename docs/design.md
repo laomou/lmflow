@@ -160,11 +160,18 @@ pub struct Packet {
 | 场景 | `owner` | 语义 |
 |---|---|---|
 | 宿主/算子新建 | NULL | 提交(`send`/`emit`)后引擎接管;不提交须 `lmflow_packet_drop` |
-| 引擎借出(`lmflow_ctx_input`、observer 回调) | 非空 | **借用**,不得 drop、不得跨回调留存 |
-| 引擎移交(`poller_next_status`、内建构造、`clone`) | 非空 | **调用方持有一份引用**,须 `emit`/`send` 或 `lmflow_packet_drop` |
+| 引擎借出(`lmflow_ctx_input`、`lmflow_ctx_side_packet`、observer 回调) | 非空 | **借用**,不得 drop、不得跨回调留存;需要移交时先 `lmflow_packet_clone`,只移交克隆 |
+| 引擎移交(`poller_next_status`、`lmflow_kernel_runner_try_next`、内建构造、`clone`) | 非空 | **调用方持有一份引用**,须 `emit`/`send` 或 `lmflow_packet_drop` |
+
+借用包不得直接传给 `lmflow_input_send` / `lmflow_input_try_send` / `lmflow_graph_add_packet` /
+`lmflow_graph_set_side_packet` / `lmflow_kernel_runner_add_input` /
+`lmflow_kernel_runner_set_side_packet` / `lmflow_ctx_emit` 等消费所有权的接口:先调用
+`lmflow_packet_clone`,再移交克隆;原借用包只在文档规定的回调 / Context 生命周期内有效。
+C++ `flow.hpp` 的 `Packet::release` 会在移交前自动保留 Borrowed payload,原始 C 调用方必须显式 clone。
 
 `poller_next_status` / `poller_try_next_status` / `poller_next_timeout` 的输出槽必须为空
 (`payload` / `owner` 为 NULL 且 `drop_fn` 为空);非空时返回 `INVALID_ARG`,不修改或释放旧包。
+`lmflow_kernel_runner_try_next` 使用相同的空输出槽规则,并在拒绝时不消费排队的 packet。
 
 多路分发(`Forward`/扇出)= `Arc::clone`,**不拷贝数据**。
 
@@ -1785,6 +1792,13 @@ Debug 三个配置做 `ninja -n` 干跑,断言 profile 与 `--config` 一致,并
 | subgraph 组合 | **已支持**:建图期展开 + `include:` 引外部库(ADR #27,§7.11) |
 
 另外明确**不做**的:程序化构图 API(ADR #25)、observer 注册后的移除(登记于 header)。
+
+observer 的生命周期契约:注册跨 reset 保留,后续轮次可能再次回调;没有注销接口,因此
+C 回调代码(含所在动态模块)与 `user` 存储必须保持有效到图最终释放。`lmflow_graph_free`
+返回前先关闭回调接纳、等待在途 observer 返回,再销毁注册;只有它返回后才允许卸载回调模块
+或释放/复用 `user`。`lmflow_graph_shutdown` 只做最终 kernel shutdown,不会移除 observer
+注册;若要在 shutdown 后回收 cb/`user`,仍需 `lmflow_graph_free`。Input/Poller 句柄可以比图
+所有者活得更久,但不会延长 observer 有效期,也不会在最终释放后再次触发 observer。
 
 ### 15.1 结构体前向兼容的两种做法(有意的不一致)
 

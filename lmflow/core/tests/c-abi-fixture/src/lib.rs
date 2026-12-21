@@ -15,6 +15,7 @@ unsafe extern "C" {
     pub fn lmflow_c_fixture_packet_mutable_buffer_reentrant_test() -> c_int;
     pub fn lmflow_c_fixture_packet_mutable_buffer_nested_reentrant_test() -> c_int;
     pub fn lmflow_c_fixture_packet_clone_empty_test() -> c_int;
+    pub fn lmflow_c_fixture_borrowed_packet_clone_test() -> c_int;
     pub fn lmflow_c_fixture_runner_side_packet_reentrant_test() -> c_int;
     pub fn lmflow_c_fixture_runner_pending_and_post_shutdown_test() -> c_int;
     pub fn lmflow_c_fixture_runner_timestamp_test() -> c_int;
@@ -108,6 +109,10 @@ pub unsafe fn packet_mutable_buffer_nested_reentrant_test() -> c_int {
 
 pub unsafe fn packet_clone_empty_test() -> c_int {
     unsafe { lmflow_c_fixture_packet_clone_empty_test() }
+}
+
+pub unsafe fn borrowed_packet_clone_test() -> c_int {
+    unsafe { lmflow_c_fixture_borrowed_packet_clone_test() }
 }
 
 pub unsafe fn runner_side_packet_reentrant_test() -> c_int {

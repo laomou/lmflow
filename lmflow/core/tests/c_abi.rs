@@ -967,6 +967,23 @@ fn adopted_buffer_packet() -> (LMFlowPacket, Arc<AtomicUsize>) {
     }
 }
 
+unsafe extern "C" fn drop_counted_foreign(p: *mut c_void) {
+    let releases = Box::from_raw(p as *mut Arc<AtomicUsize>);
+    releases.fetch_add(1, Ordering::SeqCst);
+}
+
+fn foreign_owned_packet() -> (LMFlowPacket, Arc<AtomicUsize>) {
+    let releases = Arc::new(AtomicUsize::new(0));
+    let packet = LMFlowPacket {
+        payload: Box::into_raw(Box::new(releases.clone())) as *mut c_void,
+        type_id: 0,
+        timestamp: 55,
+        owner: std::ptr::null_mut(),
+        drop_fn: Some(drop_counted_foreign),
+    };
+    (packet, releases)
+}
+
 struct ReentrantSidePacketRelease {
     graph: *mut LMFlowGraph,
     name: CString,
@@ -1215,6 +1232,116 @@ fn kernel_runner_drives_registered_kernel_through_c_abi() {
         assert_eq!(*(output.payload as *const i64), 12);
         assert_eq!(output.timestamp, 9);
         lmflow_packet_drop(&mut output);
+        assert_eq!(
+            lmflow_kernel_runner_end_run(runner, TERMINATION_NORMAL, std::ptr::null()),
+            0
+        );
+        lmflow_kernel_runner_free(runner);
+    }
+}
+
+#[test]
+fn kernel_runner_try_next_rejects_non_empty_output_without_consuming_packets() {
+    register_test_kernels();
+    unsafe {
+        let name = cs("CAbiI64Pass");
+        let runner = lmflow_kernel_runner_new(name.as_ptr(), 1, 1);
+        assert!(!runner.is_null(), "{}", last_error());
+        assert_eq!(lmflow_kernel_runner_initialize(runner), 0);
+        assert_eq!(lmflow_kernel_runner_begin_run(runner), 0);
+        for (value, timestamp) in [(12i64, 9i64), (13, 10), (14, 11)] {
+            assert_eq!(
+                lmflow_kernel_runner_add_input(runner, 0, lmflow_packet_from_i64(value, timestamp)),
+                0
+            );
+            assert_eq!(lmflow_kernel_runner_process(runner, timestamp), 0);
+        }
+
+        let snapshot = |packet: &LMFlowPacket| {
+            (
+                packet.payload,
+                packet.type_id,
+                packet.timestamp,
+                packet.owner,
+                packet.drop_fn,
+            )
+        };
+
+        // A foreign-owned slot must be rejected without invoking its drop callback.
+        let (mut output, foreign_releases) = foreign_owned_packet();
+        let foreign_original = snapshot(&output);
+        assert_eq!(
+            lmflow_kernel_runner_try_next(runner, 0, &mut output),
+            lmflow::status::code::INVALID_ARG
+        );
+        assert!(last_error().contains("output packet must be empty"));
+        assert_eq!(snapshot(&output), foreign_original);
+        assert_eq!(foreign_releases.load(Ordering::SeqCst), 0);
+        lmflow_packet_drop(&mut output);
+        assert_eq!(foreign_releases.load(Ordering::SeqCst), 1);
+
+        // Adopted storage has the same protection, including its release callback.
+        let (mut output, adopted_releases) = adopted_buffer_packet();
+        let adopted_original = snapshot(&output);
+        assert_eq!(
+            lmflow_kernel_runner_try_next(runner, 0, &mut output),
+            lmflow::status::code::INVALID_ARG
+        );
+        assert!(last_error().contains("output packet must be empty"));
+        assert_eq!(snapshot(&output), adopted_original);
+        assert_eq!(adopted_releases.load(Ordering::SeqCst), 0);
+        lmflow_packet_drop(&mut output);
+        assert_eq!(adopted_releases.load(Ordering::SeqCst), 1);
+
+        // Rejection must not consume the first queued output.
+        assert_eq!(lmflow_kernel_runner_try_next(runner, 0, &mut output), 0);
+        assert_eq!(*(output.payload as *const i64), 12);
+        assert_eq!(output.timestamp, 9);
+
+        // Reusing a slot that still owns a previous result is rejected unchanged.
+        let owned_original = snapshot(&output);
+        assert_eq!(
+            lmflow_kernel_runner_try_next(runner, 0, &mut output),
+            lmflow::status::code::INVALID_ARG
+        );
+        assert!(last_error().contains("output packet must be empty"));
+        assert_eq!(snapshot(&output), owned_original);
+        lmflow_packet_drop(&mut output);
+
+        assert_eq!(lmflow_kernel_runner_try_next(runner, 0, &mut output), 0);
+        assert_eq!(*(output.payload as *const i64), 13);
+        assert_eq!(output.timestamp, 10);
+        lmflow_packet_drop(&mut output);
+
+        // Metadata alone does not make an output slot non-empty.
+        let mut metadata = LMFlowPacket {
+            timestamp: 77,
+            type_id: 88,
+            ..Default::default()
+        };
+        assert_eq!(lmflow_kernel_runner_try_next(runner, 0, &mut metadata), 0);
+        assert_eq!(*(metadata.payload as *const i64), 14);
+        assert_eq!(metadata.timestamp, 11);
+        lmflow_packet_drop(&mut metadata);
+
+        // Every non-OK path leaves an empty slot's metadata untouched.
+        let mut idle = LMFlowPacket {
+            timestamp: 77,
+            type_id: 88,
+            ..Default::default()
+        };
+        let idle_original = snapshot(&idle);
+        assert_eq!(
+            lmflow_kernel_runner_try_next(runner, 0, &mut idle),
+            lmflow::status::code::WOULD_BLOCK
+        );
+        assert_eq!(snapshot(&idle), idle_original);
+        assert_eq!(
+            lmflow_kernel_runner_try_next(runner, 1, &mut idle),
+            lmflow::status::code::INVALID_ARG
+        );
+        assert_eq!(snapshot(&idle), idle_original);
+
         assert_eq!(
             lmflow_kernel_runner_end_run(runner, TERMINATION_NORMAL, std::ptr::null()),
             0
@@ -3263,6 +3390,207 @@ fn graph_input_rejects_invalid_types_before_poller_and_observer() {
         lmflow_poller_free(poller);
         lmflow_graph_free(graph);
     }
+}
+
+#[test]
+fn observer_registration_and_user_data_survive_reset_until_graph_free() {
+    register_test_kernels();
+
+    struct ObserverState {
+        seen: Arc<Mutex<Vec<i64>>>,
+    }
+    unsafe extern "C" fn on_packet(user: *mut c_void, packet: LMFlowPacket) {
+        let state = unsafe { &*(user as *const ObserverState) };
+        if !packet.payload.is_null() {
+            state
+                .seen
+                .lock()
+                .expect("observer state lock poisoned")
+                .push(packet.timestamp);
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let state = Box::new(ObserverState { seen: seen.clone() });
+    let user = Box::into_raw(state);
+    let graph = lmflow_graph_new();
+    assert!(!graph.is_null());
+    let yaml = cs(
+        "executors:\n  - { name: manual, type: DelegatingExecutor }\nnodes:\n  - { name: n, kernel: CAbiI64Pass, executor: manual, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
+    );
+    let input = unsafe {
+        assert_eq!(
+            lmflow_graph_init_from_yaml(graph, yaml.as_ptr()),
+            0,
+            "{}",
+            last_error()
+        );
+        assert_eq!(
+            lmflow_graph_observe(graph, c"out".as_ptr(), Some(on_packet), user.cast()),
+            0,
+            "{}",
+            last_error()
+        );
+        let input = lmflow_graph_input(graph, c"in".as_ptr());
+        assert!(!input.is_null());
+        input
+    };
+
+    // One registration is reused for two distinct sessions. The caller-owned state
+    // must remain alive across reset, and reset must not silently remove the observer.
+    for (run, timestamp) in [41i64, 42].into_iter().enumerate() {
+        unsafe {
+            if run == 1 {
+                assert_eq!(lmflow_graph_reset(graph), 0, "{}", last_error());
+            }
+            assert_eq!(lmflow_graph_start(graph), 0, "{}", last_error());
+            assert_eq!(
+                lmflow_input_send(input, lmflow_packet_from_i64(7, timestamp)),
+                0,
+                "{}",
+                last_error()
+            );
+            lmflow_graph_close_all_inputs(graph);
+            assert_eq!(lmflow_graph_wait_done(graph), 0, "{}", last_error());
+        }
+    }
+    assert_eq!(
+        *seen.lock().expect("observer state lock poisoned"),
+        [41, 42]
+    );
+
+    unsafe {
+        lmflow_input_free(input);
+        // Final free detaches and quiesces the registration before returning.
+        lmflow_graph_free(graph);
+    }
+    assert_eq!(
+        *seen.lock().expect("observer state lock poisoned"),
+        [41, 42]
+    );
+    // Reclaim the callback's user storage only after final graph teardown.
+    drop(unsafe { Box::from_raw(user) });
+}
+
+#[test]
+fn graph_free_waits_for_an_active_observer_before_returning() {
+    register_test_kernels();
+
+    struct ObserverGate {
+        entered: bool,
+        released: bool,
+    }
+    struct ObserverState {
+        gate: Arc<(Mutex<ObserverGate>, Condvar)>,
+        calls: Arc<AtomicUsize>,
+        completed: Arc<AtomicBool>,
+    }
+    unsafe extern "C" fn on_packet(user: *mut c_void, _packet: LMFlowPacket) {
+        let state = unsafe { &*(user as *const ObserverState) };
+        state.calls.fetch_add(1, Ordering::AcqRel);
+        let (mutex, changed) = &*state.gate;
+        let mut gate = mutex.lock().expect("observer gate lock poisoned");
+        gate.entered = true;
+        changed.notify_all();
+        while !gate.released {
+            gate = changed.wait(gate).expect("observer gate lock poisoned");
+        }
+        state.completed.store(true, Ordering::Release);
+    }
+
+    let gate = Arc::new((
+        Mutex::new(ObserverGate {
+            entered: false,
+            released: false,
+        }),
+        Condvar::new(),
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicBool::new(false));
+    let state = Box::new(ObserverState {
+        gate: gate.clone(),
+        calls: calls.clone(),
+        completed: completed.clone(),
+    });
+    let user = Box::into_raw(state);
+    let graph = lmflow_graph_new();
+    assert!(!graph.is_null());
+    // Run the node on a worker thread rather than pump_step so no GraphSlot operation
+    // is active during lmflow_graph_free; teardown must block inside host-callback
+    // quiescence itself while the observer is executing.
+    let yaml = cs(
+        "executors:\n  - { name: cpu, type: ThreadPoolExecutor, num_threads: 1 }\nnodes:\n  - { name: n, kernel: CAbiI64Pass, executor: cpu, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
+    );
+    let input = unsafe {
+        assert_eq!(
+            lmflow_graph_init_from_yaml(graph, yaml.as_ptr()),
+            0,
+            "{}",
+            last_error()
+        );
+        assert_eq!(
+            lmflow_graph_observe(graph, c"out".as_ptr(), Some(on_packet), user.cast()),
+            0,
+            "{}",
+            last_error()
+        );
+        assert_eq!(lmflow_graph_start(graph), 0, "{}", last_error());
+        let input = lmflow_graph_input(graph, c"in".as_ptr());
+        assert!(!input.is_null());
+        assert_eq!(lmflow_input_send(input, lmflow_packet_from_i64(1, 0)), 0);
+        input
+    };
+
+    let entered = {
+        let (mutex, changed) = &*gate;
+        let guard = mutex.lock().expect("observer gate lock poisoned");
+        let (_guard, timeout) = changed
+            .wait_timeout_while(guard, Duration::from_secs(2), |gate| !gate.entered)
+            .expect("observer gate lock poisoned");
+        !timeout.timed_out()
+    };
+
+    let free_handle = graph as usize;
+    let (free_tx, free_rx) = mpsc::channel();
+    let freer = std::thread::spawn(move || {
+        unsafe { lmflow_graph_free(free_handle as *mut LMFlowGraph) };
+        let _ = free_tx.send(());
+    });
+    let free_returned_early = free_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+
+    // Always release the callback and join the freer thread before asserting or
+    // reclaiming user state, so a failed liveness assertion cannot strand the worker.
+    {
+        let (mutex, changed) = &*gate;
+        let mut gate = mutex.lock().expect("observer gate lock poisoned");
+        gate.released = true;
+        changed.notify_all();
+    }
+    let free_finished = free_returned_early || free_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+    freer.join().expect("graph free thread panicked");
+
+    assert!(entered, "{}", unsafe { last_error() });
+    assert!(
+        !free_returned_early,
+        "graph_free returned while an observer callback was still active"
+    );
+    assert!(
+        free_finished,
+        "graph_free did not finish after the observer returned"
+    );
+    assert!(completed.load(Ordering::Acquire));
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+
+    // Reclaim user storage immediately after lmflow_graph_free returns, even while a
+    // retained LMFlowInput handle outlives the graph. Late sends must fail cleanly
+    // without re-enabling observer callbacks.
+    drop(unsafe { Box::from_raw(user) });
+    assert_eq!(
+        unsafe { lmflow_input_send(input, lmflow_packet_from_i64(2, 1)) },
+        lmflow::status::code::CLOSED
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    unsafe { lmflow_input_free(input) };
 }
 
 #[test]

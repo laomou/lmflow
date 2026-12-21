@@ -50,6 +50,12 @@ fn native_c_clone_preserves_structurally_empty_packets() {
 }
 
 #[test]
+fn native_c_borrowed_input_requires_clone_before_ownership_transfer() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(unsafe { fixture::borrowed_packet_clone_test() }, 0);
+}
+
+#[test]
 fn native_c_replacing_side_packet_allows_runner_reentry() {
     let _guard = FIXTURE_LOCK.lock().unwrap();
     assert_eq!(unsafe { fixture::runner_side_packet_reentrant_test() }, 0);

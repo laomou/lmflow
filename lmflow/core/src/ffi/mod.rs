@@ -70,6 +70,19 @@ fn fail(e: Error) -> i32 {
     e.code()
 }
 
+unsafe fn require_empty_output(out: *mut LMFlowPacket) -> Result<(), Error> {
+    if out.is_null() {
+        return Err(Error::InvalidArg("output packet pointer is null".into()));
+    }
+    let packet = &*out;
+    if !packet.owner.is_null() || !packet.payload.is_null() || packet.drop_fn.is_some() {
+        return Err(Error::InvalidArg(
+            "output packet must be empty before receiving".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Store a response string in thread-local storage. Valid until the next call on this thread.
 pub(super) fn store_thread_string(value: String) -> *const c_char {
     thread_local! {

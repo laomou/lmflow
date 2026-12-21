@@ -129,8 +129,8 @@ pub unsafe extern "C" fn lmflow_kernel_runner_try_next(
         let Some(handle) = runner_ref(p) else {
             return fail(Error::InvalidArg("kernel runner handle is null".into()));
         };
-        if out.is_null() {
-            return fail(Error::InvalidArg("output packet pointer is null".into()));
+        if let Err(error) = require_empty_output(out) {
+            return fail(error);
         }
         match handle.runner.try_output(port) {
             Ok(Some(packet)) => {
@@ -143,7 +143,7 @@ pub unsafe extern "C" fn lmflow_kernel_runner_try_next(
     })
 }
 
-// Explicit instance/run lifecycle matching Graph and the v5 C ABI.
+// Explicit instance/run lifecycle matching Graph and the v6 C ABI.
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_kernel_runner_initialize(p: *mut LMFlowKernelRunner) -> i32 {
     guard(|| {

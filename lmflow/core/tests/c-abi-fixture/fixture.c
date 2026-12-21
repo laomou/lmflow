@@ -129,7 +129,7 @@ int lmflow_c_fixture_instance_counts(int *initialized, int *shutdown, int *destr
 
 LMFlowStatus lmflow_c_fixture_self_test(void) {
   LMFlowKernelRunner *runner = NULL;
-  LMFlowPacket packet;
+  LMFlowPacket packet = {0};
   uint32_t kind = 99;
   const char *error = NULL;
   const char *report;
@@ -1404,6 +1404,87 @@ int lmflow_c_fixture_type_layout_validation_test(void) {
   if (runner == NULL) return 1;
   lmflow_kernel_runner_free(runner);
   return 0;
+}
+
+/* Borrowed input handles stay callback-scoped: clone before transferring ownership. */
+static LMFlowStatus borrowed_clone_process(void *self, LMFlowContext *ctx) {
+  LMFlowPacket borrowed;
+  LMFlowPacket cloned;
+  int64_t before = 0;
+  int64_t after = 0;
+  (void)self;
+
+  borrowed = lmflow_ctx_input(ctx, 0);
+  if (borrowed.owner == NULL || borrowed.payload == NULL ||
+      !lmflow_packet_as_i64(&borrowed, &before) || before != 42 ||
+      borrowed.timestamp != 7) {
+    lmflow_ctx_set_error(ctx, "borrowed input was not readable before clone");
+    return LMFLOW_ERR_KERNEL;
+  }
+  cloned = lmflow_packet_clone(&borrowed);
+  if (cloned.owner == NULL) {
+    lmflow_ctx_set_error(ctx, "borrowed input clone did not acquire ownership");
+    return LMFLOW_ERR_KERNEL;
+  }
+  lmflow_ctx_emit(ctx, 0, cloned);
+
+  /* Emitting the owned clone must not invalidate the original borrowed handle. */
+  if (borrowed.owner == NULL || borrowed.payload == NULL ||
+      !lmflow_packet_as_i64(&borrowed, &after) || after != before ||
+      borrowed.timestamp != 7) {
+    lmflow_ctx_set_error(ctx, "borrowed input changed after clone transfer");
+    return LMFLOW_ERR_KERNEL;
+  }
+  return LMFLOW_OK;
+}
+
+static void borrowed_clone_get_contract(void *factory, LMFlowContract *contract) {
+  (void)factory;
+  lmflow_contract_input_set_type(contract, 0, LMFLOW_TYPE_I64);
+  lmflow_contract_output_set_type(contract, 0, LMFLOW_TYPE_I64);
+}
+
+static LMFlowKernelVTable borrowed_clone_kernel = {
+    NULL, borrowed_clone_get_contract, NULL, NULL,
+    borrowed_clone_process, NULL, NULL, NULL};
+
+LMFlowStatus lmflow_c_fixture_borrowed_packet_clone_test(void) {
+  static const char *name = "c-fixture-borrowed-packet-clone";
+  LMFlowKernelRunner *runner = NULL;
+  LMFlowPacket packet = {0};
+  int64_t value = 0;
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  CHECK(lmflow_register_kernel_with_language(
+            name, &borrowed_clone_kernel, NULL, LMFLOW_KERNEL_LANGUAGE_C) == LMFLOW_OK);
+  runner = lmflow_kernel_runner_new(name, 1, 1);
+  CHECK(runner != NULL);
+  CHECK(lmflow_kernel_runner_initialize(runner) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_begin_run(runner) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_add_input(
+            runner, 0, lmflow_packet_from_i64(42, 7)) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_process(runner, 7) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_try_next(runner, 0, &packet) == LMFLOW_OK);
+  CHECK(lmflow_packet_as_i64(&packet, &value) && value == 42 &&
+        packet.timestamp == 7 && packet.owner != NULL);
+  lmflow_packet_drop(&packet);
+  CHECK(lmflow_kernel_runner_try_next(runner, 0, &packet) ==
+        LMFLOW_ERR_WOULD_BLOCK);
+  CHECK(lmflow_kernel_runner_end_run(
+            runner, LMFLOW_TERMINATION_KIND_NORMAL, NULL) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_OK);
+#undef CHECK
+  lmflow_kernel_runner_free(runner);
+  return LMFLOW_OK;
+
+fail:
+  lmflow_packet_drop(&packet);
+  if (runner != NULL) lmflow_kernel_runner_free(runner);
+  return LMFLOW_ERR_KERNEL;
 }
 
 uint32_t lmflow_c_fixture_table_size(void) { return (uint32_t)sizeof(LMFlowKernelVTable); }
