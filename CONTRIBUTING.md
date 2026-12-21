@@ -144,6 +144,19 @@ Please check these invariants before opening a PR:
 - **Deterministic regression tests:** Every bug fix must ship with a deterministic test that fails before the fix and passes after it.
 - **Honest verification boundaries:** State exactly what you ran. Do not claim skipped optional tests, software ICDs (e.g., POCL CPU OpenCL or software Vulkan), or compile-only cross-builds as physical hardware validation.
 
+
+### Architecture-impacting change review
+
+For changes that affect Runtime behavior, public APIs, plugins, bindings, or deployment:
+
+- **Preserve the established boundaries:** the pure-Rust Core owns graph execution, scheduling, Packet/queue semantics, backpressure, and lifecycle. CLI, SDK conveniences, deployment wrappers, and concrete optional integrations must not become Core dependencies.
+- **Keep the ABI boundary intentional:** the C ABI is the stable cross-language binary contract. C++ wrappers are convenience layers, not a separate stable C++ ABI. Rust-internal calls should remain Rust APIs unless crossing the language boundary is required.
+- **Protect compatibility and ownership:** assess Core ABI / Plugin ABI versioning, struct layout, callback lifetime, DSO lifetime, buffer release, panic/exception containment, cancellation, reset, shutdown, and cleanup behavior. The current 0.5.x ABI v6 / Plugin ABI v3 commitment is additive-only.
+- **Do not duplicate Runtime semantics:** Flow may parse, expand, validate, and plan graphs; it must not add a second scheduler, packet queue, backpressure mechanism, or lifecycle. Plugin loading owns discovery, registration, and library lifetime—not graph scheduling. Deploy integrations supervise a host; they do not add Docker/systemd/service-manager dependencies to Core.
+- **Use existing decisions as authority:** check the relevant ADRs in [`docs/design.md`](docs/design.md), public headers under [`lmflow/include/lmflow/`](lmflow/include/lmflow/), implementation, and regression tests before proposing a new abstraction or changing a contract. If sources disagree, document the contradiction and resolve it explicitly; do not silently reinterpret an ADR.
+- **Show evidence:** link the affected implementation and tests, distinguish static inspection from tests actually run, and keep cross-platform / hardware claims within the CI evidence.
+- **Keep the review proportional:** documentation-only and trivial changes do not need an exhaustive architecture report. For a confirmed architectural defect, open a focused issue with reproduction/evidence rather than hiding it in a broad refactor.
+
 ---
 
 ## Pull Request Hygiene
