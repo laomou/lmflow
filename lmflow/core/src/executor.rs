@@ -30,6 +30,7 @@ pub(crate) type TaskId = usize;
 pub(crate) trait ExecutorTarget: Send + Sync + 'static {
     fn run_task(&self, task_id: TaskId);
     fn wake_source(&self, task_id: TaskId, generation: u64);
+    fn advance_close(&self, task_id: TaskId);
     fn task_completed(&self);
 }
 
@@ -129,6 +130,15 @@ impl Executor {
         match self {
             Self::Pool(pool) => pool.submit(node),
             Self::Delegating(delegating) => delegating.submit(node),
+        }
+    }
+
+    /// Ask a worker thread to advance closing for an idle pool node.
+    /// Delegating executors keep Close on the host thread via `pump_step`.
+    pub(crate) fn submit_close(&self, node: TaskId) -> bool {
+        match self {
+            Self::Pool(pool) => pool.submit_close(node),
+            Self::Delegating(_) => false,
         }
     }
 

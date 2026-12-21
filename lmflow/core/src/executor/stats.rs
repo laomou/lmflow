@@ -71,7 +71,7 @@ impl ExecutorStats {
         if self.full && before == 1 {
             self.queued_since_us.store(0, Ordering::Relaxed);
         }
-        self.running.fetch_add(1, Ordering::Relaxed);
+        self.running.fetch_add(1, Ordering::AcqRel);
         if let Some(wait) = wait {
             self.total_wait_us
                 .fetch_add(duration_micros(wait), Ordering::Relaxed);
@@ -79,7 +79,7 @@ impl ExecutorStats {
     }
 
     pub(super) fn completed(&self, execution: Option<Duration>) {
-        self.running.fetch_sub(1, Ordering::Relaxed);
+        self.running.fetch_sub(1, Ordering::AcqRel);
         if !self.full {
             return;
         }
@@ -134,7 +134,7 @@ impl ExecutorStats {
     }
 
     pub(super) fn has_running(&self) -> bool {
-        self.running.load(Ordering::Relaxed) != 0
+        self.running.load(Ordering::Acquire) != 0
     }
 
     pub(super) fn reset(&self) {

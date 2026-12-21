@@ -967,6 +967,10 @@ impl crate::executor::ExecutorTarget for GraphInner {
         self.wake_source_on_worker(n, generation);
     }
 
+    fn advance_close(&self, n: crate::executor::TaskId) {
+        self.advance_close_on_worker(n);
+    }
+
     fn task_completed(&self) {
         self.notify_activity();
         self.request_wakeup();

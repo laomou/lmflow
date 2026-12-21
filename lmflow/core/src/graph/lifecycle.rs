@@ -73,7 +73,7 @@ impl GraphInner {
         let node = &self.nodes[n];
         let should_end = {
             let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-            if !sched.run_active || sched.close_started {
+            if !sched.run_active || sched.close_started || sched.shutdown {
                 false
             } else {
                 sched.close_started = true;
@@ -112,6 +112,7 @@ impl GraphInner {
                 false
             } else {
                 sched.shutdown = true;
+                sched.run_active = false;
                 true
             }
         };
@@ -169,7 +170,7 @@ impl GraphInner {
     /// Record that a node can make Close progress without scanning the whole graph
     /// on every delegated Process step. Readiness is monotonic until Close starts:
     /// all inputs are closed and drained, and no invocation still owns a slot.
-    fn mark_close_candidate(&self, n: NodeId) {
+    fn mark_close_candidate(&self, n: NodeId) -> bool {
         let node = &self.nodes[n];
         let force = self.shared.has_error() || self.shared.is_cancelled();
         // Cheap atomic prefilter: an open input cannot become close-ready, so
@@ -177,13 +178,13 @@ impl GraphInner {
         if !force {
             if node.is_source() {
                 if !node.source.is_done() {
-                    return;
+                    return false;
                 }
             } else if node
                 .forward_ports()
                 .any(|port| !node.input_ports[port].is_closed(Ordering::SeqCst))
             {
-                return;
+                return false;
             }
         }
         let ready = {
@@ -195,7 +196,7 @@ impl GraphInner {
                 && (force || node.all_inputs_closed_and_drained())
         };
         if !ready || node.close_ready.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         // Publish the count before the flag. A concurrent clear may observe the
         // old flag and skip its decrement, but it can never make the count
@@ -208,7 +209,48 @@ impl GraphInner {
             .is_err()
         {
             self.close_ready_count.fetch_sub(1, Ordering::Release);
+            return false;
         }
+        true
+    }
+
+    fn dispatch_close_candidate(&self, n: NodeId) {
+        let executor = &self.executors[self.nodes[n].executor];
+        if !executor.is_delegating() && executor.submit_close(n) {
+            self.notify_activity();
+        }
+    }
+
+    pub(super) fn advance_close_on_worker(&self, n: NodeId) {
+        self.clear_close_candidate(n);
+        let _ = self.maybe_close(n);
+        self.notify_activity();
+    }
+
+    /// True only when no graph input, active source, in-flight/flushing
+    /// invocation, or queued forward packet remains anywhere in the graph.
+    ///
+    /// Scanning in forward topological order (`forward_topo`) prevents a
+    /// false positive where an upstream node moves work into a downstream
+    /// queue after the downstream node was already inspected.
+    fn is_graph_naturally_draining(&self) -> bool {
+        if !self.graph_inputs.iter().all(|&e| self.edges[e].is_closed()) {
+            return false;
+        }
+        for &node_id in &self.forward_topo {
+            let node = &self.nodes[node_id];
+            if node.is_source() && !node.source.is_done() {
+                return false;
+            }
+            let sched = node.sched.lock().expect("scheduler lock poisoned");
+            if sched.in_flight != 0 || sched.flushing || sched.blocked_flush.is_some() {
+                return false;
+            }
+            if node.forward_ports().any(|port| node.queue_len(port) != 0) {
+                return false;
+            }
+        }
+        true
     }
 
     fn clear_close_candidate(&self, n: NodeId) {
@@ -262,13 +304,14 @@ impl GraphInner {
 
         if force {
             self.discard_queued_inputs(n);
-        } else if self.graph_inputs.iter().all(|&e| self.edges[e].is_closed()) {
-            // The whole graph is draining naturally. Reserve that outcome so a
-            // cancel from EndRun or a concurrent host thread is late, but delay
-            // publishing Normal until output-close observers have run and can still
-            // claim a primary error. A node may close while other graph inputs are
-            // still open; in that case cancellation must remain able to force the
-            // graph-wide close and discard staged EndRun output.
+        } else if self.is_graph_naturally_draining() {
+            // The whole graph has finished all non-EndRun work and is draining
+            // naturally. Reserve that outcome so a cancel from EndRun or a
+            // concurrent host thread is late, while delaying the public Normal
+            // claim until output-close observers have run and can still report a
+            // primary error. If any graph input, source, or downstream forward
+            // workload is still active, cancellation must remain able to force
+            // the graph-wide close and discard staged EndRun output.
             self.shared.begin_normal_close();
         }
 
@@ -316,11 +359,14 @@ impl GraphInner {
             }
         }
         unsafe { node.ctx_slot(0) }.clear_inputs();
-        node.sched.lock().expect("scheduler lock poisoned").closed = true;
-
+        // Close every output edge (including timestamp-bound observers) before
+        // publishing `closed = true`. `all_nodes_closed()` gates `State::Terminated`
+        // and the `RunTermination::Normal` claim, so any observer error/panic during
+        // output close must happen-before the node appears closed.
         for &e in &node.outputs {
             self.close_edge(e);
         }
+        node.sched.lock().expect("scheduler lock poisoned").closed = true;
         self.notify_activity();
         CloseAdvance::Completed
     }
@@ -417,7 +463,9 @@ impl GraphInner {
             self.nodes[node].input_ports[port].mark_closed();
             // 关流会改变就绪判定(空口不再阻塞对齐),必须重扫
             self.schedule_node(node);
-            self.mark_close_candidate(node);
+            if self.mark_close_candidate(node) {
+                self.dispatch_close_candidate(node);
+            }
         }
         // Closing an idle input/output may enqueue no executor task. Wake both
         // blocking readers and event-loop hosts so closure can still be observed.
@@ -469,7 +517,7 @@ impl GraphInner {
                 }
             }
         }
-        if self.all_nodes_closed() {
+        if self.all_nodes_closed() && self.workers_idle() {
             self.set_state(State::Terminated);
         }
         false
@@ -737,6 +785,8 @@ impl GraphInner {
         for i in 0..self.nodes.len() {
             if self.nodes[i].is_source() {
                 self.schedule_node(i);
+            } else if self.nodes[i].close_ready.load(Ordering::Acquire) {
+                self.dispatch_close_candidate(i);
             }
         }
         Ok(())
@@ -780,6 +830,10 @@ impl GraphInner {
             let _ = self.wait_done(None);
         }
         self.close_admission_final()?;
+        self.shutdown_executors();
+        for n in (0..self.nodes.len()).rev() {
+            self.end_run_after_failed_start(n);
+        }
         Ok(self.shutdown_instances())
     }
 
@@ -973,7 +1027,7 @@ impl GraphInner {
                 // (它不把“到达终态”算作推进)。此时图其实已跑完 —— 常见触发是:工作线程
                 // 在本轮 all_nodes_closed() 判定与这里之间关掉了最后一个节点。必须重判,
                 // 否则会把已完成的图误报成“卡住”(症状:未能关闭的节点列表为空 [])。
-                if self.all_nodes_closed() {
+                if self.all_nodes_closed() && self.workers_idle() {
                     break;
                 }
                 // 推不动了。这时**不能返回 Ok** —— 图并没有跑完。
@@ -984,6 +1038,9 @@ impl GraphInner {
                 }
                 if self.activity_gen() != before || !self.workers_idle() {
                     continue;
+                }
+                if self.all_nodes_closed() {
+                    break;
                 }
                 if self.remaining(deadline).is_none() {
                     return Err(Error::Timeout);

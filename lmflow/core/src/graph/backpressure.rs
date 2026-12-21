@@ -455,11 +455,13 @@ impl GraphInner {
                 let mut sched = node.sched.lock().expect("scheduler lock poisoned");
                 self.clear_blocked_flush(n, &mut sched);
                 sched.flushing = false;
-                sched.closed = true;
             }
+            // Same ordering as `maybe_close`: every output-close observer must finish
+            // before `closed = true` can satisfy `all_nodes_closed()`.
             for &edge in &node.outputs {
                 self.close_edge(edge);
             }
+            node.sched.lock().expect("scheduler lock poisoned").closed = true;
             self.notify_activity();
             return CloseAdvance::Completed;
         }

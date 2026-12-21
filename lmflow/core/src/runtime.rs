@@ -191,6 +191,14 @@ impl CStrArena {
             .or_insert_with(|| CString::new(s).unwrap_or_default());
         c.as_ptr()
     }
+
+    pub(crate) fn intern_diagnostic(&self, s: &str) -> *const std::ffi::c_char {
+        let mut m = self.map.lock().expect("string pool lock poisoned");
+        let c = m
+            .entry(s.to_string())
+            .or_insert_with(|| diagnostic_cstring(s));
+        c.as_ptr()
+    }
 }
 
 /// 线程局部的「最近一次错误」文本,供 `lmflow_last_error` 返回。
@@ -433,7 +441,7 @@ impl GraphShared {
             .first_error()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        self.error_c.intern(&msg)
+        self.error_c.intern_diagnostic(&msg)
     }
 
     // ---- 取消 ----
@@ -922,5 +930,15 @@ mod tests {
             "first",
             "interned pointer must stay valid after subsequent inserts"
         );
+    }
+
+    #[test]
+    fn error_cstr_escapes_embedded_nul_bytes() {
+        let s = shared();
+        s.record_error(Error::Kernel("bad\0detail".into()));
+        let ptr = s.error_cstr();
+        assert!(!ptr.is_null());
+        let text = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().unwrap();
+        assert_eq!(text, "kernel failed: bad\\0detail");
     }
 }

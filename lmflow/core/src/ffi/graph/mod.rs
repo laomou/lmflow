@@ -414,4 +414,301 @@ output_ports: [out]
             Error::State(String::new()).code()
         );
     }
+
+    #[test]
+    fn graph_packet_release_callbacks_may_free_graph_and_preserve_last_error() {
+        use std::ffi::{c_void, CStr};
+
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            register_kernel::<ObserverDropTestKernel>("GraphPacketReleaseTestKernel").unwrap();
+        });
+
+        let delegating_yaml = CString::new(
+            r#"executors:
+  - {name: host, type: DelegatingExecutor}
+nodes:
+  - {name: p, kernel: GraphPacketReleaseTestKernel, executor: host, input_ports: [in], output_ports: [out]}
+input_ports: [in]
+output_ports: [out]
+"#,
+        )
+        .unwrap();
+
+        struct ReleaseProbe {
+            graph: *mut LMFlowGraph,
+            free_graph: bool,
+            calls: usize,
+            clobber_status: i32,
+        }
+
+        unsafe extern "C" fn on_release(ptr: *mut c_void) {
+            let probe = &mut *(ptr as *mut ReleaseProbe);
+            probe.calls += 1;
+            if probe.free_graph && !probe.graph.is_null() {
+                lmflow_graph_free(probe.graph);
+            }
+            // Trigger an unrelated FFI error inside the release callback so we verify the
+            // outer rejected call still reports its own diagnostic in lmflow_last_error().
+            probe.clobber_status = lmflow_graph_start(std::ptr::null_mut());
+        }
+
+        fn make_adopted_packet(
+            graph: *mut LMFlowGraph,
+            free_graph: bool,
+        ) -> (LMFlowPacket, *mut ReleaseProbe, *mut [u8; 4]) {
+            let probe = Box::into_raw(Box::new(ReleaseProbe {
+                graph,
+                free_graph,
+                calls: 0,
+                clobber_status: crate::status::code::OK,
+            }));
+            let storage = Box::into_raw(Box::new([1u8, 2, 3, 4]));
+            let mut buffer = crate::ffi::packet::LMFlowBuffer {
+                data: storage.cast(),
+                ndim: 1,
+                dtype: 0, // U8
+                device: crate::ffi::DEVICE_CPU,
+                ..crate::ffi::packet::LMFlowBuffer::default()
+            };
+            buffer.shape[0] = 4;
+            buffer.strides[0] = 1;
+            let pkt = unsafe {
+                crate::ffi::packet::lmflow_packet_adopt_buffer(
+                    &buffer,
+                    1,
+                    Some(on_release),
+                    probe.cast::<c_void>(),
+                )
+            };
+            assert!(!pkt.owner.is_null());
+            (pkt, probe, storage)
+        }
+
+        fn make_host_object_packet(
+            graph: *mut LMFlowGraph,
+            free_graph: bool,
+        ) -> (LMFlowPacket, *mut ReleaseProbe) {
+            let probe = Box::into_raw(Box::new(ReleaseProbe {
+                graph,
+                free_graph,
+                calls: 0,
+                clobber_status: crate::status::code::OK,
+            }));
+            let pkt = LMFlowPacket {
+                payload: probe.cast::<c_void>(),
+                type_id: crate::packet::type_id::HOST_OBJECT,
+                timestamp: 1,
+                owner: std::ptr::null_mut(),
+                drop_fn: Some(on_release),
+            };
+            (pkt, probe)
+        }
+
+        fn last_err() -> String {
+            unsafe { CStr::from_ptr(crate::ffi::lmflow_last_error()) }
+                .to_str()
+                .unwrap()
+                .to_string()
+        }
+
+        // 1. Replacing an existing side packet whose release callback frees the graph must not deadlock.
+        {
+            let g = lmflow_graph_new();
+            assert_eq!(
+                unsafe { lmflow_graph_init_from_yaml(g, delegating_yaml.as_ptr()) },
+                crate::status::code::OK
+            );
+            let (first, probe, storage) = make_adopted_packet(g, true);
+            assert_eq!(
+                unsafe { lmflow_graph_set_side_packet(g, c"cfg".as_ptr(), first) },
+                crate::status::code::OK
+            );
+            assert_eq!(unsafe { (*probe).calls }, 0);
+            let replacement = crate::ffi::packet::lmflow_packet_from_i64(7, 0);
+            assert_eq!(
+                unsafe { lmflow_graph_set_side_packet(g, c"cfg".as_ptr(), replacement) },
+                crate::status::code::OK
+            );
+            let probe = unsafe { Box::from_raw(probe) };
+            let _storage = unsafe { Box::from_raw(storage) };
+            assert_eq!(probe.calls, 1);
+            assert_eq!(probe.clobber_status, crate::status::code::STATE);
+        }
+
+        // 2. Rejected side packet on uninitialized graph: release may free graph & last_error survives.
+        {
+            let g = lmflow_graph_new();
+            let (pkt, probe, storage) = make_adopted_packet(g, true);
+            assert_eq!(
+                unsafe { lmflow_graph_set_side_packet(g, c"cfg".as_ptr(), pkt) },
+                crate::status::code::STATE
+            );
+            assert!(
+                last_err().contains("not yet initialized"),
+                "unexpected last_error: {}",
+                last_err()
+            );
+            let probe = unsafe { Box::from_raw(probe) };
+            let _storage = unsafe { Box::from_raw(storage) };
+            assert_eq!(probe.calls, 1);
+        }
+
+        // 3. Rejected side packet on invalid type (HOST_OBJECT) after init: release may free graph & last_error survives.
+        {
+            let g = lmflow_graph_new();
+            assert_eq!(
+                unsafe { lmflow_graph_init_from_yaml(g, delegating_yaml.as_ptr()) },
+                crate::status::code::OK
+            );
+            let (pkt, probe) = make_host_object_packet(g, true);
+            assert_eq!(
+                unsafe { lmflow_graph_set_side_packet(g, c"cfg".as_ptr(), pkt) },
+                crate::status::code::INVALID_ARG
+            );
+            assert!(
+                last_err().contains("invalid type"),
+                "unexpected last_error: {}",
+                last_err()
+            );
+            let probe = unsafe { Box::from_raw(probe) };
+            assert_eq!(probe.calls, 1);
+        }
+
+        // 4. Rejected side packet after start: release may free graph & last_error survives.
+        {
+            let g = lmflow_graph_new();
+            assert_eq!(
+                unsafe { lmflow_graph_init_from_yaml(g, delegating_yaml.as_ptr()) },
+                crate::status::code::OK
+            );
+            assert_eq!(unsafe { lmflow_graph_start(g) }, crate::status::code::OK);
+            let (pkt, probe, storage) = make_adopted_packet(g, true);
+            assert_eq!(
+                unsafe { lmflow_graph_set_side_packet(g, c"cfg".as_ptr(), pkt) },
+                crate::status::code::STATE
+            );
+            assert!(
+                last_err().contains("before start"),
+                "unexpected last_error: {}",
+                last_err()
+            );
+            let probe = unsafe { Box::from_raw(probe) };
+            let _storage = unsafe { Box::from_raw(storage) };
+            assert_eq!(probe.calls, 1);
+        }
+
+        // 5. Rejected side packet on NULL name: release may free graph & last_error survives.
+        {
+            let g = lmflow_graph_new();
+            assert_eq!(
+                unsafe { lmflow_graph_init_from_yaml(g, delegating_yaml.as_ptr()) },
+                crate::status::code::OK
+            );
+            let (pkt, probe, storage) = make_adopted_packet(g, true);
+            assert_eq!(
+                unsafe { lmflow_graph_set_side_packet(g, std::ptr::null(), pkt) },
+                crate::status::code::INVALID_ARG
+            );
+            assert!(
+                last_err().contains("side packet name is null"),
+                "unexpected last_error: {}",
+                last_err()
+            );
+            let probe = unsafe { Box::from_raw(probe) };
+            let _storage = unsafe { Box::from_raw(storage) };
+            assert_eq!(probe.calls, 1);
+        }
+
+        // 6. lmflow_graph_add_packet rejected on unknown port: release may free graph & last_error survives.
+        {
+            let g = lmflow_graph_new();
+            assert_eq!(
+                unsafe { lmflow_graph_init_from_yaml(g, delegating_yaml.as_ptr()) },
+                crate::status::code::OK
+            );
+            let (pkt, probe, storage) = make_adopted_packet(g, true);
+            assert_eq!(
+                unsafe { lmflow_graph_add_packet(g, c"missing".as_ptr(), pkt) },
+                crate::status::code::NOT_FOUND
+            );
+            assert!(
+                last_err().contains("graph input port `missing` does not exist"),
+                "unexpected last_error: {}",
+                last_err()
+            );
+            let probe = unsafe { Box::from_raw(probe) };
+            let _storage = unsafe { Box::from_raw(storage) };
+            assert_eq!(probe.calls, 1);
+        }
+
+        // 7. lmflow_graph_add_packet rejected on invalid type after start: release may free graph & last_error survives.
+        {
+            let g = lmflow_graph_new();
+            assert_eq!(
+                unsafe { lmflow_graph_init_from_yaml(g, delegating_yaml.as_ptr()) },
+                crate::status::code::OK
+            );
+            assert_eq!(unsafe { lmflow_graph_start(g) }, crate::status::code::OK);
+            let (pkt, probe) = make_host_object_packet(g, true);
+            assert_eq!(
+                unsafe { lmflow_graph_add_packet(g, c"in".as_ptr(), pkt) },
+                crate::status::code::INVALID_ARG
+            );
+            assert!(
+                last_err().contains("invalid type"),
+                "unexpected last_error: {}",
+                last_err()
+            );
+            let probe = unsafe { Box::from_raw(probe) };
+            assert_eq!(probe.calls, 1);
+        }
+
+        // 8. lmflow_input_send / try_send on NULL input preserve last_error across packet release.
+        for use_try in [false, true] {
+            let (pkt, probe, storage) = make_adopted_packet(std::ptr::null_mut(), false);
+            let st = if use_try {
+                unsafe { lmflow_input_try_send(std::ptr::null_mut(), pkt) }
+            } else {
+                unsafe { lmflow_input_send(std::ptr::null_mut(), pkt) }
+            };
+            assert_eq!(st, crate::status::code::INVALID_ARG);
+            assert!(
+                last_err().contains("input handle is null"),
+                "unexpected last_error: {}",
+                last_err()
+            );
+            let probe = unsafe { Box::from_raw(probe) };
+            let _storage = unsafe { Box::from_raw(storage) };
+            assert_eq!(probe.calls, 1);
+        }
+
+        // 9. lmflow_input_send / try_send rejecting HOST_OBJECT on a live input preserves last_error
+        //    and allows freeing the graph from the rejected packet's release callback.
+        for use_try in [false, true] {
+            let g = lmflow_graph_new();
+            assert_eq!(
+                unsafe { lmflow_graph_init_from_yaml(g, delegating_yaml.as_ptr()) },
+                crate::status::code::OK
+            );
+            let input = unsafe { lmflow_graph_input(g, c"in".as_ptr()) };
+            assert!(!input.is_null());
+            assert_eq!(unsafe { lmflow_graph_start(g) }, crate::status::code::OK);
+            let (pkt, probe) = make_host_object_packet(g, true);
+            let st = if use_try {
+                unsafe { lmflow_input_try_send(input, pkt) }
+            } else {
+                unsafe { lmflow_input_send(input, pkt) }
+            };
+            assert_eq!(st, crate::status::code::INVALID_ARG);
+            assert!(
+                last_err().contains("invalid type"),
+                "unexpected last_error: {}",
+                last_err()
+            );
+            unsafe { lmflow_input_free(input) };
+            let probe = unsafe { Box::from_raw(probe) };
+            assert_eq!(probe.calls, 1);
+        }
+    }
 }
