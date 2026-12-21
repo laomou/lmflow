@@ -250,13 +250,15 @@ def extract_tab_groups(md_text: str) -> tuple[str, dict[str, str]]:
             )
 
         token = f"LMFLOW_TABS_PLACEHOLDER_{group_idx}"
+        buttons_html = "\n    ".join(buttons)
+        panels_html = "\n    ".join(panels)
         rendered[token] = (
             f'<div class="tabs" data-tabs="g{group_idx}">\n'
             f'  <div class="tab-list" role="tablist" aria-label="Quick start language">\n'
-            f'    {"\n    ".join(buttons)}\n'
+            f"    {buttons_html}\n"
             f"  </div>\n"
             f'  <div class="tab-panels">\n'
-            f'    {"\n    ".join(panels)}\n'
+            f"    {panels_html}\n"
             f"  </div>\n"
             f"</div>"
         )
