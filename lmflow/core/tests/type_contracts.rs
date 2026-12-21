@@ -419,3 +419,208 @@ output_ports: [out]
         "违反输出契约的包不得先到达图输出"
     );
 }
+
+#[test]
+fn kernel_runner_side_packet_validates_type_ids() {
+    use lmflow::packet::{dtype, fnv1a_type_id, register_type_descriptor, BufferData, Builtin};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Once;
+
+    #[derive(Default)]
+    struct SidePacketAuditKernel {
+        seen_init: bool,
+        seen_begin: bool,
+    }
+    impl Kernel for SidePacketAuditKernel {
+        fn get_contract(c: &mut KernelContract) {
+            c.require_side_packet("req");
+            c.output_type(0, type_id::I64);
+        }
+
+        fn initialize(&mut self, cc: &mut KernelCtx) -> lmflow::Result<()> {
+            let req = cc
+                .side_packet("req")
+                .ok_or_else(|| cc.fail("missing req side packet in Initialize"))?;
+            if req.as_i64() != Some(101) {
+                return Err(cc.fail("unexpected req value in Initialize"));
+            }
+            if cc.side_packet("none_empty").map(|p| p.type_id()) != Some(type_id::NONE) {
+                return Err(cc.fail("missing empty NONE side packet in Initialize"));
+            }
+            if cc.side_packet("none_rust").and_then(|p| p.get::<String>())
+                != Some(&"rust-native".to_string())
+            {
+                return Err(cc.fail("missing Rust-native NONE side packet in Initialize"));
+            }
+            if !matches!(cc.side_packet("bytes").and_then(|p| p.as_builtin()), Some(Builtin::Bytes(b)) if b.as_slice() == b"abc")
+            {
+                return Err(cc.fail("missing BYTES side packet in Initialize"));
+            }
+            if cc.side_packet("f64").and_then(|p| p.as_f64()) != Some(3.5) {
+                return Err(cc.fail("missing F64 side packet in Initialize"));
+            }
+            if !matches!(
+                cc.side_packet("bool").and_then(|p| p.as_builtin()),
+                Some(Builtin::Bool(true))
+            ) {
+                return Err(cc.fail("missing BOOL side packet in Initialize"));
+            }
+            if cc.side_packet("str").and_then(|p| p.as_str()) != Some("hello") {
+                return Err(cc.fail("missing STR side packet in Initialize"));
+            }
+            if !matches!(cc.side_packet("buffer").and_then(|p| p.as_builtin()), Some(Builtin::Buffer(buf)) if buf.ndim == 1)
+            {
+                return Err(cc.fail("missing BUFFER side packet in Initialize"));
+            }
+            let expected_custom = fnv1a_type_id("lmflow.test.RunnerValidCustomSidePacket");
+            if cc.side_packet("custom").map(|p| p.type_id()) != Some(expected_custom) {
+                return Err(cc.fail("missing registered custom side packet in Initialize"));
+            }
+            self.seen_init = true;
+            Ok(())
+        }
+
+        fn begin_run(&mut self, cc: &mut KernelCtx) -> lmflow::Result<()> {
+            if cc.side_packet("req").and_then(|p| p.as_i64()) != Some(101) {
+                return Err(cc.fail("unexpected req value in BeginRun"));
+            }
+            self.seen_begin = true;
+            Ok(())
+        }
+
+        fn process(&mut self, cc: &mut KernelCtx) -> lmflow::Result<()> {
+            if !self.seen_init || !self.seen_begin {
+                return Err(cc.fail("Initialize/BeginRun did not inspect side packets"));
+            }
+            let v = cc
+                .side_packet("req")
+                .and_then(|p| p.as_i64())
+                .ok_or_else(|| cc.fail("missing req value in Process"))?;
+            cc.emit(0, Packet::from_i64(v))
+        }
+    }
+
+    static REGISTER: Once = Once::new();
+    let custom_id = fnv1a_type_id("lmflow.test.RunnerValidCustomSidePacket");
+    REGISTER.call_once(|| {
+        register_kernel::<SidePacketAuditKernel>("TypeTestRunnerSideAudit").unwrap();
+        register_type_descriptor(
+            custom_id,
+            "lmflow.test.RunnerValidCustomSidePacket",
+            std::mem::size_of::<i64>(),
+            std::mem::align_of::<i64>(),
+        )
+        .unwrap();
+    });
+
+    static REJECTED_DROPS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn drop_rejected(ptr: *mut std::ffi::c_void) {
+        REJECTED_DROPS.fetch_add(1, Ordering::SeqCst);
+        drop(unsafe { Box::from_raw(ptr as *mut i64) });
+    }
+    let make_foreign = |id: u64| {
+        let ptr = Box::into_raw(Box::new(7i64)) as *mut std::ffi::c_void;
+        unsafe { Packet::from_foreign(ptr, id, Some(drop_rejected)) }
+    };
+
+    REJECTED_DROPS.store(0, Ordering::SeqCst);
+    let mut runner = KernelRunner::new("TypeTestRunnerSideAudit", 0, 1).unwrap();
+
+    // Reject HOST_OBJECT, reserved IDs 8..=15, and unregistered custom IDs before storing.
+    let invalid_cases = [
+        (type_id::HOST_OBJECT, "HOST_OBJECT"),
+        (8, "reserved"),
+        (15, "reserved"),
+        (0xdead_beef, "unregistered custom type id"),
+    ];
+    for (idx, &(bad_id, expected)) in invalid_cases.iter().enumerate() {
+        let err = runner
+            .set_side_packet("req", make_foreign(bad_id))
+            .unwrap_err();
+        assert!(matches!(err, lmflow::Error::InvalidArg(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("side packet `req`") && msg.contains(expected),
+            "unexpected diagnostic for type_id {bad_id}: {msg}"
+        );
+        assert_eq!(REJECTED_DROPS.load(Ordering::SeqCst), idx + 1);
+    }
+
+    // Rejected side packet must not satisfy required side-packet validation.
+    let missing_err = runner.initialize().unwrap_err();
+    assert!(
+        missing_err.to_string().contains("req"),
+        "expected missing required side packet error: {missing_err}"
+    );
+
+    // Populate a valid required side packet, then verify rejected overwrite preserves it.
+    runner
+        .set_side_packet("req", Packet::from_i64(101))
+        .unwrap();
+    let err = runner
+        .set_side_packet("req", make_foreign(0xdead_beef))
+        .unwrap_err();
+    assert!(matches!(err, lmflow::Error::InvalidArg(_)), "{err:?}");
+    assert_eq!(
+        REJECTED_DROPS.load(Ordering::SeqCst),
+        invalid_cases.len() + 1
+    );
+
+    // Accept NONE (empty + Rust-native), all built-in types, and a registered custom type.
+    runner
+        .set_side_packet("none_empty", Packet::empty())
+        .unwrap();
+    runner
+        .set_side_packet("none_rust", Packet::new("rust-native".to_string()))
+        .unwrap();
+    runner
+        .set_side_packet("bytes", Packet::from_bytes(b"abc".to_vec()))
+        .unwrap();
+    runner
+        .set_side_packet("f64", Packet::from_f64(3.5))
+        .unwrap();
+    runner
+        .set_side_packet("bool", Packet::from_bool(true))
+        .unwrap();
+    runner
+        .set_side_packet("str", Packet::from_string("hello"))
+        .unwrap();
+    let buf = BufferData::new(&[4], dtype::U8).unwrap();
+    runner
+        .set_side_packet("buffer", Packet::from_builtin(Builtin::Buffer(buf)))
+        .unwrap();
+    runner
+        .set_side_packet("custom", make_foreign(custom_id))
+        .unwrap();
+    // Verify custom packet stays alive through Initialize/BeginRun/Process and drops on runner drop.
+    let drops_before_run = REJECTED_DROPS.load(Ordering::SeqCst);
+
+    runner.initialize().unwrap();
+    // Post-initialize rejection still reports State even for invalid type IDs.
+    let post_init = runner
+        .set_side_packet("late", make_foreign(type_id::HOST_OBJECT))
+        .unwrap_err();
+    assert!(
+        matches!(post_init, lmflow::Error::State(_)),
+        "{post_init:?}"
+    );
+    assert_eq!(REJECTED_DROPS.load(Ordering::SeqCst), drops_before_run + 1);
+
+    runner.begin_run().unwrap();
+    runner.process(vec![], Timestamp(0)).unwrap();
+    let out = runner.try_output(0).unwrap().expect("expected i64 output");
+    assert_eq!(out.as_i64(), Some(101));
+    runner.end_run(lmflow::RunTermination::Normal).unwrap();
+    runner.shutdown().unwrap();
+
+    // Post-shutdown rejection still reports State even for invalid type IDs.
+    let post_shutdown = runner.set_side_packet("late", make_foreign(8)).unwrap_err();
+    assert!(
+        matches!(post_shutdown, lmflow::Error::State(_)),
+        "{post_shutdown:?}"
+    );
+    assert_eq!(REJECTED_DROPS.load(Ordering::SeqCst), drops_before_run + 2);
+
+    drop(runner);
+    assert_eq!(REJECTED_DROPS.load(Ordering::SeqCst), drops_before_run + 3);
+}

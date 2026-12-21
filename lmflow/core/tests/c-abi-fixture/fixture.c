@@ -733,15 +733,23 @@ LMFlowStatus lmflow_c_fixture_runner_side_packet_reentrant_test(void) {
           lmflow_last_error()); \
   goto fail; } } while (0)
 
-  external_drop_state = &state;
-  CHECK(lmflow_c_fixture_register("c-fixture-side-reentrant") == LMFLOW_OK);
-  runner = lmflow_kernel_runner_new("c-fixture-side-reentrant", 0, 1);
-  CHECK(runner != NULL);
-  make_external_packet(&old, &state, 1);
-  old.timestamp = 0;
-  state.packet = NULL;
-  state.runner = runner;
-  CHECK(lmflow_kernel_runner_set_side_packet(runner, "replace", old) == LMFLOW_OK);
+  {
+    const char *custom_name = "lmflow.c_fixture.SidePacketReentrantType";
+    uint64_t custom_id = lmflow_type_id(custom_name);
+    CHECK(custom_id >= 16);
+    CHECK(lmflow_register_type_descriptor(custom_id, custom_name, sizeof(int),
+                                          sizeof(int)) == LMFLOW_OK);
+    external_drop_state = &state;
+    CHECK(lmflow_c_fixture_register("c-fixture-side-reentrant") == LMFLOW_OK);
+    runner = lmflow_kernel_runner_new("c-fixture-side-reentrant", 0, 1);
+    CHECK(runner != NULL);
+    make_external_packet(&old, &state, 1);
+    old.type_id = custom_id;
+    old.timestamp = 0;
+    state.packet = NULL;
+    state.runner = runner;
+    CHECK(lmflow_kernel_runner_set_side_packet(runner, "replace", old) == LMFLOW_OK);
+  }
   old_transferred = 1;
   replacement = lmflow_packet_from_i64(2, 0);
   CHECK(lmflow_kernel_runner_set_side_packet(runner, "replace", replacement) ==
@@ -904,6 +912,252 @@ LMFlowStatus lmflow_c_fixture_runner_rejected_side_packet_reentrant_test(void) {
   return LMFLOW_OK;
 
 fail:
+  if (runner != NULL) lmflow_kernel_runner_free(runner);
+  return LMFLOW_ERR_KERNEL;
+}
+
+static uint64_t side_validation_custom_type_id;
+
+static void side_validation_get_contract(void *factory, LMFlowContract *c) {
+  (void)factory;
+  lmflow_contract_require_side_packet(c, "req");
+  lmflow_contract_output_set_type(c, 0, LMFLOW_TYPE_I64);
+}
+
+static LMFlowStatus side_validation_check_ctx(LMFlowContext *ctx,
+                                              int emit_output) {
+  LMFlowPacket p = lmflow_ctx_side_packet(ctx, "req");
+  int64_t v = 0;
+  double d = 0.0;
+  bool b = false;
+  const char *s = NULL;
+  const void *bytes_ptr = NULL;
+  size_t bytes_len = 0;
+  LMFlowBuffer buf = {0};
+  if (p.type_id != LMFLOW_TYPE_I64 || !lmflow_packet_as_i64(&p, &v) ||
+      v != 101) {
+    lmflow_ctx_set_error(ctx, "req side packet missing or corrupted");
+    return LMFLOW_ERR_KERNEL;
+  }
+  p = lmflow_ctx_side_packet(ctx, "none");
+  if (p.type_id != LMFLOW_TYPE_NONE) {
+    lmflow_ctx_set_error(ctx, "none side packet missing");
+    return LMFLOW_ERR_KERNEL;
+  }
+  p = lmflow_ctx_side_packet(ctx, "f64");
+  if (p.type_id != LMFLOW_TYPE_F64 || !lmflow_packet_as_f64(&p, &d) ||
+      d != 2.5) {
+    lmflow_ctx_set_error(ctx, "f64 side packet missing");
+    return LMFLOW_ERR_KERNEL;
+  }
+  p = lmflow_ctx_side_packet(ctx, "bool");
+  if (p.type_id != LMFLOW_TYPE_BOOL || !lmflow_packet_as_bool(&p, &b) || !b) {
+    lmflow_ctx_set_error(ctx, "bool side packet missing");
+    return LMFLOW_ERR_KERNEL;
+  }
+  p = lmflow_ctx_side_packet(ctx, "bytes");
+  if (p.type_id != LMFLOW_TYPE_BYTES ||
+      !lmflow_packet_as_bytes(&p, &bytes_ptr, &bytes_len) || bytes_len != 3) {
+    lmflow_ctx_set_error(ctx, "bytes side packet missing");
+    return LMFLOW_ERR_KERNEL;
+  }
+  p = lmflow_ctx_side_packet(ctx, "str");
+  if (p.type_id != LMFLOW_TYPE_STR || !lmflow_packet_as_str(&p, &s) ||
+      strcmp(s, "ok") != 0) {
+    lmflow_ctx_set_error(ctx, "str side packet missing");
+    return LMFLOW_ERR_KERNEL;
+  }
+  p = lmflow_ctx_side_packet(ctx, "buffer");
+  if (p.type_id != LMFLOW_TYPE_BUFFER || !lmflow_packet_as_buffer(&p, &buf) ||
+      buf.ndim != 1) {
+    lmflow_ctx_set_error(ctx, "buffer side packet missing");
+    return LMFLOW_ERR_KERNEL;
+  }
+  p = lmflow_ctx_side_packet(ctx, "custom");
+  if (p.type_id != side_validation_custom_type_id) {
+    lmflow_ctx_set_error(ctx, "custom side packet missing");
+    return LMFLOW_ERR_KERNEL;
+  }
+  if (emit_output) {
+    lmflow_ctx_emit(ctx, 0, lmflow_packet_from_i64(v, LMFLOW_TS_UNSET));
+  }
+  return LMFLOW_OK;
+}
+
+static LMFlowStatus side_validation_initialize(void *self, LMFlowContext *ctx) {
+  (void)self;
+  return side_validation_check_ctx(ctx, 0);
+}
+
+static LMFlowStatus side_validation_begin_run(void *self, LMFlowContext *ctx) {
+  (void)self;
+  return side_validation_check_ctx(ctx, 0);
+}
+
+static LMFlowStatus side_validation_process(void *self, LMFlowContext *ctx) {
+  (void)self;
+  return side_validation_check_ctx(ctx, 1);
+}
+
+static LMFlowKernelVTable side_validation_vtable = {
+    NULL,
+    side_validation_get_contract,
+    side_validation_initialize,
+    side_validation_begin_run,
+    side_validation_process,
+    NULL,
+    NULL,
+    NULL,
+};
+
+static int side_validation_custom_drops;
+static void side_validation_custom_drop(void *payload) {
+  (void)payload;
+  ++side_validation_custom_drops;
+}
+
+LMFlowStatus lmflow_c_fixture_runner_side_packet_type_validation_test(void) {
+  static int registered = 0;
+  const char *custom_name = "lmflow.c_fixture.RunnerValidCustomSidePacket";
+  LMFlowKernelRunner *runner = NULL;
+  LMFlowPacket out = {0};
+  LMFlowBuffer buffer = {0};
+  unsigned char raw_buf[4] = {1, 2, 3, 4};
+  int custom_payload = 55;
+  int64_t out_val = 0;
+  const struct {
+    uint64_t type_id;
+    const char *diag;
+  } invalid_cases[] = {
+      {LMFLOW_TYPE_HOST_OBJECT, "HOST_OBJECT"},
+      {8, "reserved"},
+      {15, "reserved"},
+      {0xdeadbeefULL, "unregistered custom type id"},
+  };
+  size_t i;
+
+#define CHECK(expr) do { if (!(expr)) { \
+  fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
+          lmflow_last_error()); \
+  goto fail; } } while (0)
+
+  if (!registered) {
+    side_validation_custom_type_id = lmflow_type_id(custom_name);
+    CHECK(side_validation_custom_type_id >= 16);
+    CHECK(lmflow_register_type_descriptor(side_validation_custom_type_id,
+                                          custom_name, sizeof(int),
+                                          sizeof(int)) == LMFLOW_OK);
+    CHECK(lmflow_register_kernel("c-fixture-side-type-validation",
+                                 &side_validation_vtable, NULL) == LMFLOW_OK);
+    registered = 1;
+  }
+
+  side_validation_custom_drops = 0;
+  runner = lmflow_kernel_runner_new("c-fixture-side-type-validation", 0, 1);
+  CHECK(runner != NULL);
+
+  /* Reject HOST_OBJECT, reserved IDs, and unregistered custom IDs before storing.
+   * Each rejected packet's drop_fn must run once after the runner borrow ends. */
+  for (i = 0; i < sizeof(invalid_cases) / sizeof(invalid_cases[0]); ++i) {
+    SidePacketReentryState state = {0};
+    LMFlowPacket bad = {0};
+    state.runner = runner;
+    state.mutate_side_packet = 1;
+    bad.payload = &state;
+    bad.type_id = invalid_cases[i].type_id;
+    bad.timestamp = LMFLOW_TS_UNSET;
+    bad.owner = NULL;
+    bad.drop_fn = side_packet_external_drop;
+
+    CHECK(lmflow_kernel_runner_set_side_packet(runner, "req", bad) ==
+          LMFLOW_ERR_INVALID_ARG);
+    CHECK(last_error_contains("side packet `req`"));
+    CHECK(last_error_contains(invalid_cases[i].diag));
+    CHECK(state.calls == 1);
+    CHECK(state.reentered);
+    CHECK(state.query_status == LMFLOW_ERR_WOULD_BLOCK);
+    CHECK(state.mutate_status == LMFLOW_OK);
+    CHECK(state.error_status == LMFLOW_ERR_INVALID_ARG);
+  }
+
+  /* Rejected side packets must never satisfy required side-packet validation. */
+  CHECK(lmflow_kernel_runner_initialize(runner) != LMFLOW_OK);
+  CHECK(last_error_contains("req"));
+
+  /* Populate valid side packets, then confirm an invalid overwrite preserves "req". */
+  CHECK(lmflow_kernel_runner_set_side_packet(
+            runner, "req", lmflow_packet_from_i64(101, LMFLOW_TS_UNSET)) ==
+        LMFLOW_OK);
+  {
+    SidePacketReentryState state = {0};
+    LMFlowPacket bad = {0};
+    state.runner = runner;
+    state.mutate_side_packet = 0;
+    bad.payload = &state;
+    bad.type_id = LMFLOW_TYPE_HOST_OBJECT;
+    bad.timestamp = LMFLOW_TS_UNSET;
+    bad.drop_fn = side_packet_external_drop;
+    CHECK(lmflow_kernel_runner_set_side_packet(runner, "req", bad) ==
+          LMFLOW_ERR_INVALID_ARG);
+    CHECK(state.calls == 1 && state.reentered);
+  }
+
+  /* Accept NONE (empty), all built-in types, and a registered custom type. */
+  {
+    LMFlowPacket empty = {0};
+    empty.type_id = LMFLOW_TYPE_NONE;
+    empty.timestamp = LMFLOW_TS_UNSET;
+    CHECK(lmflow_kernel_runner_set_side_packet(runner, "none", empty) ==
+          LMFLOW_OK);
+  }
+  CHECK(lmflow_kernel_runner_set_side_packet(
+            runner, "f64", lmflow_packet_from_f64(2.5, LMFLOW_TS_UNSET)) ==
+        LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_set_side_packet(
+            runner, "bool", lmflow_packet_from_bool(true, LMFLOW_TS_UNSET)) ==
+        LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_set_side_packet(
+            runner, "bytes", lmflow_packet_from_bytes("xyz", 3, LMFLOW_TS_UNSET)) ==
+        LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_set_side_packet(
+            runner, "str", lmflow_packet_from_str("ok", LMFLOW_TS_UNSET)) ==
+        LMFLOW_OK);
+  buffer.data = raw_buf;
+  buffer.ndim = 1;
+  buffer.shape[0] = 4;
+  buffer.strides[0] = 1;
+  buffer.dtype = LMFLOW_DTYPE_U8;
+  buffer.device = LMFLOW_DEVICE_CPU;
+  CHECK(lmflow_kernel_runner_set_side_packet(
+            runner, "buffer",
+            lmflow_packet_from_buffer(&buffer, LMFLOW_TS_UNSET)) == LMFLOW_OK);
+  {
+    LMFlowPacket custom = {0};
+    custom.payload = &custom_payload;
+    custom.type_id = side_validation_custom_type_id;
+    custom.timestamp = LMFLOW_TS_UNSET;
+    custom.drop_fn = side_validation_custom_drop;
+    CHECK(lmflow_kernel_runner_set_side_packet(runner, "custom", custom) ==
+          LMFLOW_OK);
+  }
+
+  CHECK(lmflow_kernel_runner_initialize(runner) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_begin_run(runner) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_process(runner, 0) == LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_try_next(runner, 0, &out) == LMFLOW_OK);
+  CHECK(lmflow_packet_as_i64(&out, &out_val) && out_val == 101);
+  lmflow_packet_drop(&out);
+  CHECK(lmflow_kernel_runner_end_run(runner, LMFLOW_TERMINATION_NORMAL, NULL) ==
+        LMFLOW_OK);
+  CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_OK);
+  lmflow_kernel_runner_free(runner);
+  runner = NULL;
+  CHECK(side_validation_custom_drops == 1);
+#undef CHECK
+  return LMFLOW_OK;
+
+fail:
+  lmflow_packet_drop(&out);
   if (runner != NULL) lmflow_kernel_runner_free(runner);
   return LMFLOW_ERR_KERNEL;
 }

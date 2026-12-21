@@ -112,8 +112,12 @@ impl KernelRunner {
 
     /// Set or replace a side packet before successful initialization.
     ///
-    /// Replacing a packet can drop its final reference. The C ABI defers that drop until its
-    /// mutable runner borrow has ended so a native release callback may reenter the runner.
+    /// Rejects invalid payload type IDs (`HOST_OBJECT`, reserved IDs, and unregistered custom IDs)
+    /// before storing the packet, matching `Graph::set_side_packet`.
+    ///
+    /// Rejecting or replacing a packet can drop its final reference. The C ABI defers that drop
+    /// until its mutable runner borrow has ended so a native release callback may reenter the
+    /// runner.
     pub fn set_side_packet(&mut self, name: &str, packet: Packet) -> Result<()> {
         let mut packet = Some(packet);
         let replaced = self.set_side_packet_replacing(name, &mut packet)?;
@@ -135,6 +139,14 @@ impl KernelRunner {
                 "kernel runner side packets must be set before initialize".into(),
             ));
         }
+        let packet_ref = packet
+            .as_ref()
+            .expect("set_side_packet_replacing requires an incoming packet");
+        crate::packet::validate_type_id(packet_ref.type_id()).map_err(|error| {
+            Error::InvalidArg(format!(
+                "side packet `{name}` carries an invalid type: {error}"
+            ))
+        })?;
         let packet = packet
             .take()
             .expect("set_side_packet_replacing requires an incoming packet");
