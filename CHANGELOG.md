@@ -10,147 +10,109 @@ to each GitHub Release.
 
 ## [Unreleased]
 
-### Changed
+## [0.5.0] — 2026-12-21
 
-- **V6-only kernel lifecycle and C ABI.** `LMFlowKernelVTable` contains only
-  `create/get_contract/initialize/begin_run/process/end_run/shutdown/destroy`. Core ABI is 6 and
-  plugin ABI 3 is the sole supported plugin registration version. Every plugin must export
-  `lmflow_kernel_plugin_core_abi_version()`; loaders reject missing or non-v6 queries before
-  registration or any kernel callback. Core ABI 5 plugins are no longer supported and must be
-  rebuilt against the v6 headers and host. C++, Python, Graph, KernelRunner, manual Block, and
-  bundled kernels use the same explicit instance/run lifecycle.
-- **Lifecycle reporting.** Run termination is immutable; EndRun/Shutdown failures are available
-  separately through JSON cleanup reports. Owning Graph destruction performs deterministic Shutdown
-  even when caller-owned Input/Poller handles remain alive.
+### Breaking changes
+
+- **Core ABI v6 and Plugin ABI v3 lifecycle.** `LMFlowKernelVTable` now exclusively exposes the
+  8-callback instance/run lifecycle
+  (`create/get_contract/initialize/begin_run/process/end_run/shutdown/destroy`), replacing the legacy
+  Open/Process/Close model across Rust, C, C++, Python, `Graph`, `KernelRunner`, manual `Block`,
+  and all bundled kernels. Every plugin must export `lmflow_kernel_plugin_core_abi_version()`
+  returning `6`; loaders reject missing or mismatched core/plugin ABI versions before registration
+  or any kernel callback. Plugins built for earlier ABI versions must be rebuilt against `v0.5.0`
+  headers.
+- **Explicit stateless vs. stateful `create` contract.** A present C-vtable `create` callback must
+  return a non-NULL instance pointer; returning NULL reports construction failure before any
+  lifecycle callback or `destroy`. Stateless kernels must set `create = NULL`.
+- **Process-lifetime atomic plugin loading.** Kernel and type registration callbacks must run
+  synchronously on the registration entry point's calling thread before it returns. The CLI stages
+  all discovered plugins as a single atomic batch while Python stages each plugin independently;
+  both loaders retain opened shared libraries for the process lifetime and provide no unload API.
+
+### Stability
+
+- **0.5.x ABI stability commitment.** Core ABI v6 (`LMFLOW_ABI_VERSION == 6`) and Plugin ABI v3
+  (`LMFLOW_KERNEL_PLUGIN_ABI_VERSION == 3`) are frozen as additive-only binary interfaces across
+  the entire `0.5.x` series. Out-of-tree plugins built against `v0.5.0` headers run unmodified on
+  subsequent `0.5.x` hosts; see [`docs/kernel-plugins.md`](docs/kernel-plugins.md).
+
+### Added
+
 - **Indexed batch input ownership.** Rust, C, C++, and Python now expose `take_input_at` /
   `forward_at` alongside `input_at`. Legacy `take_input` / `forward` operations explicitly address
   batch item zero instead of silently ignoring the batch; indexed take preserves the remaining item
   order and invalid indexed forward fails the callback instead of dropping data.
+- **GPU shader cache lifecycle controls.** OpenCL and Vulkan adapters now expose cache statistics
+  and explicit clear operations for long-lived hosts. Clearing serializes adapter dispatch, waits
+  for queued work to finish, and releases compiled kernels/programs only after synchronization
+  succeeds.
+- **Project roadmap, contributor onboarding, and support tiers.** Added
+  [`ROADMAP.md`](ROADMAP.md), [`CONTRIBUTING.md`](CONTRIBUTING.md),
+  [`docs/support-tiers.md`](docs/support-tiers.md), GitHub issue/PR templates, the
+  `v0.5.0` release audit disposition
+  ([`docs/audits/2026-12-21-v0.5.0-release-audit-disposition.md`](docs/audits/2026-12-21-v0.5.0-release-audit-disposition.md)),
+  and an updated `lmflow` agent skill aligned with current CLI/config contracts.
+
+### Changed
+
+- **Lifecycle reporting.** Run termination is immutable; `EndRun`/`Shutdown` failures are surfaced
+  separately through JSON cleanup reports. Owning `Graph` destruction performs deterministic
+  `Shutdown` even when caller-owned `Input`/`Poller` handles remain alive.
 
 ### Fixed
 
-- **Feedback-register lifetime and diagnostics.** Feedback input queues are retired when their
-  consumer permanently closes, and late producer sends are discarded instead of refilling the
-  register. Payload release callbacks run outside graph locks after queue accounting and per-edge
-  dropped counters are updated. Drop warnings state the aggregate edge total separately from the
-  current drop increment and distinguish feedback-register eviction and closure from the
-  fixed-size input policy.
-- **KernelRunner output ownership.** `lmflow_kernel_runner_try_next` now rejects a non-empty
-  output slot before consuming queued output. The previous packet is neither overwritten nor
-  released, and the queue remains unchanged; callers pass an initialized empty slot such as
-  `LMFlowPacket out = {0};`, and `timestamp`-only structural slots are accepted.
-- **Borrowed C packet transfer.** The C ABI documentation now requires an explicit
-  `lmflow_packet_clone` before passing a borrowed input, observer, or side-packet handle to any
-  ownership-consuming API (`send` / `try_send` / `emit` / `add_packet` / `set_side_packet` /
-  `kernel_runner_add_input` / `kernel_runner_set_side_packet`).
-  The original borrowed handle remains callback/Context-scoped. The C++ facade continues to
-  retain borrowed payloads automatically in `Packet::release`, and a native C regression covers
-  cloning and emitting while the original borrowed input remains readable.
-- **Observer callback lifetime.** The C API now explicitly requires observer callback code and
-  `user` storage to remain valid until `lmflow_graph_free` returns. Reset preserves registrations;
-  final free stops callback admission and waits for active callbacks before destroying them.
-  `lmflow_graph_shutdown` does not unregister observers. C ABI regressions cover reuse across reset
-  and waiting for an active observer during final free.
-- **Custom type object layouts.** Individual and plugin-batch type descriptor registration now reject
-  sizes that are not a multiple of their alignment, in addition to the existing nonzero-size and
-  power-of-two-alignment checks. Diagnostics identify the type, size, and alignment; failed batches
-  publish neither type descriptors nor kernels.
-- **Embedded-NUL diagnostics.** Rust-originated diagnostic text now escapes each embedded NUL as the
-  visible two-character sequence `\0` instead of truncating it or substituting an empty C string.
-  The shared policy covers EndRun errors, Graph/KernelRunner termination getters,
-  `lmflow_graph_last_error`, `lmflow_last_error`, and text/log diagnostic exports.
-- **Explicit output timestamp bounds.** Rust and C now reject `Unset`, `Unstarted`, and `Done` bounds;
-  `OneOverPostStream` remains legal. Bounds cannot precede staged data or later output. Release
-  builds also reject an advancing bound behind previously emitted data, while duplicate/non-advancing
-  bounds retain their ignore behavior and `Done` is published only by actual edge closure.
-- **Packet and KernelRunner C contract hardening.** Null packet accessor/CoW outputs are rejected before
-  mutation, and `lmflow_packet_as_buffer` reports empty or non-BUFFER packets through `lmflow_last_error`
-  without modifying the output descriptor; CoW detaches the handle before adopted-buffer release
-  callbacks so they may reenter safely;
-  structurally empty ownerless packets clone with their timestamp. KernelRunner validates Process arity
-  and stream timestamps before callbacks, tracks Initialize attempts for exactly-once Shutdown, clears
-  pending inputs on explicit Shutdown, rejects late packet/options mutations with `State`, preserves side
-  packets through reset/Shutdown, and queues Initialize/BeginRun outputs across run boundaries while
-  discarding Shutdown staging.
-- **Kernel create failure handling.** A present C-vtable `create` callback returning NULL now fails
-  Graph/KernelRunner construction before any lifecycle callback or `destroy`; stateless kernels must
-  set `create` to NULL. This allocation contract is part of the intentional core ABI 6 break;
-  ABI v5 plugins must be rebuilt rather than loaded through a compatibility path. Plugins that
-  used a present-`create` NULL result as a stateless shortcut must migrate to `create = NULL`.
-- **OpenCV CvView read-only contract.** `CvView` is explicitly documented as a zero-copy view that is
-  read-only by caller discipline: `const cv::Mat` does not make pixel storage immutable, and writes
-  through `data`, `const_cast`, or other mutable aliases can bypass copy-on-write. Writes must use
-  `CvMutable`, which preserves shared packet storage.
-- **ZipKernel partial-tag input resolution.** When only one of the A/B tags is present,
-  the other operand now uses the unoccupied declaration-order index instead of falling
-  back to the same port. Fully tagged, fully untagged, and reversed declarations retain
-  their established behavior.
-- **Reentrant Rust Graph owner destruction.** Dropping the final `Arc<Graph>` inside an observer,
-  wakeup, or kernel callback now closes host-callback admission immediately and defers callback
-  quiescence, worker join, and instance shutdown to a helper thread instead of waiting for the
-  calling callback itself. Owner destruction from any other thread remains synchronous.
-- **Uninitialized buffer C ABI output validation.** `lmflow_packet_new_buffer_uninit` now
-  rejects a null output descriptor before allocating or publishing storage, returns an empty
-  Packet, and records `lmflow_last_error`.
-- **Graph reset and host-operation admission.** Reset now drains generation-scoped Input, Poller,
-  input-close, and wait-operation leases before clearing run state, so blocked Run-N operations cannot
-  submit to or consume from Run N+1. Live waiter counters are no longer zeroed during reset, and
-  input-close wakes watermark-blocked senders.
-- **Instance/run cleanup symmetry.** Graph, KernelRunner, and manual Block now initialize once per
-  instance, begin/end each run explicitly, and shut down every attempted Initialize in reverse order.
-  Primary termination is immutable; EndRun/Shutdown failures remain observable without skipping
-  best-effort cleanup. Side packets are immutable after initialization, including across reset.
-- **Backpressure wakeups and deferred input close.** Rollback now resumes producers parked on
-  earlier outputs, a generation check closes the Full-to-park wakeup race for Initialize/Process/EndRun
-  flushes, and forced termination discards EndRun staging consistently. Closing one input from a
-  callback that owns another input records a durable deferred close, so the target cannot be stranded
-  half-closed when its owner releases admission.
-- **Memory-safety and concurrency hardening.** Python Graph callbacks survive reentrant last-reference
-  destruction, Python KernelRunner calls serialize per instance, C option-array length queries no longer
-  allocate from caller capacity, C++ packets reject untyped or mismatched access, and C++ kernel destructor
-  exceptions cannot cross the C ABI. Batch readiness now uses a consistent queue/bound snapshot, and
-  multi-output flushes preflight every output before publishing any sibling packet.
-- **Python callback and interpreter lifetimes.** Failed Python kernel registrations no
-  longer retain class objects, saved ``Context`` objects reject access after their callback,
-  and input/side/observer packets retain engine references without changing borrowed
-  forwarding semantics. Sequential interpreter reinitialization can re-register the same
-  kernel names; subinterpreters and concurrent interpreters are rejected explicitly.
-- **Configuration preflight and editor schema parity.** Duplicate effective node names, invalid
-  executor priorities, and out-of-range `set_next_bound` output indices now fail deterministically;
-  include/subgraph expansion is depth-bounded. The schema now covers route predicates, port syntax,
-  manual Block stages, executor names, input-policy limits, explicit null Option fields, and the
-  documented local-validation boundary.
-- **Platform and backend boundaries.** Windows plugin loading searches each plugin directory for private
-  DLLs without using the current directory or raw PATH, retains markerless DLLs as private dependencies,
-  and rejects ambiguous same-basename private DLLs before load. OpenCL image allocation rejects a null
-  context, numeric kernels accept valid zero-element CPU buffers, and SumKernel emits its aggregate only
-  on normal termination. NumPy zero-copy alias responsibility and ambient floating-point rounding behavior
-  are documented explicitly.
-- **GPU shader cache lifecycle controls.** OpenCL and Vulkan now expose cache statistics and explicit
-  clear operations for long-lived hosts. Clearing serializes adapter dispatch, waits for queued work to
-  finish, and only then releases compiled kernels/programs; failed waits preserve the cache for retry.
-  Previously returned raw handles and program references become invalid after a successful clear.
-- **Vulkan mapped-memory teardown.** `Context::UnmapMemory` keeps the mapped-memory control block
-  alive until after its mutex is unlocked, preventing a use-after-free when the cache entry owns the
-  last reference.
-
-## [0.5.0] — 2026-12-18
-
-### Breaking changes
-
-- **Plugin ABI v2 and process-lifetime plugin libraries.** Kernel and type registration callbacks
-  must now run synchronously on the registration entry point's calling thread before it returns.
-  The CLI stages the complete discovered plugin set before publication, while Python stages each
-  plugin independently. Both loaders retain opened shared libraries for the lifetime of the process,
-  including failed loads, and provide no unload API. This prevents registered function pointers from
-  outliving their backing code. The engine C ABI remains v4; batch registration is additive.
-
-### Fixed
-
-- **Atomic plugin registration and rollback.** Core validates every staged type descriptor and kernel
-  name before publishing a batch, and rolls back newly inserted type metadata if kernel publication
-  fails. Failed callbacks or validation leave both registries unchanged. Lazy C++ `RegisterType<T>()`
-  after plugin load remains supported through the synchronized ordinary type-registration API.
+- **Core scheduler, lifecycle, and FFI hardening.**
+  - Fixed premature `begin_normal_close()` in multi-source/multi-stage graphs, `Node::sync_align`
+    queue/bound TOCTOU ordering, idle `ThreadPoolExecutor` close advancement, and
+    `GraphOwner::teardown` / `GraphInner::shutdown` `EndRun`-before-`Shutdown` ordering.
+  - Fixed `BlockRuntime` multi-run `run_ended` reset, forced-termination `EndRun` output discard,
+    and downstream error attribution.
+  - Hardened `Packet::make_mutable_buffer` / `make_mutable_builtin` with pre-validation and
+    fallible CoW cloning, `KernelRunner::end_run_into` inactive termination handling,
+    `MetadataPredicate::evaluate` unvalidated-predicate safety, and `GraphInner::send` /
+    `dispatch` input type-id validation and single-recipient zero-copy ownership transfer.
+  - Hardened C ABI contracts: `lmflow_ctx_emit` borrow release before rejected-packet drop,
+    read-only `lmflow_contract_*` shared references, `tramp_end_run` null-context/error-kind
+    handling, `lmflow_packet_metadata_key_at` embedded-NUL rejection, `lmflow_packet_new_buffer_uninit`
+    null-descriptor rejection, `lmflow_kernel_runner_try_next` non-empty slot rejection, borrowed
+    C packet transfer rules, observer callback lifetime across reset/free, custom type layout
+    alignment validation, explicit output timestamp bound validation, and visible `\0` escaping in
+    Rust-originated diagnostics.
+  - Fixed feedback-register retirement and drop diagnostics, reentrant Rust `Graph` owner
+    destruction, generation-scoped host-operation admission across `reset()`, backpressure wakeup
+    races, deferred input close, and atomic plugin registration rollback.
+- **C++ SDK headers, CLI, built-in kernels, and FFmpeg runtime loader.**
+  - Hardened `mat.hpp` (`Mat::FromPacket` error snapshot before drop, `MatView::data()` constness,
+    `IsContiguousBuffer` validation), `flow.hpp` (`Graph::error_message()`), `plugin.hpp` core
+    ABI check, and CLI `finish_graph_run` shutdown/cleanup reporting and `__lmflow.route` /
+    `__lmflow.block` labels.
+  - Hardened the FFmpeg runtime loader (arch-independent allocator interposition detection, SysV
+    `DT_HASH` chain validation, multilib `/etc/ld.so.cache` architecture filtering, cached pointer
+    cleanup), FFmpeg media/capture kernels (CPU device verification, `OpenMemory` close order,
+    capture handle release in `EndRun`/`Shutdown`), `image_io.cc` `noexcept` write callback,
+    `SinkKernel` per-run reset, and `ZipKernel` partial-tag port resolution.
+  - Hardened Windows plugin loading (plugin-directory-only private DLL search, markerless private
+    dependency retention, duplicate-basename rejection) and numeric/Sum kernel edge cases.
+- **Vulkan, OpenCL, and OpenCV adapters.**
+  - Fixed Vulkan mapped-memory teardown (`Context::UnmapMemory` lifetime), descriptor-pool reuse at
+    exact capacity, unsigned pixel-index math in `resize.comp`, and `UINT32_MAX` pixel-count bounds
+    in `VkResize` / `VkAffine`.
+  - Fixed OpenCL null-context image allocation rejection and zero-capacity external-image pool
+    isolation.
+  - Fixed OpenCV `PacketFromMat` empty-packet error propagation and documented the `CvView`
+    read-only / `CvMutable` CoW contract.
+- **Python bindings and async driver.**
+  - Fixed `AsyncOutputEvents.__anext__` tail-packet and `DoneEvent` draining across termination,
+    `Contract` and `Context` callback-lifetime guards, writable NumPy view revocation on packet
+    transfer/`as_numpy()`, reentrant `Graph` last-reference destruction, `KernelRunner`
+    serialization, `FfmpegKernelLoadError()` value return, `run_async` NaN/Inf validation,
+    sequential interpreter reinitialization, and `.pyi` type-stub parity.
+- **Configuration preflight, editor schema, and package metadata.**
+  - Hardened duplicate effective node name checks, executor priority validation, `set_next_bound`
+    index validation, include/subgraph depth limits, and JSON schema coverage.
+  - Updated crates.io/PyPI package repository/homepage URLs to `laomou/lmflow` and refreshed
+    yanked transitive lockfile entries (`serde`, `pin-project-lite`).
 
 ## [0.4.2] — 2026-12-17
 
