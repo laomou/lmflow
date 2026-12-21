@@ -378,7 +378,7 @@ cargo bench --bench packet      # Packet clone 与 CoW
 
 设计方案 —— 调度模型、时间戳与终止语义、锁序规则、决策记录 —— 是 [`docs/design.md`](docs/design.md)(中文,权威),同时渲染在 [`/design/`](https://laomou.github.io/lmflow/design/)。
 
-发布记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+发布记录见 [`CHANGELOG.md`](CHANGELOG.md)，路线图与里程碑见 [`ROADMAP.md`](ROADMAP.md)。
 
 站点由 [`.github/workflows/docs.yml`](.github/workflows/docs.yml) 在每次推 `main` 时构建部署;手写页面的源码在 [`docs/web/`](docs/web)。本地预览:
 

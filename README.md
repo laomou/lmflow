@@ -413,7 +413,7 @@ does not enforce noisy timing thresholds on shared runners.
 
 The design document — scheduling model, timestamp and termination semantics, lock ordering rules and the decision log — is [`docs/design.md`](docs/design.md) (Chinese, authoritative), also rendered at [`/design/`](https://laomou.github.io/lmflow/design/).
 
-Release notes are in [`CHANGELOG.md`](CHANGELOG.md).
+Release notes are in [`CHANGELOG.md`](CHANGELOG.md); project direction and milestones are tracked in [`ROADMAP.md`](ROADMAP.md).
 
 The site is built and deployed by [`.github/workflows/docs.yml`](.github/workflows/docs.yml) on every push to `main`; the hand-written pages live in [`docs/web/`](docs/web). To preview it locally:
 
