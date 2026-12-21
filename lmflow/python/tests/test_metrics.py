@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -230,6 +231,35 @@ class RenderPrometheusTests(unittest.TestCase):
         self.assertIn('lmflow_graph_peak_queue_depth{graph="empty"} 0', empty)
         self.assertNotIn("lmflow_node_processed_total", empty)
 
+    def test_graph_run_status_is_one_hot_across_transitions(self):
+        states = (
+            (lmflow.GraphState.CREATED, "created"),
+            (lmflow.GraphState.INITIALIZED, "initialized"),
+            (lmflow.GraphState.RUNNING, "running"),
+            (lmflow.GraphState.DRAINING, "draining"),
+            (lmflow.GraphState.TERMINATED, "terminated"),
+            (999, "unknown"),
+        )
+        state_names = [name for _, name in states]
+
+        for state, active_name in states:
+            with self.subTest(state=active_name):
+                text = render_prometheus(
+                    GraphStatsSnapshot("transition", state, (), ())
+                )
+                status_lines = [
+                    line
+                    for line in text.splitlines()
+                    if line.startswith("lmflow_graph_run_status{")
+                ]
+                self.assertEqual(len(status_lines), len(state_names))
+                for name in state_names:
+                    self.assertIn(
+                        f'lmflow_graph_run_status{{graph="transition",state="{name}"}} '
+                        f'{1 if name == active_name else 0}',
+                        text,
+                    )
+
 
 class MetricsHTTPTests(unittest.TestCase):
     def setUp(self):
@@ -248,6 +278,7 @@ class MetricsHTTPTests(unittest.TestCase):
                     response.headers["Content-Type"],
                     "text/plain; version=0.0.4; charset=utf-8",
                 )
+                self.assertEqual(response.headers["Connection"], "close")
                 self.assertIn('lmflow_node_processed_total{graph="http"', body)
 
             request = urllib.request.Request(url, method="HEAD")
@@ -294,6 +325,113 @@ class MetricsHTTPTests(unittest.TestCase):
 
         self.assertFalse(thread.is_alive())
         self.assertFalse(server._thread.is_alive())
+
+    def test_stop_waits_for_in_flight_scrape(self):
+        started = threading.Event()
+        release = threading.Event()
+        original_render = self.exporter.render
+
+        def blocked_render():
+            started.set()
+            if not release.wait(5.0):
+                raise RuntimeError("timed out waiting to release scrape")
+            return original_render()
+
+        self.exporter.render = blocked_render
+        server = self.exporter.start_http_server(port=0, shutdown_timeout=2.0)
+        host, port = server.address
+        url = "http://{}:{}/metrics".format(host, port)
+        request_errors = []
+        stop_errors = []
+        stop_done = threading.Event()
+
+        def scrape():
+            try:
+                with urllib.request.urlopen(url, timeout=5.0) as response:
+                    self.assertEqual(response.status, 200)
+                    response.read()
+            except BaseException as error:
+                request_errors.append(error)
+
+        def stop():
+            try:
+                server.stop()
+            except BaseException as error:
+                stop_errors.append(error)
+            finally:
+                stop_done.set()
+
+        request_thread = threading.Thread(target=scrape)
+        stop_thread = threading.Thread(target=stop)
+        request_thread.start()
+        try:
+            self.assertTrue(started.wait(5.0))
+            stop_thread.start()
+            server._thread.join(timeout=5.0)
+            self.assertFalse(server._thread.is_alive())
+            self.assertFalse(stop_done.wait(0.05))
+        finally:
+            release.set()
+            request_thread.join(timeout=5.0)
+            if stop_thread.ident is not None:
+                stop_thread.join(timeout=5.0)
+            server.stop()
+
+        self.assertFalse(request_thread.is_alive())
+        self.assertFalse(stop_thread.is_alive())
+        self.assertEqual(request_errors, [])
+        self.assertEqual(stop_errors, [])
+        self.assertTrue(stop_done.is_set())
+
+    def test_stop_timeout_can_be_retried_after_handler_finishes(self):
+        started = threading.Event()
+        release = threading.Event()
+        original_render = self.exporter.render
+
+        def blocked_render():
+            started.set()
+            if not release.wait(5.0):
+                raise RuntimeError("timed out waiting to release scrape")
+            return original_render()
+
+        self.exporter.render = blocked_render
+        server = self.exporter.start_http_server(port=0, shutdown_timeout=0.05)
+        host, port = server.address
+        url = "http://{}:{}/metrics".format(host, port)
+        request_errors = []
+
+        def scrape():
+            try:
+                with urllib.request.urlopen(url, timeout=5.0) as response:
+                    self.assertEqual(response.status, 200)
+                    response.read()
+            except BaseException as error:
+                request_errors.append(error)
+
+        request_thread = threading.Thread(target=scrape)
+        request_thread.start()
+        try:
+            self.assertTrue(started.wait(5.0))
+            with self.assertRaisesRegex(TimeoutError, "in-flight requests"):
+                server.stop()
+            self.assertFalse(server._thread.is_alive())
+            self.assertEqual(server._httpd.socket.fileno(), -1)
+        finally:
+            release.set()
+            request_thread.join(timeout=5.0)
+
+        self.assertFalse(request_thread.is_alive())
+        self.assertEqual(request_errors, [])
+        server.stop()
+        server.stop()
+
+    def test_invalid_shutdown_timeout_is_rejected(self):
+        for timeout in (-1.0, float("nan"), float("inf"), float("-inf")):
+            with self.subTest(timeout=timeout):
+                with self.assertRaisesRegex(ValueError, "finite non-negative"):
+                    self.exporter.start_http_server(
+                        port=0, shutdown_timeout=timeout
+                    )
 
 
 @lmflow.kernel("TMetricsDouble")

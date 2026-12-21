@@ -3,12 +3,18 @@
 The exporter is pull-based: every scrape reads the graph's existing atomic
 statistics. It adds no timers or instrumentation to the Rust scheduler and
 requires no dependencies beyond the Python standard library.
+
+The HTTP server binds to loopback by default. Binding it to a non-loopback
+address exposes an unauthenticated, unencrypted metrics endpoint; use only
+on a trusted network or behind an authenticated TLS reverse proxy.
 """
 
 from __future__ import annotations
 
+import math
 import operator
 import threading
+import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, Tuple
@@ -115,17 +121,15 @@ def render_prometheus(snapshot: GraphStatsSnapshot) -> str:
         GraphState.DRAINING: "draining",
         GraphState.TERMINATED: "terminated",
     }
-    state_labels = {
-        "graph": snapshot.graph_label,
-        "state": state_names.get(snapshot.state, "unknown"),
-    }
-    writer.add(
-        "lmflow_graph_run_status",
-        "Current graph state as a one-hot series.",
-        "gauge",
-        state_labels,
-        1,
-    )
+    current_state = state_names.get(snapshot.state, "unknown")
+    for state_name in list(state_names.values()) + ["unknown"]:
+        writer.add(
+            "lmflow_graph_run_status",
+            "Current graph state as a one-hot vector; exactly one state is 1.",
+            "gauge",
+            {"graph": snapshot.graph_label, "state": state_name},
+            1 if state_name == current_state else 0,
+        )
     writer.add(
         "lmflow_graph_nodes",
         "Number of nodes in the graph.",
@@ -362,29 +366,82 @@ class PrometheusExporter:
         return render_prometheus(capture_graph(self.graph, self.graph_label))
 
     def start_http_server(
-        self, host: str = "127.0.0.1", port: int = 0
+        self,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        shutdown_timeout: float = 5.0,
     ) -> "MetricsServer":
         """Start a background HTTP server serving GET /metrics.
 
         port=0 asks the operating system for a free port. The returned server
-        must be stopped explicitly or used as a context manager.
+        must be stopped explicitly or used as a context manager. stop() waits
+        up to shutdown_timeout seconds for in-flight scrapes to finish and
+        raises TimeoutError if they do not; do not close the graph until
+        stop() returns successfully.
+
+        The default loopback bind is suitable for local scraping. A non-loopback
+        bind exposes graph/node/kernel/producer names and runtime counters over
+        unauthenticated, unencrypted HTTP. Use that mode only on a trusted
+        network, restrict access with a firewall, or put the endpoint behind an
+        authenticated TLS reverse proxy.
         """
-        return MetricsServer(self, host=host, port=port)
+        return MetricsServer(
+            self, host=host, port=port, shutdown_timeout=shutdown_timeout
+        )
 
     def serve(
-        self, host: str = "127.0.0.1", port: int = 0
+        self,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        shutdown_timeout: float = 5.0,
     ) -> "MetricsServer":
         """Return a started server that also supports context management."""
-        return self.start_http_server(host=host, port=port)
+        return self.start_http_server(
+            host=host, port=port, shutdown_timeout=shutdown_timeout
+        )
 
 
 class _MetricsHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    block_on_close = False
     allow_reuse_address = True
 
     def __init__(self, address, exporter: PrometheusExporter) -> None:
         self.exporter = exporter
+        self._handlers_condition = threading.Condition()
+        self._active_handlers = 0
         super().__init__(address, _MetricsRequestHandler)
+
+    def process_request(self, request, client_address) -> None:
+        with self._handlers_condition:
+            self._active_handlers += 1
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._handler_finished()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._handler_finished()
+
+    def _handler_finished(self) -> None:
+        with self._handlers_condition:
+            self._active_handlers -= 1
+            self._handlers_condition.notify_all()
+
+    def wait_for_handlers(self, timeout: float) -> bool:
+        """Wait for active request handlers; return False on timeout."""
+        deadline = time.monotonic() + timeout
+        with self._handlers_condition:
+            while self._active_handlers:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._handlers_condition.wait(remaining)
+            return True
 
 
 class _MetricsRequestHandler(BaseHTTPRequestHandler):
@@ -415,6 +472,9 @@ class _MetricsRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # Do not leave idle keep-alive handlers behind during shutdown.
+        self.send_header("Connection", "close")
+        self.close_connection = True
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -428,18 +488,29 @@ class MetricsServer:
     """Background HTTP server started by PrometheusExporter.
 
     Use as a context manager, or call stop() from a thread other than the
-    server thread. stop is idempotent and waits for the serving thread to
-    exit.
+    server thread. stop is idempotent, closes the listening socket, and waits
+    for in-flight request handlers to finish. If shutdown_timeout elapses it
+    raises TimeoutError; the server remains stopped and a later stop() can
+    wait again. Do not close the graph until stop() returns successfully.
     """
 
     def __init__(
-        self, exporter: PrometheusExporter, host: str = "127.0.0.1", port: int = 0
+        self,
+        exporter: PrometheusExporter,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        shutdown_timeout: float = 5.0,
     ) -> None:
         port = operator.index(port)
         if not 0 <= port <= 65535:
             raise ValueError("port must be between 0 and 65535")
+        shutdown_timeout = float(shutdown_timeout)
+        if not math.isfinite(shutdown_timeout) or shutdown_timeout < 0:
+            raise ValueError("shutdown_timeout must be a finite non-negative number")
+        self._shutdown_timeout = shutdown_timeout
         self._httpd = _MetricsHTTPServer((host, port), exporter)
         self._stop_lock = threading.Lock()
+        self._shutdown_initiated = False
         self._stopped = False
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
@@ -459,18 +530,28 @@ class MetricsServer:
         return self._httpd.server_address
 
     def stop(self) -> None:
-        """Stop accepting scrapes and join the serving thread; safe to call twice."""
+        """Stop accepting scrapes and drain in-flight handlers; safe to call twice.
+
+        Raises TimeoutError if a handler is still active after shutdown_timeout.
+        In that case the listening socket is already closed, but callers must
+        keep the graph alive and may call stop() again to continue waiting.
+        """
         with self._stop_lock:
             if self._stopped:
                 return
             if threading.current_thread() is self._thread:
                 raise RuntimeError("MetricsServer.stop() must be called from another thread")
-            try:
+            if not self._shutdown_initiated:
                 self._httpd.shutdown()
-            finally:
                 self._httpd.server_close()
                 self._thread.join()
-                self._stopped = True
+                self._shutdown_initiated = True
+            if not self._httpd.wait_for_handlers(self._shutdown_timeout):
+                raise TimeoutError(
+                    "metrics server still has in-flight requests after "
+                    "{} seconds".format(self._shutdown_timeout)
+                )
+            self._stopped = True
 
     def __enter__(self) -> "MetricsServer":
         return self

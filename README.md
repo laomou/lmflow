@@ -153,6 +153,10 @@ curl -fsS http://127.0.0.1:9099/metrics
 
 The response includes graph run state, per-node packet/error/latency metrics, and per-input-queue depth/peak/backpressure metrics with `graph`, `node`, `kernel`, `port`, and `producer` labels. The `serve()` context manager stops and joins the HTTP thread automatically; when using `start_http_server()` directly, call `server.stop()` during shutdown.
 
+The server binds to loopback by default. A non-loopback bind exposes graph, node, kernel, producer, and counter data over unauthenticated, unencrypted HTTP; use that mode only on a trusted network, restrict access with a firewall, or put the endpoint behind an authenticated TLS reverse proxy.
+
+`serve()` and `start_http_server()` accept `shutdown_timeout` (default: 5 seconds). Shutdown stops accepting scrapes and waits for in-flight requests to finish. If the timeout expires, `stop()` raises `TimeoutError`; keep the graph alive and call `stop()` again to continue waiting before closing the graph.
+
 <details>
 <summary>Python details: optional FFmpeg 7.x plugins, asyncio typed events, KernelRunner &amp; building from source</summary>
 
