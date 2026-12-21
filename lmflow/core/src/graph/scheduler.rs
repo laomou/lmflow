@@ -76,6 +76,14 @@ impl GraphInner {
                 format!("packets on a graph input port must carry an explicit timestamp in the legal stream range (UNSET and other internal sentinels are invalid): {}", pkt.timestamp()),
             ));
         }
+        // Reject disabled/reserved/unregistered payload types before backpressure,
+        // ingress ownership, timestamp history, or host dispatch.
+        crate::packet::validate_type_id(pkt.type_id()).map_err(|error| {
+            Error::InvalidArg(format!(
+                "graph input port `{}` carries an invalid type: {error}",
+                self.edges[edge].name
+            ))
+        })?;
 
         // Reject callback reentry before pumping delegated work for backpressure.
         if self.edges[edge].is_ingress_owner() {
@@ -146,14 +154,6 @@ impl GraphInner {
             if let Some(error) = self.shared.first_error() {
                 return Err(error);
             }
-            // Reject disabled/reserved/unregistered payload types before committing
-            // timestamp history or exposing the packet to any host subscriber.
-            crate::packet::validate_type_id(pkt.type_id()).map_err(|error| {
-                Error::InvalidArg(format!(
-                    "graph input port `{}` carries an invalid type: {error}",
-                    self.edges[edge].name
-                ))
-            })?;
             // 时间戳单调性:图输入口强制校验(ADR #23)
             self.check_input_monotonic(edge, &pkt)?;
             if self.full_stats() {

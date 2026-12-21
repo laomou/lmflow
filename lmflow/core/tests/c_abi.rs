@@ -3195,15 +3195,32 @@ fn graph_input_rejects_invalid_types_before_poller_and_observer() {
             let mut packet = make_int_packet(1, 0);
             packet.type_id = id;
             packet.drop_fn = Some(drop_tracked);
-            assert_ne!(lmflow_input_send(input, packet), 0);
+            assert_eq!(
+                lmflow_input_send(input, packet),
+                lmflow::status::code::INVALID_ARG
+            );
             let message = last_error();
             assert!(
                 message.contains("graph input port `in` carries an invalid type"),
                 "{message}"
             );
             assert!(message.contains(expected), "{message}");
+
+            let mut try_packet = make_int_packet(2, 0);
+            try_packet.type_id = id;
+            try_packet.drop_fn = Some(drop_tracked);
+            assert_eq!(
+                lmflow_input_try_send(input, try_packet),
+                lmflow::status::code::INVALID_ARG
+            );
+            let try_message = last_error();
+            assert!(
+                try_message.contains("graph input port `in` carries an invalid type"),
+                "{try_message}"
+            );
+            assert!(try_message.contains(expected), "{try_message}");
         }
-        assert_eq!(DROPS.load(Ordering::SeqCst), 4);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 8);
         assert_eq!(OBSERVED.load(Ordering::SeqCst), 0);
         let mut empty = LMFlowPacket::default();
         assert_eq!(
@@ -3239,7 +3256,7 @@ fn graph_input_rejects_invalid_types_before_poller_and_observer() {
         lmflow_packet_drop(&mut packet);
 
         assert_eq!(OBSERVED.load(Ordering::SeqCst), 2);
-        assert_eq!(DROPS.load(Ordering::SeqCst), 5);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 9);
         lmflow_graph_close_all_inputs(graph);
         assert_eq!(lmflow_graph_wait_done(graph), 0, "{}", last_error());
         lmflow_input_free(input);

@@ -14,7 +14,7 @@
 mod common;
 
 use lmflow::packet::type_id;
-use lmflow::{register_kernel, Kernel, KernelContract, KernelCtx, Packet, Timestamp};
+use lmflow::{register_kernel, Kernel, KernelContract, KernelCtx, KernelRunner, Packet, Timestamp};
 
 /// 契约里声明 HOST_OBJECT 的算子 —— 建图期就该被拒。
 #[derive(Default)]
@@ -134,32 +134,35 @@ fn output_contract_declaring_host_object_is_rejected() {
 
 /// 入口二:契约声明 `any`,但**包自己**带 type_id = 7 → 运行期报错。
 ///
-/// 这条是真正容易漏的那个:`any` 端口的数值相等检查根本不会看包的类型,所以校验必须
-/// 排在 `want == 0` 的短路**之前**。把 `HOST_OBJECT` 的判断放到短路之后,这条测试就会失败。
+/// 图输入口会先在派发前拒掉 `HOST_OBJECT`,避免非法包进入 poller/observer 或污染时间戳;
+/// 同时用 `KernelRunner` 直接覆盖 `invocation::check_inputs`,确保 `any` 端口上
+/// `validate_type_id` 排在 `want == 0` 短路之前这道纵深防御同样生效。
 #[test]
 fn packet_carrying_host_object_is_rejected_at_runtime() {
     unsafe extern "C" fn drop_i64(p: *mut std::ffi::c_void) {
         drop(unsafe { Box::from_raw(p as *mut i64) });
     }
+    let make_host_object = || {
+        let ptr = Box::into_raw(Box::new(1i64)) as *mut std::ffi::c_void;
+        unsafe { Packet::from_foreign(ptr, type_id::HOST_OBJECT, Some(drop_i64)) }.at(Timestamp(0))
+    };
+
     // PassThrough 声明的是 any —— 正是漏网最可能发生的配置
     let graph = common::graph_from_yaml(&one_node("PassThrough")).unwrap();
     let poller = graph.add_poller("out").unwrap();
     graph.start().unwrap();
 
-    let ptr = Box::into_raw(Box::new(1i64)) as *mut std::ffi::c_void;
-    let pkt =
-        unsafe { Packet::from_foreign(ptr, type_id::HOST_OBJECT, Some(drop_i64)) }.at(Timestamp(0));
     let msg = graph
         .input("in")
         .unwrap()
-        .send(pkt)
+        .send(make_host_object())
         .unwrap_err()
         .to_string();
     assert!(
         msg.contains("graph input port `in`")
             && msg.contains("HOST_OBJECT")
             && msg.contains("not enabled"),
-        "any 端口也必须在派发前拒掉带 HOST_OBJECT 的包: {msg}"
+        "图输入口必须在派发前拒掉带 HOST_OBJECT 的包: {msg}"
     );
     assert!(
         msg.contains("LMFLOW_TYPE_BUFFER"),
@@ -168,6 +171,21 @@ fn packet_carrying_host_object_is_rejected_at_runtime() {
     assert!(poller.try_next().is_none(), "非法包不得到达 poller");
     graph.close_all_inputs();
     graph.wait_done().unwrap();
+
+    // 纵深防御:直接绕过图输入口走 KernelRunner,校验 invocation::check_inputs 在 want == 0 之前拒绝。
+    let mut runner = KernelRunner::new("PassThrough", 1, 1).unwrap();
+    let runner_msg = runner
+        .process(vec![Some(make_host_object())], Timestamp(0))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        runner_msg.contains("input port")
+            && runner_msg.contains("HOST_OBJECT")
+            && runner_msg.contains("not enabled")
+            && runner_msg.contains("LMFLOW_TYPE_BUFFER"),
+        "KernelRunner any 端口也必须在 want == 0 之前拒掉 HOST_OBJECT: {runner_msg}"
+    );
+    assert!(runner.try_output(0).unwrap().is_none());
 }
 
 /// 对照:同一张 any 端口的图,换成正常的内建类型就该通过 ——
