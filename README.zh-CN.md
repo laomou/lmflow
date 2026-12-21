@@ -1,79 +1,167 @@
-# lm-flow
+# lmflow
 
 [English](README.md) | **简体中文**
 
 [![crates.io](https://img.shields.io/crates/v/lmflow.svg?logo=rust)](https://crates.io/crates/lmflow)
 [![PyPI](https://img.shields.io/pypi/v/pylmflow.svg?logo=pypi&logoColor=white)](https://pypi.org/project/pylmflow/)
-[![docs](https://img.shields.io/badge/docs-lm--flow-blue)](https://laomou.github.io/lmflow/)
-[![ci](https://github.com/laomou/lm-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/laomou/lm-flow/actions/workflows/ci.yml)
+[![docs](https://img.shields.io/badge/docs-lmflow-blue)](https://laomou.github.io/lmflow/)
+[![ci](https://github.com/laomou/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/laomou/lmflow/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-一个数据流图计算框架:把计算描述成**有向图**,节点是**算子(Kernel)**,边上流动**带时间戳的数据包(Packet)**。
-引擎用 Rust 实现(调度、线程、队列、拓扑),对外只暴露一层稳定的 **C ABI**;算子可以用 **Rust**、**C++** 或 **Python** 编写。
+一个**零 Bazel、零 Protobuf 的实时多模态与 AI 数据流图引擎**：纯 Rust 编写调度核心，对外暴露冻结的 **Core ABI v6（C ABI）** 与版本化 **Plugin ABI v3**。支持在 Python 中分钟级原型验证、动态加载独立 C++/ONNX/FFmpeg 插件，并把**同一份 YAML 图**直接部署到零 Python 的原生 CLI、C++ 或 Rust 宿主运行。
 
-📖 **文档**:<https://laomou.github.io/lmflow/> —— [Rust](https://laomou.github.io/lmflow/rust/) · [C / C++](https://laomou.github.io/lmflow/cpp/) · [Python](https://laomou.github.io/lmflow/python/)
+📖 **在线文档**：<https://laomou.github.io/lmflow/> — [Rust API](https://laomou.github.io/lmflow/rust/) · [C / C++ 与插件指南](https://laomou.github.io/lmflow/cpp/) · [Python API](https://laomou.github.io/lmflow/python/) · [工程深度解析](docs/launch-deep-dive.zh-CN.md)（[EN](docs/launch-deep-dive.md)）· [设计方案（中文）](https://laomou.github.io/lmflow/design/)
 
-```text
-  宿主(Rust / C++ / Python) ── 驱动图
-        │  C ABI  (lmflow/flow.h)
-        ▼
-  引擎(Rust):调度器 · 执行器 · 边队列 · 拓扑 · YAML
-        │  C ABI  (回调)
-        ▼
-  算子:Rust(trait Kernel) / C++(flow.hpp 糖层) / Python
+```mermaid
+flowchart TB
+  H["宿主层：lmflow CLI · Python (pylmflow) · Rust Crate · C / C++ SDK · Android / iOS / HarmonyOS"]
+  E["纯 Rust 引擎 (lmflow-core)：严格锁序调度器 · 执行器 · 输入策略 · 零拷贝 Arc Packet · 背压 · --trace / --diag-dot"]
+  K1["Rust 算子\n(trait Kernel)"]
+  K2["C++ 算子\n(flow.hpp · 26 个内置)"]
+  K3["Python 算子\n(@lmflow.kernel)"]
+  K4["独立仓库插件\n(ONNX · FFmpeg · 自定义)"]
+  H -- "Core ABI v6 (lmflow/flow.h — 0.5.x 冻结)" --> E
+  E -- "Plugin ABI v3 (lmflow/plugin.h)" --> K1 & K2 & K3 & K4
 ```
 
-## 目录结构
+---
 
-第一方源码都在 `lmflow/` 下;构建文件与 vendored 子模块在仓库根(仓库根同时也是 Python 项目根,
-打 wheel 时需要的东西都在项目内,不会丢)。
+## 旗舰示例：同构 YAML 实时 ONNX 视觉流水线
 
-```text
-lm-flow/
-├── lmflow/                    第一方源码
-│   ├── core/                  引擎 —— `lmflow` crate,默认纯 Rust(→ liblmflow.a)
-│   │   ├── Cargo.toml · Cargo.lock
-│   │   └── src/ · tests/ · benches/
-│   ├── cli/                   命令行接口 —— `lmflow-cli` crate(bin/lmflow)
-│   │   ├── build.rs           CLI 可选链接原生 kernel 归档
-│   │   ├── Cargo.toml · Cargo.lock
-│   │   └── src/ · tests/
-│   ├── include/lmflow/        核心公共头 —— flow.h · flow.hpp · mat.hpp · flow_platform_log.hpp
-│   ├── adapters/opencv/       可选 OpenCV adapter —— <lmflow/opencv.hpp> · lmflow::opencv
-│   ├── cpp/                   C++ 侧(非引擎)—— kernels/(26 个内置算子)· abi_assert.cc · tests/
-│   ├── python/                pybind11 绑定(src/)+ lmflow 包 + CMakeLists
-│   └── examples/              每个示例是独立工程:examples/<lang>/<name>/
-│       ├── cpp/               hello_world/、custom_type/(find_package 或从源码构建)
-│       ├── rust/              hello_world/(独立 cargo 工程)
-│       ├── cli/                FileSource → C++ ScaleKernel → FileSink
-│       ├── python/            hello_world/、async_pipeline/、realtime_pipeline/、opencv_pipeline/
-│       └── {android,ios,harmonyos}/hello_world/   移动端集成示例
-├── third_party/pybind11/      vendored git 子模块(仅用于构建 Python wheel)
-├── cmake/                     engine.cmake · install-sdk.cmake · find_package 配置
-├── docs/                      design.md(设计方案,权威文档,中文)· web/(文档站源码)
-├── CHANGELOG.md               发布记录(crate · wheel · 原生 SDK 共用一个版本号)
-├── CMakeLists.txt             顶层构建(驱动 cargo;C/C++ SDK + Python 扩展)
-└── pyproject.toml             Python wheel(scikit-build-core → 同一份 CMake)
+[`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx) 将 ONNX Runtime 封装为独立 **Plugin ABI v3** 插件（`OnnxDetect`、`OnnxDrawBoxes`、`OnnxJsonSink`），直接基于预编译 `v0.5.1` SDK tarball 构建，无需克隆主仓。原型阶段可在 Python 中通过 `lmflow.load_plugin()` 加载并混编 Python 节点，上线时直接用**同一份 YAML** 跑在零 Python 原生 CLI 上，并一键输出 `--trace` 与 `--diag-dot` 瓶颈诊断：
+
+```mermaid
+flowchart LR
+  SRC["ImageSequenceRead\n(内置插件)"] --> DET["OnnxDetect\n(ONNX Runtime 插件)"]
+  DET --> ROUTE{"type: route\nconfidence >= threshold"}
+  ROUTE -- "高置信度" --> DRAW["OnnxDrawBoxes"] --> WRITE["ImageSequenceWrite"]
+  ROUTE -- "全量审计" --> JSON["OnnxJsonSink\n(on_error: skip 容错)"]
 ```
 
-## 核心概念
+**可复现 4 组对比实测（GitHub Actions CI）**（`tiny_vision_detector.onnx`，30 帧 @ 160×160，含 2 帧由 `on_error: skip` 容错跳过的坏帧，调优过程零 YAML 修改）：
 
-| 概念 | 说明 |
-|---|---|
-| `Graph` | 一张计算图,由 YAML 描述;负责初始化、启动、关流、终止 |
-| `Node` | 图中一个节点,持有一个算子实例 |
-| `Kernel` | 算子 —— 用户编写的计算逻辑,实现 `Initialize/BeginRun/Process/EndRun/Shutdown` |
-| `Edge/Port` | 边与端口,按名字连接上下游;边上是带时间戳的包队列 |
-| `Packet` | 数据包 = 不可变共享的 payload + 时间戳 |
-| `Contract` | 端口类型契约,算子在 `GetContract` 中声明 |
-| `Poller/Observer` | 图输出拉/推；有界 Poller 支持阻塞、丢弃和仅保留最新值 |
+| 平台（GitHub Actions CI） | 运行配置 | 稳态 FPS | 单阶段 p50 / p95 (ms) | 峰值 RSS (MiB) | 对比 Python 多线程 |
+|---|---|---:|---:|---:|---|
+| **Linux x86_64** (`ubuntu-latest`) | `python_seq` | 876.7 | 0.94 / 1.00 | 57.9 | — |
+| **Linux x86_64** (`ubuntu-latest`) | `python_threaded` | 709.4 | 1.13 / 5.57 | 60.4 | 1.00× |
+| **Linux x86_64** (`ubuntu-latest`) | `lmflow_tuned`（CLI，零 Python） | **2,333.3** | **0.16 / 0.32** | **39.6** | **3.29× FPS · p95 降 17.4× · 内存省 34%** |
+| **macOS arm64** (`macos-15`) | `python_seq` | 577.0 | 0.86 / 2.74 | 45.7 | — |
+| **macOS arm64** (`macos-15`) | `python_threaded` | 642.9 | 1.80 / 14.74 | 48.4 | 1.00× |
+| **macOS arm64** (`macos-15`) | `lmflow_tuned`（CLI，零 Python） | **1,181.4** | **0.21 / 0.48** | **21.2** | **1.84× FPS · p95 降 30.7× · 内存省 56%** |
 
-具体类型契约会在建图期沿边检查:已知的 `I64 → F64` 连接直接报错;任一侧声明
-`any` 时保留运行期逐包检查。算子实际输出也必须符合自身声明,不会因直接连接图输出而绕过。
+想在 5 分钟内写出自己的独立插件？直接从模板仓库起步：[`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template)。
 
-## 快速开始
+---
 
-Rust —— 直接从 crates.io 装,**不需要 C++ 工具链**:
+## 选型对比：什么时候选 LMFlow？
+
+| 维度 | **LMFlow** | MediaPipe | GStreamer | 纯 Python（`threading`） |
+|---|---|---|---|---|
+| **构建与分发** | Cargo / CMake / 预编译 SDK（**零 Bazel / Protobuf**） | Bazel + Protobuf Monorepo | Meson / GLib 插件体系 | 仅 `pip` |
+| **跨语言算子** | Rust、C++、Python 与独立插件共用冻结 Core ABI v6 | C++ Calculator 为主，Python 包装 | C / Rust 插件，Python 走 GI | 纯 Python（受 GIL 限制） |
+| **Python → 原生迁移** | Python 原型验证后，**同一份 YAML** 直接原生 CLI 部署 | 重写或重新打包 Calculator | 独立的绑定与胶水代码 | 需整条管线用 C++/Rust 重写 |
+| **自省与性能分析** | 静态 `--contracts` 契约探测、Perfetto `--trace`、`--diag-dot` | 图校验 + Tracer | `GST_DEBUG` / DOT 导出 | 手动打日志与计时 |
+| **二进制体积** | CLI **2.6 MB** · `liblmflow_core.so` **3.7 MB**（strip 后） | 依赖较重（Protobuf 等） | 模块化 C 库 | 完整 Python 运行时与依赖 |
+| **最适合场景** | 端侧/边缘实时多模态与 AI 推理管线，重视低尾延迟与轻量化 CMake/Cargo 嵌入 | 已全面标准化在 Google Bazel / MediaPipe Tasks 上的团队 | 广电推拉流、RTSP/WebRTC 与硬件编解码复用 | 一次性脚本或单模型离线批处理 |
+
+---
+
+## 实测调度开销、零拷贝与体积
+
+以下微基准可通过 [`lmflow/benchmarks/lmflow_native_throughput`](lmflow/benchmarks/README.md) 在本仓库直接复现（**Linux x86_64，AMD Ryzen Threadripper PRO 5975WX，Release 构建**）：
+
+| 测项（`Input → Rust 调度器 → C++ 算子 → Poller`） | 载荷大小 | 单包延迟 | 吞吐 / 指标 |
+|---|---:|---:|---:|
+| `c_api/pass_through/i64`（C ABI 往返） | 8 B | **2.55 µs/pkt** | 391,421 pkt/s |
+| `c_api/pass_through/buffer_768k`（O(1) `Arc` 零拷贝） | 768 KiB | **2.46 µs/pkt** | 406,416 pkt/s（**约 298 GiB/s 等效带宽**） |
+| `c_api/callback_allocation_pool_off`（整帧覆写） | 75.5 MB F16 | 41.45 ms/frame | 1,737 MiB/s |
+| `c_api/callback_allocation_pool_256m`（Graph 缓冲池复用） | 75.5 MB F16 | **9.37 ms/frame** | **7,686 MiB/s（4.42× 加速）** |
+| Linux x86_64 strip 后原生体积 | — | — | `lmflow` CLI **2.6 MB** · `liblmflow_core.so` **3.7 MB** |
+
+> 转发 **768 KiB** RGB 图像帧与转发 **8 B** 整数耗时几乎完全相同（约 **2.5 µs**）——载荷通过原子引用计数跨 Rust/C++ ABI 传递，全程零拷贝。
+
+---
+
+## 3 分钟快速上手
+
+### 1. CLI 自省与性能闭环（零源码查契约 + 一键剖析）
+
+从 [GitHub Releases](https://github.com/laomou/lmflow/releases) 下载对应平台的桌面归档（或本地开启 `-DLMFLOW_BUILD_CLI=ON` 构建）：
+
+```bash
+# 1. 静态探测所有已加载插件的端口契约（无需阅读 C++ 源码）
+LMFLOW_KERNEL_PATH=./build lmflow kernels --json --contracts
+
+# 2. 离线校验 YAML、端口契约与任务参数（不启动工作线程）
+lmflow check-config graph.yaml --json -- input=numbers.txt output=doubled.txt factor=2
+
+# 3. 原生运行并输出 Perfetto 火焰图 (--trace) + 耗时/背压热力拓扑图 (--diag-dot)
+lmflow run graph.yaml --json --trace trace.json --diag-dot diag.dot -- \
+  input=numbers.txt output=doubled.txt factor=2
+```
+
+### 2. Python（`pylmflow`）
+
+```bash
+pip install pylmflow                # 预编译 wheel（Linux manylinux / macOS arm64）
+```
+
+```python
+import lmflow
+
+# 可在 Python 中直接加载任意独立仓库的 C++ Plugin ABI v3 插件：
+# lmflow.load_plugin("build/liblmflow_onnx_plugin.so")
+
+@lmflow.kernel("Double")
+class Double(lmflow.Kernel):
+    def process(self, cc):
+        cc.emit(0, cc.input(0).as_int() * 2)
+
+g = lmflow.Graph.from_yaml("""
+nodes:
+  - { name: d, kernel: Double, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+""")
+out = g.add_poller("out")
+g.start()
+g.input("in").send(21, ts=0)
+print(out.next(timeout=5.0).as_int())   # 42
+g.close_all_inputs(); g.wait_done(timeout=5.0)
+```
+
+<details>
+<summary>Python 进阶：可选 FFmpeg 7.x 插件、asyncio 事件流、KernelRunner 单测与源码构建</summary>
+
+- **FFmpeg 音视频插件（Linux/macOS wheel）**：预编译 wheel 以可选插件形式包含全部 11 个 FFmpeg 音视频算子（`AudioCapture`、`AudioFileRead`、`AudioFileWrite`、`AudioDecode`、`AudioEncode`、`VideoCapture`、`VideoFileRead`、`VideoFileWrite`、`VideoDecode`、`VideoEncode`、`MediaMux`），导入时从宿主系统加载兼容的 **FFmpeg 7.x** 动态库（wheel 本身不捆绑 FFmpeg 二进制）。缺失 FFmpeg 时导入仍成功，可用 `lmflow.has_ffmpeg_kernels()` / `lmflow.ffmpeg_kernel_load_error()` 诊断，或设置 `LMFLOW_FFMPEG_LIBRARY_DIR` / `LMFLOW_DISABLE_FFMPEG_KERNELS=1`。图示例见 [`lmflow/examples/ffmpeg/`](lmflow/examples/ffmpeg/README.md)。
+- **Asyncio 强类型事件流**（见 [`lmflow/examples/python/async_pipeline`](lmflow/examples/python/async_pipeline)）：
+  ```python
+  async for event in graph.events("out"):
+      if isinstance(event, lmflow.PacketEvent):
+          handle(event.packet)
+      elif isinstance(event, lmflow.TimestampBoundEvent):
+          advance_watermark(event.timestamp)
+      else:  # DoneEvent
+          break
+  ```
+- **单算子隔离单元测试**（Rust / C++ / Python 均提供 `KernelRunner`，不解析 YAML 也不启动执行器）：
+  ```python
+  runner = lmflow.KernelRunner("Double", input_ports=1, output_ports=1)
+  runner.initialize(); runner.begin_run()
+  runner.add_input(0, 21, ts=7); runner.process(7)
+  assert runner.try_next(0).as_int() == 42
+  runner.end_run(); runner.shutdown()
+  ```
+- **类型存根与事件循环宿主**：完整类型声明见 `lmflow/python/lmflow/__init__.pyi`；`DelegatingExecutor` 宿主可用 `Graph.pump_steps(max_steps)` 做有界调度推进。
+- **从源码构建 wheel**（PyPI 仅发布预编译 wheel）：
+  ```bash
+  git clone --recursive https://github.com/laomou/lmflow
+  pip install ./lmflow          # scikit-build-core 驱动根 CMake → cargo + pybind11
+  ```
+
+</details>
+
+### 3. Rust（纯引擎 Crate，零 C++ 工具链）
 
 ```bash
 cargo add lmflow
@@ -95,294 +183,154 @@ register_kernel::<Double>("Double")?;          // 建图前注册
 let g = Graph::from_yaml(yaml)?;
 ```
 
-发布出去的 crate 是**纯 Rust 引擎**；26 个官方 C++ kernels 是独立 CMake 组件，
-core crate 永远不会编译它们。
-
-如需对单个算子做单元测试，可使用 Rust 的 `KernelRunner`、
-C++ 的 `lmflow::KernelRunner` 或 Python 的 `lmflow.KernelRunner`。它直接驱动
-`get_contract`/`initialize`/`begin_run`/`process`/`end_run`/`shutdown`，不解析 Graph YAML，也不启动图执行器：
-
-```python
-runner = lmflow.KernelRunner("MyKernel", input_ports=1, output_ports=1)
-runner.initialize()
-runner.begin_run()
-runner.add_input(0, value, ts=7)
-runner.process(7)
-result = runner.try_next(0)
-runner.end_run()
-runner.shutdown()
-```
-
-在本仓库里开发(引擎 crate 在 `lmflow/core`):
+在仓库内本地构建和测试：
 
 ```bash
-cd lmflow/core
-cargo build     # 纯 Rust 引擎,不编任何 C++
-cargo test      # 单测 + ABI 布局 + Rust 算子测试
-
-# C++ kernels 通过仓库根 CMake 构建和测试：
-cd ../..
-cmake -B build
-cmake --build build
-ctest --test-dir build
+cd lmflow/core && cargo test                   # 纯 Rust 引擎、ABI 布局与算子测试
+cd ../.. && cmake -B build && cmake --build build && ctest --test-dir build
 ```
 
-Python:
+### 4. C++ 算子与独立仓库插件（预编译 SDK + CMake）
 
-```bash
-pip install pylmflow                # 预编译 wheel(Linux manylinux / macOS)
+直接消费已发布的 `lmflow-v0.5.1-<platform>.tar.gz` 归档：
+
+```cmake
+find_package(lmflow REQUIRED)
+lmflow_add_plugin(my_plugin SOURCES my_kernel.cc)        # 构建 Plugin ABI v3 运行时插件
+# target_link_libraries(my_app PRIVATE lmflow::kernels)  # 或静态嵌入官方基础/图像算子
 ```
-
-```python
-import lmflow
-
-@lmflow.kernel("Double")
-class Double(lmflow.Kernel):
-    def process(self, cc):
-        cc.emit(0, cc.input(0).as_int() * 2)
-
-g = lmflow.Graph.from_yaml("""
-nodes:
-  - { name: d, kernel: Double, input_ports: [in], output_ports: [out] }
-input_ports: [in]
-output_ports: [out]
-""")
-out = g.add_poller("out")
-g.start()
-g.input("in").send(21, ts=0)
-print(out.next(timeout=5.0).as_int())   # 42
-g.close_all_inputs(); g.wait_done(timeout=5.0)
-```
-
-Linux/macOS 的 wheel 还以可选插件形式包含全部 11 个 FFmpeg 音视频 C++ 算子
-(`AudioCapture`、`AudioFileRead`、`AudioFileWrite`、`AudioDecode`、`AudioEncode`、
-`VideoCapture`、`VideoFileRead`、`VideoFileWrite`、`VideoDecode`、`VideoEncode`、`MediaMux`)。
-插件在导入时从宿主系统加载兼容的 **FFmpeg 7.x** 共享库；wheel 本身不包含 FFmpeg
-二进制。如果 FFmpeg 缺失或不兼容，导入仍然成功，只是媒体算子不可用。可用
-`lmflow.has_ffmpeg_kernels()` 检查是否可用，用
-`lmflow.ffmpeg_kernel_load_error()` 查看诊断信息。非标准库目录可设置
-`LMFLOW_FFMPEG_LIBRARY_DIR`；设置 `LMFLOW_DISABLE_FFMPEG_KERNELS=1` 可跳过插件加载。
-Windows wheel 目前只带基础/图像算子。采集输入依赖操作系统设备和驱动(Linux 为
-ALSA/V4L2，macOS 为 AVFoundation)。图示例见 `lmflow/examples/ffmpeg/`。
-
-Python 算子侧 API 已在 `lmflow/python/lmflow/__init__.pyi` 中声明，IDE 和类型检查器可以发现
-`Context.side_packet`、`Context.input_timestamp`、`Packet.timestamp` 等 pybind11 方法。
-使用 `DelegatingExecutor` 的事件循环宿主可以调用 `Graph.pump_steps(max_steps)`，
-以有界方式推进委托任务，避免无限循环调用 `Graph.pump_step()`。
-
-> 只发布预编译 wheel —— 装不到匹配平台的 wheel 时,`pip install` 直接失败,而**不会**在你机器上编译源码。
-> 想本地从源码构建,就带子模块克隆再装(需要 Rust 工具链 + CMake;Linux/macOS 还需要 FFmpeg 开发库):
->
-> ```bash
-> git clone --recursive https://github.com/laomou/lm-flow
-> pip install ./lm-flow          # scikit-build-core 驱动 CMake → cargo + pybind11
-> ```
-
-算子长这样(C++,用糖层):
 
 ```cpp
+#include "lmflow/plugin.hpp"
+
 class PassThroughKernel : public lmflow::Kernel {
  public:
   static void GetContract(lmflow::Contract& c) { c.InputSetAny(0); c.OutputSetAny(0); }
   lmflow::Status Process(lmflow::Context& cc) override {
-    cc.Forward(0, 0);                      // 零拷贝直通
+    cc.Forward(0, 0);                      // O(1) 零拷贝直通
     return lmflow::Status::Ok();
   }
 };
 ```
 
-图长这样(YAML):
+---
 
-```yaml
-nodes:
-  - name: "scale"
-    kernel: "ScaleKernel"
-    input_ports: ["in"]
-    output_ports: ["out"]
-    options: { factor: 3 }
-input_ports: ["in"]
-output_ports: ["out"]
-```
+## 核心概念
 
-详细设计见 [`docs/design.md`](docs/design.md)。
+| 概念 | 说明 |
+|---|---|
+| `Graph` | 通过 YAML 声明的计算图，负责建图校验、启动、输入关闭、复位复用与终止 |
+| `Node` | 图中的节点，持有一个算子实例（另支持 `type: route` / `type: block` 控制流节点） |
+| `Kernel` | 业务逻辑实现，包含 `Initialize / BeginRun / Process / EndRun / Shutdown` 与 `GetContract` |
+| `Edge / Port` | 具名端口连接，承载有界时间戳包队列，支持 `sync` / `immediate` / `fixed_size` / `sync_set` / `batch` 输入策略与 `back_edges` 反馈回路 |
+| `Packet` | 不可变 `Arc` 共享载荷 + 微秒时间戳；支持 O(1) 零拷贝转发与写时复制（CoW） |
+| `Contract` | 建图期跨边静态校验端口类型契约，并可通过 `lmflow kernels --contracts` 机器可读探测 |
+| `Poller / Observer` | 拉取或推送消费图输出；有界 Poller 支持 `block` / `drop` / `latest` 策略 |
+
+具名具体类型的跨边契约在建图阶段即静态拒绝（如 `I64 → F64` 在线程启动前报错）；`any` 端口保留运行时校验，算子输出包亦受其输出契约约束。
+
+---
 
 ## 命令行接口
 
-`lmflow` 可执行文件支持校验图、运行自包含图，以及列出已注册算子：
+独立的 `lmflow` 可执行文件（位于 `lmflow/cli`）提供离线校验、原生执行、性能剖析与插件自省能力：
 
 ```bash
-cargo run --manifest-path lmflow/cli/Cargo.toml --bin lmflow -- \
-  check-config graph.yaml [--json|--dot] [-- <key=value>...]
-cargo run --manifest-path lmflow/cli/Cargo.toml --bin lmflow -- \
-  run graph.yaml [--json] [-- <key=value>...]
-cargo run --manifest-path lmflow/cli/Cargo.toml --bin lmflow -- \
-  kernels --json
-cargo run --manifest-path lmflow/cli/Cargo.toml --bin lmflow -- --help
-cargo run --manifest-path lmflow/cli/Cargo.toml --bin lmflow -- --version
+lmflow check-config graph.yaml [--json|--dot] [-- <key=value>...]
+lmflow run graph.yaml [--json] [--trace <file.json>] [--diag-dot <file.dot>] [-- <key=value>...]
+lmflow kernels [--json] [--contracts]
+lmflow --help | --version
 ```
 
-CLI 位于独立的 `lmflow/cli` crate 中，因此 `lmflow/core` 保持为纯引擎库，不包含
-CLI 专用依赖或 C++ 链接钩子。
+- **`check-config`**：解析 YAML、展开 `include` 与 `subgraphs`、替换 `${key}` 任务参数，并校验拓扑、端口、队列策略与执行器引用，不启动工作线程。
+- **`run`**：运行自包含图至结束，`--json` 模式仅向 stdout 输出 JSON（引擎/算子日志统一写 stderr）；可选导出 Perfetto / Chrome Trace 时间线（`--trace`）及耗时/背压标注的 Graphviz 拓扑（`--diag-dot`）。
+- **`kernels --json --contracts`**：在只读探测模式下调用每个已加载算子的 `GetContract`，输出确定性 JSON（实现语言、端口名/tag、载荷类型与 `required_side_packets`）。
+- **任务参数（`-- key=value`）**：整值占位符保留标量类型（`factor=2` → 整数），嵌入占位符按原始文本拼接（`output-${name}.txt`）；缺失、重复、非法或未使用的参数一律明确报错。
+- **内置算子**：`lmflow` 内置 Rust `FileSource` / `FileSink`；全部 26 个官方基础/图像 C++ 算子（含 `ImageSequenceRead`、`ImageSequenceWrite`、`ImageToAscii`）从可执行文件旁的 `kernels/` 或 `LMFLOW_KERNEL_PATH` 加载。完整示例见 [`lmflow/examples/cli`](lmflow/examples/cli)，编辑器 Schema 见 [`docs/lmflow-config.schema.json`](docs/lmflow-config.schema.json)。
 
-`check-config` 会解析 YAML、展开 `include` 与子图，并校验端口、拓扑、队列策略和
-执行器引用，但不会加载算子或启动工作线程。`run` 会完成同样的建图过程，启动全部
-执行器并等待结束；配置错误或运行失败时返回非零状态。`kernels --json` 输出确定性的
-排序 JSON，并标明每个算子的实现语言。
+---
 
-`check-config` 和 `run` 都支持在 `--` 后传入任务参数。YAML 标量可以引用 `${key}`，
-包括 `input_ports: [${port}]` 这类流式序列：
+## 原生 SDK、CMake 开关与移动端
 
-```bash
-lmflow run task.yaml -- input=numbers.txt output=doubled.txt factor=2
-lmflow check-config task.yaml --json -- input=numbers.txt output=doubled.txt factor=2
-```
-
-整值占位符保留参数解析后的标量类型（`factor=2` 会变成整数）；嵌入占位符则插入原始
-文本（如 `output-${name}.txt`）。参数值会单独解析为标量，并在文档解析完成后插入，
-因此不能改变 YAML 结构。占位符缺失、键重复、键非法、参数未使用，以及在映射键中使用
-占位符都会报错。替换也会应用于递归 include 的
-YAML 文件，并且发生在相对 `options.path` 解析之前。
-
-`run` 内置两个仅属于 CLI 的 Rust 算子，便于构建最小文件流水线：
-
-- `FileSource`：逐行读取非空 `i64`，从输出端口 0 发射数据包。
-- `FileSink`：从输入端口 0 消费 `i64`，每行写出一个值。
-
-它们的 `options.path` 相对于任务 YAML 文件解析。JSON 模式下 stdout 只输出 JSON；引擎和算子日志
-统一写 stderr。YAML 错误、未知算子、非法图和运行错误都会给出清晰诊断并非零退出。
-
-需要让 CLI 包含捆绑的 C++ 算子时，在根 CMake 构建中启用 `LMFLOW_BUILD_CLI`。CLI 只内置
-`FileSource`/`FileSink`，全部 26 个基础/图像 C++ 算子始终从可执行文件旁的 `kernels/` 加载。基础插件还提供用于编号图像文件的 `ImageSequenceRead`/`ImageSequenceWrite`，以及把任意 U8 图像或解码视频帧转成终端文本的 `ImageToAscii`。完整的 Source → transform → Sink
-示例见 [`lmflow/examples/cli`](lmflow/examples/cli)：
-
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release \
-  -DLMFLOW_BUILD_CLI=ON -DLMFLOW_BUILD_TESTS=OFF
-cmake --build build
-./lmflow/cli/target/release/lmflow \
-  run lmflow/examples/cli/task.yaml --json
-```
-
-编辑器 schema 见 [`docs/lmflow-config.schema.json`](docs/lmflow-config.schema.json)。schema 负责局部的语法与数量约束；跨节点端口冲突、tag/index 语义以及动态子图名仍以运行时 preflight 为准。
-
-## 原生 SDK(C / C++ / 移动端)
-
-C/C++ 或移动端宿主不走 pip —— 直接用**头文件 + 库**。每个 tag 的 GitHub Release 会附带各平台的
-`lmflow-<版本>-<平台>.tar.gz`(Linux x86_64/aarch64、macOS arm64、iOS arm64、Android arm64):
+每个 tag 的 [GitHub Release](https://github.com/laomou/lmflow/releases) 发布各平台预编译归档（`linux-x86_64`、`linux-aarch64`、`macos-arm64`、`ios-arm64`、`android-arm64`，以及桌面版 `linux-x86_64-ffmpeg` 与 `macos-arm64-ffmpeg`）：
 
 ```text
 lmflow-v0.5.1-linux-x86_64/
 ├── bin/lmflow          可执行 CLI（桌面归档）
-├── bin/kernels/       liblmflow_cpp_plugin + 可选音视频插件
-├── FFMPEG-ABI.txt     原生 FFmpeg 运行时 ABI 要求（FFmpeg 变体）
-├── include/lmflow/   flow.h · flow.hpp · flow_platform_log.hpp
-└── lib/       liblmflow_core.a · liblmflow_kernels.a · liblmflow.so
+├── bin/kernels/        liblmflow_cpp_plugin + 可选 FFmpeg 音视频插件
+├── FFMPEG-ABI.txt      原生 FFmpeg 运行时 ABI 主版本清单（FFmpeg 变体）
+├── include/lmflow/     flow.h · flow.hpp · plugin.h · plugin.hpp · mat.hpp · flow_platform_log.hpp
+└── lib/                liblmflow_core.{a,so} · liblmflow_kernels.a · liblmflow.so · cmake/lmflow/
 ```
 
-桌面归档从 `bin/kernels/liblmflow_cpp_plugin` 加载全部 26 个基础/图像 C++ 算子，`bin/lmflow` 只内置两个 Rust 文件适配器。FFmpeg 变体发布为 `lmflow-<版本>-linux-x86_64-ffmpeg.tar.gz` 和 `lmflow-<版本>-macos-arm64-ffmpeg.tar.gz`，额外在 `bin/kernels/` 安装全部 11 个音视频插件，同时保持 `bin/lmflow` 不依赖 FFmpeg。复制或移动归档时请保留可执行文件旁的该目录。归档不捆绑 FFmpeg；目标机器必须提供与归档根目录 `FFMPEG-ABI.txt` 完全一致的 FFmpeg 动态库 ABI 主版本。FFmpeg 5.1+ 仅是构建时最低要求，不代表运行时兼容；请选择提供清单所列 ABI 主版本的系统包。
-
-iOS 和 Android 归档只包含 SDK 库，不附带桌面 CLI。
-
-```cmake
-# 推荐：该 target 会跨平台保留全部静态算子注册对象。
-find_package(lmflow REQUIRED)
-target_link_libraries(my_host PRIVATE lmflow::kernels)
-```
-
-不使用 CMake 时，需要显式保留完整的 kernels archive：
-
-```bash
-g++ -std=c++17 -Iinclude my_host.cc \
-  -Wl,--whole-archive lib/liblmflow_kernels.a -Wl,--no-whole-archive \
-  lib/liblmflow_core.a -lpthread -ldl -lm -o my_host
-```
-
-本地自己构建原生 SDK：
-
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release \
-  -DLMFLOW_BUILD_SHARED_LIBS=ON -DLMFLOW_BUILD_CLI=ON
-cmake --build build
-```
-
-### 用 CMake 构建与消费
-
-C++/原生侧的顶层构建是 CMake。Cargo 只构建纯 Rust core，CMake 始终把捆绑的基础/图像
-C++ kernels 构建为已启用宿主的插件。原生 SDK 也可显式链接静态 `liblmflow_kernels.a`：
+<details>
+<summary>本地 CMake 构建开关、FFmpeg 运行时 ABI 说明、导出目标与移动端示例</summary>
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release \
   -DLMFLOW_BUILD_SHARED_LIBS=ON \
   -DLMFLOW_BUILD_CLI=ON
 cmake --build build
-ctest --test-dir build                       # 原生测试 + CLI 冒烟测试
-cmake --install build --prefix /opt/lmflow   # → headers + lib + bin/lmflow + CMake package
+ctest --test-dir build
+cmake --install build --prefix /opt/lmflow
 ```
 
-主要构建开关如下：
+- `LMFLOW_BUILD_SHARED_LIBS=ON`（默认）：安装 `liblmflow_core.so` 与纯 core 的 `liblmflow.so`；设为 `OFF` 生成静态 `liblmflow_core.a` + `liblmflow_kernels.a`。
+- `LMFLOW_BUILD_CLI=ON`：构建 `bin/lmflow` 与 `bin/kernels/liblmflow_cpp_plugin`。
+- `LMFLOW_BUILD_PYTHON=ON`：构建 Python 扩展（要求 `LMFLOW_BUILD_SHARED_LIBS=ON`）。
+- `LMFLOW_BUILD_FFMPEG_PLUGINS=ON`（默认 `OFF`）：构建全部 11 个音视频运行时插件（CLI 构建需 FFmpeg 5.1+ 开发库，运行需与 `FFMPEG-ABI.txt` 主版本一致；Python 面向 FFmpeg 7.x 头文件编译并在运行时加载宿主 FFmpeg 7.x）。
+- 导出 CMake 目标：`lmflow::kernels`（core + 静态官方算子）、`lmflow::lmflow`（仅 core）、`lmflow::core` / `lmflow::core_static`、`lmflow::plugin` + `lmflow_add_plugin()`（独立仓库 Plugin ABI v3 辅助函数）、`lmflow::cli` 及可选 `lmflow::opencv`。
+- 移动端示例（静态链接 + `lmflow::InstallPlatformLogSink()`）：[`lmflow/examples/android/hello_world`](lmflow/examples/android/hello_world)（JNI）、[`lmflow/examples/ios/hello_world`](lmflow/examples/ios/hello_world)（Swift）、[`lmflow/examples/harmonyos/hello_world`](lmflow/examples/harmonyos/hello_world)（NAPI）。
 
-- `LMFLOW_BUILD_SHARED_LIBS=ON`（默认）：安装 `liblmflow_core.so` 和纯 core 的 `liblmflow.so`。
-- `LMFLOW_BUILD_SHARED_LIBS=OFF`：静态目标由 `liblmflow_core.a` 与 `liblmflow_kernels.a` 组成。
-- `LMFLOW_BUILD_CLI=ON`：构建并安装 `bin/lmflow`，内置 Rust `FileSource`/`FileSink`。全部 26 个基础/图像 C++ 算子始终构建为 `bin/kernels/liblmflow_cpp_plugin`，不再提供静态链接 CLI 模式。
-- `LMFLOW_BUILD_PYTHON=ON`：构建 Python 扩展，始终从 `liblmflow_cpp_plugin` 加载捆绑的基础/图像算子。Python 要求 `LMFLOW_BUILD_SHARED_LIBS=ON`。
-- `LMFLOW_BUILD_FFMPEG_PLUGINS=ON`（默认：`OFF`）：按已启用的宿主构建可选媒体算子插件。CLI 插件安装到 `bin/kernels/`；Python 插件安装到 `lmflow/kernels/` 并在运行时加载 FFmpeg 7.x。缺少 FFmpeg 7.x 开发文件时 CMake 只警告并跳过 Python 插件，基础扩展仍可构建。至少需要启用一种插件宿主。
+</details>
 
-CLI FFmpeg 插件需要 FFmpeg 5.1+ 开发文件作为构建时外部依赖，通过 `pkg-config` 发现；启用前请安装 FFmpeg 开发包（包括 `libavdevice`）。目标运行时必须提供与发布归档 `FFMPEG-ABI.txt` 完全一致的动态库 ABI 主版本；不同 FFmpeg 主版本不保证 ABI 兼容。本地构建可用 `readelf -d` 或 `otool -L` 检查已安装插件的依赖；该清单在发布打包时生成。Python 插件模式使用 FFmpeg 7.x 头文件编译，但不会把 FFmpeg 链入扩展或插件。需要静态捆绑算子注册的原生消费者可显式链接 `lmflow::kernels`；`lmflow::lmflow` 只包含 core。插件打包方式、音视频图与平台说明见 [FFmpeg 示例](lmflow/examples/ffmpeg/README.md)。
+---
 
-消费者按边界选择：
+## 仓库结构与性能基准
 
-```cmake
-find_package(lmflow REQUIRED)
-target_link_libraries(my_app PRIVATE lmflow::kernels)    # core + 静态捆绑基础/图像算子
-# target_link_libraries(my_app PRIVATE lmflow::lmflow)     # 仅 core
-# target_link_libraries(my_app PRIVATE lmflow::core)       # 当前静态/动态纯 core
-# target_link_libraries(my_app PRIVATE lmflow::core_static)
+<details>
+<summary>仓库目录结构</summary>
+
+```text
+lmflow/
+├── lmflow/                    全部第一方源码
+│   ├── core/                  纯 Rust 引擎 crate（`lmflow`，Core ABI v6）
+│   ├── cli/                   独立 CLI crate（`lmflow-cli`，--contracts / --trace / --diag-dot）
+│   ├── include/lmflow/        公开头文件 — flow.h · flow.hpp · plugin.h · plugin.hpp · mat.hpp · flow_platform_log.hpp
+│   ├── adapters/              可选后端适配器 — opencv/ · opencl/ · vulkan/
+│   ├── cpp/                   26 个官方 C++ 算子 · ABI 断言 · 测试
+│   ├── python/                pybind11 绑定 + `lmflow` 包 + .pyi 类型存根
+│   ├── benchmarks/            原生 C ABI、Python/NumPy 与可重复采样基准框架
+│   └── examples/              cli/ · cpp/ · rust/ · python/ · ffmpeg/ · android/ · ios/ · harmonyos/
+├── .agents/skills/            内置 Agent Skill：`lmflow`（编排与剖析）与 `lmflow-dev`（算子/插件开发）
+├── cmake/                     engine.cmake · install-sdk.cmake · lmflowConfig.cmake.in
+├── docs/                      design.md · kernel-plugins.md · support-tiers.md · launch-deep-dive*.md · web/
+├── ROADMAP.md                 阶段路线图与明确非目标
+├── CHANGELOG.md               crate / wheel / 原生 SDK 统一发布说明
+├── CMakeLists.txt             统一顶层原生与 Python 构建定义
+└── pyproject.toml             Python wheel（scikit-build-core → 根 CMake）
 ```
 
-> Rust 开发者在 `lmflow/core` 里用 `cargo` 构建引擎，在 `lmflow/cli` 里构建命令行；Python 用户直接 `pip install pylmflow`(预编 wheel)。
-> wheel 由 **scikit-build-core 驱动这同一份根 CMake**(`-DLMFLOW_BUILD_PYTHON=ON`)构建 —— 一份构建定义,而非三份。
+</details>
 
-C ABI 是唯一稳定接口(`lmflow/flow.h`)；`flow.hpp` 是可选的 C++ 算子糖层，`mat.hpp`
-为 Rust 原生 `Mat` / `LMFlowMat` C ABI 提供轻量 RAII 封装，便于直接读写缓冲区。
-`flow_platform_log.hpp` 一行把引擎日志接到平台日志系统。OpenCV 互转独立放在
-`adapters/opencv`，显式启用后使用 `<lmflow/opencv.hpp>` 与 `lmflow::opencv`。
-
-独立仓库的原生算子可打包为 Plugin ABI v3 运行时插件，放在 CLI 旁、`LMFLOW_KERNEL_PATH` 中，或在 Python 里通过 `lmflow.load_plugin(path)` 加载：可从模板仓库 [`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template) 5 分钟起步，参考旗舰 ONNX Runtime 实时视觉流水线 [`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx)，或查看 [内核插件文档](docs/kernel-plugins.md) 了解发现规则与 ABI 契约。
-
-移动端集成示例:[`lmflow/examples/android/hello_world`](lmflow/examples/android/hello_world)(JNI)、[`lmflow/examples/ios/hello_world`](lmflow/examples/ios/hello_world)(Swift)、[`lmflow/examples/harmonyos/hello_world`](lmflow/examples/harmonyos/hello_world)(NAPI)。
-
-异步生产宿主示例见[`lmflow/examples/python/async_pipeline`](lmflow/examples/python/async_pipeline),演示事件循环唤醒、typed output events、超时取消与优雅清理。
-
-## 性能测试
-
-性能测试按边界拆开，避免为了测 C++ 又让纯 Rust core 获得第二条 C++ 构建路径：
+复现 Rust、原生 C ABI 与 Python/NumPy 基准（详见 [`lmflow/benchmarks/README.md`](lmflow/benchmarks/README.md)）：
 
 ```bash
 cd lmflow/core
 cargo bench --bench dispatch    # 调度器/执行器派发成本
 cargo bench --bench throughput  # Rust Input → Graph → Poller 端到端
-cargo bench --bench packet      # Packet clone 与 CoW
+cargo bench --bench packet      # Packet clone 与写时复制
 ```
 
-完整 C/C++ SDK 和 Python/NumPy 绑定的基准、构建命令与指标解释见
-[`lmflow/benchmarks/README.md`](lmflow/benchmarks/README.md)。CI 只编译这些基准，
-不在共享 runner 上设置易受噪声影响的性能阈值。
+---
 
-## 文档
+## 文档与 Agent Skills
 
-<https://laomou.github.io/lmflow/> —— 一个站点,三端 API:
+- **文档门户**：<https://laomou.github.io/lmflow/> — [Rust API](https://laomou.github.io/lmflow/rust/)（[docs.rs](https://docs.rs/lmflow)）· [C / C++ 与插件指南](https://laomou.github.io/lmflow/cpp/) · [Python API](https://laomou.github.io/lmflow/python/) · [工程深度解析](https://laomou.github.io/lmflow/deep-dive/) · [设计方案（中文）](https://laomou.github.io/lmflow/design/)
+- **核心文档**：[`docs/launch-deep-dive.zh-CN.md`](docs/launch-deep-dive.zh-CN.md)（[EN](docs/launch-deep-dive.md)）· [`docs/kernel-plugins.md`](docs/kernel-plugins.md) · [`docs/support-tiers.md`](docs/support-tiers.md) · [`ROADMAP.md`](ROADMAP.md) · [`CHANGELOG.md`](CHANGELOG.md)
+- **内置 Agent Skills**：[`lmflow`](.agents/skills/lmflow/SKILL.md)（YAML 编排、契约探测与 `--trace`/`--diag-dot` 瓶颈剖析）与 [`lmflow-dev`](.agents/skills/lmflow-dev/SKILL.md)（Rust/C++/Python 算子与 Plugin ABI v3 开发）。
 
-| 端 | 文档 | 来源 |
-|---|---|---|
-| Rust | [`/rust/`](https://laomou.github.io/lmflow/rust/)(跟 `main`)· [docs.rs/lmflow](https://docs.rs/lmflow)(已发布版本) | `lmflow/core/src/` 的 doc 注释 |
-| C / C++ | [`/cpp/`](https://laomou.github.io/lmflow/cpp/) —— 手写指南 | `lmflow/include/lmflow/flow.h`,ABI 的权威定义 |
-| Python | [`/python/`](https://laomou.github.io/lmflow/python/) | `lmflow/python/lmflow/__init__.py` 的 docstring |
-
-设计方案 —— 调度模型、时间戳与终止语义、锁序规则、决策记录 —— 是 [`docs/design.md`](docs/design.md)(中文,权威),同时渲染在 [`/design/`](https://laomou.github.io/lmflow/design/)。
-
-发布记录见 [`CHANGELOG.md`](CHANGELOG.md)，路线图与里程碑见 [`ROADMAP.md`](ROADMAP.md)。
-
-站点由 [`.github/workflows/docs.yml`](.github/workflows/docs.yml) 在每次推 `main` 时构建部署;手写页面的源码在 [`docs/web/`](docs/web)。本地预览:
+本地预览文档站（每次推 `main` 由 `.github/workflows/docs.yml` 自动部署）：
 
 ```bash
 pip install pdoc                                    # 顺带带来 markdown2 + pygments
@@ -395,4 +343,7 @@ python -m http.server -d site 8000
 
 ## 参与贡献
 
-欢迎贡献 —— 尤其是基于 Plugin ABI v3 的独立内核插件与 Tier 2 平台/后端能力。本地构建与测试命令、ABI 护栏请见 [`CONTRIBUTING.md`](CONTRIBUTING.md)，Tier 1 / Tier 2 平台与后端支持矩阵请见 [`docs/support-tiers.md`](docs/support-tiers.md)。
+欢迎贡献 —— 尤其是基于 **Plugin ABI v3 的独立算子插件**（可从 [`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template) 5 分钟起步）以及 **Tier 2 平台/后端能力**（Windows FFmpeg 打包、OpenCL 算子、Android/iOS/HarmonyOS 真机示例）。
+
+- 浏览可认领的新手与社区任务：[`good first issue`](https://github.com/laomou/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) · [`help wanted`](https://github.com/laomou/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
+- 本地构建/测试命令与 ABI 护栏见 [`CONTRIBUTING.md`](CONTRIBUTING.md)，Tier 1 / Tier 2 支持边界见 [`docs/support-tiers.md`](docs/support-tiers.md)。

@@ -5,21 +5,198 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{title}}</title>
 <meta name="description" content="{{description}}">
+<meta property="og:title" content="{{title}}">
+<meta property="og:description" content="{{description}}">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f172a'/%3E%3Cpath d='M7 10h6v12H7z' fill='%23f59e0b'/%3E%3Cpath d='M13 16h6' stroke='%232dd4bf' stroke-width='2.5' stroke-linecap='round'/%3E%3Ccircle cx='22' cy='10' r='3.2' fill='%232dd4bf'/%3E%3Ccircle cx='22' cy='22' r='3.2' fill='%23f59e0b'/%3E%3Cpath d='M16 16l3.5-4.2M16 16l3.5 4.2' stroke='%2394a3b8' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+<script>
+(function(){try{var t=localStorage.getItem('lmflow-theme');if(t==='light'||t==='dark'){document.documentElement.dataset.theme=t;}}catch(e){}})();
+</script>
 <link rel="stylesheet" href="{{root}}highlight.css">
 <link rel="stylesheet" href="{{root}}style.css">
 </head>
-<body>
+<body class="{{page_class}}">
 <header class="topbar">
-  <a class="brand" href="{{root}}">lmflow</a>
-  <nav>{{nav}}</nav>
+  <div class="topbar-inner">
+    <a class="brand" href="{{root}}" aria-label="lmflow home">
+      <svg class="brand-mark" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="8" fill="currentColor" opacity="0.12"/>
+        <rect x="6" y="9" width="6" height="14" rx="2" fill="var(--accent)"/>
+        <path d="M12 16h5.5m0 0L21 11.5M17.5 16L21 20.5" stroke="var(--accent-2)" stroke-width="2.4" stroke-linecap="round" fill="none"/>
+        <circle cx="23.5" cy="10.5" r="2.8" fill="var(--accent-2)"/>
+        <circle cx="23.5" cy="21.5" r="2.8" fill="var(--accent)"/>
+      </svg>
+      <span class="brand-name">lmflow</span>
+      <span class="version-pill">{{version}}</span>
+    </a>
+
+    <nav class="main-nav" id="main-nav" aria-label="Primary">
+      {{nav}}
+    </nav>
+
+    <div class="topbar-actions">
+      <a class="icon-btn" href="{{repo_url}}" aria-label="GitHub repository" title="GitHub">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.09 3.29 9.4 7.86 10.92.58.1.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.69-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.26 5.67.42.36.79 1.06.79 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
+        </svg>
+      </a>
+      <button type="button" class="icon-btn" id="theme-toggle" aria-label="Toggle color theme" title="Toggle light / dark theme">
+        <svg class="icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/>
+        </svg>
+        <svg class="icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+        </svg>
+      </button>
+      <button type="button" class="icon-btn nav-toggle" id="nav-toggle" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="main-nav">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 7h16M4 12h16M4 17h16"/>
+        </svg>
+      </button>
+    </div>
+  </div>
 </header>
-<main>
-{{toc}}
-{{content}}
-</main>
-<footer>
-  <p>lmflow &middot; Apache-2.0 &middot;
-     <a href="https://github.com/laomou/lm-flow">GitHub</a></p>
+
+<div class="layout {{page_class}}">
+  <main class="content">
+    {{toc_mobile}}
+    {{content}}
+  </main>
+  {{toc_aside}}
+</div>
+
+<footer class="site-footer">
+  <div class="footer-inner">
+    <div class="footer-meta">
+      <strong>lmflow</strong> &middot; {{version}} &middot; Core ABI v6 &middot; Plugin ABI v3 &middot; Apache-2.0
+    </div>
+    <div class="footer-links">
+      <a href="{{repo_url}}">GitHub</a>
+      <a href="{{repo_url}}/releases">Releases</a>
+      <a href="https://github.com/laomou/lmflow-plugin-template">Plugin Template</a>
+      <a href="https://github.com/laomou/lmflow-onnx">ONNX Demo</a>
+      <a href="{{repo_url}}/blob/main/ROADMAP.md">Roadmap</a>
+    </div>
+  </div>
 </footer>
+
+<script>
+(function () {
+  // 1. Theme toggle
+  var root = document.documentElement;
+  var themeBtn = document.getElementById('theme-toggle');
+  function currentTheme() {
+    if (root.dataset.theme === 'dark' || root.dataset.theme === 'light') return root.dataset.theme;
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  if (themeBtn) {
+    themeBtn.addEventListener('click', function () {
+      var next = currentTheme() === 'dark' ? 'light' : 'dark';
+      root.dataset.theme = next;
+      try { localStorage.setItem('lmflow-theme', next); } catch (e) {}
+    });
+  }
+
+  // 2. Mobile nav drawer
+  var navBtn = document.getElementById('nav-toggle');
+  var nav = document.getElementById('main-nav');
+  if (navBtn && nav) {
+    navBtn.addEventListener('click', function () {
+      var open = nav.classList.toggle('is-open');
+      navBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+  }
+
+  // 3. Accessible tab groups
+  document.querySelectorAll('[data-tabs]').forEach(function (group) {
+    var btns = Array.prototype.slice.call(group.querySelectorAll('[role="tab"]'));
+    var panels = Array.prototype.slice.call(group.querySelectorAll('[role="tabpanel"]'));
+    function activate(idx) {
+      btns.forEach(function (b, i) {
+        var on = i === idx;
+        b.classList.toggle('is-active', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+        b.tabIndex = on ? 0 : -1;
+      });
+      panels.forEach(function (p, i) {
+        var on = i === idx;
+        p.classList.toggle('is-active', on);
+        p.hidden = !on;
+      });
+    }
+    btns.forEach(function (b, idx) {
+      b.addEventListener('click', function () { activate(idx); });
+      b.addEventListener('keydown', function (ev) {
+        if (ev.key === 'ArrowRight') { ev.preventDefault(); var n = (idx + 1) % btns.length; activate(n); btns[n].focus(); }
+        if (ev.key === 'ArrowLeft') { ev.preventDefault(); var p = (idx - 1 + btns.length) % btns.length; activate(p); btns[p].focus(); }
+      });
+    });
+  });
+
+  // 4. Copy button on every <pre> block
+  document.querySelectorAll('main pre').forEach(function (pre) {
+    if (pre.closest('.no-copy')) return;
+    var wrap = document.createElement('div');
+    wrap.className = 'code-block';
+    pre.parentNode.insertBefore(wrap, pre);
+    wrap.appendChild(pre);
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'copy-btn';
+    btn.textContent = 'Copy';
+    btn.setAttribute('aria-label', 'Copy code to clipboard');
+    btn.addEventListener('click', function () {
+      var text = pre.innerText || pre.textContent || '';
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, fallback);
+      } else {
+        fallback();
+      }
+      function fallback() {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(ta);
+        done();
+      }
+      function done() {
+        btn.textContent = 'Copied';
+        btn.classList.add('is-copied');
+        setTimeout(function () { btn.textContent = 'Copy'; btn.classList.remove('is-copied'); }, 1500);
+      }
+    });
+    wrap.appendChild(btn);
+  });
+
+  // 5. Scroll-spy for desktop sticky TOC
+  var tocLinks = Array.prototype.slice.call(document.querySelectorAll('.toc-sidebar a[href^="#"]'));
+  if (tocLinks.length && 'IntersectionObserver' in window) {
+    var byId = {};
+    var targets = [];
+    tocLinks.forEach(function (a) {
+      var id = decodeURIComponent(a.getAttribute('href').slice(1));
+      var el = document.getElementById(id);
+      if (el) { byId[id] = a; targets.push(el); }
+    });
+    var activeLink = null;
+    function setActive(id) {
+      if (activeLink) activeLink.classList.remove('is-active');
+      activeLink = byId[id] || null;
+      if (activeLink) activeLink.classList.add('is-active');
+    }
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (entry.isIntersecting) setActive(entry.target.id);
+      });
+    }, { rootMargin: '-76px 0px -72% 0px', threshold: 0 });
+    targets.forEach(function (el) { io.observe(el); });
+  }
+})();
+</script>
 </body>
 </html>

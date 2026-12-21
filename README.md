@@ -1,78 +1,167 @@
-# lm-flow
+# lmflow
 
 **English** | [简体中文](README.zh-CN.md)
 
 [![crates.io](https://img.shields.io/crates/v/lmflow.svg?logo=rust)](https://crates.io/crates/lmflow)
 [![PyPI](https://img.shields.io/pypi/v/pylmflow.svg?logo=pypi&logoColor=white)](https://pypi.org/project/pylmflow/)
-[![docs](https://img.shields.io/badge/docs-lm--flow-blue)](https://laomou.github.io/lmflow/)
-[![ci](https://github.com/laomou/lm-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/laomou/lm-flow/actions/workflows/ci.yml)
+[![docs](https://img.shields.io/badge/docs-lmflow-blue)](https://laomou.github.io/lmflow/)
+[![ci](https://github.com/laomou/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/laomou/lmflow/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-A dataflow-graph engine: computation is described as a **directed graph** — nodes are **kernels**, and **timestamped packets** flow along the edges. The engine is written in Rust (scheduling, threads, queues, topology) and exposes a single stable **C ABI**; kernels can be written in **Rust**, **C++** or **Python**.
+A **Bazel-free real-time multimodal and AI dataflow-graph engine** written in Rust behind a frozen **C ABI (Core ABI v6)** and versioned **Plugin ABI (v3)**. Prototype pipelines in Python, load out-of-tree C++/ONNX/FFmpeg plugins at runtime, and deploy the **exact same YAML graph** natively via the standalone CLI, C++, or Rust — with **zero Python runtime on the target device**.
 
-📖 **Documentation**: <https://laomou.github.io/lmflow/> — [Rust](https://laomou.github.io/lmflow/rust/) · [C / C++](https://laomou.github.io/lmflow/cpp/) · [Python](https://laomou.github.io/lmflow/python/)
+📖 **Documentation**: <https://laomou.github.io/lmflow/> — [Rust](https://laomou.github.io/lmflow/rust/) · [C / C++](https://laomou.github.io/lmflow/cpp/) · [Python](https://laomou.github.io/lmflow/python/) · [Deep Dive](docs/launch-deep-dive.md) ([中文](docs/launch-deep-dive.zh-CN.md)) · [Design (中文)](https://laomou.github.io/lmflow/design/)
 
-```text
-  Host (Rust / C++ / Python) ── drives the graph
-        │  C ABI  (lmflow/flow.h)
-        ▼
-  Engine (Rust): scheduler · executors · edge queues · topology · YAML
-        │  C ABI  (callbacks)
-        ▼
-  Kernels: Rust (trait Kernel)  /  C++ (flow.hpp sugar)  /  Python
+```mermaid
+flowchart TB
+  H["Hosts: lmflow CLI · Python (pylmflow) · Rust Crate · C / C++ SDK · Android / iOS / HarmonyOS"]
+  E["Pure-Rust Engine (lmflow-core): Lock-Ordered Scheduler · Executors · Input Policies · Zero-Copy Arc Packets · Backpressure · --trace / --diag-dot"]
+  K1["Rust Kernels\n(trait Kernel)"]
+  K2["C++ Kernels\n(flow.hpp · 26 built-ins)"]
+  K3["Python Kernels\n(@lmflow.kernel)"]
+  K4["Out-of-Tree Plugins\n(ONNX · FFmpeg · Custom)"]
+  H -- "Core ABI v6 (lmflow/flow.h — frozen for 0.5.x)" --> E
+  E -- "Plugin ABI v3 (lmflow/plugin.h)" --> K1 & K2 & K3 & K4
 ```
 
-## Layout
+---
 
-First-party source lives under `lmflow/`; build files and the vendored submodule sit at the repo root (which is also the Python project root, so wheels bundle everything they need).
+## Flagship Demo: Same-YAML Real-Time ONNX Vision Pipeline
 
-```text
-lm-flow/
-├── lmflow/                    All first-party source
-│   ├── core/                  Engine — the `lmflow` crate, pure Rust by default (→ liblmflow.a)
-│   │   ├── Cargo.toml · Cargo.lock
-│   │   └── src/ · tests/ · benches/
-│   ├── cli/                   Command-line interface — the `lmflow-cli` crate (bin/lmflow)
-│   │   ├── build.rs            Opt-in native kernel archive linkage
-│   │   ├── Cargo.toml · Cargo.lock
-│   │   └── src/ · tests/
-│   ├── include/lmflow/        Public core headers — flow.h · flow.hpp · mat.hpp · flow_platform_log.hpp
-│   ├── adapters/opencv/       Optional OpenCV adapter — <lmflow/opencv.hpp> · lmflow::opencv
-│   ├── cpp/                   C++ side (not the engine) — kernels/ (26 built-ins) · abi_assert.cc · tests/
-│   ├── python/                pybind11 bindings (src/) + the lmflow package + CMakeLists
-│   └── examples/              each example is self-contained: examples/<lang>/<name>/
-│       ├── cpp/               hello_world/, custom_type/  (find_package or build-from-source)
-│       ├── rust/              hello_world/  (a standalone cargo project)
-│       ├── cli/                FileSource → C++ ScaleKernel → FileSink
-│       ├── python/            hello_world/, async_pipeline/, realtime_pipeline/, opencv_pipeline/
-│       └── {android,ios,harmonyos}/hello_world/   mobile integration examples
-├── third_party/pybind11/      vendored git submodule (only used to build the Python wheel)
-├── cmake/                     engine.cmake · install-sdk.cmake · find_package config
-├── docs/                      design.md (authoritative design doc, Chinese) · web/ (doc-site sources)
-├── CHANGELOG.md               Release notes (crate · wheel · native SDK share one version)
-├── CMakeLists.txt             Top-level build (drives cargo; C/C++ SDK + Python extension)
-└── pyproject.toml             Python wheel (scikit-build-core → the same CMake)
+[`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx) wraps ONNX Runtime as an out-of-tree **Plugin ABI v3** shared library (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`) built against the prebuilt `v0.5.1` SDK tarball — no monorepo checkout required. Prototype custom nodes in Python via `lmflow.load_plugin()`, then run the **exact same YAML** natively in the CLI with zero Python overhead and built-in `--trace` / `--diag-dot` profiling:
+
+```mermaid
+flowchart LR
+  SRC["ImageSequenceRead\n(built-in plugin)"] --> DET["OnnxDetect\n(ONNX Runtime plugin)"]
+  DET --> ROUTE{"type: route\nconfidence >= threshold"}
+  ROUTE -- "high confidence" --> DRAW["OnnxDrawBoxes"] --> WRITE["ImageSequenceWrite"]
+  ROUTE -- "all / audit" --> JSON["OnnxJsonSink\n(on_error: skip tolerant)"]
 ```
 
-## Core concepts
+**Reproducible 4-arm CI benchmark** (`tiny_vision_detector.onnx`, 30 frames @ 160×160, 2 corrupted frames skipped via `on_error: skip`, 0 YAML edits across tuning runs):
 
-| Concept | Description |
-|---|---|
-| `Graph` | A computation graph described in YAML; handles init, start, input-close and termination |
-| `Node` | A node in the graph, holding one kernel instance |
-| `Kernel` | User-written compute logic implementing `Initialize/BeginRun/Process/EndRun/Shutdown` |
-| `Edge/Port` | Edges and ports connect producers to consumers by name; an edge carries a queue of timestamped packets |
-| `Packet` | A packet = an immutable shared payload + a timestamp |
-| `Contract` | Port type contract, declared by the kernel in `GetContract` |
-| `Poller/Observer` | Pull or push graph output; bounded Pollers support block/drop/latest policies |
+| Platform (GitHub Actions CI) | Configuration | Steady FPS | Stage p50 / p95 (ms) | Peak RSS (MiB) | Gain vs. Python Threaded |
+|---|---|---:|---:|---:|---|
+| **Linux x86_64** (`ubuntu-latest`) | `python_seq` | 876.7 | 0.94 / 1.00 | 57.9 | — |
+| **Linux x86_64** (`ubuntu-latest`) | `python_threaded` | 709.4 | 1.13 / 5.57 | 60.4 | 1.00× |
+| **Linux x86_64** (`ubuntu-latest`) | `lmflow_tuned` (CLI, 0 Python) | **2,333.3** | **0.16 / 0.32** | **39.6** | **3.29× FPS · 17.4× lower p95 · 34% less RSS** |
+| **macOS arm64** (`macos-15`) | `python_seq` | 577.0 | 0.86 / 2.74 | 45.7 | — |
+| **macOS arm64** (`macos-15`) | `python_threaded` | 642.9 | 1.80 / 14.74 | 48.4 | 1.00× |
+| **macOS arm64** (`macos-15`) | `lmflow_tuned` (CLI, 0 Python) | **1,181.4** | **0.21 / 0.48** | **21.2** | **1.84× FPS · 30.7× lower p95 · 56% less RSS** |
 
-Concrete port contracts are checked across edges while the graph is built, so a known
-`I64 → F64` connection fails before execution. An `any` endpoint keeps runtime packet checks,
-and a kernel's emitted packets must also satisfy its own output contract.
+Want to build your own out-of-tree plugin in 5 minutes? Start from the standalone template repository: [`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template).
 
-## Quick start
+---
 
-Rust — from crates.io, **no C++ toolchain needed**:
+## When to Choose LMFlow
+
+| Dimension | **LMFlow** | MediaPipe | GStreamer | Pure Python (`threading`) |
+|---|---|---|---|---|
+| **Build & packaging** | Cargo / CMake / prebuilt SDKs (**zero Bazel / Protobuf**) | Bazel + Protobuf monorepo | Meson / GLib plugin stack | `pip` only |
+| **Cross-language kernels** | Rust, C++, Python & out-of-tree plugins on one frozen C ABI v6 | C++ calculators; Python wrappers | C / Rust plugins; Python via GI | Python (GIL-bound) |
+| **Python → Native path** | Prototype in Python, deploy **exact same YAML** via native CLI | Rewrite / repackage calculators | Separate bindings & glue | Rewrite pipeline in C++/Rust |
+| **Introspection & profiling** | Static `--contracts` probing, Perfetto `--trace`, `--diag-dot` heatmap | Graph validation + tracer | `GST_DEBUG` / DOT dumps | Ad-hoc logging & timers |
+| **Footprint** | **2.6 MB** stripped CLI · **3.7 MB** stripped `liblmflow_core.so` | Heavy runtime + protobuf deps | Modular C libraries | Full Python interpreter + libs |
+| **Best fit** | Edge / on-device multimodal & AI graphs needing low tail latency & clean CMake/Cargo embedding | Teams already standardized on Google Bazel / MediaPipe Tasks | Broadcast, RTSP/WebRTC streaming & hardware codec muxing | Quick scripts or single-model batch jobs |
+
+---
+
+## Measured Overhead, Zero-Copy & Footprint
+
+All native numbers below are reproducible directly from this repository using [`lmflow/benchmarks/lmflow_native_throughput`](lmflow/benchmarks/README.md) (**Linux x86_64, AMD Ryzen Threadripper PRO 5975WX, Release build**):
+
+| Measurement (`Input → Rust Scheduler → C++ Kernel → Poller`) | Payload | Latency | Throughput / Result |
+|---|---:|---:|---:|
+| `c_api/pass_through/i64` (C ABI round-trip) | 8 B | **2.55 µs/pkt** | 391,421 pkt/s |
+| `c_api/pass_through/buffer_768k` (O(1) `Arc` zero-copy) | 768 KiB | **2.46 µs/pkt** | 406,416 pkt/s (**~298 GiB/s effective**) |
+| `c_api/callback_allocation_pool_off` (full write) | 75.5 MB F16 | 41.45 ms/frame | 1,737 MiB/s |
+| `c_api/callback_allocation_pool_256m` (Graph buffer pool) | 75.5 MB F16 | **9.37 ms/frame** | **7,686 MiB/s (4.42× faster)** |
+| Stripped native Linux x86_64 binaries | — | — | `lmflow` CLI **2.6 MB** · `liblmflow_core.so` **3.7 MB** |
+
+> Notice that forwarding a **768 KiB** RGB frame takes the exact same **~2.5 µs** as an **8 B** integer — payloads cross the Rust/C++ ABI via reference counting, never by copying bytes.
+
+---
+
+## 3-Minute Quick Start
+
+### 1. CLI & Introspection Loop (Zero-Source Discovery + Profiling)
+
+Download a prebuilt desktop archive from [GitHub Releases](https://github.com/laomou/lmflow/releases) (or build locally with `-DLMFLOW_BUILD_CLI=ON`):
+
+```bash
+# 1. Inspect every installed kernel and its machine-readable port contracts
+LMFLOW_KERNEL_PATH=./build lmflow kernels --json --contracts
+
+# 2. Validate YAML, contracts, and task parameters offline (no worker threads started)
+lmflow check-config graph.yaml --json -- input=numbers.txt output=doubled.txt factor=2
+
+# 3. Run natively and export Chrome Trace (Perfetto) + latency/backpressure DOT heatmap
+lmflow run graph.yaml --json --trace trace.json --diag-dot diag.dot -- \
+  input=numbers.txt output=doubled.txt factor=2
+```
+
+### 2. Python (`pylmflow`)
+
+```bash
+pip install pylmflow                # prebuilt wheels (Linux manylinux / macOS arm64)
+```
+
+```python
+import lmflow
+
+# Load any out-of-tree C++ Plugin ABI v3 shared library directly in Python:
+# lmflow.load_plugin("build/liblmflow_onnx_plugin.so")
+
+@lmflow.kernel("Double")
+class Double(lmflow.Kernel):
+    def process(self, cc):
+        cc.emit(0, cc.input(0).as_int() * 2)
+
+g = lmflow.Graph.from_yaml("""
+nodes:
+  - { name: d, kernel: Double, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+""")
+out = g.add_poller("out")
+g.start()
+g.input("in").send(21, ts=0)
+print(out.next(timeout=5.0).as_int())   # 42
+g.close_all_inputs(); g.wait_done(timeout=5.0)
+```
+
+<details>
+<summary>Python details: optional FFmpeg 7.x plugins, asyncio typed events, KernelRunner &amp; building from source</summary>
+
+- **FFmpeg media plugins (Linux/macOS wheels):** wheels include all 11 FFmpeg audio/video C++ kernels (`AudioCapture`, `AudioFileRead`, `AudioFileWrite`, `AudioDecode`, `AudioEncode`, `VideoCapture`, `VideoFileRead`, `VideoFileWrite`, `VideoDecode`, `VideoEncode`, `MediaMux`) as optional plugins that load compatible host **FFmpeg 7.x** shared libraries at import time (the wheel redistributes no FFmpeg binaries). If FFmpeg is absent, import still succeeds; inspect availability via `lmflow.has_ffmpeg_kernels()` / `lmflow.ffmpeg_kernel_load_error()`, or configure `LMFLOW_FFMPEG_LIBRARY_DIR` / `LMFLOW_DISABLE_FFMPEG_KERNELS=1`. See [`lmflow/examples/ffmpeg/`](lmflow/examples/ffmpeg/README.md).
+- **Asyncio typed output events** (see [`lmflow/examples/python/async_pipeline`](lmflow/examples/python/async_pipeline)):
+  ```python
+  async for event in graph.events("out"):
+      if isinstance(event, lmflow.PacketEvent):
+          handle(event.packet)
+      elif isinstance(event, lmflow.TimestampBoundEvent):
+          advance_watermark(event.timestamp)
+      else:  # DoneEvent
+          break
+  ```
+- **Unit-testing a single kernel without YAML or executors** (`KernelRunner` in Rust, C++, and Python):
+  ```python
+  runner = lmflow.KernelRunner("Double", input_ports=1, output_ports=1)
+  runner.initialize(); runner.begin_run()
+  runner.add_input(0, 21, ts=7); runner.process(7)
+  assert runner.try_next(0).as_int() == 42
+  runner.end_run(); runner.shutdown()
+  ```
+- **Type stubs & event-loop hosts:** full pybind11 declarations live in `lmflow/python/lmflow/__init__.pyi`; `DelegatingExecutor` hosts can bound work per tick via `Graph.pump_steps(max_steps)`.
+- **Building wheels from source** (only prebuilt wheels are published to PyPI):
+  ```bash
+  git clone --recursive https://github.com/laomou/lmflow
+  pip install ./lmflow          # scikit-build-core drives root CMake → cargo + pybind11
+  ```
+
+</details>
+
+### 3. Rust (Pure Engine Crate — Zero C++ Toolchain)
 
 ```bash
 cargo add lmflow
@@ -94,304 +183,137 @@ register_kernel::<Double>("Double")?;          // register before building the g
 let g = Graph::from_yaml(yaml)?;
 ```
 
-The published crate is the **pure-Rust engine**. The 26 bundled C++ kernels are a separate CMake
-component and are never compiled by the core crate.
-
-To unit-test a single kernel, use `KernelRunner` from Rust,
-`lmflow::KernelRunner` from C++, or `lmflow.KernelRunner` from Python. It directly
-drives `get_contract`/`initialize`/`begin_run`/`process`/`end_run`/`shutdown` without parsing graph YAML or starting
-graph executors:
-
-```python
-runner = lmflow.KernelRunner("MyKernel", input_ports=1, output_ports=1)
-runner.initialize()
-runner.begin_run()
-runner.add_input(0, value, ts=7)
-runner.process(7)
-result = runner.try_next(0)
-runner.end_run()
-runner.shutdown()
-```
-
-Working in this repo instead (the engine crate is `lmflow/core`):
+Working in this repo instead:
 
 ```bash
-cd lmflow/core
-cargo build     # pure-Rust engine, no C++ compiled
-cargo test      # unit tests + ABI layout + Rust-kernel tests
-
-# C++ kernels are built and tested through the root CMake project:
-cd ../..
-cmake -B build
-cmake --build build
-ctest --test-dir build
+cd lmflow/core && cargo test                   # pure-Rust engine, ABI layout & kernel tests
+cd ../.. && cmake -B build && cmake --build build && ctest --test-dir build
 ```
 
-Python:
+### 4. C++ Kernel & Out-of-Tree Plugin (Prebuilt SDK + CMake)
 
-```bash
-pip install pylmflow                # prebuilt wheels (Linux manylinux / macOS)
+Consume any released `lmflow-v0.5.1-<platform>.tar.gz` archive with standard CMake:
+
+```cmake
+find_package(lmflow REQUIRED)
+lmflow_add_plugin(my_plugin SOURCES my_kernel.cc)        # runtime Plugin ABI v3 library
+# target_link_libraries(my_app PRIVATE lmflow::kernels)  # or embed static bundled kernels
 ```
-
-```python
-import lmflow
-
-@lmflow.kernel("Double")
-class Double(lmflow.Kernel):
-    def process(self, cc):
-        cc.emit(0, cc.input(0).as_int() * 2)
-
-g = lmflow.Graph.from_yaml("""
-nodes:
-  - { name: d, kernel: Double, input_ports: [in], output_ports: [out] }
-input_ports: [in]
-output_ports: [out]
-""")
-out = g.add_poller("out")
-g.start()
-g.input("in").send(21, ts=0)
-print(out.next(timeout=5.0).as_int())   # 42
-g.close_all_inputs(); g.wait_done(timeout=5.0)
-```
-
-Linux/macOS wheels also include all eleven FFmpeg audio/video C++ kernels (`AudioCapture`,
-`AudioFileRead`, `AudioFileWrite`, `AudioDecode`, `AudioEncode`, `VideoCapture`,
-`VideoFileRead`, `VideoFileWrite`, `VideoDecode`, `VideoEncode`, and `MediaMux`) as optional plugins.
-The plugins load compatible **FFmpeg 7.x** shared libraries from the host at import time;
-the wheel itself contains no FFmpeg binaries. If FFmpeg is missing or incompatible, import
-still succeeds and only the media kernels are unavailable. Use
-`lmflow.has_ffmpeg_kernels()` to check availability and
-`lmflow.ffmpeg_kernel_load_error()` for diagnostics. Set
-`LMFLOW_FFMPEG_LIBRARY_DIR` for a nonstandard library directory, or
-`LMFLOW_DISABLE_FFMPEG_KERNELS=1` to skip plugin loading. Windows wheels currently ship
-only the base/image kernels. Capture inputs depend on OS devices/drivers (ALSA/V4L2 on
-Linux, AVFoundation on macOS). See `lmflow/examples/ffmpeg/` for graph examples.
-
-Python kernel-side APIs are declared in `lmflow/python/lmflow/__init__.pyi`,
-so IDEs and type checkers can discover `Context.side_packet`,
-`Context.input_timestamp`, `Packet.timestamp`, and the other pybind11 methods.
-For `DelegatingExecutor` event-loop hosts, `Graph.pump_steps(max_steps)` provides
-a bounded alternative to repeatedly calling `Graph.pump_step()`.
-
-> Only prebuilt wheels are published — if no wheel matches your platform, `pip install` fails rather than compiling on your machine. To build locally instead, clone with submodules and build the wheel from source (needs a Rust toolchain, CMake, and FFmpeg development libraries on Linux/macOS):
->
-> ```bash
-> git clone --recursive https://github.com/laomou/lm-flow
-> pip install ./lm-flow          # scikit-build-core drives CMake → cargo + pybind11
-> ```
-
-A kernel looks like this (C++, using the sugar layer):
 
 ```cpp
+#include "lmflow/plugin.hpp"
+
 class PassThroughKernel : public lmflow::Kernel {
  public:
   static void GetContract(lmflow::Contract& c) { c.InputSetAny(0); c.OutputSetAny(0); }
   lmflow::Status Process(lmflow::Context& cc) override {
-    cc.Forward(0, 0);                      // zero-copy passthrough
+    cc.Forward(0, 0);                      // O(1) zero-copy passthrough
     return lmflow::Status::Ok();
   }
 };
 ```
 
-A graph looks like this (YAML):
+---
 
-```yaml
-nodes:
-  - name: "scale"
-    kernel: "ScaleKernel"
-    input_ports: ["in"]
-    output_ports: ["out"]
-    options: { factor: 3 }
-input_ports: ["in"]
-output_ports: ["out"]
-```
+## Core Concepts
 
-See [`docs/design.md`](docs/design.md) for the full design.
+| Concept | Description |
+|---|---|
+| `Graph` | A computation graph declared in YAML; handles init, start, input-close, reset, and termination |
+| `Node` | A node in the graph holding one kernel instance (plus `type: route` / `type: block` control nodes) |
+| `Kernel` | Compute logic implementing `Initialize / BeginRun / Process / EndRun / Shutdown` + `GetContract` |
+| `Edge / Port` | Named connections carrying bounded queues of timestamped packets with configurable input policies (`sync`, `immediate`, `fixed_size`, `sync_set`, `batch`) and `back_edges` |
+| `Packet` | An immutable `Arc`-shared payload + microsecond timestamp; zero-copy clone/forward + CoW |
+| `Contract` | Port type contract checked statically across concrete edges at build time and probed via `lmflow kernels --contracts` |
+| `Poller / Observer` | Pull or push graph output; bounded Pollers support `block` / `drop` / `latest` policies |
 
-### Command-line interface
+Concrete port contracts are checked across edges at graph-build time (so `I64 → F64` fails before execution starts), `any` endpoints preserve runtime packet checks, and every kernel's emitted packets are validated against its declared output contract.
 
-The `lmflow` binary validates graphs, runs self-contained graphs, and lists
-registered kernels:
+---
 
-```bash
-cargo run --manifest-path lmflow/cli/Cargo.toml --bin lmflow -- \
-  check-config graph.yaml [--json|--dot] [-- <key=value>...]
-cargo run --manifest-path lmflow/cli/Cargo.toml --bin lmflow -- \
-  run graph.yaml [--json] [-- <key=value>...]
-cargo run --manifest-path lmflow/cli/Cargo.toml --bin lmflow -- \
-  kernels --json
-cargo run --manifest-path lmflow/cli/Cargo.toml --bin lmflow -- --help
-cargo run --manifest-path lmflow/cli/Cargo.toml --bin lmflow -- --version
-```
+## Command-Line Interface
 
-The CLI lives in its own `lmflow/cli` crate, so `lmflow/core` stays a pure engine
-library without CLI-only dependencies or C++ link hooks.
-
-`check-config` parses YAML, resolves `include`, expands subgraphs, and validates
-ports, topology, queue policies, and executor references without loading kernels
-or starting worker threads. `run` performs the same graph build, starts all
-executors, waits for completion, and exits nonzero on configuration or runtime
-failures. `kernels --json` emits deterministic, sorted JSON with each kernel's
-implementation language.
-
-Both `check-config` and `run` accept task parameters after `--`. YAML scalar values may
-reference `${key}`, including inside flow sequences such as `input_ports: [${port}]`:
+The standalone `lmflow` binary (in `lmflow/cli`) validates graphs, executes self-contained pipelines, profiles performance, and introspects installed plugins:
 
 ```bash
-lmflow run task.yaml -- input=numbers.txt output=doubled.txt factor=2
-lmflow check-config task.yaml --json -- input=numbers.txt output=doubled.txt factor=2
+lmflow check-config graph.yaml [--json|--dot] [-- <key=value>...]
+lmflow run graph.yaml [--json] [--trace <file.json>] [--diag-dot <file.dot>] [-- <key=value>...]
+lmflow kernels [--json] [--contracts]
+lmflow --help | --version
 ```
 
-A whole-value placeholder preserves the parameter's parsed scalar type (`factor=2`
-becomes an integer); embedded placeholders insert raw text (`output-${name}.txt`).
-Parameter values are parsed independently as scalars and inserted only after the
-document is parsed, so they cannot change YAML structure. Missing placeholders,
-duplicate keys, invalid keys, unused parameters, and placeholders in mapping keys are errors.
-Substitution also applies to recursively included YAML files and happens before
-relative `options.path` resolution.
+- **`check-config`**: parses YAML, expands `include` and `subgraphs`, substitutes `${key}` task parameters, and validates topology, ports, queue policies, and executor references without starting worker threads.
+- **`run`**: executes the graph to completion, emits machine-readable stats under `--json` (stdout only; engine/kernel logs go to stderr), and optionally writes Chrome Trace / Perfetto timelines (`--trace`) and latency/backpressure-annotated Graphviz topologies (`--diag-dot`).
+- **`kernels --json --contracts`**: invokes each loaded kernel's `GetContract` in read-only probing mode and emits deterministic JSON with implementation language, port names/tags, payload types, and `required_side_packets`.
+- **Task parameters (`-- key=value`)**: whole-value `${key}` preserves parsed scalar type (`factor=2` → integer); embedded placeholders insert raw text (`output-${name}.txt`). Missing, duplicate, invalid, or unused parameters fail loudly.
+- **Built-in CLI kernels**: `FileSource` / `FileSink` (Rust `i64` line adapters) are built into `lmflow`; all 26 bundled base/image C++ kernels (including `ImageSequenceRead`, `ImageSequenceWrite`, `ImageToAscii`) load from `kernels/` beside the executable or `LMFLOW_KERNEL_PATH`. See [`lmflow/examples/cli`](lmflow/examples/cli) and the YAML editor schema [`docs/lmflow-config.schema.json`](docs/lmflow-config.schema.json).
 
-`run` includes two CLI-only Rust kernels for minimal file pipelines:
+---
 
-- `FileSource` reads one `i64` per non-blank line and emits packets on output port 0.
-- `FileSink` consumes `i64` packets on input port 0 and writes one value per line.
+## Native SDK, CMake Switches & Mobile
 
-Their `options.path` values are resolved relative to the task YAML file. JSON is
-written only to stdout; engine and kernel logs always go to stderr. Bad YAML,
-unknown kernels, invalid graphs, and runtime errors produce clear diagnostics and
-a nonzero exit status.
-
-To include the bundled C++ kernels in the CLI, enable `LMFLOW_BUILD_CLI` in the
-root CMake build. The CLI keeps only `FileSource`/`FileSink` built in and always
-loads all 26 base/image C++ kernels from `kernels/` beside the executable. The base plugin also provides `ImageSequenceRead`/`ImageSequenceWrite` for numbered image files and `ImageToAscii` for converting any U8 image or decoded video frame into terminal text. A complete Source → transform → Sink example is
-available at [`lmflow/examples/cli`](lmflow/examples/cli):
-
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release \
-  -DLMFLOW_BUILD_CLI=ON -DLMFLOW_BUILD_TESTS=OFF
-cmake --build build
-./lmflow/cli/target/release/lmflow \
-  run lmflow/examples/cli/task.yaml --json
-```
-
-The JSON output is suitable for CI tooling. An editor schema is available at
-[`docs/lmflow-config.schema.json`](docs/lmflow-config.schema.json). The schema checks
-local syntax and cardinality; graph-wide port collisions, tag/index semantics,
-and dynamic subgraph names remain authoritative in the runtime preflight.
-
-## Native SDK (C / C++ / mobile)
-
-C/C++ and mobile hosts don't use pip — they use the **headers + library** directly. Each tagged GitHub Release ships per-platform `lmflow-<version>-<platform>.tar.gz` (Linux x86_64/aarch64, macOS arm64, iOS arm64, Android arm64):
+Each tagged [GitHub Release](https://github.com/laomou/lmflow/releases) ships per-platform archives (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `ios-arm64`, `android-arm64`, plus `linux-x86_64-ffmpeg` and `macos-arm64-ffmpeg` desktop variants):
 
 ```text
 lmflow-v0.5.1-linux-x86_64/
 ├── bin/lmflow          executable CLI (desktop archives)
-├── bin/kernels/       liblmflow_cpp_plugin + optional media plugins
-├── FFMPEG-ABI.txt     exact native FFmpeg runtime ABI requirements (FFmpeg variants)
-├── include/lmflow/   flow.h · flow.hpp · flow_platform_log.hpp
-└── lib/       liblmflow_core.a · liblmflow_kernels.a · liblmflow.so
+├── bin/kernels/        liblmflow_cpp_plugin + optional FFmpeg media plugins
+├── FFMPEG-ABI.txt      exact native FFmpeg runtime ABI majors (FFmpeg variants)
+├── include/lmflow/     flow.h · flow.hpp · plugin.h · plugin.hpp · mat.hpp · flow_platform_log.hpp
+└── lib/                liblmflow_core.{a,so} · liblmflow_kernels.a · liblmflow.so · cmake/lmflow/
 ```
 
-Desktop archives load all 26 base/image C++ kernels from `bin/kernels/liblmflow_cpp_plugin` and keep only the two Rust file adapters built into `bin/lmflow`. FFmpeg variants are published as `lmflow-<version>-linux-x86_64-ffmpeg.tar.gz` and `lmflow-<version>-macos-arm64-ffmpeg.tar.gz`; they add all 11 audio/video kernels as separate plugins under `bin/kernels/` while keeping `bin/lmflow` FFmpeg-free. Keep that directory beside the executable. The archives do not bundle FFmpeg; the target machine must provide the exact FFmpeg shared-library ABI majors recorded in the archive's root-level `FFMPEG-ABI.txt`. FFmpeg 5.1+ is only the build-time minimum, not a runtime compatibility guarantee; choose system packages with the listed ABI majors.
-
-iOS and Android archives contain the SDK libraries but do not ship the desktop CLI.
-
-```cmake
-# Recommended: the target preserves all static kernel registrars cross-platform.
-find_package(lmflow REQUIRED)
-target_link_libraries(my_host PRIVATE lmflow::kernels)
-```
-
-Without CMake, retain the complete kernels archive explicitly:
-
-```bash
-g++ -std=c++17 -Iinclude my_host.cc \
-  -Wl,--whole-archive lib/liblmflow_kernels.a -Wl,--no-whole-archive \
-  lib/liblmflow_core.a -lpthread -ldl -lm -o my_host
-```
-
-Or build the native SDK locally:
-
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release \
-  -DLMFLOW_BUILD_SHARED_LIBS=ON -DLMFLOW_BUILD_CLI=ON
-cmake --build build
-```
-
-### Build & consume with CMake
-
-CMake is the top-level build for the C++/native side. Cargo builds the pure Rust core, while
-CMake always builds the bundled base/image kernels as plugins for enabled hosts. A static
-`liblmflow_kernels.a` is also available as an explicit native-SDK integration target:
+<details>
+<summary>Local CMake build switches, FFmpeg runtime ABI notes, exported targets &amp; mobile examples</summary>
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release \
   -DLMFLOW_BUILD_SHARED_LIBS=ON \
   -DLMFLOW_BUILD_CLI=ON
 cmake --build build
-ctest --test-dir build                       # native tests + CLI smoke test
-cmake --install build --prefix /opt/lmflow   # → headers + lib + bin/lmflow + CMake package
+ctest --test-dir build
+cmake --install build --prefix /opt/lmflow
 ```
 
-The main build switches are:
+- `LMFLOW_BUILD_SHARED_LIBS=ON` (default): installs `liblmflow_core.so` and core-only `liblmflow.so`. Set `OFF` for static `liblmflow_core.a` + `liblmflow_kernels.a`.
+- `LMFLOW_BUILD_CLI=ON`: builds `bin/lmflow` + `bin/kernels/liblmflow_cpp_plugin`.
+- `LMFLOW_BUILD_PYTHON=ON`: builds the Python extension (requires `LMFLOW_BUILD_SHARED_LIBS=ON`).
+- `LMFLOW_BUILD_FFMPEG_PLUGINS=ON` (default `OFF`): builds all 11 audio/video kernels as runtime plugins (CLI requires FFmpeg 5.1+ dev libs at build time and matching ABI majors listed in `FFMPEG-ABI.txt` at runtime; Python compiles against FFmpeg 7.x headers and loads host FFmpeg 7.x at runtime).
+- Exported CMake targets: `lmflow::kernels` (core + static bundled kernels), `lmflow::lmflow` (core only), `lmflow::core` / `lmflow::core_static`, `lmflow::plugin` + `lmflow_add_plugin()` (out-of-tree Plugin ABI v3 helper), `lmflow::cli`, and opt-in `lmflow::opencv`.
+- Mobile integrations (link static libraries + `lmflow::InstallPlatformLogSink()`): [`lmflow/examples/android/hello_world`](lmflow/examples/android/hello_world) (JNI), [`lmflow/examples/ios/hello_world`](lmflow/examples/ios/hello_world) (Swift), [`lmflow/examples/harmonyos/hello_world`](lmflow/examples/harmonyos/hello_world) (NAPI).
 
-- `LMFLOW_BUILD_SHARED_LIBS=ON` (default): install `liblmflow_core.so` and the core-only `liblmflow.so`.
-- `LMFLOW_BUILD_SHARED_LIBS=OFF`: expose static CMake targets backed by `liblmflow_core.a` and `liblmflow_kernels.a`.
-- `LMFLOW_BUILD_CLI=ON`: build and install `bin/lmflow` with Rust `FileSource`/`FileSink` built in. All 26 base/image C++ kernels are always built as `bin/kernels/liblmflow_cpp_plugin`; there is no static-kernel CLI mode.
-- `LMFLOW_BUILD_PYTHON=ON`: build the Python extension, which always loads the bundled base/image kernels from `liblmflow_cpp_plugin`. Python requires `LMFLOW_BUILD_SHARED_LIBS=ON`.
-- `LMFLOW_BUILD_FFMPEG_PLUGINS=ON` (default: `OFF`): build the optional media kernels as plugins for enabled hosts. CLI plugins are installed under `bin/kernels/`. Python plugins are installed under `lmflow/kernels/` and load FFmpeg 7.x at runtime; CMake warns and skips only those Python plugins if FFmpeg 7.x development files are unavailable. At least one plugin host must be enabled.
+</details>
 
-The CLI FFmpeg plugins require FFmpeg 5.1+ development files as an external build-time dependency discovered with `pkg-config`; install the development packages (including `libavdevice`) before enabling them. The target runtime must provide the exact shared-library ABI majors recorded in the release archive's `FFMPEG-ABI.txt`; a different FFmpeg major is not guaranteed to be ABI-compatible. For local builds, inspect the installed plugins with `readelf -d` or `otool -L`; the manifest is generated during release packaging. Python plugin mode compiles against FFmpeg 7.x headers but does not link FFmpeg into the extension or plugins. `lmflow::kernels` remains available for native consumers that explicitly want static bundled-kernel registration; `lmflow::lmflow` is core-only. See [the FFmpeg examples](lmflow/examples/ffmpeg/README.md) for plugin packaging, audio/video graphs, and platform notes.
+---
 
-Consumers choose the desired boundary:
+## Repository Layout & Benchmarks
 
-```cmake
-find_package(lmflow REQUIRED)
-target_link_libraries(my_app PRIVATE lmflow::kernels)    # core + static bundled base/image kernels
-# target_link_libraries(my_app PRIVATE lmflow::lmflow)     # core only
-# target_link_libraries(my_app PRIVATE lmflow::core)       # selected pure-core variant
-# target_link_libraries(my_app PRIVATE lmflow::core_static)
+<details>
+<summary>Repository layout</summary>
+
+```text
+lmflow/
+├── lmflow/                    All first-party source
+│   ├── core/                  Pure-Rust engine crate (`lmflow`, Core ABI v6)
+│   ├── cli/                   Standalone CLI crate (`lmflow-cli`, --contracts / --trace / --diag-dot)
+│   ├── include/lmflow/        Public headers — flow.h · flow.hpp · plugin.h · plugin.hpp · mat.hpp · flow_platform_log.hpp
+│   ├── adapters/              Optional adapters — opencv/ · opencl/ · vulkan/
+│   ├── cpp/                   26 bundled C++ kernels · ABI checks · tests
+│   ├── python/                pybind11 extension + `lmflow` package + .pyi stubs
+│   ├── benchmarks/            Native C ABI, Python/NumPy, and repeatable benchmark runners
+│   └── examples/              cli/ · cpp/ · rust/ · python/ · ffmpeg/ · android/ · ios/ · harmonyos/
+├── .agents/skills/            Agent skills: `lmflow` (YAML/CLI/profiling) & `lmflow-dev` (kernel/plugin authoring)
+├── cmake/                     engine.cmake · install-sdk.cmake · lmflowConfig.cmake.in
+├── docs/                      design.md · kernel-plugins.md · support-tiers.md · launch-deep-dive*.md · web/
+├── ROADMAP.md                 Milestones & non-goals
+├── CHANGELOG.md               Unified release notes across crate, wheel, and native SDK
+├── CMakeLists.txt             Single top-level native + Python build definition
+└── pyproject.toml             Python wheel (scikit-build-core → root CMake)
 ```
 
-> Rust developers use `cargo` in `lmflow/core` for the engine and `lmflow/cli` for the command-line interface; Python users just `pip install pylmflow` (prebuilt wheels). The wheel is built by **scikit-build-core driving this same root CMake** (`-DLMFLOW_BUILD_PYTHON=ON`), so there is one build definition, not three.
+</details>
 
-Asyncio applications can consume typed output events without polling:
-
-```python
-events = graph.events("out")
-async for event in events:
-    if isinstance(event, lmflow.PacketEvent):
-        handle(event.packet)
-    elif isinstance(event, lmflow.TimestampBoundEvent):
-        advance_watermark(event.timestamp)
-    else:  # DoneEvent
-        break
-```
-
-`events()` starts the graph on first iteration and shares the same event-loop wakeup driver as
-`graph.run_async()`, so multiple output ports can be consumed concurrently.
-
-The C ABI is the only stable interface (`lmflow/flow.h`). `flow.hpp` adds header-only C++ RAII
-host wrappers (`lmflow::Graph`, `lmflow::Input`, `lmflow::Poller`) with Rust-compatible method
-names, plus the existing C++ kernel authoring sugar. `mat.hpp` adds a thin RAII wrapper around
-the Rust-native `Mat` / `LMFlowMat` C ABI for direct buffer access. `flow_platform_log.hpp` bridges
-engine logs to the platform logger (logcat / os_log / HiLog). OpenCV interop is a separate opt-in
-component under `adapters/opencv`, exposed as `<lmflow/opencv.hpp>` and the CMake target `lmflow::opencv`.
-
-Out-of-tree native kernels can be packaged as runtime plugins next to the CLI, in
-`LMFLOW_KERNEL_PATH`, or loaded into Python via `lmflow.load_plugin(path)`. Start a new plugin
-in five minutes from [`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template),
-explore the flagship real-time ONNX Runtime vision pipeline in
-[`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx), or see
-[Kernel plugins](docs/kernel-plugins.md) for discovery rules, the versioned ABI, and C++ authoring instructions.
-
-Mobile integration examples: [`lmflow/examples/android/hello_world`](lmflow/examples/android/hello_world) (JNI), [`lmflow/examples/ios/hello_world`](lmflow/examples/ios/hello_world) (Swift), [`lmflow/examples/harmonyos/hello_world`](lmflow/examples/harmonyos/hello_world) (NAPI).
-
-The asyncio production host example is [`lmflow/examples/python/async_pipeline`](lmflow/examples/python/async_pipeline). It demonstrates event-loop wakeups, typed output events, timeout cancellation, and graceful cleanup.
-
-## Performance benchmarks
-
-Benchmarks are split by boundary so measuring C++ never adds a second C++ build
-path to the pure Rust core:
+Reproduce benchmarks across Rust, native C ABI, and Python/NumPy (see [`lmflow/benchmarks/README.md`](lmflow/benchmarks/README.md)):
 
 ```bash
 cd lmflow/core
@@ -400,35 +322,28 @@ cargo bench --bench throughput  # Rust Input → Graph → Poller
 cargo bench --bench packet      # Packet clone and copy-on-write
 ```
 
-See [`lmflow/benchmarks/README.md`](lmflow/benchmarks/README.md) for complete
-C/C++ SDK and Python/NumPy binding benchmarks. CI compiles benchmark targets but
-does not enforce noisy timing thresholds on shared runners.
+---
 
-## Documentation
+## Documentation & Agent Skills
 
-<https://laomou.github.io/lmflow/> — one site, three API surfaces:
+- **Portal:** <https://laomou.github.io/lmflow/> — [Rust API](https://laomou.github.io/lmflow/rust/) ([docs.rs](https://docs.rs/lmflow)) · [C / C++ & Plugin Guide](https://laomou.github.io/lmflow/cpp/) · [Python API](https://laomou.github.io/lmflow/python/) · [Deep Dive](https://laomou.github.io/lmflow/deep-dive/) · [Design (中文)](https://laomou.github.io/lmflow/design/)
+- **Key Docs:** [`docs/launch-deep-dive.md`](docs/launch-deep-dive.md) ([中文](docs/launch-deep-dive.zh-CN.md)) · [`docs/kernel-plugins.md`](docs/kernel-plugins.md) · [`docs/support-tiers.md`](docs/support-tiers.md) · [`ROADMAP.md`](ROADMAP.md) · [`CHANGELOG.md`](CHANGELOG.md)
+- **Built-in Agent Skills:** [`lmflow`](.agents/skills/lmflow/SKILL.md) (YAML authoring, contract discovery & `--trace`/`--diag-dot` profiling) and [`lmflow-dev`](.agents/skills/lmflow-dev/SKILL.md) (Rust/C++/Python kernel & Plugin ABI v3 authoring).
 
-| Surface | Reference | Generated from |
-|---|---|---|
-| Rust | [`/rust/`](https://laomou.github.io/lmflow/rust/) (tracks `main`) · [docs.rs/lmflow](https://docs.rs/lmflow) (released version) | doc comments in `lmflow/core/src/` |
-| C / C++ | [`/cpp/`](https://laomou.github.io/lmflow/cpp/) — hand-written guide | `lmflow/include/lmflow/flow.h`, the authoritative ABI definition |
-| Python | [`/python/`](https://laomou.github.io/lmflow/python/) | docstrings in `lmflow/python/lmflow/__init__.py` |
-
-The design document — scheduling model, timestamp and termination semantics, lock ordering rules and the decision log — is [`docs/design.md`](docs/design.md) (Chinese, authoritative), also rendered at [`/design/`](https://laomou.github.io/lmflow/design/).
-
-Release notes are in [`CHANGELOG.md`](CHANGELOG.md); project direction and milestones are tracked in [`ROADMAP.md`](ROADMAP.md).
-
-The site is built and deployed by [`.github/workflows/docs.yml`](.github/workflows/docs.yml) on every push to `main`; the hand-written pages live in [`docs/web/`](docs/web). To preview it locally:
+Local site preview (`.github/workflows/docs.yml` deploys on every push to `main`):
 
 ```bash
-pip install pdoc                                    # also brings markdown2 + pygments
+pip install pdoc                                    # brings markdown2 + pygments
 cargo doc --no-deps --manifest-path lmflow/core/Cargo.toml
 python docs/web/build.py site
 cp -R lmflow/core/target/doc/. site/rust/ && rm -f site/rust/.lock
-python -m pdoc lmflow -o site/python                # needs `pip install .` first
+python -m pdoc lmflow -o site/python                # requires `pip install .` first
 python -m http.server -d site 8000
 ```
 
 ## Contributing
 
-Contributions are welcome — especially out-of-tree kernel plugins (Plugin ABI v3) and Tier 2 platform/backend improvements. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for local build/test commands and ABI guardrails, and [`docs/support-tiers.md`](docs/support-tiers.md) for the Tier 1 / Tier 2 platform and backend support matrix.
+Contributions are welcome — especially **out-of-tree Plugin ABI v3 plugins** (start from [`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template)) and **Tier 2 platform/backend improvements** (Windows FFmpeg packaging, OpenCL ops, Android/iOS/HarmonyOS real-device demos).
+
+- Browse open starter tasks: [`good first issue`](https://github.com/laomou/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) · [`help wanted`](https://github.com/laomou/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
+- Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for local build/test commands & ABI guardrails, and [`docs/support-tiers.md`](docs/support-tiers.md) for Tier 1 / Tier 2 boundaries.

@@ -1,54 +1,184 @@
-# lmflow
+<section class="hero">
+  <div class="hero-eyebrow">v0.5.1 &middot; Core ABI v6 &middot; Plugin ABI v3 &middot; Zero Bazel</div>
+  <h1>Real-time multimodal &amp; AI dataflow graphs, <span class="accent-text">built in Rust.</span></h1>
+  <p class="hero-lead">
+    <strong>lmflow</strong> is a single-process, multi-threaded dataflow-graph compute engine behind a frozen
+    <strong>C ABI</strong>. Prototype pipelines in Python, load out-of-tree C++/ONNX/FFmpeg plugins via
+    Plugin ABI v3, and deploy the <strong>exact same YAML</strong> natively via the standalone CLI, C++, or Rust.
+  </p>
+  <div class="hero-actions">
+    <a class="btn btn-primary" href="#quick-start">Quick Start</a>
+    <a class="btn btn-secondary" href="https://github.com/laomou/lmflow-onnx">ONNX Vision Demo</a>
+    <a class="btn btn-secondary" href="deep-dive/">Engineering Deep Dive</a>
+    <a class="btn btn-secondary" href="https://github.com/laomou/lmflow-plugin-template">5-Min Plugin Template</a>
+  </div>
+</section>
 
-A **dataflow-graph compute engine**. Computation is described as a directed graph: nodes are
-**kernels**, and **timestamped packets** flow along the edges. The engine — scheduling, threads,
-edge queues, topology, YAML parsing — is written in Rust and exposed through a single stable
-**C ABI**, so hosts and kernels can live in whatever language suits them.
+<section class="metrics-strip" aria-label="Key measured characteristics">
+  <div class="metric-card">
+    <div class="metric-value teal">2.46 &micro;s</div>
+    <div class="metric-label">768 KiB Zero-Copy Forward</div>
+    <div class="metric-note">O(1) Arc refcount across C ABI (~298 GiB/s effective; 8 B i64 is 2.55 &micro;s)</div>
+  </div>
+  <div class="metric-card">
+    <div class="metric-value accent">3.29&times; FPS</div>
+    <div class="metric-label">vs. Threaded Python (ONNX)</div>
+    <div class="metric-note">2,333 FPS &middot; 0.32 ms p95 &middot; 34&ndash;56% lower peak RSS on same YAML</div>
+  </div>
+  <div class="metric-card">
+    <div class="metric-value">2.6 MB</div>
+    <div class="metric-label">Stripped Native CLI</div>
+    <div class="metric-note">liblmflow_core.so 3.7 MB &middot; heavy runtimes stay out-of-tree</div>
+  </div>
+  <div class="metric-card">
+    <div class="metric-value">ABI v6 / v3</div>
+    <div class="metric-label">Frozen Across 0.5.x</div>
+    <div class="metric-note">Additive-only binary contract &middot; TSan-gated concurrency</div>
+  </div>
+</section>
 
-```text
-  Host (Rust / C++ / Python) ── drives the graph
-        │  C ABI  (lmflow/flow.h)
-        ▼
-  Engine (Rust): scheduler · executors · edge queues · topology · YAML
-        │  C ABI  (callbacks)
-        ▼
-  Kernels: Rust (trait Kernel)  ·  C++ (flow.hpp sugar)  ·  Python
-```
+## Architecture
 
-## API reference
+Nodes hold **kernels**; edges carry queues of immutable, reference-counted, **timestamped packets**. Because every host and kernel crosses the same C ABI vtable, a kernel never knows what language its upstream or downstream neighbor is written in.
 
-<div class="cards">
-  <a href="rust/"><strong>Rust API</strong><span>The engine crate: <code>Graph</code>, <code>Packet</code>, <code>Mat</code>, <code>trait Kernel</code>, <code>register_kernel</code>.</span></a>
-  <a href="cpp/"><strong>C / C++ guide</strong><span>The stable C ABI, the <code>flow.hpp</code> kernel sugar layer, and embedding.</span></a>
-  <a href="python/"><strong>Python API</strong><span>The <code>lmflow</code> package: graphs, kernels and pollers from Python.</span></a>
+<div class="diagram-frame">
+  <svg viewBox="0 0 820 265" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="LMFlow architecture diagram: Hosts call Core ABI v6 into the Pure-Rust Engine, which invokes Rust, C++, Python, and out-of-tree plugins via Plugin ABI v3.">
+    <defs>
+      <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent-2)"/>
+      </marker>
+      <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent)"/>
+      </marker>
+    </defs>
+
+    <!-- Hosts Layer -->
+    <rect x="20" y="14" width="780" height="54" rx="10" fill="var(--bg-subtle)" stroke="var(--border-strong)" stroke-width="1.3"/>
+    <text x="38" y="36" fill="var(--fg-soft)" font-size="11" font-weight="700" font-family="ui-monospace, monospace">HOSTS</text>
+    <text x="38" y="55" fill="var(--fg)" font-size="13.5" font-weight="600" font-family="system-ui, sans-serif">lmflow CLI  &middot;  Python (pylmflow)  &middot;  Rust Crate  &middot;  C / C++ SDK  &middot;  Android / iOS / HarmonyOS</text>
+
+    <!-- Arrow 1 -->
+    <line x1="410" y1="68" x2="410" y2="96" stroke="var(--accent-2)" stroke-width="2" marker-end="url(#arrow-teal)"/>
+    <rect x="424" y="72" width="232" height="20" rx="10" fill="var(--accent-2-soft)"/>
+    <text x="434" y="86" fill="var(--accent-2)" font-size="11.5" font-weight="700" font-family="ui-monospace, monospace">Core ABI v6 (lmflow/flow.h)</text>
+
+    <!-- Engine Layer -->
+    <rect x="20" y="100" width="780" height="72" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="38" y="123" fill="var(--accent)" font-size="11.5" font-weight="700" font-family="ui-monospace, monospace">PURE-RUST ENGINE (lmflow-core)</text>
+    <text x="38" y="143" fill="var(--fg)" font-size="13.5" font-weight="600" font-family="system-ui, sans-serif">Lock-Ordered Scheduler  &middot;  ThreadPool &amp; Delegating Executors  &middot;  Input Policies (Sync / Immediate / Batch)</text>
+    <text x="38" y="161" fill="var(--fg-muted)" font-size="12.2" font-family="system-ui, sans-serif">Zero-Copy Arc Packets &amp; Buffer Pool  &middot;  Bounded Backpressure  &middot;  Static Contract Probing  &middot;  --trace &amp; --diag-dot</text>
+
+    <!-- Arrow 2 -->
+    <line x1="410" y1="172" x2="410" y2="200" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrow-amber)"/>
+    <rect x="424" y="176" width="278" height="20" rx="10" fill="var(--accent-soft)"/>
+    <text x="434" y="190" fill="var(--accent)" font-size="11.5" font-weight="700" font-family="ui-monospace, monospace">Plugin ABI v3 (lmflow/plugin.h)</text>
+
+    <!-- Kernels Layer -->
+    <rect x="20" y="204" width="182" height="48" rx="9" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.2"/>
+    <text x="111" y="225" text-anchor="middle" fill="var(--fg)" font-size="13" font-weight="700" font-family="system-ui, sans-serif">Rust Kernels</text>
+    <text x="111" y="242" text-anchor="middle" fill="var(--fg-muted)" font-size="11.5" font-family="ui-monospace, monospace">trait Kernel</text>
+
+    <rect x="219" y="204" width="182" height="48" rx="9" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.2"/>
+    <text x="310" y="225" text-anchor="middle" fill="var(--fg)" font-size="13" font-weight="700" font-family="system-ui, sans-serif">C++ Kernels</text>
+    <text x="310" y="242" text-anchor="middle" fill="var(--fg-muted)" font-size="11.5" font-family="ui-monospace, monospace">flow.hpp &middot; 26 built-ins</text>
+
+    <rect x="418" y="204" width="182" height="48" rx="9" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.2"/>
+    <text x="509" y="225" text-anchor="middle" fill="var(--fg)" font-size="13" font-weight="700" font-family="system-ui, sans-serif">Python Kernels</text>
+    <text x="509" y="242" text-anchor="middle" fill="var(--fg-muted)" font-size="11.5" font-family="ui-monospace, monospace">@lmflow.kernel</text>
+
+    <rect x="617" y="204" width="183" height="48" rx="9" fill="var(--accent-2-soft)" stroke="var(--accent-2)" stroke-width="1.3"/>
+    <text x="708" y="225" text-anchor="middle" fill="var(--fg)" font-size="13" font-weight="700" font-family="system-ui, sans-serif">Out-of-Tree Plugins</text>
+    <text x="708" y="242" text-anchor="middle" fill="var(--accent-2)" font-size="11.5" font-family="ui-monospace, monospace">ONNX &middot; FFmpeg &middot; Custom</text>
+  </svg>
 </div>
 
-The Rust docs above track `main`. For the version you get from crates.io, see
-[docs.rs/lmflow](https://docs.rs/lmflow). The authoritative design document —
-scheduling model, timestamp semantics, lock ordering and the ADR log — is
-[here](design/) (written in Chinese).
+## API Reference &amp; Ecosystem
 
-## Core concepts
+<div class="cards">
+  <a href="rust/">
+    <span class="card-badge">Pure Rust</span>
+    <strong>Rust API</strong>
+    <span>The <code>lmflow</code> engine crate: <code>Graph</code>, <code>Packet</code>, <code>Mat</code>, <code>trait Kernel</code>, and <code>KernelRunner</code>. Tracks <code>main</code> (released crate on docs.rs).</span>
+  </a>
+  <a href="cpp/">
+    <span class="card-badge">Core ABI v6</span>
+    <strong>C / C++ &amp; Plugin Guide</strong>
+    <span><code>flow.h</code>, header-only <code>flow.hpp</code> &amp; <code>mat.hpp</code>, <code>lmflow_add_plugin()</code>, OpenCV/Vulkan adapters, and mobile embedding.</span>
+  </a>
+  <a href="python/">
+    <span class="card-badge">pylmflow</span>
+    <strong>Python API</strong>
+    <span>Graphs, <code>@lmflow.kernel</code>, <code>lmflow.load_plugin()</code>, async event streams, and optional FFmpeg 7.x media kernels.</span>
+  </a>
+  <a href="deep-dive/">
+    <span class="card-badge">Architecture</span>
+    <strong>Engineering Deep Dive</strong>
+    <span>Why Rust + C ABI v6 without Bazel, concurrency hardening under TSan/Miri, and full benchmark methodology.</span>
+  </a>
+  <a href="https://github.com/laomou/lmflow-onnx">
+    <span class="card-badge">Flagship Demo</span>
+    <strong>lmflow-onnx Pipeline</strong>
+    <span>Real-time ONNX Runtime vision graph with <code>type: route</code> branching, Python prototype &rarr; native CLI deployment, and 4-arm benchmarks.</span>
+  </a>
+  <a href="https://github.com/laomou/lmflow-plugin-template">
+    <span class="card-badge">Template Repo</span>
+    <strong>5-Minute Plugin Template</strong>
+    <span>Build an out-of-tree C++17 Plugin ABI v3 library against a prebuilt SDK tarball with <code>KernelRunner</code> tests and CI.</span>
+  </a>
+</div>
 
-| Concept | Description |
-|---|---|
-| `Graph` | A computation graph described in YAML; handles init, start, input-close and termination |
-| `Node` | A node in the graph, holding one kernel instance |
-| `Kernel` | User-written compute logic implementing `Initialize` / `BeginRun` / `Process` / `EndRun` / `Shutdown` |
-| `Edge` / `Port` | Edges and ports connect producers to consumers by name; an edge carries a queue of timestamped packets |
-| `Packet` | An immutable shared payload plus a timestamp; cloning bumps a refcount rather than copying |
-| `Contract` | The port type contract a kernel declares in `GetContract`, validated at graph-build time |
-| `Poller` / `Observer` | Two ways to take graph output: pull (blocking / timeout / non-blocking) and push (callback) |
+## Quick Start
 
-A kernel never knows what language its neighbours are written in. Rust, C++ and Python kernels all
-register into the same registry through the same function-pointer vtable, and the engine treats
-them identically — including in the same graph.
+<!-- tabs -->
+<!-- tab: CLI & Introspection -->
+Inspect every installed plugin's port contracts without reading C++ source, validate your graph offline, and profile bottlenecks in a single command:
 
-## Quick start
+```bash
+# 1. Discover loaded kernels and machine-readable port contracts
+LMFLOW_KERNEL_PATH=./build lmflow kernels --json --contracts
 
-### Rust
+# 2. Validate YAML, contracts, and task parameters without starting threads
+lmflow check-config pipeline.yaml --json -- threads=2 queue_size=16
 
-The published crate is the **pure-Rust engine**: no C++ toolchain is required.
+# 3. Execute natively with Chrome Trace (Perfetto) + latency/backpressure DOT heatmap
+lmflow run pipeline.yaml --json --trace trace.json --diag-dot diag.dot -- \
+  threads=2 queue_size=16
+```
+
+<!-- tab: Python -->
+Install prebuilt wheels (Linux manylinux &amp; macOS arm64; optional FFmpeg 7.x plugins included):
+
+```bash
+pip install pylmflow
+```
+
+```python
+import lmflow
+
+# Optional: load any out-of-tree C++ Plugin ABI v3 library directly in Python
+# lmflow.load_plugin("build/liblmflow_onnx_plugin.so")
+
+@lmflow.kernel("Double")
+class Double(lmflow.Kernel):
+    def process(self, cc):
+        cc.emit(0, cc.input(0).as_int() * 2)
+
+g = lmflow.Graph.from_yaml("""
+nodes:
+  - { name: d, kernel: Double, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+""")
+out = g.add_poller("out")
+g.start()
+g.input("in").send(21, ts=0)
+print(out.next(timeout=5.0).as_int())  # 42
+g.close_all_inputs()
+g.wait_done(timeout=5.0)
+```
+
+<!-- tab: Rust -->
+The crates.io `lmflow` crate is the **pure-Rust engine** — no C++ compiler required:
 
 ```bash
 cargo add lmflow
@@ -67,127 +197,124 @@ impl Kernel for Double {
     }
 }
 
-register_kernel::<Double>("Double")?;   // register before building the graph
+register_kernel::<Double>("Double")?;
 let graph = Graph::from_yaml(yaml)?;
 ```
 
-The engine does not install any kernels implicitly. Rust hosts register their own implementations;
-native SDK and Python consumers get the optional bundled C++ kernels from the linked component.
-
-### Python
-
-```bash
-pip install pylmflow           # prebuilt wheels; import name is `lmflow`
-```
-
-```python
-import lmflow
-
-@lmflow.kernel("Double")
-class Double(lmflow.Kernel):
-    def process(self, cc):
-        cc.emit(0, cc.input(0).as_int() * 2)
-
-g = lmflow.Graph.from_yaml("""
-nodes:
-  - { name: d, kernel: Double, input_ports: [in], output_ports: [out] }
-input_ports: [in]
-output_ports: [out]
-""")
-out = g.add_poller("out")
-g.start()
-g.input("in").send(21, ts=0)
-print(out.next(timeout=5.0).as_int())      # 42
-g.close_all_inputs()
-g.wait_done(timeout=5.0)
-```
-
-### C / C++
-
-C, C++ and mobile hosts use the headers plus the static library directly. Each tagged release
-ships a per-platform SDK tarball (Linux x86_64/aarch64, macOS arm64, iOS arm64, Android arm64):
+<!-- tab: C++ & Out-of-Tree Plugin -->
+Consume a released SDK tarball (`lmflow-v0.5.1-<platform>.tar.gz`) with standard CMake — no monorepo checkout needed:
 
 ```cmake
 find_package(lmflow REQUIRED)
-target_link_libraries(my_app PRIVATE lmflow::lmflow)
+
+# Build a runtime-loadable Plugin ABI v3 shared library in 3 lines:
+lmflow_add_plugin(my_plugin SOURCES my_kernel.cc)
+# Or embed core + static bundled kernels into a native host:
+# target_link_libraries(my_app PRIVATE lmflow::kernels)
 ```
 
 ```cpp
-class DoubleKernel : public lmflow::Kernel {
+#include "lmflow/plugin.hpp"
+
+class ScaleKernel : public lmflow::Kernel {
  public:
-  static void GetContract(lmflow::Contract& c) { c.InputSetAny(0); c.OutputSetAny(0); }
+  static void GetContract(lmflow::Contract& c) {
+    c.InputSetI64(0);
+    c.OutputSetI64(0);
+  }
   lmflow::Status Process(lmflow::Context& cc) override {
-    cc.Forward(0, 0);                       // zero-copy passthrough
-    return lmflow::Status::Ok();
+    int64_t v = 0;
+    if (cc.Input(0).GetI64(&v) != LMFLOW_OK) return lmflow::Status::InvalidArg("expected i64");
+    return cc.EmitI64(0, v * 2);
   }
 };
 ```
+<!-- /tabs -->
 
-See the [C / C++ guide](cpp/) for the ABI contract, kernel authoring, packet types, runtime
-control and mobile embedding.
+## Flagship Demo: Same-YAML ONNX Vision Pipeline
 
-## Graphs are declarative
+[`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx) demonstrates the full **Python prototype &rarr; zero-Python native CLI** loop using an out-of-tree ONNX Runtime plugin and declarative `type: route` confidence branching:
 
-The topology, the threading and the flow-control policy all live in YAML, not in your kernels:
+<div class="diagram-frame">
+  <svg viewBox="0 0 820 132" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ONNX vision pipeline: ImageSequenceRead feeds OnnxDetect into a confidence route node that branches to OnnxDrawBoxes + ImageSequenceWrite and OnnxJsonSink.">
+    <defs>
+      <marker id="p-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--fg-muted)"/>
+      </marker>
+    </defs>
+    <rect x="14" y="42" width="142" height="48" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3"/>
+    <text x="85" y="64" text-anchor="middle" fill="var(--fg)" font-size="12.5" font-weight="700" font-family="system-ui, sans-serif">ImageSequenceRead</text>
+    <text x="85" y="80" text-anchor="middle" fill="var(--fg-muted)" font-size="11" font-family="ui-monospace, monospace">built-in plugin</text>
 
-```yaml
-executors:
-  - { name: cpu, type: ThreadPoolExecutor, num_threads: 4 }
+    <line x1="156" y1="66" x2="188" y2="66" stroke="var(--fg-muted)" stroke-width="1.6" marker-end="url(#p-arrow)"/>
 
-nodes:
-  - name: camera
-    kernel: MySource
-    executor: cpu
-    output_ports: [frames]
-    rate: 30                     # engine-paced source: 30 Hz, no sleep in the kernel
+    <rect x="192" y="42" width="136" height="48" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4"/>
+    <text x="260" y="64" text-anchor="middle" fill="var(--fg)" font-size="12.5" font-weight="700" font-family="system-ui, sans-serif">OnnxDetect</text>
+    <text x="260" y="80" text-anchor="middle" fill="var(--accent)" font-size="11" font-family="ui-monospace, monospace">ONNX Runtime</text>
 
-  - name: detect
-    kernel: MyDetector
-    executor: cpu
-    input_ports: [frames]
-    output_ports: [boxes]
-    on_error: skip               # drop the bad frame, keep the pipeline alive
-    input_policy: { type: immediate }
+    <line x1="328" y1="66" x2="360" y2="66" stroke="var(--fg-muted)" stroke-width="1.6" marker-end="url(#p-arrow)"/>
 
-input_ports: []
-output_ports: [boxes]
-max_queue_size: 100
-watchdog_ms: 5000
-```
+    <rect x="364" y="42" width="128" height="48" rx="8" fill="var(--accent-2-soft)" stroke="var(--accent-2)" stroke-width="1.4"/>
+    <text x="428" y="64" text-anchor="middle" fill="var(--fg)" font-size="12.5" font-weight="700" font-family="system-ui, sans-serif">type: route</text>
+    <text x="428" y="80" text-anchor="middle" fill="var(--accent-2)" font-size="11" font-family="ui-monospace, monospace">confidence &ge; th</text>
 
-Notable capabilities:
+    <path d="M 492 58 C 516 58, 516 32, 536 32" stroke="var(--fg-muted)" stroke-width="1.6" fill="none" marker-end="url(#p-arrow)"/>
+    <path d="M 492 74 C 516 74, 516 100, 536 100" stroke="var(--fg-muted)" stroke-width="1.6" fill="none" marker-end="url(#p-arrow)"/>
 
-- **Input policies** per node — `sync` (timestamp-aligned), `immediate`, `fixed_size`,
-  `sync_set` (grouped alignment) and `batch`.
-- **Node-level error policy** — `on_error: abort` (default) or `skip`, which discards the
-  offending packet, advances the downstream timestamp bound, counts it and logs a warning.
-  A long-running pipeline should not die because one frame was bad.
-- **Declarative source pacing** — `rate: N` (Hz) makes the engine guarantee a minimum interval
-  between `process` calls on a source node, so the kernel needs no timing code of its own.
-- **Feedback loops** — `back_edges` turn a named input port into a latest-value register that
-  does not participate in readiness, termination or timestamp alignment, which is what lets a
-  topology contain a cycle.
-- **Reusable subgraphs** — define once under `subgraphs:`, instantiate with `type:`, inlined at
-  graph-build time; `include:` pulls definitions in from other files.
-- **Reset and re-run** — after termination a graph can be reset and started again while keeping
-  already-opened kernel instances, so an expensive model load is not repeated per session.
-- **Observability** — per-node statistics (packets in/out, invocation and error counts, peak queue
-  depth, processing-time totals), a watchdog for slow callbacks, and DOT export with an optional
-  latency heat map.
-- **Executor control** — thread count, CPU affinity and real-time priority per executor, for
-  pinning work on realtime or NUMA systems. Nodes that name no executor land on the engine-owned
-  **default executor**, a thread pool sized to the CPU count. Declare your own
-  `DelegatingExecutor` and point nodes at it for serialized host-thread execution instead
-  (deterministic order; Python kernels on the same graph do not contend with each other for the GIL).
+    <rect x="540" y="10" width="124" height="44" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3"/>
+    <text x="602" y="30" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="700" font-family="system-ui, sans-serif">OnnxDrawBoxes</text>
+    <text x="602" y="45" text-anchor="middle" fill="var(--fg-muted)" font-size="10.5" font-family="ui-monospace, monospace">high-conf branch</text>
 
-Unsupported configuration is **rejected loudly** rather than ignored: if a field asks for
-something this version does not implement, graph construction fails. Silently doing less than
-what the config asked for is the one failure mode that cannot be debugged from the outside.
+    <line x1="664" y1="32" x2="684" y2="32" stroke="var(--fg-muted)" stroke-width="1.6" marker-end="url(#p-arrow)"/>
 
-## Where next
+    <rect x="688" y="10" width="120" height="44" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3"/>
+    <text x="748" y="30" text-anchor="middle" fill="var(--fg)" font-size="11.5" font-weight="700" font-family="system-ui, sans-serif">ImageSeqWrite</text>
+    <text x="748" y="45" text-anchor="middle" fill="var(--fg-muted)" font-size="10.5" font-family="ui-monospace, monospace">annotated frames</text>
 
-- [Rust API reference](rust/) · [C / C++ guide](cpp/) · [Python API reference](python/)
-- [Design document](design/) — the authoritative description of the scheduling model, timestamp
-  and termination semantics, lock ordering rules, and the architectural decision log (Chinese)
-- [Source on GitHub](https://github.com/laomou/lm-flow) — including runnable examples for Rust,
-  C++, Python, Android (JNI), iOS (Swift) and HarmonyOS (NAPI)
+    <rect x="540" y="78" width="268" height="44" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3"/>
+    <text x="674" y="98" text-anchor="middle" fill="var(--fg)" font-size="12" font-weight="700" font-family="system-ui, sans-serif">OnnxJsonSink</text>
+    <text x="674" y="113" text-anchor="middle" fill="var(--fg-muted)" font-size="10.5" font-family="ui-monospace, monospace">structured detections + on_error: skip audit</text>
+  </svg>
+</div>
+
+| Platform (GitHub Actions CI) | Python Threaded | LMFlow Native CLI (0 Python) | Measured Gain |
+|---|---:|---:|---|
+| **Linux x86_64** (`ubuntu-latest`) | 709.4 FPS &middot; 5.57 ms p95 &middot; 60.4 MiB RSS | **2,333.3 FPS** &middot; **0.32 ms p95** &middot; **39.6 MiB RSS** | **3.29&times; FPS**, 17.4&times; lower p95, 34% less RSS |
+| **macOS arm64** (`macos-15`) | 642.9 FPS &middot; 14.74 ms p95 &middot; 48.4 MiB RSS | **1,181.4 FPS** &middot; **0.48 ms p95** &middot; **21.2 MiB RSS** | **1.84&times; FPS**, 30.7&times; lower p95, 56% less RSS |
+
+## When to Choose LMFlow
+
+| Dimension | **LMFlow** | MediaPipe | GStreamer | Pure Python (`threading`) |
+|---|---|---|---|---|
+| **Build system** | Cargo / CMake / prebuilt SDKs (**no Bazel / Protobuf**) | Bazel + Protobuf monorepo | Meson / CGLib plugin ecosystem | `pip` only |
+| **Cross-language kernels** | Rust, C++, Python &amp; out-of-tree plugins on one C ABI v6 | C++ core; Python wrappers | C / Rust plugins; Python via GI | Python (GIL-bound) |
+| **Python &rarr; Native migration** | Prototype in Python, deploy **exact same YAML** on native CLI | Rewrite / repackage calculators | Separate bindings &amp; pipeline glue | Must rewrite pipeline in C++/Rust |
+| **Contract &amp; profiling loop** | Static `GetContract` probing (`--contracts`), `--trace`, `--diag-dot` | Graph validation + tracer | `GST_DEBUG` / dot dumps | Ad-hoc logging &amp; manual timers |
+| **Best fit** | Edge / on-device multimodal &amp; AI pipelines needing low tail latency | Teams already standardized on Google Bazel / MediaPipe Tasks | Broadcast, RTSP/WebRTC streaming &amp; hardware codec muxing | Quick scripts or single-model batch jobs |
+
+## Core Engine Capabilities
+
+<div class="cards">
+  <div class="feature-card">
+    <span class="card-badge">Scheduling</span>
+    <strong>5 Input Policies + Back Edges</strong>
+    <span><code>sync</code>, <code>immediate</code>, <code>fixed_size</code>, <code>sync_set</code>, and <code>batch</code>, plus <code>back_edges</code> registers for cyclic feedback loops and declarative <code>rate: N</code> source pacing.</span>
+  </div>
+  <div class="feature-card">
+    <span class="card-badge">Reliability</span>
+    <strong>Fault Isolation &amp; Loud Errors</strong>
+    <span>Node-level <code>on_error: skip</code> keeps long-running pipelines alive past bad frames while advancing watermarks; unsupported config fails loudly at build time.</span>
+  </div>
+  <div class="feature-card">
+    <span class="card-badge">Observability</span>
+    <strong>CLI &amp; Agent Introspection</strong>
+    <span><code>lmflow kernels --json --contracts</code>, Perfetto <code>--trace</code>, latency/backpressure <code>--diag-dot</code>, watchdog timers, and built-in Agent Skills (<code>lmflow</code> &amp; <code>lmflow-dev</code>).</span>
+  </div>
+</div>
+
+## Where Next
+
+- [Rust API Reference](rust/) &middot; [docs.rs/lmflow](https://docs.rs/lmflow) (published crate)
+- [C / C++ &amp; Plugin Guide](cpp/) &middot; [Python API Reference](python/)
+- [Engineering Deep Dive](deep-dive/) &middot; [Authoritative Design Document (中文)](design/)
+- [Source on GitHub](https://github.com/laomou/lmflow) &middot; [Roadmap](https://github.com/laomou/lmflow/blob/main/ROADMAP.md) &middot; [Platform Support Tiers](https://github.com/laomou/lmflow/blob/main/docs/support-tiers.md)

@@ -5,12 +5,13 @@ Usage::
 
     python docs/web/build.py [output-dir]      # default output dir: site
 
-Turns the Markdown sources next to this script (plus the design document) into
-standalone HTML pages using the shared template, and lays out the directories
-that the *generated* API docs are copied into afterwards:
+Turns the Markdown sources next to this script (plus the engineering deep dive
+and design document) into standalone HTML pages using the shared template, and
+lays out the directories that the *generated* API docs are copied into afterwards:
 
     <out>/            index.html + stylesheets      (this script)
     <out>/cpp/        C / C++ guide                 (this script)
+    <out>/deep-dive/  engineering deep dive (EN)    (this script)
     <out>/design/     design document (Chinese)     (this script)
     <out>/rust/       redirect shell only           (this script)
                       ... then `cargo doc` output is copied in on top
@@ -22,6 +23,8 @@ dependencies -- the docs workflow installs pdoc anyway, so this adds nothing.
 
 from __future__ import annotations
 
+import html as html_lib
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -32,9 +35,10 @@ from pygments.formatters import HtmlFormatter
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]  # docs/web -> docs -> repo root
 
-REPO_URL = "https://github.com/laomou/lm-flow"
+REPO_URL = "https://github.com/laomou/lmflow"
+SITE_VERSION = "v0.5.1"
 
-# markdown2 扩展:围栏代码块(带 pygments 高亮)、表格、标题锚点、目录。
+# markdown2 扩展: 围栏代码块(带 pygments 高亮)、表格、标题锚点、目录。
 # code-friendly 关掉 `_` 的强调语义 —— 这是代码密集文档的必需项(`snake_case`
 # 里的下划线不该变成斜体)。
 EXTRAS = {
@@ -46,36 +50,51 @@ EXTRAS = {
     "toc": {"depth": 3},
 }
 
-# 顶栏导航:(key, 显示名, 相对站点根的路径)
+# 顶栏导航: (key, 显示名, 相对站点根的路径)
 NAV = [
     ("home", "Home", ""),
     ("rust", "Rust API", "rust/"),
     ("cpp", "C / C++", "cpp/"),
     ("python", "Python API", "python/"),
+    ("deep-dive", "Deep Dive", "deep-dive/"),
     ("design", "Design (中文)", "design/"),
 ]
 
-# 要渲染的页面:(源文件, 输出路径, <title>, 导航高亮 key, lang, 是否出目录)
+# 要渲染的页面: (源文件, 输出路径, <title>, 导航高亮 key, lang, 是否出目录, page_class, description)
 PAGES = [
     (
         ROOT / "docs/web/index.md",
         "index.html",
-        "lmflow — dataflow-graph engine",
+        "lmflow — Bazel-free multimodal dataflow engine in Rust",
         "home",
         "en",
         False,
-        "A dataflow-graph compute engine: a Rust scheduler behind a stable C ABI, "
-        "with kernels in Rust, C++ or Python.",
+        "page-home",
+        "A Bazel-free real-time multimodal and AI dataflow-graph engine: pure-Rust "
+        "scheduler behind a frozen C ABI v6 and Plugin ABI v3, with kernels in Rust, "
+        "C++, or Python.",
     ),
     (
         ROOT / "docs/web/cpp.md",
         "cpp/index.html",
-        "C / C++ API — lmflow",
+        "C / C++ Guide — lmflow",
         "cpp",
         "en",
         True,
-        "Using the lmflow engine from C and C++: the stable C ABI, the flow.hpp "
-        "kernel sugar layer, and how to embed the static library.",
+        "page-doc",
+        "Using the lmflow engine from C and C++: Core ABI v6, Plugin ABI v3, "
+        "flow.hpp kernel sugar, lmflow_add_plugin(), and mobile embedding.",
+    ),
+    (
+        ROOT / "docs/launch-deep-dive.md",
+        "deep-dive/index.html",
+        "Engineering Deep Dive — lmflow",
+        "deep-dive",
+        "en",
+        True,
+        "page-doc",
+        "Why we built a Bazel-free multimodal dataflow engine in Rust behind Core "
+        "ABI v6: zero-copy forwarding, concurrency hardening, and same-YAML ONNX benchmarks.",
     ),
     (
         ROOT / "docs/design.md",
@@ -84,7 +103,8 @@ PAGES = [
         "design",
         "zh",
         True,
-        "lmflow 引擎的权威设计文档(中文):调度、时间戳、锁序、ADR 决策记录。",
+        "page-doc",
+        "lmflow 引擎的权威设计文档(中文): 调度、时间戳、锁序、ADR 决策记录。",
     ),
 ]
 
@@ -104,74 +124,204 @@ RUST_REDIRECT = """<!doctype html>
 </html>
 """
 
+_TABS_BLOCK_RE = re.compile(r"<!--\s*tabs\s*-->(.*?)<!--\s*/tabs\s*-->", re.DOTALL)
+_TAB_HEADER_RE = re.compile(r"<!--\s*tab:\s*([^>]+?)\s*-->")
+_MD_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+
 
 def render_nav(active: str, root: str) -> str:
     """Build the top-bar links, marking `active` and resolving paths against `root`."""
     out = []
     for key, label, path in NAV:
-        cls = ' class="active"' if key == active else ""
+        cls = ' class="active" aria-current="page"' if key == active else ""
         out.append(f'<a href="{root}{path}"{cls}>{label}</a>')
-    out.append(f'<a href="{REPO_URL}">GitHub</a>')
-    return "\n    ".join(out)
+    return "\n        ".join(out)
 
 
 def highlight_css() -> str:
-    """Pygments token colours for both colour schemes.
+    """Pygments token colours synced with both OS preference and manual theme toggle.
 
     The bare `.codehilite` rule (which only sets a background) is dropped so the
     stylesheet's own `pre` background stays in charge -- otherwise the light
     theme's background would leak into dark mode.
     """
 
-    def defs(style: str) -> str:
-        raw = HtmlFormatter(style=style).get_style_defs(".codehilite")
-        keep = [ln for ln in raw.splitlines() if not ln.startswith(".codehilite {")]
+    def defs(style: str, prefix: str = ".codehilite") -> str:
+        raw = HtmlFormatter(style=style).get_style_defs(prefix)
+        keep = [
+            ln
+            for ln in raw.splitlines()
+            if not ln.startswith(f"{prefix} {{")
+        ]
         return "\n".join(keep)
 
-    light = defs("default")
+    light = defs("default", ".codehilite")
     try:
-        dark_raw = defs("github-dark")
-    except Exception:  # 老版本 pygments 没有 github-dark,退回 monokai
-        dark_raw = defs("monokai")
-    dark = "\n".join("  " + ln for ln in dark_raw.splitlines())
+        dark_style = "github-dark"
+        HtmlFormatter(style=dark_style)
+    except Exception:  # 老版本 pygments 没有 github-dark, 退回 monokai
+        dark_style = "monokai"
+
+    dark_manual = defs(dark_style, 'html[data-theme="dark"] .codehilite')
+    dark_media_lines = defs(
+        dark_style, 'html:not([data-theme="light"]) .codehilite'
+    ).splitlines()
+    dark_media = "\n".join("  " + ln for ln in dark_media_lines)
+
     return (
         "/* Generated by docs/web/build.py -- do not edit. */\n"
-        f"{light}\n\n@media (prefers-color-scheme: dark) {{\n{dark}\n}}\n"
+        f"{light}\n\n"
+        f"@media (prefers-color-scheme: dark) {{\n{dark_media}\n}}\n\n"
+        f"{dark_manual}\n"
     )
+
+
+def rewrite_repo_links(md_text: str, src_path: Path) -> str:
+    """Convert repo-relative Markdown links (e.g. ../ROADMAP.md) to GitHub URLs.
+
+    Only used for repo-root/docs/ sources rendered into the web site, where
+    sibling Markdown files are not copied into the static site output.
+    """
+    src_dir = src_path.parent
+
+    def repl(match: re.Match[str]) -> str:
+        target = match.group(1)
+        if (
+            target.startswith(("http://", "https://", "#", "mailto:"))
+            or target.endswith("/")
+        ):
+            return match.group(0)
+        path_part, _, frag = target.partition("#")
+        candidate = (src_dir / path_part).resolve()
+        try:
+            rel = candidate.relative_to(ROOT).as_posix()
+        except ValueError:
+            return match.group(0)
+        if not candidate.exists():
+            return match.group(0)
+        kind = "tree" if candidate.is_dir() else "blob"
+        suffix = f"#{frag}" if frag else ""
+        return f"]({REPO_URL}/{kind}/main/{rel}{suffix})"
+
+    return _MD_LINK_RE.sub(repl, md_text)
+
+
+def extract_tab_groups(md_text: str) -> tuple[str, dict[str, str]]:
+    """Pre-render `<!-- tabs --> <!-- tab: Name --> ... <!-- /tabs -->` blocks.
+
+    Rendering each tab panel independently through markdown2 avoids `<p>` tag
+    wrapping around HTML comments and prevents double-escaping of entities in
+    tab labels, while preserving full Pygments highlighting inside every panel.
+    """
+    rendered: dict[str, str] = {}
+    group_idx = 0
+
+    def replace_group(match: re.Match[str]) -> str:
+        nonlocal group_idx
+        group_idx += 1
+        body = match.group(1)
+        parts = _TAB_HEADER_RE.split(body)
+        if len(parts) < 3:
+            return match.group(0)
+
+        buttons = []
+        panels = []
+        panel_extras = {k: v for k, v in EXTRAS.items() if k != "toc"}
+        for t_idx, i in enumerate(range(1, len(parts), 2)):
+            label = html_lib.unescape(parts[i].strip())
+            panel_md = parts[i + 1].strip()
+            panel_html = str(markdown2.markdown(panel_md, extras=panel_extras)).strip()
+            tab_id = f"tab-g{group_idx}-{t_idx}"
+            panel_id = f"panel-g{group_idx}-{t_idx}"
+            selected = "true" if t_idx == 0 else "false"
+            active_cls = " is-active" if t_idx == 0 else ""
+            hidden_attr = "" if t_idx == 0 else " hidden"
+            tabindex = "0" if t_idx == 0 else "-1"
+            safe_label = html_lib.escape(label)
+            buttons.append(
+                f'<button type="button" class="tab-btn{active_cls}" role="tab" '
+                f'id="{tab_id}" aria-controls="{panel_id}" aria-selected="{selected}" '
+                f'tabindex="{tabindex}" data-tab-target="{panel_id}">{safe_label}</button>'
+            )
+            panels.append(
+                f'<div class="tab-panel{active_cls}" role="tabpanel" '
+                f'id="{panel_id}" aria-labelledby="{tab_id}"{hidden_attr}>\n'
+                f"{panel_html}\n</div>"
+            )
+
+        token = f"LMFLOW_TABS_PLACEHOLDER_{group_idx}"
+        rendered[token] = (
+            f'<div class="tabs" data-tabs="g{group_idx}">\n'
+            f'  <div class="tab-list" role="tablist" aria-label="Quick start language">\n'
+            f'    {"\n    ".join(buttons)}\n'
+            f"  </div>\n"
+            f'  <div class="tab-panels">\n'
+            f'    {"\n    ".join(panels)}\n'
+            f"  </div>\n"
+            f"</div>"
+        )
+        return f"\n\n<div data-placeholder=\"{token}\"></div>\n\n"
+
+    return _TABS_BLOCK_RE.sub(replace_group, md_text), rendered
 
 
 def build(out_dir: Path) -> None:
     template = (HERE / "template.html").read_text(encoding="utf-8")
 
-    # 全量重建:否则本地反复跑时,删掉的页面会以旧产物的形式留在站点里。
+    # 全量重建: 否则本地反复跑时, 删掉的页面会以旧产物的形式留在站点里。
     shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(HERE / "style.css", out_dir / "style.css")
     (out_dir / "highlight.css").write_text(highlight_css(), encoding="utf-8")
 
-    for src, rel_out, title, active, lang, want_toc, description in PAGES:
+    for src, rel_out, title, active, lang, want_toc, page_class, description in PAGES:
         if not src.exists():
             raise SystemExit(f"build.py: missing source page: {src}")
 
-        html = markdown2.markdown(src.read_text(encoding="utf-8"), extras=EXTRAS)
+        md_text = src.read_text(encoding="utf-8")
+        if src.parent != HERE:
+            md_text = rewrite_repo_links(md_text, src)
 
-        toc = ""
-        if want_toc and getattr(html, "toc_html", None):
-            toc = (
-                '<details class="toc">\n<summary>Contents</summary>\n'
-                f"{html.toc_html}</details>"
+        md_text, tab_blocks = extract_tab_groups(md_text)
+        html = markdown2.markdown(md_text, extras=EXTRAS)
+        content_html = str(html)
+        for token, block_html in tab_blocks.items():
+            content_html = content_html.replace(
+                f'<div data-placeholder="{token}"></div>', block_html
             )
 
-        # 深度 1 的页面(cpp/ design/)要用 ../ 回到站点根
+        toc_mobile = ""
+        toc_aside = ""
+        toc_label = "本页目录" if lang == "zh" else "On this page"
+        if want_toc and getattr(html, "toc_html", None):
+            toc_mobile = (
+                f'<details class="toc-mobile">\n'
+                f"<summary>{toc_label}</summary>\n"
+                f"{html.toc_html}</details>"
+            )
+            toc_aside = (
+                f'<aside class="toc-sidebar" aria-label="{toc_label}">\n'
+                f'  <div class="toc-sidebar-inner">\n'
+                f'    <div class="toc-heading">{toc_label}</div>\n'
+                f"    {html.toc_html}\n"
+                f"  </div>\n"
+                f"</aside>"
+            )
+
+        # 深度 1 的页面(cpp/ deep-dive/ design/)要用 ../ 回到站点根
         root = "../" if "/" in rel_out else "./"
         page = (
             template.replace("{{lang}}", lang)
             .replace("{{title}}", title)
             .replace("{{description}}", description)
             .replace("{{root}}", root)
+            .replace("{{version}}", SITE_VERSION)
+            .replace("{{repo_url}}", REPO_URL)
+            .replace("{{page_class}}", page_class)
             .replace("{{nav}}", render_nav(active, root))
-            .replace("{{toc}}", toc)
-            .replace("{{content}}", str(html))
+            .replace("{{toc_mobile}}", toc_mobile)
+            .replace("{{toc_aside}}", toc_aside)
+            .replace("{{content}}", content_html)
         )
 
         dest = out_dir / rel_out
@@ -182,7 +332,9 @@ def build(out_dir: Path) -> None:
     rust_dir = out_dir / "rust"
     rust_dir.mkdir(parents=True, exist_ok=True)
     (rust_dir / "index.html").write_text(RUST_REDIRECT, encoding="utf-8")
-    print(f"  (redirect shell) -> {(rust_dir / 'index.html').relative_to(out_dir.parent)}")
+    print(
+        f"  (redirect shell) -> {(rust_dir / 'index.html').relative_to(out_dir.parent)}"
+    )
 
 
 def main() -> None:

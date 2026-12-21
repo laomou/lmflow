@@ -1,12 +1,13 @@
 # 生成三端 API 文档并发到 GitHub Pages。
 # 前提(仓库管理员一次性):Settings → Pages → Source 选 "GitHub Actions"。
 #
-# 文档站 https://laomou.github.io/lm-flow/ 的构成:
-#   /          手写英文首页            docs/web/index.md   → build.py
-#   /rust/     Rust API(跟 main)     cargo doc --no-deps
-#   /cpp/      手写英文 C/C++ 指南     docs/web/cpp.md     → build.py
-#   /python/   Python API             pdoc(内省已安装的包)
-#   /design/   设计方案(中文)         docs/design.md      → build.py
+# 文档站 https://laomou.github.io/lmflow/ 的构成:
+#   /            手写英文门户首页          docs/web/index.md         → build.py
+#   /rust/       Rust API(跟 main)       cargo doc --no-deps
+#   /cpp/        手写英文 C/C++ 与插件指南  docs/web/cpp.md           → build.py
+#   /python/     Python API               pdoc(内省已安装的包)
+#   /deep-dive/  工程深度解析(英文)         docs/launch-deep-dive.md  → build.py
+#   /design/     设计方案(中文)            docs/design.md            → build.py
 name: docs
 
 on:
@@ -66,7 +67,7 @@ jobs:
         # 宁可构建失败,也不要把半成品站点静默发布出去。
         run: |
           for f in index.html style.css highlight.css \
-                   cpp/index.html design/index.html \
+                   cpp/index.html deep-dive/index.html design/index.html \
                    rust/index.html rust/lmflow/index.html \
                    python/index.html python/lmflow.html; do
             [ -f "site/$f" ] || { echo "缺少产物:site/$f"; exit 1; }
