@@ -775,10 +775,11 @@ Before Process, KernelRunner validates input-vector arity before any Initialize/
 validates the call timestamp plus every present input packet's effective timestamp. An UNSET packet
 inherits the legal call timestamp; explicit legal timestamps are preserved. Invalid input is released
 without invoking Process, and no monotonicity between valid packets is required. Every input consumed
-by Process, including validation and Process failures, is released only after the C ABI's mutable runner
-borrow ends, so its drop/release callback may re-enter the same runner. After Shutdown, `add_input` and
-`set_side_packet` return a State error; repeated Shutdown is idempotent and drops pending inputs even
-when no run is active.
+by Process and any staged output discarded on validation, implicit lifecycle, Process, or output-contract
+failure (as well as pending inputs or discarded outputs cleared by `initialize`, `begin_run`, `end_run`,
+or `shutdown`) is released only after the C ABI's mutable runner borrow ends, so its drop/release callback
+may re-enter the same runner. After Shutdown, `add_input` and `set_side_packet` return a State error;
+repeated Shutdown is idempotent and drops pending inputs even when no run is active.
 
 The C ABI functions `lmflow_kernel_runner_set_side_packet` and `lmflow_kernel_runner_add_input`
 consume the supplied packet on every return path, including an invalid runner handle or side-packet

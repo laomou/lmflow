@@ -886,7 +886,8 @@ LMFlowStatus lmflow_kernel_runner_add_input(
  * timestamp 以及每个非空输入包的有效 timestamp 都必须是 PreStream..=PostStream(含端点):
  * UNSET 包继承调用 timestamp,显式合法 timestamp 原样保留,空包也参与校验。非法值返回
  * LMFLOW_ERR_INVALID_ARG,不调用 Process 并释放本次输入;不要求单调递增。
- * 本次 Process 消费的所有 staged 输入都在释放内部可变借用后销毁（包括校验和 Process 失败），
+ * 本次 Process 消费的所有 staged 输入及失败丢弃的暂存输出都在释放内部可变借用后销毁
+ * （包括校验、隐式 initialize/begin_run 和 Process/输出契约失败），
  * 因此其 drop/release 回调可以重入同一个 runner 句柄。 */
 LMFlowStatus lmflow_kernel_runner_process(LMFlowKernelRunner*, int64_t timestamp);
 /* 非阻塞读取 initialize/begin_run/process/end_run 产生的输出;暂无输出返回 LMFLOW_ERR_WOULD_BLOCK。
@@ -904,8 +905,10 @@ LMFlowStatus lmflow_kernel_runner_shutdown(LMFlowKernelRunner*);
 /* initialize and begin_run are idempotent while their phase is active; end_run is idempotent
  * after a run has ended; shutdown is idempotent and is also performed by free/drop.
  * shutdown always clears pending inputs even when no run is active, then closes an active run and
- * invokes Shutdown exactly once if Initialize was attempted. After shutdown, add_input,
- * set_side_packet, and set_options_json return LMFLOW_ERR_STATE.
+ * invokes Shutdown exactly once if Initialize was attempted. Pending inputs and discarded outputs
+ * cleared by initialize, begin_run, end_run, or shutdown are released after the internal mutable
+ * borrow ends, so their drop/release callbacks may re-enter the same runner. After shutdown,
+ * add_input, set_side_packet, and set_options_json return LMFLOW_ERR_STATE.
  * shutdown returns KERNEL when cleanup failed; inspect JSON for every failure. It never
  * overwrites the primary termination, and output staged by Shutdown is discarded. */
 /* Stable JSON: {"failures":[{"phase","node","kernel","code","error"}]}. The returned string

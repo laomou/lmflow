@@ -243,6 +243,14 @@ impl Context {
         self.next_bounds.fill(None);
     }
 
+    /// Take all staged output packets for deferred release without dropping them here.
+    pub(crate) fn take_staging(&mut self, released: &mut Vec<Packet>) {
+        for s in &mut self.staging {
+            released.append(s);
+        }
+        self.next_bounds.fill(None);
+    }
+
     pub fn node_name_cstr(&self) -> *const c_char {
         self.names.intern(&self.node_name)
     }
