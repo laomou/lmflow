@@ -655,7 +655,8 @@ fn run_graph(path: &str, json_output: bool, params: &BTreeMap<String, String>) -
         return report_error("run", Some(path), json_output, &error, 1);
     }
 
-    let result = wait_for_graph(&graph, &interrupted);
+    let wait_result = wait_for_graph(&graph, &interrupted);
+    let result = finish_graph_run(&graph, wait_result);
     match result {
         Ok(()) => {
             let elapsed_ms = started.elapsed().as_millis();
@@ -690,6 +691,32 @@ fn run_graph(path: &str, json_output: bool, params: &BTreeMap<String, String>) -
         Err(error) => {
             let exit_code = if error == Error::Cancelled { 130 } else { 1 };
             report_error("run", Some(path), json_output, &error, exit_code)
+        }
+    }
+}
+
+fn finish_graph_run(graph: &Graph, wait_result: Result<()>) -> Result<()> {
+    match wait_result {
+        Ok(()) => match graph.shutdown() {
+            Ok(report) if report.is_empty() => Ok(()),
+            Ok(report) => Err(report.first_error().cloned().unwrap_or_else(|| {
+                Error::Kernel("graph shutdown reported a cleanup failure".into())
+            })),
+            Err(error) => Err(error),
+        },
+        Err(error) => {
+            match graph.shutdown() {
+                Ok(report) if !report.is_empty() => {
+                    if let Some(cleanup_error) = report.first_error() {
+                        eprintln!("run: warning: cleanup failure after run error: {cleanup_error}");
+                    }
+                }
+                Err(cleanup_error) => {
+                    eprintln!("run: warning: shutdown failed after run error: {cleanup_error}");
+                }
+                Ok(_) => {}
+            }
+            Err(error)
         }
     }
 }
@@ -953,15 +980,27 @@ fn register_file_kernels() -> Result<()> {
     Ok(())
 }
 
+fn node_kernel_label(node: &lmflow::config::NodeConfig) -> &str {
+    if node.r#type == "route" {
+        "__lmflow.route"
+    } else if node.block.is_some() {
+        "__lmflow.block"
+    } else {
+        node.kernel.as_str()
+    }
+}
+
 fn summary_json(path: &str, plan: &GraphPlan) -> serde_json::Value {
     let config = &plan.config;
     json!({
         "ok": true,
         "path": path,
-        "nodes": config.nodes.iter().map(|node| json!({
+        "nodes": config.nodes.iter().map(|node| {
+            let kernel = node_kernel_label(node);
+            json!({
             "name": node.name,
-            "kernel": if node.r#type == "route" { "__lmflow.route" } else { &node.kernel },
-            "builtin": node.r#type == "route" || !is_user_visible_kernel(&node.kernel),
+            "kernel": kernel,
+            "builtin": !is_user_visible_kernel(kernel),
             "type": node.r#type,
             "route": node.route.as_ref().map(|route| json!({
                 "mode": format!("{:?}", route.mode).to_lowercase(),
@@ -979,7 +1018,8 @@ fn summary_json(path: &str, plan: &GraphPlan) -> serde_json::Value {
             "max_in_flight": node.max_in_flight,
             "rate_hz": node.rate,
             "input_queue_packets": node.input_queues.packets,
-        })).collect::<Vec<_>>(),
+        })
+        }).collect::<Vec<_>>(),
         "diagnostics": plan.diagnostics().iter().map(|diagnostic| json!({
             "code": diagnostic.code,
             "message": diagnostic.message,
@@ -1040,7 +1080,7 @@ fn print_summary(path: &str, plan: &GraphPlan) {
         };
         println!(
             "  node[{index}] {name}: kernel={} executor={} inputs={} outputs={}",
-            node.kernel,
+            node_kernel_label(node),
             executor,
             node.input_ports.len(),
             node.output_ports.len()
@@ -1135,5 +1175,79 @@ mod tests {
         assert!(document["single"].as_str().unwrap().contains('#'));
         assert!(document["flow"]["nested"].as_str().unwrap().contains('#'));
         assert!(document["after"].as_str().is_some());
+    }
+
+    #[test]
+    fn finish_graph_run_surfaces_shutdown_cleanup_failures() {
+        #[derive(Default)]
+        struct FailingShutdownSource;
+
+        impl lmflow::Kernel for FailingShutdownSource {
+            fn process(&mut self, cc: &mut lmflow::KernelCtx) -> lmflow::Result<()> {
+                cc.source_done();
+                Ok(())
+            }
+
+            fn shutdown(&mut self, cc: &mut lmflow::KernelCtx) -> lmflow::Result<()> {
+                Err(cc.fail("simulated shutdown flush failure"))
+            }
+        }
+
+        let _ = lmflow::register_kernel::<FailingShutdownSource>("CliTestFailingShutdown");
+        let cfg = super::GraphConfig::from_yaml(
+            "nodes:
+  - { name: src, kernel: CliTestFailingShutdown }
+",
+        )
+        .unwrap();
+        let graph = lmflow::Graph::from_config(cfg).unwrap();
+        graph.start().unwrap();
+        let wait_result = graph.wait_done();
+        assert!(wait_result.is_ok(), "run itself should complete normally");
+        let error = super::finish_graph_run(&graph, wait_result)
+            .expect_err("shutdown cleanup failure must fail the CLI run");
+        assert!(
+            error
+                .to_string()
+                .contains("simulated shutdown flush failure"),
+            "unexpected shutdown error: {error}"
+        );
+    }
+
+    #[test]
+    fn node_kernel_label_formats_route_and_block_nodes() {
+        let cfg = super::GraphConfig::from_yaml(
+            r#"
+nodes:
+  - name: router
+    type: route
+    input_ports: [in]
+    output_ports: [out]
+    routes:
+      - { to: out, default: true }
+  - name: blk
+    input_ports: [out]
+    output_ports: [done]
+    block:
+      - { name: s0, kernel: NotLinkedYet, input_ports: [out], output_ports: [done] }
+input_ports: [in]
+output_ports: [done]
+"#,
+        )
+        .unwrap();
+        let plan = super::GraphPlan::build(cfg).unwrap();
+        assert_eq!(
+            super::node_kernel_label(&plan.config.nodes[0]),
+            "__lmflow.route"
+        );
+        assert_eq!(
+            super::node_kernel_label(&plan.config.nodes[1]),
+            "__lmflow.block"
+        );
+        let summary = super::summary_json("test.yaml", &plan);
+        assert_eq!(summary["nodes"][0]["kernel"], "__lmflow.route");
+        assert_eq!(summary["nodes"][0]["builtin"], true);
+        assert_eq!(summary["nodes"][1]["kernel"], "__lmflow.block");
+        assert_eq!(summary["nodes"][1]["builtin"], true);
     }
 }

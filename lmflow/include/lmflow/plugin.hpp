@@ -41,7 +41,8 @@ inline LMFlowStatus RegisterKernelPlugin(const LMFlowKernelPluginApi* api) {
     if (api->set_error) api->set_error("LMFlow kernel plugin registered more than once");
     return LMFLOW_ERR_STATE;
   }
-  if (lmflow_abi_version() != LMFLOW_ABI_VERSION) {
+  if (!api->core_abi_version || api->core_abi_version() != LMFLOW_ABI_VERSION ||
+      lmflow_abi_version() != LMFLOW_ABI_VERSION) {
     if (api->set_error) api->set_error("LMFlow engine ABI version mismatch");
     return LMFLOW_ERR_ABI;
   }

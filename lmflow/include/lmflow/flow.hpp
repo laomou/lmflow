@@ -579,8 +579,10 @@ class Graph {
 
  private:
   const char* error_message() const {
-    const char* message = lmflow_graph_last_error(handle_);
-    return (message && *message) ? message : lmflow_last_error();
+    const char* message = lmflow_last_error();
+    if (message && *message) return message;
+    message = lmflow_graph_last_error(handle_);
+    return (message && *message) ? message : "lmflow graph error";
   }
   static Status lmflow_status(LMFlowStatus code) { return Status(code); }
   void ensure_handle() const {

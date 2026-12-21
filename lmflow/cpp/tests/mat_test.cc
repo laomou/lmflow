@@ -5,13 +5,27 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
+
+static_assert(
+    std::is_same<decltype(std::declval<const lmflow::MatView &>().data()),
+                 const void *>::value,
+    "MatView::data() must return const void*");
 
 namespace {
 
 int g_tracked_destructions = 0;
 struct TrackedPacketValue {
   ~TrackedPacketValue() { ++g_tracked_destructions; }
+};
+
+struct ClobberErrorOnDrop {
+  ~ClobberErrorOnDrop() {
+    ++g_tracked_destructions;
+    // Trigger an unrelated C ABI error to verify FromPacket captured its own error first.
+    (void)lmflow_mat_new(99, nullptr, LMFLOW_DTYPE_U8);
+  }
 };
 
 struct ReentrantToPacketState {
@@ -225,6 +239,94 @@ int main() {
     lmflow_mat_free(reentrant_handle);
     require(reentrant.release_calls == 1,
             "freeing the detached Mat must not release the old buffer again");
+
+    // is_contiguous must reject negative shape/stride axes even when a trailing axis has extent 0.
+    LMFlowBuffer bad_zero_shape{};
+    bad_zero_shape.ndim = 2;
+    bad_zero_shape.dtype = LMFLOW_DTYPE_U8;
+    bad_zero_shape.shape[0] = -1;
+    bad_zero_shape.shape[1] = 0;
+    bad_zero_shape.strides[0] = 0;
+    bad_zero_shape.strides[1] = 1;
+    require(!lmflow::MatView(bad_zero_shape).is_contiguous(),
+            "MatView::is_contiguous must reject negative shape before a zero axis");
+    require(!lmflow::MutableMatView(bad_zero_shape).is_contiguous(),
+            "MutableMatView::is_contiguous must reject negative shape before a zero axis");
+
+    LMFlowBuffer bad_zero_stride{};
+    bad_zero_stride.ndim = 2;
+    bad_zero_stride.dtype = LMFLOW_DTYPE_U8;
+    bad_zero_stride.shape[0] = 2;
+    bad_zero_stride.shape[1] = 0;
+    bad_zero_stride.strides[0] = -4;
+    bad_zero_stride.strides[1] = 1;
+    require(!lmflow::MatView(bad_zero_stride).is_contiguous(),
+            "MatView::is_contiguous must reject negative stride before a zero axis");
+    require(!lmflow::MutableMatView(bad_zero_stride).is_contiguous(),
+            "MutableMatView::is_contiguous must reject negative stride before a zero axis");
+
+    LMFlowBuffer valid_zero{};
+    valid_zero.ndim = 2;
+    valid_zero.dtype = LMFLOW_DTYPE_U8;
+    valid_zero.shape[0] = 2;
+    valid_zero.shape[1] = 0;
+    valid_zero.strides[0] = 0;
+    valid_zero.strides[1] = 1;
+    require(lmflow::MatView(valid_zero).is_contiguous(),
+            "MatView::is_contiguous must accept a valid zero-element buffer");
+
+    // FromPacket must preserve lmflow_mat_from_packet's error even if dropping the
+    // rejected packet overwrites thread-local lmflow_last_error().
+    {
+      auto pkt = lmflow::Packet::Make<ClobberErrorOnDrop>({});
+      g_tracked_destructions = 0;
+      bool caught_clobber = false;
+      std::string clobber_error;
+      try {
+        auto invalid = lmflow::Mat::FromPacket(std::move(pkt));
+        (void)invalid;
+      } catch (const std::runtime_error &error) {
+        caught_clobber = true;
+        clobber_error = error.what();
+      }
+      require(caught_clobber && g_tracked_destructions == 1,
+              "rejected ClobberErrorOnDrop packet must throw and drop once");
+      require(clobber_error.find("lmflow_mat_from_packet") != std::string::npos,
+              "FromPacket must preserve lmflow_mat_from_packet error across drop_fn");
+    }
+
+    // Same preservation check for an engine-owned adopted BUFFER rejected by Mat
+    // (1D buffer is valid as a BUFFER packet, invalid for 2D/3D Mat).
+    {
+      unsigned char bytes_1d[4] = {1, 2, 3, 4};
+      LMFlowBuffer buf_1d{};
+      buf_1d.data = bytes_1d;
+      buf_1d.shape[0] = 4;
+      buf_1d.strides[0] = 1;
+      buf_1d.ndim = 1;
+      buf_1d.dtype = LMFLOW_DTYPE_U8;
+      buf_1d.flags = LMFLOW_BUF_FLAG_READONLY;
+      buf_1d.device = LMFLOW_DEVICE_CPU;
+      int adopted_releases = 0;
+      auto clobber_release = [](void *user_data) {
+        ++(*static_cast<int *>(user_data));
+        (void)lmflow_mat_new(99, nullptr, LMFLOW_DTYPE_U8);
+      };
+      auto pkt_1d = lmflow::Packet::AdoptBuffer(buf_1d, clobber_release, &adopted_releases);
+      bool caught_1d = false;
+      std::string error_1d;
+      try {
+        auto invalid = lmflow::Mat::FromPacket(std::move(pkt_1d));
+        (void)invalid;
+      } catch (const std::runtime_error &error) {
+        caught_1d = true;
+        error_1d = error.what();
+      }
+      require(caught_1d && adopted_releases == 1,
+              "rejected 1D adopted BUFFER must throw and release once");
+      require(error_1d.find("lmflow_mat_from_packet") != std::string::npos,
+              "FromPacket must preserve lmflow_mat_from_packet error across adopted release");
+    }
 
     std::cout << "mat_test passed\n";
     return 0;

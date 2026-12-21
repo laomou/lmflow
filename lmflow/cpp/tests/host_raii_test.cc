@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 
 #include "lmflow/flow.hpp"
@@ -23,6 +24,12 @@ struct ThrowingDestructorKernel : lmflow::Kernel {
   }
   lmflow::Status Process(lmflow::Context&) override { return lmflow::Status::Ok(); }
 };
+
+struct FailingProcessKernel : lmflow::Kernel {
+  lmflow::Status Process(lmflow::Context& cc) override {
+    return cc.Fail("stale run failure sentinel");
+  }
+};
 }  // namespace
 
 int main() {
@@ -35,8 +42,10 @@ output_ports: [out]
 
   try {
     if (lmflow::RegisterKernel<ThrowingDestructorKernel>(
-            "HostRaiiThrowingDestructor") != LMFLOW_OK) {
-      std::fprintf(stderr, "throwing-destructor kernel registration failed: %s\n",
+            "HostRaiiThrowingDestructor") != LMFLOW_OK ||
+        lmflow::RegisterKernel<FailingProcessKernel>(
+            "HostRaiiFailingProcess") != LMFLOW_OK) {
+      std::fprintf(stderr, "test kernel registration failed: %s\n",
                    lmflow_last_error());
       return 9;
     }
@@ -118,6 +127,39 @@ output_ports: [out]
                    g_throwing_destructor_calls);
       return 11;
     }
+
+    // After a failed run, subsequent Graph::input / add_poller errors must surface
+    // the immediate port lookup error rather than the stale run error.
+    const char* failing_yaml = R"(
+nodes:
+  - { name: fail, kernel: HostRaiiFailingProcess, input_ports: [in], output_ports: [out] }
+input_ports: [in]
+output_ports: [out]
+)";
+    lmflow::Graph failed_graph = lmflow::Graph::from_yaml(failing_yaml);
+    lmflow::Input failed_in = failed_graph.input("in");
+    if (!failed_graph.start().ok()) return 12;
+    (void)failed_in.send(lmflow::Packet::FromI64(1).At(0));
+    failed_graph.close_all_inputs();
+    if (failed_graph.wait_done().ok()) return 13;
+    bool caught_port_err = false;
+    try {
+      (void)failed_graph.input("no_such_port");
+    } catch (const std::runtime_error& error) {
+      caught_port_err = true;
+      const std::string message = error.what();
+      if (message.find("stale run failure sentinel") != std::string::npos) {
+        std::fprintf(stderr, "Graph::input reported stale run error: %s\n",
+                     message.c_str());
+        return 14;
+      }
+      if (message.find("no_such_port") == std::string::npos) {
+        std::fprintf(stderr, "Graph::input error missing port name: %s\n",
+                     message.c_str());
+        return 15;
+      }
+    }
+    if (!caught_port_err) return 16;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
     return 8;

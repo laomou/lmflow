@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #include "flow.hpp"
@@ -18,14 +19,45 @@
 namespace lmflow {
 namespace mat_detail {
 
-[[noreturn]] inline void ThrowLastError(const char *fallback) {
+inline std::string LastErrorOr(const char *fallback) {
   const char *message = lmflow_last_error();
-  throw std::runtime_error(message ? message : fallback);
+  return (message && *message) ? std::string(message) : std::string(fallback);
+}
+
+[[noreturn]] inline void ThrowLastError(const char *fallback) {
+  throw std::runtime_error(LastErrorOr(fallback));
 }
 
 inline void CheckStatus(LMFlowStatus status, const char *fallback) {
   if (status != LMFLOW_OK)
     ThrowLastError(fallback);
+}
+
+inline bool IsContiguousBuffer(const LMFlowBuffer &buffer) {
+  const size_t element = lmflow_dtype_size(buffer.dtype);
+  if (element == 0 || buffer.ndim <= 0 || buffer.ndim > LMFLOW_MAX_DIMS)
+    return false;
+  bool has_zero = false;
+  for (int axis = 0; axis < buffer.ndim; ++axis) {
+    if (buffer.shape[axis] < 0 || buffer.strides[axis] < 0)
+      return false;
+    if (buffer.shape[axis] == 0)
+      has_zero = true;
+  }
+  if (has_zero)
+    return true;
+  uint64_t expected = element;
+  for (int axis = buffer.ndim - 1; axis >= 0; --axis) {
+    const int64_t extent = buffer.shape[axis];
+    const int64_t step = buffer.strides[axis];
+    if (extent > 1 && static_cast<uint64_t>(step) != expected)
+      return false;
+    if (extent > 1 && expected > UINT64_MAX / static_cast<uint64_t>(extent))
+      return false;
+    if (extent > 1)
+      expected *= static_cast<uint64_t>(extent);
+  }
+  return true;
 }
 
 } // namespace mat_detail
@@ -39,7 +71,7 @@ public:
   MatView() : buffer_{} {}
   explicit MatView(LMFlowBuffer buffer) : buffer_(buffer) {}
 
-  void *data() const { return buffer_.data; }
+  const void *data() const { return buffer_.data; }
   const void *readonly_data() const { return buffer_.data; }
   bool readonly() const {
     return (buffer_.flags & LMFLOW_BUF_FLAG_READONLY) != 0;
@@ -56,25 +88,7 @@ public:
   int64_t channels() const { return buffer_.ndim == 3 ? buffer_.shape[2] : 1; }
 
   bool is_contiguous() const {
-    const size_t element = lmflow_dtype_size(buffer_.dtype);
-    if (element == 0 || buffer_.ndim <= 0 || buffer_.ndim > LMFLOW_MAX_DIMS)
-      return false;
-    uint64_t expected = element;
-    for (int axis = buffer_.ndim - 1; axis >= 0; --axis) {
-      const int64_t extent = buffer_.shape[axis];
-      const int64_t step = buffer_.strides[axis];
-      if (extent < 0 || step < 0)
-        return false;
-      if (extent == 0)
-        return true;
-      if (extent > 1 && static_cast<uint64_t>(step) != expected)
-        return false;
-      if (extent > 1 && expected > UINT64_MAX / static_cast<uint64_t>(extent))
-        return false;
-      if (extent > 1)
-        expected *= static_cast<uint64_t>(extent);
-    }
-    return true;
+    return mat_detail::IsContiguousBuffer(buffer_);
   }
 
   const LMFlowBuffer &raw() const { return buffer_; }
@@ -106,25 +120,7 @@ public:
   int64_t channels() const { return buffer_.ndim == 3 ? buffer_.shape[2] : 1; }
 
   bool is_contiguous() const {
-    const size_t element = lmflow_dtype_size(buffer_.dtype);
-    if (element == 0 || buffer_.ndim <= 0 || buffer_.ndim > LMFLOW_MAX_DIMS)
-      return false;
-    uint64_t expected = element;
-    for (int axis = buffer_.ndim - 1; axis >= 0; --axis) {
-      const int64_t extent = buffer_.shape[axis];
-      const int64_t step = buffer_.strides[axis];
-      if (extent < 0 || step < 0)
-        return false;
-      if (extent == 0)
-        return true;
-      if (extent > 1 && static_cast<uint64_t>(step) != expected)
-        return false;
-      if (extent > 1 && expected > UINT64_MAX / static_cast<uint64_t>(extent))
-        return false;
-      if (extent > 1)
-        expected *= static_cast<uint64_t>(extent);
-    }
-    return true;
+    return mat_detail::IsContiguousBuffer(buffer_);
   }
 
   LMFlowBuffer &raw() { return buffer_; }
@@ -169,13 +165,18 @@ public:
     LMFlowPacket raw = packet.release();
     LMFlowMat *handle = lmflow_mat_from_packet(&raw);
     if (!handle) {
+      // Snapshot the diagnostic before dropping the rejected packet: a custom
+      // drop_fn or adopted buffer release callback may invoke C ABI calls and
+      // overwrite thread-local lmflow_last_error().
+      std::string error =
+          mat_detail::LastErrorOr("failed to convert BUFFER packet to Mat");
       if (!raw.owner && raw.payload && raw.drop_fn) {
         raw.drop_fn(raw.payload);
       } else {
         Packet restored = Packet::Adopt(raw);
         (void)restored;
       }
-      mat_detail::ThrowLastError("failed to convert BUFFER packet to Mat");
+      throw std::runtime_error(error);
     }
     return Mat(handle);
   }
