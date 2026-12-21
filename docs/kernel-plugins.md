@@ -179,6 +179,22 @@ lmflow.load_plugin("/path/to/libmy_plugin.so")  # .dylib on macOS, .dll on Windo
   names raise `RuntimeError` and leave core registries unchanged. Loaded DSO handles remain
   resident for the process lifetime.
 
+## Out-of-tree plugin ecosystem & starter template
+
+Heavy domain or ML inference backends live out of tree as Plugin ABI v3 shared libraries so
+contributors never need to clone or rebuild the LMFlow monorepo:
+
+- **[`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template)** *(GitHub Template)* —
+  5-minute starter repository built against the prebuilt `v0.5.1+` native SDK tarball using
+  `find_package(lmflow CONFIG REQUIRED)` and `lmflow_add_plugin()`. Includes a C++17 kernel
+  (`ThresholdKernel`), `KernelRunner` unit tests, CLI contract-probing & pipeline smoke tests
+  (`--trace` / `--diag-dot`), an options documentation convention, and cross-platform CI.
+- **[`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx)** —
+  Flagship out-of-tree ONNX Runtime real-time vision detection plugin (`OnnxDetect`,
+  `OnnxDrawBoxes`, `OnnxJsonSink`) demonstrating Python prototyping (`@lmflow.kernel` +
+  `lmflow.load_plugin()`) and zero-Python native CLI deployment on the exact same YAML graph,
+  complete with a reproducible 4-arm benchmark and `--trace` / `--diag-dot` tuning workflow.
+
 ## Authoring a C++ plugin
 
 Use a shared-library target, not an executable or static archive. Include `lmflow/plugin.hpp`

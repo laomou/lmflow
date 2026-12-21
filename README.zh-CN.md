@@ -347,6 +347,8 @@ C ABI 是唯一稳定接口(`lmflow/flow.h`)；`flow.hpp` 是可选的 C++ 算�
 `flow_platform_log.hpp` 一行把引擎日志接到平台日志系统。OpenCV 互转独立放在
 `adapters/opencv`，显式启用后使用 `<lmflow/opencv.hpp>` 与 `lmflow::opencv`。
 
+独立仓库的原生算子可打包为 Plugin ABI v3 运行时插件，放在 CLI 旁、`LMFLOW_KERNEL_PATH` 中，或在 Python 里通过 `lmflow.load_plugin(path)` 加载：可从模板仓库 [`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template) 5 分钟起步，参考旗舰 ONNX Runtime 实时视觉流水线 [`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx)，或查看 [内核插件文档](docs/kernel-plugins.md) 了解发现规则与 ABI 契约。
+
 移动端集成示例:[`lmflow/examples/android/hello_world`](lmflow/examples/android/hello_world)(JNI)、[`lmflow/examples/ios/hello_world`](lmflow/examples/ios/hello_world)(Swift)、[`lmflow/examples/harmonyos/hello_world`](lmflow/examples/harmonyos/hello_world)(NAPI)。
 
 异步生产宿主示例见[`lmflow/examples/python/async_pipeline`](lmflow/examples/python/async_pipeline),演示事件循环唤醒、typed output events、超时取消与优雅清理。
