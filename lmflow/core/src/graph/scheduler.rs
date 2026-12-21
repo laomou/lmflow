@@ -263,6 +263,7 @@ impl GraphInner {
     }
 
     /// 记录丢包。**绝不静默**:首次丢弃打 WARN,之后按指数退避,避免日志洪水。
+    /// `after` 是整条边的累计计数,`n`/`cause` 只描述本次事件(投递或关闭退役)的增量。
     pub(super) fn note_dropped(&self, edge_id: EdgeId, n: u64, cause: InputDropCause) {
         let e = &self.edges[edge_id];
         let before = e.dropped.fetch_add(n, Ordering::Relaxed); // 纯计数器
@@ -279,9 +280,10 @@ impl GraphInner {
                     "due to feedback-register consumer closed (queued or late feedback was discarded; observe with dropped_count)"
                 }
             };
+            let unit = if n == 1 { "packet" } else { "packets" };
             runtime::log_warn(&format!(
-                "edge `{}` has dropped {} packets total {reason}",
-                e.name, after
+                "edge `{}` has dropped {} packets total; this event dropped {} {unit} {reason}",
+                e.name, after, n
             ));
         }
     }
