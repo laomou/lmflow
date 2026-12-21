@@ -292,6 +292,25 @@ plugins into separate processes when they need incompatible same-named DLLs.
 
 ## Trust boundary
 
+Native plugins execute inside the host process with the host's operating-system privileges. They can read or modify host-accessible data, access the network, terminate the process, or execute arbitrary native code. ABI validation and atomic registration protect compatibility and registry integrity; they do not sandbox a plugin, authenticate its publisher, or prove that its code is safe.
+
+### Plugin trust and provenance policy
+
+Treat plugin trust as a deployment decision, not as a property inferred from successful loading:
+
+- **Official:** published from a project-controlled repository/release. Prefer an immutable release tag or versioned artifact; verify the published checksum and any available signature or build attestation against the release source. “Official” identifies provenance, not a guarantee that every version has undergone an independent security audit.
+- **Community:** maintained outside the LMFlow project. Review the source, maintainer, release history, dependencies, and artifact provenance before installation. Do not imply that community plugins are reviewed or audited by LMFlow.
+- **Experimental:** pre-release, prototype, or otherwise insufficiently established plugins. Keep them out of production hosts unless the operator explicitly accepts the risk.
+
+Install plugins only from sources you trust, into administrator-controlled directories that are not writable by untrusted users or workloads. Restrict write access to the plugin directory and its parent directories; protect environment-based search-path configuration (including `LMFLOW_KERNEL_PATH`) from untrusted modification. Avoid shared writable mounts and never treat the current working directory as a trusted plugin source.
+
+For a production release, retain the plugin's exact version, source repository and immutable tag/commit, downloaded artifact, checksum, and available signature/attestation alongside deployment records. A checksum detects accidental or unauthorized artifact changes only when compared with a trusted expected value; a signature/attestation is meaningful only when its signer/identity and verification chain are independently trusted. Do not claim signature enforcement unless the host actually verifies it.
+
+If a plugin is suspected compromised, stop deploying it, remove it from trusted plugin paths, block the affected version/artifact in deployment policy, preserve the artifact and logs for investigation, and roll hosts to a known-good release. Because loaded native libraries remain resident for process lifetime, revocation requires restarting affected host processes after removing the compromised plugin. Rebuild/redeploy only after verifying the replacement artifact and its provenance.
+
+A manifest may describe publisher, version, required Core/Plugin ABI, source/release URL, and integrity metadata. Coordinate any manifest shape with the existing out-of-tree plugin template and its options/README convention; do not create a competing format. A manifest is descriptive metadata unless a host-side verifier is explicitly implemented.
+
+
 Loading a plugin executes native code inside the CLI process. A plugin has the same privileges as
 the host and can crash it. Only install plugins from trusted sources. Do not use a writable shared
 directory or the working directory as a plugin path. ABI checks are compatibility checks, **not**
