@@ -10,6 +10,17 @@ to each GitHub Release.
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-21
+
+Additive-only release on top of Core ABI v6 / Plugin ABI v3: closes the CLI/agent introspection and profiling loop and exports first-class out-of-tree C++ plugin SDK targets and Python plugin loading.
+
+### Added
+
+- **CLI profiling exports (`--trace` & `--diag-dot`).** `lmflow run` now accepts `--trace <path>` (Chrome Trace JSON) and `--diag-dot <path>` (diagnostic Graphviz DOT) and emits structured execution/diagnostics summary fields under `--json` (#536).
+- **Static kernel contract probing (`lmflow kernels --contracts`).** Added read-only contract probing over `GetContract` callbacks (`KernelInstance::fill_contract`) and exposed port names, tags, payload types, and `required_side_packets` via `lmflow kernels --json --contracts` with zero ABI v6 breakage (#537).
+- **Dual agent skills (`lmflow` + `lmflow-dev`).** Upgraded `.agents/skills/lmflow/` to use `--contracts` and `--trace`/`--diag-dot`, and added `.agents/skills/lmflow-dev/` covering Rust/C++/Python kernel authoring, `KernelRunner` tests, and Plugin ABI v3 packaging (#538).
+- **Out-of-tree plugin CMake SDK targets and Python `load_plugin()`.** Exported `lmflow::plugin`, `lmflow_add_plugin()`, and `lmflow::cli` (`LMFLOW_CLI_EXECUTABLE`) from `lmflowConfig.cmake` (including Windows `lmflow_cli.lib` import library installation), and added `lmflow.load_plugin(path)` in Python with POSIX single-binary compatibility so one SDK-built plugin shared library runs unmodified in both `lmflow` CLI and Python hosts (#539).
+
 ## [0.5.0] — 2026-12-21
 
 ### Breaking changes
@@ -825,6 +836,7 @@ cross-compilation to Android / iOS / HarmonyOS.
 Note: the `v0.1.0` git tag and its GitHub Release were removed after publication; the
 crates.io and PyPI artifacts remain available.
 
+[0.5.1]: https://github.com/laomou/lmflow/releases/tag/v0.5.1
 [0.5.0]: https://github.com/laomou/lmflow/releases/tag/v0.5.0
 [0.4.2]: https://github.com/laomou/lmflow/releases/tag/v0.4.2
 [0.4.1]: https://github.com/laomou/lm-flow/releases/tag/v0.4.1
