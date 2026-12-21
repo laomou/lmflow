@@ -141,7 +141,7 @@ Rust exposes `Graph::state()` / `State`; the stable C ABI exposes `lmflow_graph_
 | `Draining` | 3 | Inputs are closed while queued/in-flight work drains. Liveness may remain healthy; not ready for new work. |
 | `Terminated` | 4 | Run is terminal. Classify it using the immutable termination reason; never infer success from this state alone. |
 
-The Rust `Graph::from_config` path creates an `Initialized` graph. Kernel `Initialize` and `BeginRun` callbacks execute as part of `start()`; therefore construction alone is not readiness. A failed `start()` must leave the host not-ready and preserve the returned startup error. Initialization failure is terminal for that graph instance; build a new graph rather than assuming `reset()` can recover it.
+The Rust `Graph::from_config` path creates an `Initialized` graph. Kernel `Initialize` and `BeginRun` callbacks execute as part of `start()`; therefore construction alone is not readiness. A failed `start()` must leave the host not-ready and preserve the returned startup error. A fatal kernel `Initialize` / `BeginRun` failure is terminal for that graph instance; build a new graph rather than assuming `reset()` can recover it. Correctable precondition failures (for example, a missing required side packet) may be fixed and `start()` retried where the API permits.
 
 ### Termination and cleanup are separate
 
