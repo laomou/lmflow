@@ -110,3 +110,8 @@ Recommended production checks:
   `close()` as the synchronous final cleanup fallback.
 - **Cross-language metadata mismatch**: keep values within the four language-neutral types and avoid
   host objects; the packet payload remains a separate zero-copy object.
+
+
+## Single-host deployment
+
+Maintained Docker and systemd reference files, a finite smoke-test graph, and a deterministic static validation script are available in [`deploy/single-host/`](../deploy/single-host/README.md). The examples preserve the in-process Runtime model and keep process supervision in the host/container layer. They explicitly distinguish process liveness from graph readiness; the current CLI does not provide a live health endpoint.
