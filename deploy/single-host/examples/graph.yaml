@@ -1,0 +1,14 @@
+# Finite smoke-test graph. For a long-running service, use a graph with a
+# streaming source plugin or an embedding host that owns graph input/lifecycle.
+nodes:
+  - name: source
+    kernel: FileSource
+    output_ports: [values]
+    options:
+      path: /var/lib/lmflow/input.txt
+
+  - name: sink
+    kernel: FileSink
+    input_ports: [values]
+    options:
+      path: /var/lib/lmflow/output.txt
