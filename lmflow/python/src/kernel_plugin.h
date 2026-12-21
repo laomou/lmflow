@@ -12,7 +12,7 @@ namespace lmflow {
 // base plugin cannot be loaded; optional FFmpeg failures are reported separately.
 void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg);
 bool HasFfmpegKernels();
-const std::string& FfmpegKernelLoadError();
+std::string FfmpegKernelLoadError();
 
 }  // namespace lmflow
 

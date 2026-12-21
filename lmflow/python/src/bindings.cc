@@ -28,6 +28,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -232,6 +233,7 @@ class Packet {
   ~Packet() { release(); }
 
   void release() {
+    writable_views_.clear();
     if (ownership_ == Ownership::Owned || ownership_ == Ownership::BorrowedRetained) {
       lmflow_packet_drop(&raw_);
     }
@@ -265,6 +267,7 @@ class Packet {
       }
       return retained;
     }
+    revoke_writable_views();
     LMFlowPacket transferred = raw_;
     raw_ = LMFlowPacket{nullptr, 0, LMFLOW_TS_UNSET, nullptr, nullptr};
     ownership_ = Ownership::Transferred;
@@ -361,21 +364,39 @@ class Packet {
   }
 
   /// Read-only zero-copy view retaining its own reference to the current payload.
-  py::array as_numpy(const py::object&) const {
+  py::array as_numpy(const py::object&) {
     LMFlowBuffer b{};
     if (!lmflow_packet_as_buffer(&raw_, &b)) {
       throw py::value_error("this packet is not an LMFlowBuffer (construct it with new_buffer or from_numpy)");
     }
+    revoke_writable_views();
     return wrap_buffer(b, raw_, /*writable=*/false);
+  }
+
+  /// Create and track a writable numpy view for an owned buffer packet.
+  py::array wrap_writable_view(const LMFlowBuffer& b) {
+    require_owned();
+    py::array view = wrap_buffer(b, raw_, /*writable=*/true);
+    writable_views_.push_back(view);
+    return view;
   }
 
   /// 可写 numpy 视图(写时复制)。独占则零拷贝;被共享才复制。
   /// 前置条件:本包为调用方所拥有 —— 典型来自 `Context.take_input`。
   py::array make_mutable(const py::object&) {
     require_owned();
+    prune_unreferenced_writable_views();
+    const void* previous_owner = raw_.owner;
     LMFlowBuffer b{};
     check(lmflow_packet_make_mutable_buffer(&raw_, &b), "make_mutable");
-    return wrap_buffer(b, raw_, /*writable=*/true);
+    if (raw_.owner != previous_owner) {
+      // Copy-on-write replaced this packet's payload; prior views remain valid for the
+      // detached buffer and no longer alias this packet.
+      writable_views_.clear();
+    } else {
+      revoke_writable_views();
+    }
+    return wrap_writable_view(b);
   }
 
   // ---- 内建类型构造 ----
@@ -477,8 +498,25 @@ class Packet {
     }
   }
 
+  void prune_unreferenced_writable_views() {
+    writable_views_.erase(
+        std::remove_if(writable_views_.begin(), writable_views_.end(),
+                       [](const py::array& view) {
+                         return Py_REFCNT(view.ptr()) == 1;
+                       }),
+        writable_views_.end());
+  }
+
+  void revoke_writable_views() {
+    for (auto& view : writable_views_) {
+      view.attr("setflags")(py::arg("write") = false);
+    }
+    writable_views_.clear();
+  }
+
   LMFlowPacket raw_{};
   Ownership ownership_ = Ownership::Owned;
+  std::vector<py::array> writable_views_;
 };
 
 /// 把 Python 值转成包:既接受 Packet,也接受裸的 int/float/bool/str/bytes/ndarray。
@@ -511,9 +549,14 @@ static LMFlowPacket to_flow_packet(const py::object& o, int64_t ts) {
 
 // ---------------------------------------------------------------- Contract
 
+struct CallbackLifetime {
+  std::atomic<bool> active{true};
+};
+
 class Contract {
  public:
-  explicit Contract(LMFlowContract* c) : c_(c) {}
+  explicit Contract(LMFlowContract* c, std::shared_ptr<CallbackLifetime> lifetime)
+      : c_{c, std::move(lifetime)} {}
   size_t num_inputs() const { return lmflow_contract_num_inputs(c_); }
   size_t num_outputs() const { return lmflow_contract_num_outputs(c_); }
   size_t input_id(const std::string& tag, size_t i) const {
@@ -533,14 +576,22 @@ class Contract {
   }
 
  private:
-  LMFlowContract* c_;
+  struct GuardedPointer {
+    LMFlowContract* pointer;
+    std::shared_ptr<CallbackLifetime> lifetime;
+
+    operator LMFlowContract*() const {
+      if (!lifetime || !lifetime->active.load(std::memory_order_acquire)) {
+        throw py::value_error("Contract is only valid during get_contract");
+      }
+      return pointer;
+    }
+  };
+
+  GuardedPointer c_;
 };
 
 // ---------------------------------------------------------------- Context
-
-struct CallbackLifetime {
-  std::atomic<bool> active{true};
-};
 
 class Context {
  public:
@@ -585,7 +636,11 @@ class Context {
   }
 
   void emit(size_t out, const py::object& value, std::optional<int64_t> ts) {
-    lmflow_ctx_emit(c_, out, to_flow_packet(value, ts.value_or(LMFLOW_TS_UNSET)));
+    // Validate callback lifetime before converting value: C++ argument evaluation
+    // order is unspecified, and throwing after to_flow_packet would leak the packet
+    // or leave an adopted ndarray permanently read-only.
+    LMFlowContext* ctx = c_;
+    lmflow_ctx_emit(ctx, out, to_flow_packet(value, ts.value_or(LMFLOW_TS_UNSET)));
   }
   /// `batch` 策略下只转发第 0 项;其他项须用 forward_at。
   void forward(size_t in, size_t out) { lmflow_ctx_forward(c_, in, out); }
@@ -857,7 +912,12 @@ void py_get_contract(void* factory, LMFlowContract* out) noexcept {
           "Python kernel is unavailable in this interpreter; register it again");
     }
     if (!py::hasattr(reg->cls, "get_contract")) return;
-    Contract pc(out);
+    auto lifetime = std::make_shared<CallbackLifetime>();
+    Contract pc(out, lifetime);
+    struct Expire {
+      std::shared_ptr<CallbackLifetime> lifetime;
+      ~Expire() { lifetime->active.store(false, std::memory_order_release); }
+    } expire{std::move(lifetime)};
     callback::invoke(reg->cls.attr("get_contract"),
                              py::cast(pc, py::return_value_policy::move));
   });
@@ -1628,6 +1688,7 @@ class Graph {
 };
 
 py::tuple Context::new_buffer(const std::vector<int64_t>& shape, const py::object& dtype) {
+  static_cast<void>(static_cast<LMFlowContext*>(c_));
   LMFlowBuffer b{};
   int dt = dtype_from_numpy(py::dtype::from_args(dtype));
   LMFlowPacket raw = lmflow_packet_new_buffer(static_cast<int32_t>(shape.size()), shape.data(), dt,
@@ -1635,7 +1696,7 @@ py::tuple Context::new_buffer(const std::vector<int64_t>& shape, const py::objec
   if (!raw.payload) throw std::runtime_error(std::string("new_buffer failed: ") + lmflow_last_error());
   auto* p = new Packet(raw, true);
   py::object owner = py::cast(p, py::return_value_policy::take_ownership);
-  return py::make_tuple(owner, wrap_buffer(b, raw, /*writable=*/true));
+  return py::make_tuple(owner, p->wrap_writable_view(b));
 }
 
 py::tuple Graph::new_buffer(const std::vector<int64_t>& shape, const py::object& dtype) {
@@ -1646,7 +1707,7 @@ py::tuple Graph::new_buffer(const std::vector<int64_t>& shape, const py::object&
   if (!raw.payload) throw std::runtime_error(std::string("new_buffer failed: ") + lmflow_last_error());
   auto* p = new Packet(raw, true);
   py::object owner = py::cast(p, py::return_value_policy::take_ownership);
-  return py::make_tuple(owner, wrap_buffer(b, raw, /*writable=*/true));
+  return py::make_tuple(owner, p->wrap_writable_view(b));
 }
 
 // ---------------------------------------------------------------- 模块
