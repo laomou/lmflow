@@ -29,6 +29,11 @@ if(LMFLOW_BUILD_CLI)
   install(PROGRAMS "${_lmflow_cli_binary}"
       DESTINATION bin
       RENAME "lmflow${CMAKE_EXECUTABLE_SUFFIX}")
+  if(WIN32)
+    install(FILES "${_lmflow_cli_import_lib}"
+        DESTINATION lib
+        RENAME "lmflow_cli.lib")
+  endif()
 endif()
 
 if(LMFLOW_BUILD_CLI)

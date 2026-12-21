@@ -155,11 +155,35 @@ that FFmpeg neither calls nor replaces those host symbols, and executes WAV/MP3/
 If FFmpeg 7.x development files are not found during configuration, CMake warns and disables this
 option, producing a base extension without the media plugins.
 
+## Loading out-of-tree plugins in Python (`lmflow.load_plugin`)
+
+Python hosts can load out-of-tree Plugin ABI v3 / Core ABI v6 shared libraries at runtime with
+`lmflow.load_plugin(path)` before building a graph:
+
+```python
+import lmflow
+
+lmflow.load_plugin("/path/to/libmy_plugin.so")  # .dylib on macOS, .dll on Windows
+```
+
+- **Same binary across CLI and Python (Linux/macOS):** on POSIX, `load_plugin()` promotes the
+  already-mapped host `liblmflow_core` shared library to `RTLD_GLOBAL` before `dlopen(..., RTLD_LOCAL)`,
+  so a single plugin binary built against CMake `lmflow::plugin` / `lmflow_add_plugin()` (unresolved
+  `lmflow_*` symbols) runs unchanged in both `lmflow` CLI and Python.
+- **Windows link target:** a plugin targeting `lmflow.exe` links `lmflow_cli.lib`, while a plugin
+  targeting Python or a shared-core host links `lmflow::core` (`lmflow_core.dll`). `load_plugin()`
+  opens the canonical plugin path with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+  LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` so adjacent private DLLs resolve without polluting `PATH`.
+- **Idempotence and atomic rollback:** loading the same canonical file path (including via
+  symlinks) more than once is a no-op. ABI mismatches, missing entry points, or duplicate kernel
+  names raise `RuntimeError` and leave core registries unchanged. Loaded DSO handles remain
+  resident for the process lifetime.
+
 ## Authoring a C++ plugin
 
 Use a shared-library target, not an executable or static archive. Include `lmflow/plugin.hpp`
 instead of `lmflow/flow.hpp` in every translation unit that registers kernels or custom types.
-This defers static registration until the CLI has validated the plugin ABI.
+This defers static registration until the host has validated the plugin ABI.
 
 ```cpp
 #include <lmflow/plugin.hpp>
@@ -189,16 +213,22 @@ lmflow::KernelRegistration<DoubleKernel> g_double_registration("ExampleDouble");
 LMFLOW_DEFINE_KERNEL_PLUGIN()
 ```
 
+Against an installed LMFlow SDK (`cmake --install`), use `find_package(lmflow REQUIRED)` with
+`lmflow_add_plugin()` (or link `lmflow::plugin` directly). The SDK also exports `lmflow::cli`
+(`LMFLOW_CLI_EXECUTABLE`) when built with `-DLMFLOW_BUILD_CLI=ON`:
+
 ```cmake
-add_library(lmflow_example MODULE example.cc)
-target_compile_features(lmflow_example PRIVATE cxx_std_17)
-target_include_directories(lmflow_example PRIVATE /path/to/lmflow/lmflow/include)
-# The host exports lmflow_* symbols; do not link a second copy of the engine.
+cmake_minimum_required(VERSION 3.18)
+project(lmflow_example LANGUAGES CXX)
+
+find_package(lmflow REQUIRED)
+
+# Sets MODULE + PIC + .dylib suffix on macOS + LMFLOW_KERNEL_PLUGIN=1 + host link policy.
+lmflow_add_plugin(lmflow_example example.cc)
 ```
 
-For an installed SDK, add its `include/` directory to the plugin target's include path. Do not link
-the engine or bundled kernel archive into the plugin: kernel and packet registrations must go
-through the host callbacks.
+Do not link `lmflow::core_static`, `lmflow::kernels`, or `lmflow::lmflow` into a CLI plugin:
+kernel and packet registrations must go through the host callbacks.
 
 `flow.hpp` hides the per-plugin registration queue and API state from dynamic symbol lookup. This keeps
 independent plugins from sharing inline function-local state through ELF symbol interposition. Keep those

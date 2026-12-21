@@ -234,12 +234,116 @@ void TestOptionalFailure(const std::string &tx_valid,
 }
 #endif
 
+void TestLoadPluginSuccess(const std::string &tx_valid,
+                           const std::string &tx_valid_b) {
+  TempDirectory directory;
+  const std::filesystem::path plugin_a = directory.path / "out_of_tree_a.bin";
+  const std::filesystem::path plugin_b = directory.path / "out_of_tree_b.bin";
+  CopyPlugin(tx_valid, plugin_a);
+  CopyPlugin(tx_valid_b, plugin_b);
+
+  lmflow::LoadPlugin(plugin_a.string());
+  Require(lmflow_type_size(
+              lmflow_type_id("lmflow.test.plugin.tx_valid_type")) == 16,
+          "LoadPlugin must publish plugin A type");
+  ExpectRuns("PluginTxValid");
+
+  // Reloading the same canonical path must be an idempotent no-op.
+  lmflow::LoadPlugin(plugin_a.string());
+#if !defined(_WIN32)
+  const std::filesystem::path alias_a = directory.path / "alias_a.so";
+  std::filesystem::create_symlink(plugin_a, alias_a);
+  lmflow::LoadPlugin(alias_a.string());
+#endif
+
+  // Independent out-of-tree plugins can be loaded incrementally.
+  lmflow::LoadPlugin(plugin_b.string());
+  Require(lmflow_type_size(
+              lmflow_type_id("lmflow.test.plugin.tx_valid_b_type")) == 16,
+          "LoadPlugin must publish plugin B type");
+  ExpectRuns("PluginTxValidB");
+}
+
+void TestLoadPluginErrors(const std::string &tx_valid,
+                          const std::string &partial_fail,
+                          const std::string &core_mismatch) {
+  TempDirectory directory;
+  auto expect_throws = [](const std::string &path,
+                          const std::string &expected_substr) {
+    bool threw = false;
+    try {
+      lmflow::LoadPlugin(path);
+    } catch (const std::runtime_error &error) {
+      threw = true;
+      const std::string msg = error.what();
+      Require(msg.find(expected_substr) != std::string::npos,
+              "unexpected LoadPlugin error: " + msg);
+    }
+    Require(threw, "LoadPlugin must throw for: " + path);
+  };
+
+  expect_throws("", "must not be empty");
+  expect_throws((directory.path / "missing_plugin.so").string(),
+                "does not exist");
+  expect_throws(directory.path.string(), "not a regular file");
+  expect_throws(core_mismatch, "requires core ABI version 5");
+
+  // Load a valid plugin first, then confirm a failing plugin rolls back cleanly.
+  lmflow::LoadPlugin(tx_valid);
+  ExpectRuns("PluginTxValid");
+  expect_throws(partial_fail, "failed to register kernel plugin");
+  ExpectAbsent("lmflow.test.plugin.partial_type", "PluginPartialFirst");
+  ExpectRuns("PluginTxValid");
+}
+
+#if !defined(_WIN32)
+void TestLoadPluginUnresolvedCore(const std::string &unresolved_plugin) {
+  lmflow::LoadPlugin(unresolved_plugin);
+  // Reloading must be idempotent.
+  lmflow::LoadPlugin(unresolved_plugin);
+  const std::string yaml = "input_ports: [in]\n"
+                           "output_ports: [out]\n"
+                           "nodes:\n"
+                           "  - name: s\n"
+                           "    kernel: SdkSmokeScale\n"
+                           "    input_ports: [in]\n"
+                           "    output_ports: [out]\n"
+                           "    options: { factor: 3 }\n";
+  LMFlowGraph *graph = lmflow_graph_new();
+  Require(graph != nullptr, "lmflow_graph_new failed");
+  Require(lmflow_graph_init_from_yaml(graph, yaml.c_str()) == LMFLOW_OK,
+          "init_from_yaml failed: " + ErrorText());
+  LMFlowPoller *poller = lmflow_graph_add_poller(graph, "out");
+  Require(poller != nullptr, "add_poller failed");
+  Require(lmflow_graph_start(graph) == LMFLOW_OK,
+          "graph_start failed: " + ErrorText());
+  Require(lmflow_graph_add_packet(graph, "in", lmflow_packet_from_i64(7, 1)) ==
+              LMFLOW_OK,
+          "add_packet failed");
+  LMFlowPacket out{};
+  Require(lmflow_poller_next_timeout(poller, &out, 1000) == LMFLOW_OK,
+          "poller_next_timeout failed");
+  int64_t value = 0;
+  Require(lmflow_packet_as_i64(&out, &value), "expected I64 output packet");
+  Require(value == 21,
+          "expected scaled output 21, got " + std::to_string(value));
+  lmflow_packet_drop(&out);
+  lmflow_poller_free(poller);
+  lmflow_graph_close_all_inputs(graph);
+  Require(lmflow_graph_wait_done(graph) == LMFLOW_OK,
+          "graph_wait_done failed: " + ErrorText());
+  lmflow_graph_free(graph);
+}
+#endif
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
-    Require(argc == 7, "usage: python_plugin_loader_test <mode> <tx_valid> "
-                       "<tx_valid_b> <tx_valid_c> <partial_fail> <core_mismatch>");
+    Require(argc == 7 || argc == 8,
+            "usage: python_plugin_loader_test <mode> <tx_valid> "
+            "<tx_valid_b> <tx_valid_c> <partial_fail> <core_mismatch> "
+            "[unresolved_plugin]");
     const std::string mode = argv[1];
     const std::string tx_valid = argv[2];
     const std::string tx_valid_b = argv[3];
@@ -257,6 +361,17 @@ int main(int argc, char **argv) {
       Require(false, "optional plugin mode is unavailable on Windows");
 #else
       TestOptionalFailure(tx_valid, partial_fail);
+#endif
+    } else if (mode == "load_plugin_success") {
+      TestLoadPluginSuccess(tx_valid, tx_valid_b);
+    } else if (mode == "load_plugin_errors") {
+      TestLoadPluginErrors(tx_valid, partial_fail, core_mismatch);
+    } else if (mode == "load_plugin_unresolved_core") {
+#if defined(_WIN32)
+      Require(false, "unresolved core promotion mode is POSIX-only");
+#else
+      Require(argc == 8, "missing unresolved plugin path");
+      TestLoadPluginUnresolvedCore(argv[7]);
 #endif
     } else {
       Require(false, "unknown mode: " + mode);

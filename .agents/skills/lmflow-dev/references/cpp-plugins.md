@@ -110,22 +110,25 @@ void test_box_filter() {
 
 ## Out-of-tree CMake & platform link rules
 
-Build a `MODULE` shared library and leave `lmflow_*` host symbols unresolved
-(avoid linking `liblmflow.so`, `liblmflow.a`, or `lmflow::kernels` into the
-plugin so registrations always route through the host engine):
+Against an installed LMFlow SDK, use `find_package(lmflow REQUIRED)` with
+`lmflow_add_plugin()` (or link `lmflow::plugin` directly) so `LMFLOW_KERNEL_PLUGIN=1`,
+C++17, PIC, macOS `.dylib` suffix / `-Wl,-undefined,dynamic_lookup`, and Windows
+import-library wiring (`lib/lmflow_cli.lib` for CLI SDKs or `lmflow::core` for
+shared-core SDKs) are configured automatically without linking a second engine:
 
 ```cmake
-add_library(lmflow_my_plugin MODULE my_plugin.cc)
-target_compile_features(lmflow_my_plugin PRIVATE cxx_std_17)
-target_include_directories(lmflow_my_plugin PRIVATE "${LMFLOW_INCLUDE_DIR}")
+cmake_minimum_required(VERSION 3.18)
+project(lmflow_my_plugin LANGUAGES CXX)
 
-if(APPLE)
-  target_link_options(lmflow_my_plugin PRIVATE -Wl,-undefined,dynamic_lookup)
-elseif(WIN32)
-  # Link against the host CLI import library (lmflow_cli.lib beside lmflow.exe).
-  target_link_libraries(lmflow_my_plugin PRIVATE "${LMFLOW_CLI_IMPORT_LIB}")
-endif()
+find_package(lmflow REQUIRED)
+
+lmflow_add_plugin(lmflow_my_plugin my_plugin.cc)
 ```
+
+When the SDK was built with `-DLMFLOW_BUILD_CLI=ON`, `lmflow::cli`
+(`LMFLOW_CLI_EXECUTABLE`) is also exported for `CTest` smoke checks. On Linux
+and macOS, the same `lmflow_add_plugin()` binary loads in both `lmflow` CLI
+(`LMFLOW_KERNEL_PATH`) and Python (`lmflow.load_plugin(path)`).
 
 | Platform | Suffix | Link & dependency rules |
 |---|---|---|

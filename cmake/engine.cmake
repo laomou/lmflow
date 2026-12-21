@@ -356,14 +356,16 @@ if(LMFLOW_BUILD_CLI)
   set(_lmflow_cli_binary
       "${_lmflow_cli_profile_dir}/$<IF:${_lmflow_optimized},release,debug>/lmflow${CMAKE_EXECUTABLE_SUFFIX}")
   set(_lmflow_cli_env "CARGO_TARGET_DIR=${_lmflow_cli_target_dir}")
+  set(_lmflow_cli_byproducts "${_lmflow_cli_binary}")
   if(WIN32)
     # Plugins built on Windows import the host C ABI from lmflow.exe.
     set(_lmflow_cli_import_lib
         "${_lmflow_cli_profile_dir}/$<IF:${_lmflow_optimized},release,debug>/lmflow_cli.lib")
     list(APPEND _lmflow_cli_env "LMFLOW_CLI_IMPORT_LIB=${_lmflow_cli_import_lib}")
+    list(APPEND _lmflow_cli_byproducts "${_lmflow_cli_import_lib}")
   endif()
   add_custom_target(lmflow_cli ALL
-    BYPRODUCTS "${_lmflow_cli_binary}"
+    BYPRODUCTS ${_lmflow_cli_byproducts}
     COMMAND ${CMAKE_COMMAND} -E env ${_lmflow_cli_env}
             ${CARGO} build "$<${_lmflow_optimized}:--release>"
             ${_lmflow_rust_target_args} --bin lmflow
@@ -428,4 +430,40 @@ if(LMFLOW_BUILD_CLI)
       "${LMFLOW_SRC}/cpp/plugins/ffmpeg_video.cc" TRUE
       ${_lmflow_video_plugin_sources})
   endif()
+endif()
+
+# Out-of-tree plugin helper interface: resolves lmflow_* from the host runtime
+# instead of linking a second copy of the Rust core.
+if(NOT WIN32 OR LMFLOW_BUILD_CLI OR LMFLOW_BUILD_SHARED_LIBS)
+  add_library(lmflow_plugin INTERFACE)
+  target_compile_features(lmflow_plugin INTERFACE cxx_std_17)
+  target_compile_definitions(lmflow_plugin INTERFACE LMFLOW_KERNEL_PLUGIN=1)
+  target_include_directories(lmflow_plugin INTERFACE
+    "$<BUILD_INTERFACE:${LMFLOW_SRC}/include>"
+    "$<INSTALL_INTERFACE:include>")
+  if(APPLE)
+    target_link_options(lmflow_plugin INTERFACE "-Wl,-undefined,dynamic_lookup")
+  elseif(WIN32)
+    if(LMFLOW_BUILD_CLI)
+      target_link_libraries(lmflow_plugin INTERFACE "${_lmflow_cli_import_lib}")
+    elseif(LMFLOW_BUILD_SHARED_LIBS)
+      target_link_libraries(lmflow_plugin INTERFACE lmflow_core_shared)
+    endif()
+  endif()
+  if(MSVC)
+    target_compile_options(lmflow_plugin INTERFACE /MD)
+  endif()
+  add_library(lmflow::plugin ALIAS lmflow_plugin)
+
+  function(lmflow_add_plugin target)
+    add_library(${target} MODULE ${ARGN})
+    set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(APPLE)
+      set_target_properties(${target} PROPERTIES SUFFIX ".dylib")
+    endif()
+    target_link_libraries(${target} PRIVATE lmflow::plugin)
+    if(WIN32 AND LMFLOW_BUILD_CLI)
+      add_dependencies(${target} lmflow_cli)
+    endif()
+  endfunction()
 endif()

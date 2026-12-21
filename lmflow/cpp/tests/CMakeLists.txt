@@ -155,6 +155,10 @@ add_test(NAME python_plugin_loader_required_failure
   COMMAND python_plugin_loader_test required_failure ${_python_loader_fixture_args})
 add_test(NAME python_plugin_loader_core_abi_mismatch
   COMMAND python_plugin_loader_test core_abi_mismatch ${_python_loader_fixture_args})
+add_test(NAME python_plugin_loader_load_plugin_success
+  COMMAND python_plugin_loader_test load_plugin_success ${_python_loader_fixture_args})
+add_test(NAME python_plugin_loader_load_plugin_errors
+  COMMAND python_plugin_loader_test load_plugin_errors ${_python_loader_fixture_args})
 if(NOT WIN32)
   add_test(NAME python_plugin_loader_optional_failure
     COMMAND python_plugin_loader_test optional_failure ${_python_loader_fixture_args})
@@ -162,9 +166,23 @@ endif()
 set(_python_loader_tests
   python_plugin_loader_success
   python_plugin_loader_required_failure
-  python_plugin_loader_core_abi_mismatch)
+  python_plugin_loader_core_abi_mismatch
+  python_plugin_loader_load_plugin_success
+  python_plugin_loader_load_plugin_errors)
 if(NOT WIN32)
   list(APPEND _python_loader_tests python_plugin_loader_optional_failure)
+  if(LMFLOW_BUILD_SHARED_LIBS AND TARGET lmflow::plugin)
+    lmflow_add_plugin(lmflow_plugin_unresolved_smoke
+      "${CMAKE_CURRENT_SOURCE_DIR}/sdk_consumer/plugin_smoke.cc")
+    set_target_properties(lmflow_plugin_unresolved_smoke PROPERTIES
+      LIBRARY_OUTPUT_DIRECTORY "${_plugin_tx_fixture_dir}"
+      RUNTIME_OUTPUT_DIRECTORY "${_plugin_tx_fixture_dir}")
+    add_test(NAME python_plugin_loader_unresolved_core
+      COMMAND python_plugin_loader_test load_plugin_unresolved_core
+              ${_python_loader_fixture_args}
+              "$<TARGET_FILE:lmflow_plugin_unresolved_smoke>")
+    list(APPEND _python_loader_tests python_plugin_loader_unresolved_core)
+  endif()
 endif()
 set_tests_properties(${_python_loader_tests} PROPERTIES LABELS "plugins;python")
 

@@ -141,6 +141,7 @@ __all__ = [
     "DotView",
     "Timeout",
     "KernelError",
+    "load_plugin",
     "has_ffmpeg_kernels",
     "ffmpeg_kernel_load_error",
     "has_cv_test_kernels",
@@ -756,6 +757,19 @@ def kernel(name: str) -> Callable[[type], type]:
         return cls
 
     return decorator
+
+
+def load_plugin(path: str | os.PathLike[str]) -> None:
+    """Load an out-of-tree native kernel plugin shared library (``.so`` / ``.dylib`` / ``.dll``).
+
+    The plugin must implement Plugin ABI v3 and Core ABI v6 (for example, built against
+    CMake ``lmflow::plugin`` / ``lmflow_add_plugin`` and ``lmflow/plugin.hpp``). Loading
+    the same canonical file path more than once is an idempotent no-op. Loaded plugin
+    handles remain resident for the lifetime of the process; any missing file, ABI
+    mismatch, symbol error, or registration conflict raises :class:`RuntimeError` and
+    leaves core registries unchanged.
+    """
+    _native.load_plugin(os.fspath(path))
 
 
 def has_ffmpeg_kernels() -> bool:

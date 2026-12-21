@@ -196,5 +196,10 @@ with lmflow.KernelRunner(
 - **Cross-language types:** exchange built-in types (`int`, `float`, `bool`,
   `str`, `bytes`) and numeric NumPy `Buffer` arrays with C++ kernels. Serialize
   structured metadata as JSON strings or node `options`.
+- **Loading out-of-tree C++ plugins in Python:** call
+  `lmflow.load_plugin("/path/to/libmy_plugin.so")` (`.dylib` on macOS, `.dll`
+  on Windows) before `lmflow.Graph.from_yaml(...)`. On Linux and macOS, the
+  same `lmflow_add_plugin()` binary runs unchanged under both CLI and Python;
+  reloading the same canonical path is an idempotent no-op.
 - **Graph teardown:** always use `with lmflow.Graph.from_yaml(...) as g:` or
   explicit `g.close()` before interpreter shutdown.
