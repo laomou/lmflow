@@ -774,6 +774,36 @@ impl InputPort {
         shared: &GraphShared,
         node_stats: Option<&NodeStats>,
     ) -> Option<(usize, u64, Vec<Packet>, InputDropCause)> {
+        self.enqueue_impl(packets.len(), lossy_cap, shared, node_stats, |push| {
+            for pkt in packets {
+                push(pkt.clone());
+            }
+        })
+    }
+
+    /// Move `packets` directly into this input queue when this consumer is the last
+    /// recipient on the edge. Rejected/cancelled calls leave `packets` untouched so no
+    /// payload destructor runs while `queue` or consumer `sched` is held (R1).
+    pub(super) fn enqueue_owned(
+        &self,
+        packets: &mut PacketBatch<'_>,
+        lossy_cap: Option<usize>,
+        shared: &GraphShared,
+        node_stats: Option<&NodeStats>,
+    ) -> Option<(usize, u64, Vec<Packet>, InputDropCause)> {
+        self.enqueue_impl(packets.len(), lossy_cap, shared, node_stats, |push| {
+            packets.drain_into(push);
+        })
+    }
+
+    fn enqueue_impl(
+        &self,
+        count: usize,
+        lossy_cap: Option<usize>,
+        shared: &GraphShared,
+        node_stats: Option<&NodeStats>,
+        push_all: impl FnOnce(&mut dyn FnMut(Packet)),
+    ) -> Option<(usize, u64, Vec<Packet>, InputDropCause)> {
         let mut dropped = 0u64;
         let mut evicted = Vec::new();
         let mut q = self.queue.lock().expect("queue lock poisoned");
@@ -789,7 +819,7 @@ impl InputPort {
         if self.is_back_edge && self.closed.load(Ordering::SeqCst) {
             return Some((
                 q.len(),
-                packets.len() as u64,
+                count as u64,
                 evicted,
                 InputDropCause::FeedbackRegisterClosed,
             ));
@@ -799,7 +829,7 @@ impl InputPort {
         } else {
             InputDropCause::FixedSize
         };
-        for pkt in packets {
+        push_all(&mut |pkt| {
             // fixed_size / feedback: 满则丢最旧的。有意的有损策略，不阻塞上游。
             if let Some(cap) = lossy_cap {
                 while q.len() >= cap {
@@ -815,8 +845,8 @@ impl InputPort {
             }
             shared.on_enqueue(pkt.byte_size());
             self.bytes.fetch_add(pkt.byte_size(), Ordering::SeqCst);
-            q.push_back(pkt.clone());
-        }
+            q.push_back(pkt);
+        });
         let depth = q.len();
         let queued_bytes = self.bytes.load(Ordering::SeqCst);
         self.stats.peak_packets.fetch_max(depth, Ordering::Relaxed);

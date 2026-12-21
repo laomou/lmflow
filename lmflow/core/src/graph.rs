@@ -47,6 +47,7 @@ pub use poller::{
     OutputEvent, Poller, PollerBackpressureStatsSnapshot, PollerOptions, PollerOverflow,
     PollerStatus,
 };
+use scheduler::PacketBatch;
 use subscription::{Observer, OutputSubscription};
 
 pub(crate) type NodeId = usize;

@@ -17,7 +17,7 @@ use crate::runtime;
 use crate::status::{Error, Result};
 use crate::timestamp::Timestamp;
 
-use super::{BackpressureStats, Edge, EdgeId, GraphInner};
+use super::{BackpressureStats, Edge, EdgeId, GraphInner, PacketBatch};
 
 pub(super) struct PollerInner {
     pub(super) edge: EdgeId,
@@ -53,6 +53,17 @@ impl PollerInner {
     }
 
     pub(super) fn push(&self, graph: &GraphInner, packet: Packet) -> bool {
+        self.push_owned(graph, packet).is_ok()
+    }
+
+    /// Push `packet` into this poller queue without dropping a rejected packet
+    /// inside `push_owned`: returning `Err(packet)` lets the caller defer foreign
+    /// payload destructors until outer guards (such as input ingress) are released.
+    pub(super) fn push_owned(
+        &self,
+        graph: &GraphInner,
+        packet: Packet,
+    ) -> std::result::Result<(), Packet> {
         let mut deadline: Option<Instant> = None;
         let mut blocked = false;
         let is_done = is_done_event(&packet);
@@ -61,13 +72,13 @@ impl PollerInner {
                 if blocked {
                     self.finish_block(graph, false);
                 }
-                return false;
+                return Err(packet);
             }
             if !is_done && self.rejects_ordinary_data(graph) {
                 if blocked {
                     self.finish_block(graph, false);
                 }
-                return false;
+                return Err(packet);
             }
             #[cfg(test)]
             if !is_done {
@@ -84,14 +95,14 @@ impl PollerInner {
                 if blocked {
                     self.finish_block(graph, false);
                 }
-                return false;
+                return Err(packet);
             }
             if !is_done && self.rejects_ordinary_data(graph) {
                 drop(queue);
                 if blocked {
                     self.finish_block(graph, false);
                 }
-                return false;
+                return Err(packet);
             }
             let full = self
                 .capacity
@@ -103,7 +114,7 @@ impl PollerInner {
                 if blocked {
                     self.finish_block(graph, true);
                 }
-                return true;
+                return Ok(());
             }
             match self.overflow {
                 PollerOverflow::Block => {
@@ -119,7 +130,7 @@ impl PollerInner {
                         || graph.shared.has_error()
                     {
                         self.finish_block(graph, false);
-                        return false;
+                        return Err(packet);
                     }
                     if let Some(limit) = self.block_timeout {
                         if deadline.is_none() {
@@ -143,7 +154,7 @@ impl PollerInner {
                                     self.capacity.unwrap_or(0),
                                     queued,
                                 )));
-                                return false;
+                                return Err(packet);
                             }
                         }
                     }
@@ -169,14 +180,14 @@ impl PollerInner {
                         let total = self.record_dropped(dropped);
                         self.log_dropped(total, queued);
                     }
-                    return true;
+                    return Ok(());
                 }
                 PollerOverflow::DropNewest => {
                     let queued = queue.len();
                     drop(queue);
                     let total = self.record_dropped(1);
                     self.log_dropped(total, queued);
-                    return false;
+                    return Err(packet);
                 }
                 PollerOverflow::Latest => {
                     let dropped = queue.len() as u64;
@@ -194,7 +205,7 @@ impl PollerInner {
                         let total = self.record_dropped(dropped);
                         self.log_dropped(total, queued);
                     }
-                    return true;
+                    return Ok(());
                 }
             }
         }
@@ -556,14 +567,51 @@ impl OutputSubscription {
     /// Dispatch one batch to all pollers and observers. Registry locks are released
     /// before a blocking push or any host callback; snapshots keep registration and
     /// teardown independent from the actual host work.
-    pub(super) fn dispatch_host(&self, graph: &GraphInner, edge_id: EdgeId, packets: &[Packet]) {
+    pub(super) fn dispatch_host(
+        &self,
+        graph: &GraphInner,
+        edge_id: EdgeId,
+        packets: &mut PacketBatch<'_>,
+        can_move: bool,
+    ) {
         let Some(snapshot) = self.snapshot() else {
             return;
         };
+        // Transfer ownership directly into the final poller when no internal
+        // consumers or host observers still need to read `packets`. That drops
+        // the producer's reference before `queue` unlocks and before `notify_activity`
+        // wakes the host, preventing silent CoW in `make_mutable`.
+        let move_into_last_poller = can_move && snapshot.observers.is_empty();
+        let last_poller = snapshot.pollers.len().saturating_sub(1);
         let mut any = false;
-        for poller in &snapshot.pollers {
-            for packet in packets {
-                any |= poller.push(graph, packet.clone());
+        for (idx, poller) in snapshot.pollers.iter().enumerate() {
+            if move_into_last_poller && idx == last_poller {
+                match packets {
+                    PacketBatch::One(slot) => {
+                        if let Some(packet) = slot.take() {
+                            match poller.push_owned(graph, packet) {
+                                Ok(()) => any = true,
+                                Err(rejected) => **slot = Some(rejected),
+                            }
+                        }
+                    }
+                    PacketBatch::Many(vec) => {
+                        let mut rejected = Vec::new();
+                        for packet in vec.drain(..) {
+                            match poller.push_owned(graph, packet) {
+                                Ok(()) => any = true,
+                                Err(packet) => rejected.push(packet),
+                            }
+                        }
+                        // Preserve vec's heap allocation for staging reuse; any rejected
+                        // packets will be dropped outside locks by the caller.
+                        vec.extend(rejected);
+                    }
+                }
+            } else {
+                for packet in packets.as_slice() {
+                    any |= poller.push(graph, packet.clone());
+                }
             }
         }
         if any {
@@ -571,7 +619,7 @@ impl OutputSubscription {
         }
 
         'dispatch: for observer in &snapshot.observers {
-            for packet in packets {
+            for packet in packets.as_slice() {
                 if !self.invoke_observer(graph, edge_id, observer, packet) {
                     break 'dispatch;
                 }
@@ -946,10 +994,12 @@ output_ports: [out]
             })
             .unwrap();
 
+        let mut pkt = Some(Packet::from_i64(1));
         graph.inner.edges[edge].subscription.dispatch_host(
             &graph.inner,
             edge,
-            &[Packet::from_i64(1)],
+            &mut PacketBatch::One(&mut pkt),
+            true,
         );
 
         assert!(registered.load(Ordering::SeqCst));
