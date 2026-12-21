@@ -70,6 +70,60 @@ class PythonLifecycleTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "only valid during its kernel callback"):
                     call()
 
+        import numpy as np
+
+        owned_packet = lmflow.Packet.from_int(77, ts=1)
+        with self.assertRaisesRegex(ValueError, "only valid during its kernel callback"):
+            saved[0].emit(0, owned_packet)
+        # Lifetime check must run before packet conversion/surrender.
+        self.assertEqual(owned_packet.as_int(), 77)
+
+        arr = np.arange(4, dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "only valid during its kernel callback"):
+            saved[0].emit(0, arr)
+        self.assertTrue(arr.flags.writeable)
+
+        with self.assertRaisesRegex(ValueError, "only valid during its kernel callback"):
+            saved[0].new_buffer((4,), np.float32)
+
+    def test_contract_rejects_access_after_get_contract(self):
+        saved = []
+
+        @lmflow.kernel("TLifecycleContractExpiry")
+        class SaveContract(lmflow.Kernel):
+            @staticmethod
+            def get_contract(contract):
+                saved.append(contract)
+                contract.input_set_any(0)
+                contract.output_set_any(0)
+
+            def process(self, ctx):
+                ctx.forward(0, 0)
+
+        with lmflow.KernelRunner("TLifecycleContractExpiry") as runner:
+            runner.add_input(0, 5)
+            runner.process(0)
+            self.assertEqual(runner.try_next().as_int(), 5)
+
+        self.assertEqual(len(saved), 1)
+        calls = [
+            lambda: saved[0].num_inputs,
+            lambda: saved[0].num_outputs,
+            lambda: saved[0].input_id("", 0),
+            lambda: saved[0].output_id("", 0),
+            lambda: saved[0].input_name(0),
+            lambda: saved[0].output_name(0),
+            lambda: saved[0].input_set_any(0),
+            lambda: saved[0].output_set_any(0),
+            lambda: saved[0].input_set_type(0, lmflow.type_id("i64")),
+            lambda: saved[0].output_set_type(0, lmflow.type_id("i64")),
+            lambda: saved[0].require_side_packet("x"),
+        ]
+        for call in calls:
+            with self.subTest(call=call):
+                with self.assertRaisesRegex(ValueError, "only valid during get_contract"):
+                    call()
+
     def test_callback_packets_remain_readable_after_callback(self):
         retained = []
 

@@ -130,6 +130,48 @@ class StubCompleteness(unittest.TestCase):
             "PacketEvent 应声明 packet 字段",
         )
 
+    def test_native_stub_members_and_signatures_match(self) -> None:
+        packet_members = _public_members(self.stub, "Packet")
+        for member in (
+            "__init__",
+            "from_numpy",
+            "set_metadata",
+            "metadata",
+            "has_metadata",
+            "remove_metadata",
+            "metadata_keys",
+        ):
+            self.assertIn(member, packet_members, f"Packet stub 缺少 {member}")
+
+        context_members = _public_members(self.stub, "Context")
+        for member in ("option_int_array", "option_float_array"):
+            self.assertIn(member, context_members, f"Context stub 缺少 {member}")
+
+        for node in self.stub.body:
+            if isinstance(node, ast.ClassDef) and node.name == "Context":
+                for b in node.body:
+                    if isinstance(b, ast.FunctionDef) and b.name == "set_next_timestamp_bound":
+                        args = [a.arg for a in b.args.args]
+                        self.assertEqual(args, ["self", "out", "bound"])
+            if isinstance(node, ast.ClassDef) and node.name == "Kernel":
+                for b in node.body:
+                    if isinstance(b, ast.FunctionDef) and b.name == "get_contract":
+                        decorators = [
+                            d.id for d in b.decorator_list if isinstance(d, ast.Name)
+                        ]
+                        self.assertIn("staticmethod", decorators)
+            if isinstance(node, ast.ClassDef) and node.name == "Poller":
+                names = {
+                    b.name for b in node.body if isinstance(b, ast.FunctionDef)
+                }
+                self.assertIn("__iter__", names)
+            if isinstance(node, ast.ClassDef) and node.name == "Graph":
+                names = {
+                    b.name for b in node.body if isinstance(b, ast.FunctionDef)
+                }
+                self.assertIn("__enter__", names)
+                self.assertIn("__exit__", names)
+
 
 if __name__ == "__main__":
     unittest.main()

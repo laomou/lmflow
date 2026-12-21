@@ -84,3 +84,49 @@ class TestOutputDoneEvent(unittest.TestCase):
                 with self.assertRaisesRegex(lmflow.KernelError, "later branch failed"):
                     await asyncio.wait_for(collect(left), 2)
         asyncio.run(scenario())
+
+    def test_async_events_drains_tail_packets_and_done_emitted_before_terminated(self):
+        class DelayedFinishPoller:
+            def __init__(self, inner, trigger):
+                self._inner = inner
+                self._trigger = trigger
+                self._triggered = False
+
+            def try_next(self):
+                if not self._triggered:
+                    self._triggered = True
+                    # Simulate a race where the first try_next() saw empty, and before
+                    # checking graph.state == TERMINATED the graph emitted its final
+                    # packet + DoneEvent and transitioned to TERMINATED.
+                    self._trigger()
+                    return None
+                return self._inner.try_next()
+
+            def close(self):
+                return self._inner.close()
+
+        async def scenario():
+            with lmflow.Graph.from_yaml("""
+nodes:
+  - {kernel: PassThroughKernel, input_ports: [in], output_ports: [out]}
+input_ports: [in]
+output_ports: [out]
+""") as graph:
+                events = graph.events("out")
+                graph.start()
+
+                def finish_graph():
+                    graph.input("in").send(42, ts=7)
+                    graph.close_all_inputs()
+                    graph.wait_done(timeout=2)
+                    self.assertEqual(graph.state, lmflow.GraphState.TERMINATED)
+
+                events._poller = DelayedFinishPoller(events._poller, finish_graph)
+                received = await asyncio.wait_for(collect(events), timeout=2)
+                self.assertEqual(len(received), 3)
+                self.assertIsInstance(received[0], lmflow.PacketEvent)
+                self.assertEqual(received[0].packet.as_int(), 42)
+                self.assertEqual(received[1], lmflow.TimestampBoundEvent(8))
+                self.assertEqual(received[2], lmflow.DoneEvent())
+
+        asyncio.run(scenario())

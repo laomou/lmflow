@@ -94,6 +94,7 @@ multiple in-flight data units. The default ``sync`` policy aligns all inputs; us
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import asyncio
@@ -596,6 +597,30 @@ class AsyncOutputEvents(AsyncIterator[OutputEvent]):
         if driver is not None:
             driver.wake_waiters()
 
+    def _handle_packet(self, packet: Packet) -> OutputEvent:
+        if not packet.is_empty:
+            return PacketEvent(packet)
+        if packet.timestamp == TS_DONE:
+            # The final bound belongs to this output, not to the whole graph.
+            # The queue is now drained; a nonblocking read surfaces any error
+            # already recorded without waiting for unrelated output streams.
+            try:
+                self._poller.try_next()
+            finally:
+                self._close_local()
+            if not self._graph._is_closing_or_closed():
+                try:
+                    if self._graph.state == GraphState.TERMINATED:
+                        self._graph.wait_done()
+                except RuntimeError as error:
+                    if not (
+                        self._graph._is_closing_or_closed()
+                        and str(error) == "graph is closed"
+                    ):
+                        raise
+            return DoneEvent()
+        return TimestampBoundEvent(packet.timestamp)
+
     async def __anext__(self) -> OutputEvent:
         if self._done:
             raise StopAsyncIteration
@@ -610,28 +635,7 @@ class AsyncOutputEvents(AsyncIterator[OutputEvent]):
                 self._close_local()
                 raise
             if packet is not None:
-                if not packet.is_empty:
-                    return PacketEvent(packet)
-                if packet.timestamp == TS_DONE:
-                    # The final bound belongs to this output, not to the whole graph.
-                    # The queue is now drained; a nonblocking read surfaces any error
-                    # already recorded without waiting for unrelated output streams.
-                    try:
-                        self._poller.try_next()
-                    finally:
-                        self._close_local()
-                    if not self._graph._is_closing_or_closed():
-                        try:
-                            if self._graph.state == GraphState.TERMINATED:
-                                self._graph.wait_done()
-                        except RuntimeError as error:
-                            if not (
-                                self._graph._is_closing_or_closed()
-                                and str(error) == "graph is closed"
-                            ):
-                                raise
-                    return DoneEvent()
-                return TimestampBoundEvent(packet.timestamp)
+                return self._handle_packet(packet)
             if self._graph._is_closing_or_closed():
                 self._close_local()
                 raise asyncio.CancelledError()
@@ -646,6 +650,16 @@ class AsyncOutputEvents(AsyncIterator[OutputEvent]):
                     raise asyncio.CancelledError() from None
                 raise
             if terminated:
+                # Re-poll after observing TERMINATED: packets and DoneEvent emitted
+                # between the first try_next() and state == TERMINATED happen-before
+                # termination and must still be drained instead of discarded.
+                try:
+                    packet = self._poller.try_next()
+                except BaseException:
+                    self._close_local()
+                    raise
+                if packet is not None:
+                    return self._handle_packet(packet)
                 self._close_local()
                 if not self._graph._is_closing_or_closed():
                     try:
@@ -1068,10 +1082,10 @@ class Graph:
         grace when termination before :meth:`reset` matters. :meth:`close` remains the final
         synchronous cleanup fallback.
         """
-        if timeout is not None and timeout < 0:
-            raise ValueError("timeout must be non-negative or None")
-        if cancel_grace < 0:
-            raise ValueError("cancel_grace must be non-negative")
+        if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
+            raise ValueError("timeout must be finite and non-negative, or None")
+        if not math.isfinite(cancel_grace) or cancel_grace < 0:
+            raise ValueError("cancel_grace must be finite and non-negative")
         driver = self._get_async_driver()
 
         async def cancel_and_wait(reason: str) -> None:

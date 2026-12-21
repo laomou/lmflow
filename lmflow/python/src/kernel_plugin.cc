@@ -367,6 +367,9 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
           LMFlowTypeRegistration{entry.type_id, entry.name.c_str(), entry.size, entry.align});
     }
 
+    // Clear any plugin error text recorded during registration before committing the batch
+    // so a batch failure reports lmflow_last_error() instead of a stale plugin message.
+    tls_plugin_error.clear();
     // The process-wide PluginManager already owns this DSO before publication exposes callbacks.
     const LMFlowStatus batch_status = lmflow_register_plugin_batch(
         kernel_entries.data(), kernel_entries.size(), type_entries.data(), type_entries.size());
@@ -393,7 +396,7 @@ bool HasFfmpegKernels() {
   return false;
 }
 
-const std::string& FfmpegKernelLoadError() {
+std::string FfmpegKernelLoadError() {
   std::lock_guard<std::mutex> lock(g_mutex);
   return g_ffmpeg_error;
 }

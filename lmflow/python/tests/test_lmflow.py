@@ -894,8 +894,14 @@ output_ports: [out]
     def test_run_async_rejects_negative_timeout(self):
         async def scenario():
             with graph(one_node("TDouble")) as g:
-                with self.assertRaisesRegex(ValueError, "timeout"):
-                    await g.run_async(timeout=-1.0)
+                for bad_timeout in (-1.0, float("nan"), float("inf"), float("-inf")):
+                    with self.subTest(timeout=bad_timeout):
+                        with self.assertRaisesRegex(ValueError, "timeout"):
+                            await g.run_async(timeout=bad_timeout)
+                for bad_grace in (-1.0, float("nan"), float("inf"), float("-inf")):
+                    with self.subTest(cancel_grace=bad_grace):
+                        with self.assertRaisesRegex(ValueError, "cancel_grace"):
+                            await g.run_async(cancel_grace=bad_grace)
 
         asyncio.run(scenario())
 
