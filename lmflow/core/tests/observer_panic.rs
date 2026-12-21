@@ -106,3 +106,45 @@ fn timestamp_bound_observer_panic_releases_scheduler_state() {
     assert_eq!(graph.state(), State::Initialized);
     unsafe { ManuallyDrop::drop(&mut graph) };
 }
+
+#[test]
+fn output_close_observer_must_complete_before_terminated_can_be_claimed() {
+    let mut graph = ManuallyDrop::new(graph("abort"));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    graph
+        .observe_with_timestamp_bounds("out", move |packet| {
+            assert!(packet.is_empty());
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                tx.send(()).unwrap();
+            }
+            let _ = release_rx.lock().unwrap().recv();
+            panic!("delayed bound observer boom");
+        })
+        .unwrap();
+
+    graph.start().unwrap();
+    graph.close_all_inputs();
+
+    // Pause inside the output-close observer on the ThreadPool worker and drive
+    // pump_step() on the host thread. The node must not appear closed until
+    // close_edge() returns, so Terminated/Normal must not preempt the panic.
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("timestamp-bound observer did not run on output close");
+    while graph.pump_step() {}
+    assert_ne!(
+        graph.state(),
+        State::Terminated,
+        "graph must not claim Terminated while an output-close observer is still running"
+    );
+
+    release_tx.send(()).unwrap();
+    wait_for_observer_failure(&mut graph);
+
+    graph.reset().unwrap();
+    assert_eq!(graph.state(), State::Initialized);
+    unsafe { ManuallyDrop::drop(&mut graph) };
+}

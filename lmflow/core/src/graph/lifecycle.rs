@@ -359,11 +359,14 @@ impl GraphInner {
             }
         }
         unsafe { node.ctx_slot(0) }.clear_inputs();
-        node.sched.lock().expect("scheduler lock poisoned").closed = true;
-
+        // Close every output edge (including timestamp-bound observers) before
+        // publishing `closed = true`. `all_nodes_closed()` gates `State::Terminated`
+        // and the `RunTermination::Normal` claim, so any observer error/panic during
+        // output close must happen-before the node appears closed.
         for &e in &node.outputs {
             self.close_edge(e);
         }
+        node.sched.lock().expect("scheduler lock poisoned").closed = true;
         self.notify_activity();
         CloseAdvance::Completed
     }
@@ -514,7 +517,7 @@ impl GraphInner {
                 }
             }
         }
-        if self.all_nodes_closed() {
+        if self.all_nodes_closed() && self.workers_idle() {
             self.set_state(State::Terminated);
         }
         false
@@ -782,6 +785,8 @@ impl GraphInner {
         for i in 0..self.nodes.len() {
             if self.nodes[i].is_source() {
                 self.schedule_node(i);
+            } else if self.nodes[i].close_ready.load(Ordering::Acquire) {
+                self.dispatch_close_candidate(i);
             }
         }
         Ok(())
@@ -1022,7 +1027,7 @@ impl GraphInner {
                 // (它不把“到达终态”算作推进)。此时图其实已跑完 —— 常见触发是:工作线程
                 // 在本轮 all_nodes_closed() 判定与这里之间关掉了最后一个节点。必须重判,
                 // 否则会把已完成的图误报成“卡住”(症状:未能关闭的节点列表为空 [])。
-                if self.all_nodes_closed() {
+                if self.all_nodes_closed() && self.workers_idle() {
                     break;
                 }
                 // 推不动了。这时**不能返回 Ok** —— 图并没有跑完。
@@ -1033,6 +1038,9 @@ impl GraphInner {
                 }
                 if self.activity_gen() != before || !self.workers_idle() {
                     continue;
+                }
+                if self.all_nodes_closed() {
+                    break;
                 }
                 if self.remaining(deadline).is_none() {
                     return Err(Error::Timeout);
