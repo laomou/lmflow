@@ -254,33 +254,27 @@ pub struct KernelContract<'a> {
 
 impl KernelContract<'_> {
     pub fn num_inputs(&self) -> usize {
-        self.inner.input_types.len()
+        self.inner.num_inputs()
     }
     pub fn num_outputs(&self) -> usize {
-        self.inner.output_types.len()
+        self.inner.num_outputs()
+    }
+    /// Resolve a tagged input port handle (`tag`, 0-based `index` within that tag).
+    pub fn input_id(&self, tag: &str, index: usize) -> Option<usize> {
+        self.inner.input_id(tag, index)
+    }
+    /// Resolve a tagged output port handle (`tag`, 0-based `index` within that tag).
+    pub fn output_id(&self, tag: &str, index: usize) -> Option<usize> {
+        self.inner.output_id(tag, index)
     }
     /// Declare the payload type of input port `i` (`0` = any; use
     /// `crate::packet::type_id::I64` and friends for the built-in types).
     pub fn input_type(&mut self, i: usize, type_id: u64) {
-        if let Some(t) = self.inner.input_types.get_mut(i) {
-            *t = type_id;
-        } else {
-            self.inner.record_error(format!(
-                "input port index {i} is out of range (num_inputs={})",
-                self.inner.input_types.len()
-            ));
-        }
+        self.inner.set_input_type(i, type_id);
     }
     /// Declare the payload type of output port `i`. See [`input_type`](Self::input_type).
     pub fn output_type(&mut self, i: usize, type_id: u64) {
-        if let Some(t) = self.inner.output_types.get_mut(i) {
-            *t = type_id;
-        } else {
-            self.inner.record_error(format!(
-                "output port index {i} is out of range (num_outputs={})",
-                self.inner.output_types.len()
-            ));
-        }
+        self.inner.set_output_type(i, type_id);
     }
     /// Accept any payload type on input port `i` (the default).
     pub fn input_any(&mut self, i: usize) {
@@ -292,12 +286,11 @@ impl KernelContract<'_> {
     }
     /// Declare a required side packet; if the host forgets to inject it, graph init fails.
     pub fn require_side_packet(&mut self, name: &str) {
-        if name.is_empty() {
-            self.inner
-                .record_error("required side packet name must not be empty");
-        } else {
-            self.inner.required_side_packets.push(name.to_string());
-        }
+        self.inner.require_side_packet(name);
+    }
+    /// Record a contract validation error so graph construction fails with `message`.
+    pub fn set_error(&mut self, message: &str) {
+        self.inner.record_error(message);
     }
 }
 

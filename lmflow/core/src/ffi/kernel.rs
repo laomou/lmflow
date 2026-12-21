@@ -273,11 +273,11 @@ pub unsafe extern "C" fn lmflow_register_plugin_batch(
 
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_contract_num_inputs(c: *const LMFlowContract) -> usize {
-    guard_val(0, || contract_ref(c).map_or(0, |x| x.inputs.len()))
+    guard_val(0, || contract_ref(c).map_or(0, Contract::num_inputs))
 }
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_contract_num_outputs(c: *const LMFlowContract) -> usize {
-    guard_val(0, || contract_ref(c).map_or(0, |x| x.outputs.len()))
+    guard_val(0, || contract_ref(c).map_or(0, Contract::num_outputs))
 }
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_contract_input_id(
@@ -289,8 +289,7 @@ pub unsafe extern "C" fn lmflow_contract_input_id(
         let Some(x) = contract_ref(c) else {
             return INVALID_ID;
         };
-        x.inputs
-            .id_by_tag(cstr(tag).unwrap_or(""), index)
+        x.input_id(cstr(tag).unwrap_or(""), index)
             .unwrap_or(INVALID_ID)
     })
 }
@@ -304,8 +303,7 @@ pub unsafe extern "C" fn lmflow_contract_output_id(
         let Some(x) = contract_ref(c) else {
             return INVALID_ID;
         };
-        x.outputs
-            .id_by_tag(cstr(tag).unwrap_or(""), index)
+        x.output_id(cstr(tag).unwrap_or(""), index)
             .unwrap_or(INVALID_ID)
     })
 }
@@ -318,8 +316,7 @@ pub unsafe extern "C" fn lmflow_contract_input_index(
         let Some(x) = contract_ref(c) else {
             return INVALID_ID;
         };
-        x.inputs
-            .index_by_name(cstr(name).unwrap_or(""))
+        x.input_index_by_name(cstr(name).unwrap_or(""))
             .unwrap_or(INVALID_ID)
     })
 }
@@ -332,8 +329,7 @@ pub unsafe extern "C" fn lmflow_contract_output_index(
         let Some(x) = contract_ref(c) else {
             return INVALID_ID;
         };
-        x.outputs
-            .index_by_name(cstr(name).unwrap_or(""))
+        x.output_index_by_name(cstr(name).unwrap_or(""))
             .unwrap_or(INVALID_ID)
     })
 }
@@ -352,7 +348,7 @@ pub unsafe extern "C" fn lmflow_contract_input_name(
 ) -> *const c_char {
     guard_val(c"".as_ptr(), || {
         contract_ref(c)
-            .and_then(|x| x.inputs.name(idx).map(|s| contract_arena().intern(s)))
+            .and_then(|x| x.input_name(idx).map(|s| contract_arena().intern(s)))
             .unwrap_or(c"".as_ptr())
     })
 }
@@ -363,7 +359,7 @@ pub unsafe extern "C" fn lmflow_contract_output_name(
 ) -> *const c_char {
     guard_val(c"".as_ptr(), || {
         contract_ref(c)
-            .and_then(|x| x.outputs.name(idx).map(|s| contract_arena().intern(s)))
+            .and_then(|x| x.output_name(idx).map(|s| contract_arena().intern(s)))
             .unwrap_or(c"".as_ptr())
     })
 }
@@ -372,14 +368,7 @@ pub unsafe extern "C" fn lmflow_contract_output_name(
 pub unsafe extern "C" fn lmflow_contract_input_set_any(c: *mut LMFlowContract, idx: usize) {
     guard_val((), || {
         if let Some(x) = contract_mut(c) {
-            if let Some(s) = x.input_types.get_mut(idx) {
-                *s = 0;
-            } else {
-                x.record_error(format!(
-                    "input port index {idx} is out of range (num_inputs={})",
-                    x.input_types.len()
-                ));
-            }
+            x.set_input_type(idx, 0);
         }
     });
 }
@@ -387,14 +376,7 @@ pub unsafe extern "C" fn lmflow_contract_input_set_any(c: *mut LMFlowContract, i
 pub unsafe extern "C" fn lmflow_contract_output_set_any(c: *mut LMFlowContract, idx: usize) {
     guard_val((), || {
         if let Some(x) = contract_mut(c) {
-            if let Some(s) = x.output_types.get_mut(idx) {
-                *s = 0;
-            } else {
-                x.record_error(format!(
-                    "output port index {idx} is out of range (num_outputs={})",
-                    x.output_types.len()
-                ));
-            }
+            x.set_output_type(idx, 0);
         }
     });
 }
@@ -406,14 +388,7 @@ pub unsafe extern "C" fn lmflow_contract_input_set_type(
 ) {
     guard_val((), || {
         if let Some(x) = contract_mut(c) {
-            if let Some(s) = x.input_types.get_mut(idx) {
-                *s = type_id;
-            } else {
-                x.record_error(format!(
-                    "input port index {idx} is out of range (num_inputs={})",
-                    x.input_types.len()
-                ));
-            }
+            x.set_input_type(idx, type_id);
         }
     });
 }
@@ -425,14 +400,7 @@ pub unsafe extern "C" fn lmflow_contract_output_set_type(
 ) {
     guard_val((), || {
         if let Some(x) = contract_mut(c) {
-            if let Some(s) = x.output_types.get_mut(idx) {
-                *s = type_id;
-            } else {
-                x.record_error(format!(
-                    "output port index {idx} is out of range (num_outputs={})",
-                    x.output_types.len()
-                ));
-            }
+            x.set_output_type(idx, type_id);
         }
     });
 }
@@ -444,7 +412,7 @@ pub unsafe extern "C" fn lmflow_contract_require_side_packet(
     guard_val((), || {
         if let Some(x) = contract_mut(c) {
             if let Some(name) = cstr(name).filter(|name| !name.is_empty()) {
-                x.required_side_packets.push(name.to_string());
+                x.require_side_packet(name);
             } else {
                 x.record_error("required side packet name must not be empty or invalid UTF-8");
             }
@@ -503,5 +471,44 @@ mod tests {
                 "out_a"
             );
         }
+    }
+
+    #[test]
+    fn contract_probe_read_only_accessors_work_through_shared_const_ref() {
+        let mut contract = Contract::new_probe(2, 1);
+        assert!(contract.is_probing());
+        let shared: &Contract = &contract;
+        let const_ptr = shared as *const Contract as *const LMFlowContract;
+
+        let tagged_in = unsafe {
+            assert_eq!(lmflow_contract_num_inputs(const_ptr), 2);
+            assert_eq!(lmflow_contract_num_outputs(const_ptr), 1);
+            let id = lmflow_contract_input_id(const_ptr, c"VIDEO".as_ptr(), 0);
+            assert_ne!(id, INVALID_ID);
+            assert_eq!(
+                lmflow_contract_input_id(const_ptr, c"VIDEO".as_ptr(), 0),
+                id
+            );
+            assert_eq!(
+                lmflow_contract_input_index(const_ptr, c"any".as_ptr()),
+                INVALID_ID
+            );
+            assert_eq!(
+                CStr::from_ptr(lmflow_contract_input_name(const_ptr, 0))
+                    .to_str()
+                    .unwrap(),
+                ""
+            );
+            id
+        };
+
+        let mut_ptr = &mut contract as *mut Contract as *mut LMFlowContract;
+        unsafe {
+            lmflow_contract_input_set_type(mut_ptr, tagged_in, crate::packet::type_id::BUFFER);
+            lmflow_contract_output_set_any(mut_ptr, 0);
+            lmflow_contract_require_side_packet(mut_ptr, c"calibration".as_ptr());
+        }
+        assert_eq!(contract.required_side_packets, vec!["calibration"]);
+        assert!(contract.take_error().is_none());
     }
 }

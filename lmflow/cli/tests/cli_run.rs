@@ -49,7 +49,7 @@ fn help_and_version_are_available() {
     let help = String::from_utf8(help.stdout).unwrap();
     assert!(help.contains("check-config"), "{help}");
     assert!(help.contains("run <graph.yaml>"), "{help}");
-    assert!(help.contains("kernels [--json]"), "{help}");
+    assert!(help.contains("kernels [--json] [--contracts]"), "{help}");
     assert!(help.contains("-- <key=value>..."), "{help}");
     assert!(help.contains("${key}"), "{help}");
 
@@ -86,6 +86,66 @@ fn kernels_json_is_sorted_and_lists_binary_file_kernels() {
             .find(|kernel| kernel["name"] == expected)
             .unwrap();
         assert_eq!(kernel["language"], "Rust");
+        assert!(kernel.get("contract").is_none());
+    }
+}
+
+#[test]
+fn kernels_contracts_json_and_text_report_declared_ports() {
+    for args in [
+        ["kernels", "--json", "--contracts"],
+        ["kernels", "--contracts", "--json"],
+    ] {
+        let output = lmflow().args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let value = json_stdout(&output);
+        assert_eq!(value["schema_version"], 1);
+        let kernels = value["kernels"].as_array().unwrap();
+
+        let source = kernels.iter().find(|k| k["name"] == "FileSource").unwrap();
+        assert_eq!(source["language"], "Rust");
+        assert_eq!(source["contract"]["status"], "declared");
+        assert_eq!(source["contract"]["inputs"], serde_json::json!([]));
+        assert_eq!(
+            source["contract"]["outputs"],
+            serde_json::json!([{"index": 0, "type": "I64", "type_id": 2, "optional": false, "variadic": false}])
+        );
+        assert_eq!(source["contract"]["inputs_dynamic"], false);
+        assert_eq!(source["contract"]["outputs_dynamic"], false);
+        assert_eq!(
+            source["contract"]["required_side_packets"],
+            serde_json::json!([])
+        );
+
+        let sink = kernels.iter().find(|k| k["name"] == "FileSink").unwrap();
+        assert_eq!(sink["contract"]["status"], "declared");
+        assert_eq!(
+            sink["contract"]["inputs"],
+            serde_json::json!([{"index": 0, "type": "I64", "type_id": 2, "optional": false, "variadic": false}])
+        );
+        assert_eq!(sink["contract"]["outputs"], serde_json::json!([]));
+    }
+
+    let text_out = lmflow().args(["kernels", "--contracts"]).output().unwrap();
+    assert!(text_out.status.success(), "{text_out:?}");
+    let stdout = String::from_utf8(text_out.stdout).unwrap();
+    assert!(
+        stdout.contains("FileSource") && stdout.contains("out=[0:I64]"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("FileSink") && stdout.contains("in=[0:I64]"),
+        "{stdout}"
+    );
+
+    for bad_args in [
+        vec!["kernels", "--unknown"],
+        vec!["kernels", "--json", "--json"],
+        vec!["kernels", "--contracts", "--contracts"],
+    ] {
+        let bad = lmflow().args(&bad_args).output().unwrap();
+        assert_eq!(bad.status.code(), Some(2), "{bad_args:?} -> {bad:?}");
     }
 }
 
