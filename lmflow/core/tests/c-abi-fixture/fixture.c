@@ -738,35 +738,96 @@ fail:
   return LMFLOW_ERR_KERNEL;
 }
 
+typedef struct {
+  LMFlowKernelRunner *runner;
+  int calls;
+  int reentered;
+  LMFlowStatus query_status;
+  LMFlowStatus mutate_status;
+  LMFlowStatus error_status;
+  int mutate_side_packet;
+  unsigned char bytes[4];
+} SidePacketReentryState;
+
+static void side_packet_reentry_invoke(SidePacketReentryState *state) {
+  uint32_t kind = 99;
+  const char *error = NULL;
+  ++state->calls;
+  if (state->runner != NULL) {
+    state->query_status =
+        lmflow_kernel_runner_termination(state->runner, &kind, &error);
+    if (state->mutate_side_packet) {
+      state->mutate_status = lmflow_kernel_runner_set_side_packet(
+          state->runner, "reentered", lmflow_packet_from_i64(77, 0));
+    }
+    /* Trigger an unrelated FFI error inside the callback to verify the outer
+     * rejected set_side_packet call still reports its own diagnostic. */
+    state->error_status =
+        lmflow_kernel_runner_set_options_json(state->runner, "{not-json");
+    state->reentered = 1;
+  }
+}
+
+static void side_packet_external_drop(void *payload) {
+  SidePacketReentryState *state = (SidePacketReentryState *)payload;
+  side_packet_reentry_invoke(state);
+}
+
+static void side_packet_adopted_release(void *user_data) {
+  SidePacketReentryState *state = (SidePacketReentryState *)user_data;
+  side_packet_reentry_invoke(state);
+}
+
 static LMFlowStatus rejected_side_packet_allows_reentry(
-    LMFlowKernelRunner *runner, const char *name) {
+    LMFlowKernelRunner *runner, const char *name, int adopted,
+    int mutate_side_packet, LMFlowStatus expected_status,
+    const char *expected_error, LMFlowStatus expected_error_status) {
   LMFlowPacket packet = {0};
-  ExternalDropState state = {0};
+  LMFlowBuffer buffer = {0};
+  SidePacketReentryState state = {0};
 
 #define CHECK(expr) do { if (!(expr)) { \
   fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
           lmflow_last_error()); \
   goto fail; } } while (0)
 
-  make_external_packet(&packet, &state, 1);
-  /* The packet is passed by value, so the caller's struct remains stale after
-   * ownership transfers. Do not let the release callback reenter through it. */
-  state.packet = NULL;
   state.runner = runner;
-  external_drop_state = &state;
+  state.mutate_side_packet = mutate_side_packet;
+  if (adopted) {
+    buffer.data = state.bytes;
+    buffer.ndim = 1;
+    buffer.shape[0] = 4;
+    buffer.strides[0] = 1;
+    buffer.dtype = LMFLOW_DTYPE_U8;
+    buffer.device = LMFLOW_DEVICE_CPU;
+    packet = lmflow_packet_adopt_buffer(
+        &buffer, 0, side_packet_adopted_release, &state);
+    CHECK(packet.owner != NULL);
+  } else {
+    packet.payload = &state;
+    packet.type_id = 42;
+    packet.timestamp = LMFLOW_TS_UNSET;
+    packet.owner = NULL;
+    packet.drop_fn = side_packet_external_drop;
+  }
+
+  /* The packet is passed by value, so the caller's struct remains stale after
+   * ownership transfers. */
   CHECK(lmflow_kernel_runner_set_side_packet(runner, name, packet) ==
-        LMFLOW_ERR_INVALID_ARG);
+        expected_status);
   packet = (LMFlowPacket){0};
-  CHECK(last_error_contains("side packet name is null"));
+  CHECK(last_error_contains(expected_error));
   CHECK(state.calls == 1);
-  CHECK(state.runner_reentered);
-  CHECK(state.runner_status == LMFLOW_ERR_WOULD_BLOCK);
-  external_drop_state = NULL;
+  CHECK(state.reentered);
+  CHECK(state.query_status == LMFLOW_ERR_WOULD_BLOCK);
+  if (mutate_side_packet) {
+    CHECK(state.mutate_status == LMFLOW_OK);
+  }
+  CHECK(state.error_status == expected_error_status);
 #undef CHECK
   return LMFLOW_OK;
 
 fail:
-  external_drop_state = NULL;
   return LMFLOW_ERR_KERNEL;
 }
 
@@ -774,22 +835,42 @@ LMFlowStatus lmflow_c_fixture_runner_rejected_side_packet_reentrant_test(void) {
   LMFlowKernelRunner *runner = NULL;
   const char *invalid_names[] = {NULL, "\xC3\x28"};
   size_t index;
+  int adopted;
 
 #define CHECK(expr) do { if (!(expr)) { \
   fprintf(stderr, "C fixture failed at line %d: %s: %s\n", __LINE__, #expr, \
           lmflow_last_error()); \
   goto fail; } } while (0)
 
-  external_drop_state = NULL;
   CHECK(lmflow_c_fixture_register("c-fixture-rejected-side-reentrant") ==
         LMFLOW_OK);
   runner = lmflow_kernel_runner_new("c-fixture-rejected-side-reentrant", 0, 1);
   CHECK(runner != NULL);
 
-  for (index = 0; index < sizeof(invalid_names) / sizeof(invalid_names[0]);
-       ++index) {
-    CHECK(rejected_side_packet_allows_reentry(runner, invalid_names[index]) ==
-          LMFLOW_OK);
+  for (adopted = 0; adopted <= 1; ++adopted) {
+    for (index = 0; index < sizeof(invalid_names) / sizeof(invalid_names[0]);
+         ++index) {
+      CHECK(rejected_side_packet_allows_reentry(
+                runner, invalid_names[index], adopted, 1,
+                LMFLOW_ERR_INVALID_ARG,
+                "side packet name is null or invalid UTF-8",
+                LMFLOW_ERR_INVALID_ARG) == LMFLOW_OK);
+    }
+  }
+
+  CHECK(lmflow_kernel_runner_initialize(runner) == LMFLOW_OK);
+  for (adopted = 0; adopted <= 1; ++adopted) {
+    CHECK(rejected_side_packet_allows_reentry(
+              runner, "post-init", adopted, 0, LMFLOW_ERR_STATE,
+              "side packets must be set before initialize",
+              LMFLOW_ERR_STATE) == LMFLOW_OK);
+  }
+
+  CHECK(lmflow_kernel_runner_shutdown(runner) == LMFLOW_ERR_KERNEL);
+  for (adopted = 0; adopted <= 1; ++adopted) {
+    CHECK(rejected_side_packet_allows_reentry(
+              runner, "post-shutdown", adopted, 0, LMFLOW_ERR_STATE,
+              "kernel runner is shut down", LMFLOW_ERR_STATE) == LMFLOW_OK);
   }
 
   lmflow_kernel_runner_free(runner);
@@ -797,7 +878,6 @@ LMFlowStatus lmflow_c_fixture_runner_rejected_side_packet_reentrant_test(void) {
   return LMFLOW_OK;
 
 fail:
-  external_drop_state = NULL;
   if (runner != NULL) lmflow_kernel_runner_free(runner);
   return LMFLOW_ERR_KERNEL;
 }
