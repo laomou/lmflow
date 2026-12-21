@@ -269,6 +269,8 @@ impl HostSignal {
 pub(crate) struct GraphInner {
     pub shared: Arc<GraphShared>,
     nodes: Vec<Node>,
+    /// Topological ordering of nodes over forward (non-back-edge) edges.
+    forward_topo: Vec<NodeId>,
     edges: Vec<Edge>,
     graph_inputs: Vec<EdgeId>,
     graph_outputs: Vec<EdgeId>,
@@ -493,19 +495,26 @@ struct GraphOwner {
 
 impl GraphOwner {
     fn teardown(inner: &GraphInner) {
-        let needs_shutdown = inner.cancel_if_active().is_some();
+        let active = inner.cancel_if_active();
         // Retained Input/Poller handles can outlive this owner. Permanently close the host
         // callback gate before teardown so their late activity cannot reach freed user pointers.
         inner.quiesce_host_callbacks();
-        if needs_shutdown {
-            inner.cancel_active_work(true);
-            let _ = inner.wait_done(None);
+        if let Some(started) = active {
+            inner.cancel_active_work(started);
+            if started {
+                let _ = inner.wait_done(None);
+            }
         }
         // The owner is going away even when Input/Poller handles retain GraphInner.
         // Reject and drain their operations before worker teardown; GraphInner::drop
         // remains the idempotent fallback for snapshots that outlive this owner.
         let _ = inner.close_admission_final();
         inner.shutdown_executors();
+        // If wait_done exited early (for example on an unresolvable backpressure
+        // stall), end any still-active runs before final kernel Shutdown.
+        for n in (0..inner.nodes.len()).rev() {
+            inner.end_run_after_failed_start(n);
+        }
         // Input/Poller handles may retain GraphInner after the owning handle is gone.
         // Instance teardown belongs to the owner, not to the last incidental Arc:
         // otherwise Shutdown could be deferred indefinitely by a retained handle.
@@ -600,36 +609,56 @@ impl Graph {
 
     /// 注入常量输入。必须在 `start` 之前。
     pub fn set_side_packet(&self, name: &str, pkt: Packet) -> Result<()> {
-        let replaced = {
-            let _registration = self.inner.try_registration("set_side_packet")?;
-            if self.state() != State::Initialized {
-                return Err(Error::State(
-                    "side packets must be injected before start".into(),
-                ));
-            }
-            if self.inner.side_packets_frozen.load(Ordering::Acquire)
-                || self.inner.instance_shutdown.load(Ordering::Acquire)
-            {
-                return Err(Error::State(
-                    "side packets are immutable after any kernel instance has initialized".into(),
-                ));
-            }
-            crate::packet::validate_type_id(pkt.type_id()).map_err(|error| {
-                Error::InvalidArg(format!(
-                    "side packet `{name}` carries an invalid type: {error}"
-                ))
-            })?;
-            self.inner
-                .side_packets
-                .lock()
-                .expect("side packet lock poisoned")
-                .insert(name.to_string(), pkt)
+        let (result, released) = self.set_side_packet_replacing(name, pkt);
+        // A replaced or rejected packet can run a synchronous external release callback.
+        // Drop it only after both the map and lifecycle guards are gone so the callback
+        // may safely re-enter graph APIs.
+        drop(released);
+        result
+    }
+
+    pub(crate) fn set_side_packet_replacing(
+        &self,
+        name: &str,
+        pkt: Packet,
+    ) -> (Result<()>, Option<Packet>) {
+        let _registration = match self.inner.try_registration("set_side_packet") {
+            Ok(guard) => guard,
+            Err(error) => return (Err(error), Some(pkt)),
         };
-        // A replaced packet can run a synchronous external release callback. Drop it
-        // only after both the map and lifecycle guards are gone so the callback may
-        // safely re-enter graph APIs.
-        drop(replaced);
-        Ok(())
+        if self.state() != State::Initialized {
+            return (
+                Err(Error::State(
+                    "side packets must be injected before start".into(),
+                )),
+                Some(pkt),
+            );
+        }
+        if self.inner.side_packets_frozen.load(Ordering::Acquire)
+            || self.inner.instance_shutdown.load(Ordering::Acquire)
+        {
+            return (
+                Err(Error::State(
+                    "side packets are immutable after any kernel instance has initialized".into(),
+                )),
+                Some(pkt),
+            );
+        }
+        if let Err(error) = crate::packet::validate_type_id(pkt.type_id()) {
+            return (
+                Err(Error::InvalidArg(format!(
+                    "side packet `{name}` carries an invalid type: {error}"
+                ))),
+                Some(pkt),
+            );
+        }
+        let replaced = self
+            .inner
+            .side_packets
+            .lock()
+            .expect("side packet lock poisoned")
+            .insert(name.to_string(), pkt);
+        (Ok(()), replaced)
     }
 
     pub fn input(&self, port: &str) -> Result<Input> {

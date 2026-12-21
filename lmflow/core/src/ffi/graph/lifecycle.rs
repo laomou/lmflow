@@ -135,9 +135,24 @@ pub unsafe extern "C" fn lmflow_graph_set_side_packet(
     guard(|| {
         let p = take_packet(pkt);
         let Some(n) = cstr(name) else {
-            return fail(Error::InvalidArg("side packet name is null".into()));
+            drop(p);
+            return fail(Error::InvalidArg(
+                "side packet name is null or invalid UTF-8".into(),
+            ));
         };
-        with_graph(g, |gr| to_status(gr.set_side_packet(n, p)))
+        let (result, released) = match graph_of(g) {
+            Some(gr) => gr.set_side_packet_replacing(n, p),
+            None => (
+                Err(Error::State("graph not yet initialized".into())),
+                Some(p),
+            ),
+        };
+        // Release any replaced or rejected packet after dropping the graph
+        // operation lease so external destructors may reenter graph APIs
+        // (including lmflow_graph_free) without deadlocking or clobbering
+        // the error reported by this call.
+        drop(released);
+        to_status(result)
     })
 }
 

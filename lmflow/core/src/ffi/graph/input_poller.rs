@@ -40,10 +40,14 @@ unsafe fn input_ref<'a>(i: *mut LMFlowInput) -> Option<&'a InputHandle> {
 pub unsafe extern "C" fn lmflow_input_send(i: *mut LMFlowInput, pkt: LMFlowPacket) -> i32 {
     guard(|| {
         let p = take_packet(pkt);
-        match input_ref(i) {
-            Some(h) => to_status(h.send(p)),
-            None => fail(Error::InvalidArg("input handle is null".into())),
-        }
+        let result = match input_ref(i) {
+            Some(h) => h.send(p),
+            None => {
+                drop(p);
+                Err(Error::InvalidArg("input handle is null".into()))
+            }
+        };
+        to_status(result)
     })
 }
 
@@ -51,10 +55,14 @@ pub unsafe extern "C" fn lmflow_input_send(i: *mut LMFlowInput, pkt: LMFlowPacke
 pub unsafe extern "C" fn lmflow_input_try_send(i: *mut LMFlowInput, pkt: LMFlowPacket) -> i32 {
     guard(|| {
         let p = take_packet(pkt);
-        match input_ref(i) {
-            Some(h) => to_status(h.try_send(p)),
-            None => fail(Error::InvalidArg("input handle is null".into())),
-        }
+        let result = match input_ref(i) {
+            Some(h) => h.try_send(p),
+            None => {
+                drop(p);
+                Err(Error::InvalidArg("input handle is null".into()))
+            }
+        };
+        to_status(result)
     })
 }
 
@@ -86,11 +94,25 @@ pub unsafe extern "C" fn lmflow_graph_add_packet(
     guard(|| {
         let p = take_packet(pkt);
         let Some(name) = cstr(port) else {
+            drop(p);
             return fail(Error::InvalidArg("port name is null".into()));
         };
-        with_graph(g, |gr| {
-            to_status(gr.input(name).and_then(|input| input.send(p)))
-        })
+        let input = match graph_of(g) {
+            Some(gr) => gr.input(name),
+            None => Err(Error::State("graph not yet initialized".into())),
+        };
+        // Drop the graph operation lease before sending or dropping `p`: Input
+        // owns its own Arc<GraphInner>, so an external destructor invoked on
+        // rejection or dispatch cannot deadlock on a reentrant lmflow_graph_free
+        // or clobber thread-local last_error.
+        let result = match input {
+            Ok(input) => input.send(p),
+            Err(error) => {
+                drop(p);
+                Err(error)
+            }
+        };
+        to_status(result)
     })
 }
 

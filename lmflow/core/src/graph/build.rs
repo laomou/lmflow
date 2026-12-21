@@ -249,9 +249,12 @@ impl GraphInner {
             );
         }
 
+        let forward_topo = compute_forward_topo(&nodes, &edges);
+
         Ok(Self {
             shared,
             nodes,
+            forward_topo,
             edges,
             graph_inputs,
             graph_outputs,
@@ -285,6 +288,48 @@ impl GraphInner {
             e2e_stats: super::node::E2eStats::default(),
         })
     }
+}
+
+/// Compute a deterministic topological ordering of nodes over forward edges.
+/// Back-edges are ignored because forward edges are validated acyclic by `GraphPlan`.
+fn compute_forward_topo(nodes: &[Node], edges: &[Edge]) -> Vec<super::NodeId> {
+    let n = nodes.len();
+    let mut indegree = vec![0usize; n];
+    let mut forward_adj = vec![Vec::<super::NodeId>::new(); n];
+    for (producer, node) in nodes.iter().enumerate() {
+        for &edge_id in &node.outputs {
+            for &(consumer, port) in &edges[edge_id].consumers {
+                if !nodes[consumer].input_ports[port].is_back_edge {
+                    forward_adj[producer].push(consumer);
+                    indegree[consumer] += 1;
+                }
+            }
+        }
+    }
+    let mut queue = std::collections::VecDeque::new();
+    for (id, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            queue.push_back(id);
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    while let Some(id) = queue.pop_front() {
+        order.push(id);
+        for &next in &forward_adj[id] {
+            indegree[next] -= 1;
+            if indegree[next] == 0 {
+                queue.push_back(next);
+            }
+        }
+    }
+    if order.len() < n {
+        for (id, &deg) in indegree.iter().enumerate() {
+            if deg > 0 {
+                order.push(id);
+            }
+        }
+    }
+    order
 }
 
 /// 引擎隐式的默认执行器:按 CPU 核数开线程的线程池。

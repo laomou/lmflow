@@ -661,8 +661,16 @@ impl InputPort {
         self.advance_bound(Timestamp::done());
     }
 
-    pub(super) fn bound(&self) -> Timestamp {
-        *self.bound.lock().expect("bound lock poisoned")
+    /// Snapshot the front packet timestamp or, when the queue is empty, the matching
+    /// input bound under one lock order (`queue -> bound`). Sync alignment must not
+    /// pair an older empty-queue check with a newer bound from a concurrent enqueue/close.
+    pub(super) fn front_ts_or_bound(&self) -> std::result::Result<Timestamp, Timestamp> {
+        let q = self.queue.lock().expect("queue lock poisoned");
+        if let Some(front) = q.front() {
+            Ok(front.timestamp())
+        } else {
+            Err(*self.bound.lock().expect("bound lock poisoned"))
+        }
     }
 
     pub(super) fn advance_bound(&self, to: Timestamp) {
@@ -1068,8 +1076,11 @@ impl Node {
     pub(super) fn queue_len(&self, port: usize) -> usize {
         self.input_ports[port].queue_len()
     }
-    pub(super) fn bound(&self, port: usize) -> Timestamp {
-        self.input_ports[port].bound()
+    pub(super) fn front_ts_or_bound(
+        &self,
+        port: usize,
+    ) -> std::result::Result<Timestamp, Timestamp> {
+        self.input_ports[port].front_ts_or_bound()
     }
 
     /// 把某口的时间戳边界向前推进(只增不减)。
@@ -1237,9 +1248,9 @@ impl Node {
         let mut min_packet = Timestamp::done();
         let mut min_bound = Timestamp::done();
         for i in ports {
-            match self.front_ts(i) {
-                Some(ts) => min_packet = min_packet.min(ts),
-                None => min_bound = min_bound.min(self.bound(i)),
+            match self.front_ts_or_bound(i) {
+                Ok(ts) => min_packet = min_packet.min(ts),
+                Err(bound) => min_bound = min_bound.min(bound),
             }
         }
         if min_packet == Timestamp::done() {
@@ -1335,6 +1346,55 @@ mod tests {
             "batch snapshot must lock queue before bound"
         );
         assert_eq!(snapshot, (vec![Timestamp(10)], Timestamp::pre_stream()));
+    }
+
+    #[test]
+    fn front_ts_or_bound_pairs_empty_queue_with_matching_bound() {
+        let port = InputPort::new(0, None, false);
+        port.advance_bound(Timestamp(11));
+        assert_eq!(port.front_ts_or_bound(), Err(Timestamp(11)));
+
+        port.queue
+            .lock()
+            .unwrap()
+            .push_back(Packet::from_i64(1).at(Timestamp(10)));
+        assert_eq!(port.front_ts_or_bound(), Ok(Timestamp(10)));
+    }
+
+    #[test]
+    fn front_ts_or_bound_takes_queue_before_bound() {
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let port = Arc::new(InputPort::new(0, None, false));
+        let bound_guard = port.bound.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker_port = Arc::clone(&port);
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            result_tx.send(worker_port.front_ts_or_bound()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut queue_was_held = false;
+        while Instant::now() < deadline {
+            if port.queue.try_lock().is_err() {
+                queue_was_held = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        drop(bound_guard);
+        let result = result_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+
+        assert!(
+            queue_was_held,
+            "front_ts_or_bound must lock queue before bound to prevent sync_align TOCTOU"
+        );
+        assert_eq!(result, Err(Timestamp::pre_stream()));
     }
 
     #[test]

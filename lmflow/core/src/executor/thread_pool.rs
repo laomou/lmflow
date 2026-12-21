@@ -15,6 +15,7 @@ use super::{ExecutorTarget, TaskId};
 enum Task {
     Run(TaskId),
     WakeSource(TaskId, u64),
+    AdvanceClose(TaskId),
 }
 
 struct QueuedTask {
@@ -291,6 +292,15 @@ impl ThreadPool {
 
     /// 投递一个就绪节点。关停后返回 `false`。
     pub(crate) fn submit(&self, node: TaskId) -> bool {
+        self.submit_task(Task::Run(node))
+    }
+
+    /// Queue a close-advancement check on a worker thread. Returns `false` after shutdown.
+    pub(crate) fn submit_close(&self, node: TaskId) -> bool {
+        self.submit_task(Task::AdvanceClose(node))
+    }
+
+    fn submit_task(&self, task: Task) -> bool {
         let mut queue = self
             .shared
             .queue
@@ -301,7 +311,7 @@ impl ThreadPool {
         }
         queue.ready.push_back(QueuedTask {
             enqueued_at: self.shared.stats.full().then(Instant::now),
-            task: Task::Run(node),
+            task,
         });
         self.shared.stats.enqueued();
         drop(queue);
@@ -408,7 +418,7 @@ impl ThreadPool {
             .iter()
             .filter_map(|task| match task.task {
                 Task::Run(node) => Some(node),
-                Task::WakeSource(_, _) => None,
+                Task::WakeSource(_, _) | Task::AdvanceClose(_) => None,
             })
             .collect()
     }
@@ -442,6 +452,7 @@ fn worker<T: ExecutorTarget>(shared: Arc<Shared>, target: Weak<T>) {
         match task.task {
             Task::Run(node) => target.run_task(node),
             Task::WakeSource(node, generation) => target.wake_source(node, generation),
+            Task::AdvanceClose(node) => target.advance_close(node),
         }
         shared
             .stats
@@ -459,6 +470,7 @@ mod tests {
     struct RecordingTarget {
         ran: Mutex<Vec<TaskId>>,
         woke: Mutex<Vec<(TaskId, u64)>>,
+        closed: Mutex<Vec<TaskId>>,
         completed: AtomicUsize,
     }
 
@@ -469,6 +481,10 @@ mod tests {
 
         fn wake_source(&self, task_id: TaskId, generation: u64) {
             self.woke.lock().unwrap().push((task_id, generation));
+        }
+
+        fn advance_close(&self, task_id: TaskId) {
+            self.closed.lock().unwrap().push(task_id);
         }
 
         fn task_completed(&self) {
@@ -555,6 +571,37 @@ mod tests {
         assert_eq!(*target.ran.lock().unwrap(), vec![3]);
         assert_eq!(*target.woke.lock().unwrap(), vec![(9, 4)]);
         assert_eq!(target.completed.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn submit_close_executes_on_worker() {
+        #[derive(Default)]
+        struct CloseTarget {
+            closed: Mutex<Vec<TaskId>>,
+            completed: AtomicUsize,
+        }
+        impl ExecutorTarget for CloseTarget {
+            fn run_task(&self, _id: TaskId) {}
+            fn advance_close(&self, id: TaskId) {
+                self.closed.lock().unwrap().push(id);
+            }
+            fn wake_source(&self, _id: TaskId, _generation: u64) {}
+            fn task_completed(&self) {
+                self.completed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let target = Arc::new(CloseTarget::default());
+        let pool = ThreadPool::new("close-unit", 1, vec![], 0, StatsLevel::Full);
+        pool.start_with_spawner(Arc::downgrade(&target), &mut |name, entry| {
+            std::thread::Builder::new().name(name).spawn(entry)
+        })
+        .unwrap();
+        assert!(pool.submit_close(42));
+        pool.shutdown();
+
+        assert_eq!(*target.closed.lock().unwrap(), vec![42]);
+        assert_eq!(target.completed.load(Ordering::SeqCst), 1);
     }
 
     #[test]
