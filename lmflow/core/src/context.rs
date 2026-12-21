@@ -310,33 +310,47 @@ impl Context {
         }
     }
 
-    pub fn emit(&mut self, out_idx: usize, mut pkt: Packet) -> Result<()> {
+    pub fn emit(&mut self, out_idx: usize, pkt: Packet) -> Result<()> {
+        self.emit_returning_rejected(out_idx, pkt)
+            .map_err(|(error, _)| error)
+    }
+
+    /// Stage `pkt` on `out_idx`, returning the rejected packet on error so FFI
+    /// callers can drop it after releasing their `&mut Context` borrow.
+    pub(crate) fn emit_returning_rejected(
+        &mut self,
+        out_idx: usize,
+        mut pkt: Packet,
+    ) -> std::result::Result<(), (Error, Packet)> {
         if out_idx >= self.staging.len() {
-            return Err(Error::InvalidArg(format!(
+            let error = Error::InvalidArg(format!(
                 "node `{}`: emit output port index {out_idx} out of range (of {} total)",
                 self.node_name,
                 self.staging.len()
-            )));
+            ));
+            return Err((error, pkt));
         }
         // 未设时间戳则继承当前输入时间戳(与 forward 行为一致)
         if pkt.timestamp() == Timestamp::unset() {
             pkt.set_timestamp(self.input_ts);
         }
         if !pkt.timestamp().is_allowed_in_stream() {
-            return Err(Error::InvalidArg(format!(
+            let error = Error::InvalidArg(format!(
                 "node `{}`: emit output port {out_idx} has invalid packet timestamp {}; specify a legal stream timestamp",
                 self.node_name,
                 pkt.timestamp()
-            )));
+            ));
+            return Err((error, pkt));
         }
         if let Some(bound) = self.next_bounds[out_idx] {
             if pkt.timestamp() < bound {
-                return Err(Error::InvalidArg(format!(
+                let error = Error::InvalidArg(format!(
                     "node `{}`: emit output port {out_idx} timestamp {} precedes explicit bound {}",
                     self.node_name,
                     pkt.timestamp(),
                     bound
-                )));
+                ));
+                return Err((error, pkt));
             }
         }
         self.staging[out_idx].push(pkt);

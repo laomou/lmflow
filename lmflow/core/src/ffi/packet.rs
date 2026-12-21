@@ -357,12 +357,21 @@ pub unsafe extern "C" fn lmflow_packet_metadata_key_at(
         let Some(key) = body.metadata.keys().nth(index) else {
             return std::ptr::null();
         };
+        let key = match std::ffi::CString::new(key.as_str()) {
+            Ok(key) => key,
+            Err(_) => {
+                last_error::set(&format!(
+                    "metadata key at index {index} contains an embedded NUL byte"
+                ));
+                return std::ptr::null();
+            }
+        };
         thread_local! {
             static METADATA_KEY: std::cell::RefCell<std::ffi::CString> =
                 std::cell::RefCell::new(std::ffi::CString::default());
         }
         METADATA_KEY.with(|buffer| {
-            *buffer.borrow_mut() = std::ffi::CString::new(key.as_str()).unwrap_or_default();
+            *buffer.borrow_mut() = key;
             buffer.borrow().as_ptr()
         })
     })
@@ -1103,6 +1112,31 @@ mod tests {
                 &[0x5a; 4]
             );
             lmflow_packet_drop(&mut packet);
+        }
+    }
+
+    #[test]
+    fn metadata_key_at_rejects_embedded_nul_and_preserves_valid_empty_key() {
+        let mut p = Packet::from_i64(1).at(Timestamp(1));
+        p.set_metadata("", crate::metadata::MetadataValue::I64(1));
+        p.set_metadata("bad\0key", crate::metadata::MetadataValue::I64(2));
+        let mut raw = own_packet(p);
+
+        unsafe {
+            assert_eq!(lmflow_packet_metadata_count(&raw), 2);
+            // BTreeMap orders "" before "bad\0key".
+            let empty_key = lmflow_packet_metadata_key_at(&raw, 0);
+            assert!(!empty_key.is_null());
+            assert_eq!(CStr::from_ptr(empty_key).to_str().unwrap(), "");
+
+            let bad_key = lmflow_packet_metadata_key_at(&raw, 1);
+            assert!(bad_key.is_null());
+            assert!(CStr::from_ptr(last_error::get())
+                .to_string_lossy()
+                .contains("embedded NUL"));
+
+            assert!(lmflow_packet_metadata_key_at(&raw, 2).is_null());
+            lmflow_packet_drop(&mut raw);
         }
     }
 }

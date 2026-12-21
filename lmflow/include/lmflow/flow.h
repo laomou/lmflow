@@ -150,7 +150,8 @@ bool lmflow_packet_metadata_str(const LMFlowPacket* pkt, const char* key, const 
 bool lmflow_packet_has_metadata(const LMFlowPacket* pkt, const char* key);
 bool lmflow_packet_remove_metadata(LMFlowPacket* pkt, const char* key);
 size_t lmflow_packet_metadata_count(const LMFlowPacket* pkt);
-/* 返回线程局部 UTF-8 缓冲；下次在同一线程调用本函数后失效。越界返回 NULL。 */
+/* 返回线程局部 UTF-8 缓冲；下次在同一线程调用本函数后失效。越界或 Rust 侧键含
+ * 嵌入 NUL 返回 NULL（含嵌入 NUL 时同时通过 lmflow_last_error() 报告错误）。 */
 const char* lmflow_packet_metadata_key_at(const LMFlowPacket* pkt, size_t index);
 
 /* type_id 说明:

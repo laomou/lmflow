@@ -126,6 +126,14 @@ unsafe fn ctx_mut<'a>(c: *mut LMFlowContext) -> Option<&'a mut Context> {
     }
 }
 
+unsafe fn contract_ref<'a>(c: *const LMFlowContract) -> Option<&'a Contract> {
+    if c.is_null() {
+        None
+    } else {
+        Some(&*(c as *const Contract))
+    }
+}
+
 unsafe fn contract_mut<'a>(c: *mut LMFlowContract) -> Option<&'a mut Contract> {
     if c.is_null() {
         None

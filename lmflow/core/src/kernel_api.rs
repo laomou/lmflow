@@ -393,11 +393,16 @@ unsafe extern "C" fn tramp_end_run<T: Kernel>(
     kind: u32,
     error: *const std::ffi::c_char,
 ) -> i32 {
+    if self_.is_null() || ctx.is_null() {
+        return code::KERNEL;
+    }
     let termination = if error.is_null() {
-        if kind == 0 {
-            RunTermination::Normal
-        } else {
-            RunTermination::Cancelled
+        match kind {
+            crate::ffi::TERMINATION_NORMAL => RunTermination::Normal,
+            crate::ffi::TERMINATION_ERROR => {
+                RunTermination::Error(crate::status::Error::Kernel(String::new()))
+            }
+            _ => RunTermination::Cancelled,
         }
     } else if let Ok(message) = unsafe { std::ffi::CStr::from_ptr(error) }.to_str() {
         RunTermination::Error(crate::status::Error::Kernel(message.to_string()))
@@ -450,4 +455,115 @@ pub fn register_kernel<T: Kernel + Send>(name: &str) -> Result<()> {
     // and T is 'static + Send. Graph construction rejects max_in_flight > 1 for this adapter, so
     // its &mut self callbacks are serialized.
     unsafe { crate::kernel::register_kernel(name, vt, std::ptr::null_mut(), KernelLanguage::Rust) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct EndRunRecorder {
+        seen: Vec<RunTermination>,
+    }
+
+    impl Kernel for EndRunRecorder {
+        fn process(&mut self, _ctx: &mut KernelCtx) -> Result<()> {
+            Ok(())
+        }
+        fn end_run(&mut self, _ctx: &mut KernelCtx, termination: RunTermination) -> Result<()> {
+            self.seen.push(termination);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tramp_end_run_guards_null_ctx_and_preserves_error_kind_without_message() {
+        let mut kernel = EndRunRecorder::default();
+        let config: crate::config::GraphConfig = serde_yaml::from_str("{}").unwrap();
+        let ports = Arc::new(crate::kernel::PortTable::default());
+        let mut ctx = Context::new(
+            "n".into(),
+            "EndRunRecorder".into(),
+            ports.clone(),
+            ports,
+            Arc::new(crate::context::Options::new(serde_yaml::Value::Null)),
+            Arc::new(std::collections::BTreeMap::new()),
+            Arc::new(crate::runtime::GraphShared::new(config)),
+        );
+        let invalid_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+
+        unsafe {
+            // Null ctx with invalid UTF-8 must not dereference ctx.
+            assert_eq!(
+                tramp_end_run::<EndRunRecorder>(
+                    (&mut kernel as *mut EndRunRecorder).cast(),
+                    std::ptr::null_mut(),
+                    crate::ffi::TERMINATION_ERROR,
+                    invalid_utf8.as_ptr().cast(),
+                ),
+                code::KERNEL
+            );
+            // Null self_ must also fail cleanly.
+            assert_eq!(
+                tramp_end_run::<EndRunRecorder>(
+                    std::ptr::null_mut(),
+                    (&mut ctx as *mut Context).cast(),
+                    crate::ffi::TERMINATION_ERROR,
+                    invalid_utf8.as_ptr().cast(),
+                ),
+                code::KERNEL
+            );
+            // TERMINATION_ERROR with null error text must not downgrade to Cancelled.
+            assert_eq!(
+                tramp_end_run::<EndRunRecorder>(
+                    (&mut kernel as *mut EndRunRecorder).cast(),
+                    (&mut ctx as *mut Context).cast(),
+                    crate::ffi::TERMINATION_ERROR,
+                    std::ptr::null(),
+                ),
+                code::OK
+            );
+            assert_eq!(
+                tramp_end_run::<EndRunRecorder>(
+                    (&mut kernel as *mut EndRunRecorder).cast(),
+                    (&mut ctx as *mut Context).cast(),
+                    crate::ffi::TERMINATION_CANCELLED,
+                    std::ptr::null(),
+                ),
+                code::OK
+            );
+            assert_eq!(
+                tramp_end_run::<EndRunRecorder>(
+                    (&mut kernel as *mut EndRunRecorder).cast(),
+                    (&mut ctx as *mut Context).cast(),
+                    crate::ffi::TERMINATION_NORMAL,
+                    std::ptr::null(),
+                ),
+                code::OK
+            );
+            assert_eq!(
+                tramp_end_run::<EndRunRecorder>(
+                    (&mut kernel as *mut EndRunRecorder).cast(),
+                    (&mut ctx as *mut Context).cast(),
+                    crate::ffi::TERMINATION_ERROR,
+                    invalid_utf8.as_ptr().cast(),
+                ),
+                code::KERNEL
+            );
+        }
+
+        assert_eq!(
+            kernel.seen,
+            vec![
+                RunTermination::Error(crate::status::Error::Kernel(String::new())),
+                RunTermination::Cancelled,
+                RunTermination::Normal,
+            ]
+        );
+        assert!(ctx
+            .error_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("invalid UTF-8")));
+    }
 }

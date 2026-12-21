@@ -40,7 +40,7 @@ pub(super) fn set_current_thread_rt_priority(prio: i32) {
 #[cfg(miri)]
 pub(super) fn set_current_thread_rt_priority(_prio: i32) {}
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
 pub(super) fn set_current_thread_rt_priority(prio: i32) {
     extern "C" {
         fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
@@ -57,12 +57,15 @@ pub(super) fn set_current_thread_rt_priority(prio: i32) {
     }
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios"
-)))]
+#[cfg(all(
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )),
+    not(miri)
+))]
 pub(super) fn set_current_thread_rt_priority(_prio: i32) {}
 
 #[cfg(test)]
