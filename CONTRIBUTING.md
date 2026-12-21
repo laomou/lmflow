@@ -135,6 +135,8 @@ python -m http.server -d site 8000
 
 ## Architectural & ABI Guardrails
 
+For changes affecting module boundaries, Runtime behavior, public interfaces, plugin loading, Flow, or deployment contracts, also follow the [Architecture Conformance Checklist](docs/architecture/conformance-checklist.md). It links the authoritative ADRs, implementation paths, and representative tests, and distinguishes mandatory gates from context-dependent review prompts.
+
 Please check these invariants before opening a PR:
 
 - **Pure-Rust core stays zero-C++:** `lmflow/core` must remain publishable on crates.io without compiling C++ or pulling `lmflow/include` / `lmflow/cpp` into the crate. Keep `cargo publish --dry-run` green.
