@@ -52,21 +52,25 @@ version = ">=3.18"
 
 [tool.scikit-build.cmake.define]
 LMFLOW_BUILD_PYTHON = "ON"                   # 让根 CMake 编 + 装 _lmflow 扩展
+LMFLOW_BUILD_TESTS = "OFF"                   # wheel 构建不编 C++ 嵌入测试(manylinux 无 libpython);CI 显式传 ON
 
 # Linux/macOS wheels ship optional audio/video plugins. They are compiled against
 # FFmpeg 7.x headers but load compatible FFmpeg 7.x shared libraries from the
 # host at import time. Missing/incompatible FFmpeg leaves the base wheel usable.
 # Windows wheels remain FFmpeg-free until a Windows runtime loader is added.
 # A matching override replaces the whole cmake.define table, so each platform
-# override repeats LMFLOW_BUILD_PYTHON as well as setting the FFmpeg options.
+# override repeats LMFLOW_BUILD_PYTHON and LMFLOW_BUILD_TESTS as well as setting
+# the FFmpeg options.
 [[tool.scikit-build.overrides]]
 if.platform-system = "^linux$"
 cmake.define.LMFLOW_BUILD_PYTHON = "ON"
+cmake.define.LMFLOW_BUILD_TESTS = "OFF"
 cmake.define.LMFLOW_BUILD_FFMPEG_PLUGINS = "ON"
 
 [[tool.scikit-build.overrides]]
 if.platform-system = "^darwin$"
 cmake.define.LMFLOW_BUILD_PYTHON = "ON"
+cmake.define.LMFLOW_BUILD_TESTS = "OFF"
 cmake.define.LMFLOW_BUILD_FFMPEG_PLUGINS = "ON"
 
 # ---- 构建 wheel 的矩阵(cibuildwheel,见 .github/workflows/release.yml)----
