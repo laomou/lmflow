@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">LMFlow CameraX Vision</string>
+    <string name="hud_initializing">Initializing LMFlow native graph...</string>
+    <string name="camera_permission_denied">Camera permission denied. Grant CAMERA access in Settings to start the LMFlow pipeline.</string>
+    <string name="camera_bind_error">CameraX bind failed: %1$s</string>
+    <string name="overlay_on">Overlay: ON</string>
+    <string name="overlay_off">Overlay: OFF</string>
+    <string name="flip_camera">Flip Cam</string>
+    <string name="reset_graph">Graph Reset</string>
+    <string name="graph_reset_ok">LMFlow graph reset (kernels preserved)</string>
+    <string name="graph_reset_failed">LMFlow graph reset failed (see logcat)</string>
+</resources>

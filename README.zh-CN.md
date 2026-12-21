@@ -280,7 +280,7 @@ cmake --install build --prefix /opt/lmflow
 - `LMFLOW_BUILD_PYTHON=ON`：构建 Python 扩展（要求 `LMFLOW_BUILD_SHARED_LIBS=ON`）。
 - `LMFLOW_BUILD_FFMPEG_PLUGINS=ON`（默认 `OFF`）：构建全部 11 个音视频运行时插件（CLI 构建需 FFmpeg 5.1+ 开发库，运行需与 `FFMPEG-ABI.txt` 主版本一致；Python 面向 FFmpeg 7.x 头文件编译并在运行时加载宿主 FFmpeg 7.x）。
 - 导出 CMake 目标：`lmflow::kernels`（core + 静态官方算子）、`lmflow::lmflow`（仅 core）、`lmflow::core` / `lmflow::core_static`、`lmflow::plugin` + `lmflow_add_plugin()`（独立仓库 Plugin ABI v3 辅助函数）、`lmflow::cli` 及可选 `lmflow::opencv`。
-- 移动端示例（静态链接 + `lmflow::InstallPlatformLogSink()`）：[`lmflow/examples/android/hello_world`](lmflow/examples/android/hello_world)（JNI）、[`lmflow/examples/ios/hello_world`](lmflow/examples/ios/hello_world)（Swift）、[`lmflow/examples/harmonyos/hello_world`](lmflow/examples/harmonyos/hello_world)（NAPI）。
+- 移动端示例（静态链接 + `lmflow::InstallPlatformLogSink()`）：[`lmflow/examples/android/camerax_vision`](lmflow/examples/android/camerax_vision)（Android CameraX 零拷贝实时视觉示例）、[`lmflow/examples/android/hello_world`](lmflow/examples/android/hello_world)（极简 JNI）、[`lmflow/examples/ios/hello_world`](lmflow/examples/ios/hello_world)（Swift）、[`lmflow/examples/harmonyos/hello_world`](lmflow/examples/harmonyos/hello_world)（NAPI）。
 
 </details>
 
