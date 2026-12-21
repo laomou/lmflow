@@ -1,0 +1,45 @@
+name: Plugin or Feature Proposal
+description: Propose a new out-of-tree kernel plugin or an additive core, CLI, SDK, or Python enhancement.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Note: Core ABI v6 and Plugin ABI v3 are frozen for the `0.5.x` line (additive-only). Heavy domain/ML runtimes (e.g. ONNX Runtime, Whisper, NCNN, RTSP) should live as out-of-tree Plugin ABI v3 libraries rather than core repo dependencies. See `ROADMAP.md` and `docs/kernel-plugins.md`.
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Target layer
+      options:
+        - Out-of-tree kernel plugin (Plugin ABI v3)
+        - CLI / tooling / diagnostics
+        - Python bindings / asyncio UX
+        - C++ SDK / headers (additive)
+        - Rust core (additive)
+        - Docs / examples / benchmarks
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case & motivation
+      description: What real workflow or pipeline problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design / YAML / contract
+      description: Sketch the proposed kernel contract (inputs, outputs, options, side packets) or CLI/API surface.
+    validations:
+      required: true
+  - type: dropdown
+    id: abi_impact
+    attributes:
+      label: Expected Core ABI v6 / Plugin ABI v3 impact
+      options:
+        - None (out-of-tree plugin, CLI, Python, or docs only)
+        - Strictly additive (backwards-compatible)
+        - Potentially breaking (requires next major/minor ABI cycle)
+    validations:
+      required: true

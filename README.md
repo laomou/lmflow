@@ -425,3 +425,7 @@ cp -R lmflow/core/target/doc/. site/rust/ && rm -f site/rust/.lock
 python -m pdoc lmflow -o site/python                # needs `pip install .` first
 python -m http.server -d site 8000
 ```
+
+## Contributing
+
+Contributions are welcome — especially out-of-tree kernel plugins (Plugin ABI v3) and Tier 2 platform/backend improvements. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for local build/test commands and ABI guardrails, and [`docs/support-tiers.md`](docs/support-tiers.md) for the Tier 1 / Tier 2 platform and backend support matrix.

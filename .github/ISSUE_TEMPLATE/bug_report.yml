@@ -1,0 +1,50 @@
+name: Bug Report
+description: Report a defect in the LMFlow core engine, C/C++ SDK, CLI, Python bindings, or adapters.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please include a minimal reproduction and distinguish observed runtime failures from static code observations.
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected surface
+      options:
+        - Rust core (lmflow crate)
+        - C ABI / C++ SDK (flow.h / flow.hpp / plugin.h)
+        - CLI (lmflow)
+        - Python bindings (pylmflow)
+        - Bundled base/image kernels
+        - FFmpeg media plugins
+        - OpenCV / Vulkan / OpenCL adapter
+        - Build / CI / Packaging
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Version & environment
+      description: Version or commit SHA, OS/arch, compiler/Rust/Python version, and optional backend version (e.g. FFmpeg/OpenCV/Vulkan).
+      placeholder: "v0.5.0 / commit abc1234, Ubuntu 24.04 x86_64, Rust 1.x, Python 3.11"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Minimal YAML graph, code snippet, or exact CLI command that reproduces the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: What you expected to happen and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Logs / CLI JSON / DOT diagnostics (optional)
+      description: Attach error output, `lmflow check-config --json`, or diagnostic DOT if relevant.
