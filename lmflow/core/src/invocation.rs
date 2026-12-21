@@ -147,13 +147,27 @@ fn check_outputs(ctx: &Context, types: &[u64]) -> Result<()> {
 /// callback failure takes precedence over invalid output and drops partial work.
 /// The raw status remains available to track a successful Initialize's EndRun/Shutdown obligation.
 pub(crate) fn finish(ctx: &mut Context, types: &[u64], status: i32) -> Result<()> {
+    let mut discarded = Vec::new();
+    let result = finish_deferring_discarded(ctx, types, status, &mut discarded);
+    drop(discarded);
+    result
+}
+
+/// Same validation as [`finish`], but moves discarded staged outputs into `discarded` so callers
+/// such as the C ABI KernelRunner can drop them after releasing their mutable borrow.
+pub(crate) fn finish_deferring_discarded(
+    ctx: &mut Context,
+    types: &[u64],
+    status: i32,
+    discarded: &mut Vec<crate::packet::Packet>,
+) -> Result<()> {
     let result = if status != 0 {
         Err(ctx.take_error(status))
     } else {
         check_outputs(ctx, types)
     };
     if result.is_err() {
-        ctx.discard_staging();
+        ctx.take_staging(discarded);
     }
     result
 }

@@ -109,16 +109,20 @@ pub unsafe extern "C" fn lmflow_kernel_runner_process(
     timestamp: i64,
 ) -> i32 {
     guard(|| {
-        let Some(handle) = runner_ref(p) else {
-            return fail(Error::InvalidArg("kernel runner handle is null".into()));
+        let (result, released) = match runner_ref(p) {
+            Some(handle) => handle
+                .runner
+                .process_pending_deferring_releases(crate::timestamp::Timestamp(timestamp)),
+            None => (
+                Err(Error::InvalidArg("kernel runner handle is null".into())),
+                Vec::new(),
+            ),
         };
-        match handle
-            .runner
-            .process_pending(crate::timestamp::Timestamp(timestamp))
-        {
-            Ok(_) => code::OK,
-            Err(error) => fail(error),
-        }
+        // Every consumed input and any discarded staged output has been removed from the runner.
+        // Native release callbacks may now safely reenter this handle, including on validation,
+        // implicit lifecycle, Process, and output-contract failure paths.
+        drop(released);
+        to_status(result)
     })
 }
 
@@ -150,20 +154,30 @@ pub unsafe extern "C" fn lmflow_kernel_runner_try_next(
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_kernel_runner_initialize(p: *mut LMFlowKernelRunner) -> i32 {
     guard(|| {
-        let Some(handle) = runner_ref(p) else {
-            return fail(Error::InvalidArg("kernel runner handle is null".into()));
+        let (result, released) = match runner_ref(p) {
+            Some(handle) => handle.runner.initialize_deferring_releases(),
+            None => (
+                Err(Error::InvalidArg("kernel runner handle is null".into())),
+                Vec::new(),
+            ),
         };
-        to_status(handle.runner.initialize())
+        drop(released);
+        to_status(result)
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_kernel_runner_begin_run(p: *mut LMFlowKernelRunner) -> i32 {
     guard(|| {
-        let Some(handle) = runner_ref(p) else {
-            return fail(Error::InvalidArg("kernel runner handle is null".into()));
+        let (result, released) = match runner_ref(p) {
+            Some(handle) => handle.runner.begin_run_deferring_releases(),
+            None => (
+                Err(Error::InvalidArg("kernel runner handle is null".into())),
+                Vec::new(),
+            ),
         };
-        to_status(handle.runner.begin_run())
+        drop(released);
+        to_status(result)
     })
 }
 
@@ -174,9 +188,9 @@ pub unsafe extern "C" fn lmflow_kernel_runner_end_run(
     error: *const c_char,
 ) -> i32 {
     guard(|| {
-        let Some(handle) = runner_ref(p) else {
+        if p.is_null() {
             return fail(Error::InvalidArg("kernel runner handle is null".into()));
-        };
+        }
         let termination = match kind {
             super::TERMINATION_NORMAL => crate::lifecycle::RunTermination::Normal,
             super::TERMINATION_CANCELLED => crate::lifecycle::RunTermination::Cancelled,
@@ -194,23 +208,34 @@ pub unsafe extern "C" fn lmflow_kernel_runner_end_run(
                 )))
             }
         };
-        to_status(handle.runner.end_run(termination))
+        let (result, released) = match runner_ref(p) {
+            Some(handle) => handle.runner.end_run_deferring_releases(termination),
+            None => (
+                Err(Error::InvalidArg("kernel runner handle is null".into())),
+                Vec::new(),
+            ),
+        };
+        drop(released);
+        to_status(result)
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_kernel_runner_shutdown(p: *mut LMFlowKernelRunner) -> i32 {
     guard(|| {
-        let Some(handle) = runner_ref(p) else {
-            return fail(Error::InvalidArg("kernel runner handle is null".into()));
+        let (result, released) = match runner_ref(p) {
+            Some(handle) => handle.runner.shutdown_deferring_releases(),
+            None => (
+                Err(Error::InvalidArg("kernel runner handle is null".into())),
+                Vec::new(),
+            ),
         };
-        handle.runner.shutdown().map_or(code::OK, |report| {
-            if report.is_empty() {
-                code::OK
-            } else {
-                fail(report.first_error().unwrap().clone())
-            }
-        })
+        drop(released);
+        match result {
+            Ok(report) if report.is_empty() => code::OK,
+            Ok(report) => fail(report.first_error().unwrap().clone()),
+            Err(error) => fail(error),
+        }
     })
 }
 
@@ -480,5 +505,327 @@ mod tests {
         }
 
         unsafe { lmflow_kernel_runner_free(runner) };
+    }
+
+    #[derive(Default)]
+    struct ProcessReleaseProbe;
+
+    impl Kernel for ProcessReleaseProbe {
+        fn get_contract(c: &mut crate::KernelContract) {
+            c.input_any(0);
+            if c.num_outputs() > 0 {
+                c.output_type(0, crate::packet::type_id::STR);
+            }
+        }
+
+        fn initialize(&mut self, cc: &mut KernelCtx) -> Result<()> {
+            if cc.option_bool("fail_init", false) {
+                return Err(cc.fail("process release probe init failed"));
+            }
+            Ok(())
+        }
+
+        fn process(&mut self, cc: &mut KernelCtx) -> Result<()> {
+            if cc.option_bool("take_and_emit", false) {
+                let taken = cc.take_input(0);
+                cc.emit(0, taken)?;
+            }
+            if cc.option_bool("fail_process", false) {
+                return Err(cc.fail("process release probe failed"));
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct ProcessReleaseStrictInputProbe;
+
+    impl Kernel for ProcessReleaseStrictInputProbe {
+        fn get_contract(c: &mut crate::KernelContract) {
+            c.input_type(0, crate::packet::type_id::STR);
+        }
+
+        fn process(&mut self, _cc: &mut KernelCtx) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct ProcessReleaseReqSideProbe;
+
+    impl Kernel for ProcessReleaseReqSideProbe {
+        fn get_contract(c: &mut crate::KernelContract) {
+            c.input_any(0);
+            c.require_side_packet("required-side");
+        }
+
+        fn process(&mut self, _cc: &mut KernelCtx) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn ensure_process_release_probes() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            register_kernel::<ProcessReleaseProbe>("ProcessReleaseProbe").unwrap();
+            register_kernel::<ProcessReleaseStrictInputProbe>("ProcessReleaseStrictInputProbe")
+                .unwrap();
+            register_kernel::<ProcessReleaseReqSideProbe>("ProcessReleaseReqSideProbe").unwrap();
+        });
+    }
+
+    #[test]
+    fn process_and_lifecycle_release_callbacks_may_reenter_same_runner() {
+        use std::ffi::{c_void, CStr};
+
+        ensure_process_release_probes();
+
+        struct ReentryProbe {
+            runner: *mut LMFlowKernelRunner,
+            calls: usize,
+            reentered: bool,
+            query_status: i32,
+            stage_status: i32,
+            error_status: i32,
+        }
+
+        unsafe extern "C" fn on_release(ptr: *mut c_void) {
+            let probe = &mut *(ptr as *mut ReentryProbe);
+            probe.calls += 1;
+            let mut kind = u32::MAX;
+            let mut error = std::ptr::null();
+            probe.query_status =
+                lmflow_kernel_runner_termination(probe.runner, &mut kind, &mut error);
+            probe.stage_status =
+                lmflow_kernel_runner_add_input(probe.runner, 0, lmflow_packet_from_i64(9, 0));
+            // Trigger an unrelated FFI error inside the callback to verify failing outer calls
+            // still report their own diagnostic in last_error.
+            probe.error_status =
+                lmflow_kernel_runner_set_options_json(probe.runner, c"{not-json".as_ptr());
+            probe.reentered = true;
+        }
+
+        unsafe fn make_packet(
+            probe: *mut ReentryProbe,
+            bytes: &mut [u8; 4],
+            adopted: bool,
+            type_id: u64,
+            timestamp: i64,
+        ) -> LMFlowPacket {
+            let ptr = probe.cast::<c_void>();
+            if adopted {
+                let mut buffer = LMFlowBuffer {
+                    data: bytes.as_mut_ptr().cast(),
+                    ndim: 1,
+                    dtype: 0, // U8
+                    device: DEVICE_CPU,
+                    ..LMFlowBuffer::default()
+                };
+                buffer.shape[0] = 4;
+                buffer.strides[0] = 1;
+                let packet = lmflow_packet_adopt_buffer(&buffer, timestamp, Some(on_release), ptr);
+                assert!(!packet.owner.is_null());
+                packet
+            } else {
+                LMFlowPacket {
+                    payload: ptr,
+                    type_id,
+                    timestamp,
+                    owner: std::ptr::null_mut(),
+                    drop_fn: Some(on_release),
+                }
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            CallTimestamp,
+            PacketTimestamp,
+            UnregisteredForeignType,
+            ReservedForeignType,
+            InputContract,
+            MissingSidePacket,
+            InitFailure,
+            Success,
+            ProcessFailure,
+            TakeEmitProcessFailure,
+            TakeEmitOutputContract,
+            EndRun,
+            Shutdown,
+        }
+
+        let cases = [
+            Case::CallTimestamp,
+            Case::PacketTimestamp,
+            Case::UnregisteredForeignType,
+            Case::ReservedForeignType,
+            Case::InputContract,
+            Case::MissingSidePacket,
+            Case::InitFailure,
+            Case::Success,
+            Case::ProcessFailure,
+            Case::TakeEmitProcessFailure,
+            Case::TakeEmitOutputContract,
+            Case::EndRun,
+            Case::Shutdown,
+        ];
+
+        for adopted in [false, true] {
+            for case in cases {
+                if adopted
+                    && matches!(
+                        case,
+                        Case::UnregisteredForeignType | Case::ReservedForeignType
+                    )
+                {
+                    continue;
+                }
+
+                let (kernel, outputs, options): (&CStr, usize, Option<&CStr>) = match case {
+                    Case::InputContract => (c"ProcessReleaseStrictInputProbe", 0, None),
+                    Case::MissingSidePacket => (c"ProcessReleaseReqSideProbe", 0, None),
+                    Case::InitFailure => (c"ProcessReleaseProbe", 0, Some(c"{\"fail_init\":true}")),
+                    Case::ProcessFailure => {
+                        (c"ProcessReleaseProbe", 0, Some(c"{\"fail_process\":true}"))
+                    }
+                    Case::TakeEmitProcessFailure => (
+                        c"ProcessReleaseProbe",
+                        1,
+                        Some(c"{\"take_and_emit\":true,\"fail_process\":true}"),
+                    ),
+                    Case::TakeEmitOutputContract => {
+                        (c"ProcessReleaseProbe", 1, Some(c"{\"take_and_emit\":true}"))
+                    }
+                    _ => (c"ProcessReleaseProbe", 0, None),
+                };
+
+                let runner = unsafe { lmflow_kernel_runner_new(kernel.as_ptr(), 1, outputs) };
+                assert!(!runner.is_null());
+                if let Some(json) = options {
+                    assert_eq!(
+                        unsafe { lmflow_kernel_runner_set_options_json(runner, json.as_ptr()) },
+                        code::OK
+                    );
+                }
+
+                let mut bytes = [1u8, 2, 3, 4];
+                let probe_ptr = Box::into_raw(Box::new(ReentryProbe {
+                    runner,
+                    calls: 0,
+                    reentered: false,
+                    query_status: code::INVALID_ARG,
+                    stage_status: code::INVALID_ARG,
+                    error_status: code::OK,
+                }));
+
+                let type_id = match case {
+                    Case::UnregisteredForeignType => 42,
+                    Case::ReservedForeignType => 8,
+                    _ => crate::packet::type_id::I64,
+                };
+                let packet_ts = match case {
+                    Case::PacketTimestamp => crate::timestamp::Timestamp::unstarted().0,
+                    _ => 0,
+                };
+                let call_ts = match case {
+                    Case::CallTimestamp => crate::timestamp::Timestamp::unset().0,
+                    _ => 0,
+                };
+
+                let packet =
+                    unsafe { make_packet(probe_ptr, &mut bytes, adopted, type_id, packet_ts) };
+                assert_eq!(
+                    unsafe { lmflow_kernel_runner_add_input(runner, 0, packet) },
+                    code::OK
+                );
+
+                let status = match case {
+                    Case::EndRun => unsafe {
+                        lmflow_kernel_runner_end_run(runner, TERMINATION_NORMAL, std::ptr::null())
+                    },
+                    Case::Shutdown => unsafe { lmflow_kernel_runner_shutdown(runner) },
+                    _ => unsafe { lmflow_kernel_runner_process(runner, call_ts) },
+                };
+
+                let (expected_status, expected_err, expected_query, expected_stage) = match case {
+                    Case::CallTimestamp => (
+                        code::INVALID_ARG,
+                        Some("process timestamp"),
+                        code::WOULD_BLOCK,
+                        code::OK,
+                    ),
+                    Case::PacketTimestamp => (
+                        code::INVALID_ARG,
+                        Some("input port 0 timestamp"),
+                        code::WOULD_BLOCK,
+                        code::OK,
+                    ),
+                    Case::UnregisteredForeignType | Case::ReservedForeignType => (
+                        code::INVALID_ARG,
+                        Some("invalid type"),
+                        code::WOULD_BLOCK,
+                        code::OK,
+                    ),
+                    Case::InputContract => (
+                        code::INVALID_ARG,
+                        Some("type mismatch"),
+                        code::WOULD_BLOCK,
+                        code::OK,
+                    ),
+                    Case::MissingSidePacket => (
+                        code::INVALID_ARG,
+                        Some("missing required side packet"),
+                        code::WOULD_BLOCK,
+                        code::OK,
+                    ),
+                    Case::InitFailure => (
+                        code::KERNEL,
+                        Some("process release probe init failed"),
+                        code::WOULD_BLOCK,
+                        code::STATE,
+                    ),
+                    Case::Success => (code::OK, None, code::WOULD_BLOCK, code::OK),
+                    Case::ProcessFailure | Case::TakeEmitProcessFailure => (
+                        code::KERNEL,
+                        Some("process release probe failed"),
+                        code::WOULD_BLOCK,
+                        code::OK,
+                    ),
+                    Case::TakeEmitOutputContract => (
+                        code::KERNEL,
+                        Some("output port"),
+                        code::WOULD_BLOCK,
+                        code::OK,
+                    ),
+                    Case::EndRun => (code::OK, None, code::OK, code::OK),
+                    Case::Shutdown => (code::OK, None, code::WOULD_BLOCK, code::STATE),
+                };
+
+                assert_eq!(status, expected_status);
+                if let Some(needle) = expected_err {
+                    let error = unsafe { CStr::from_ptr(last_error::get()) }.to_string_lossy();
+                    assert!(error.contains(needle), "expected '{needle}' in '{error}'");
+                }
+
+                let probe = unsafe { Box::from_raw(probe_ptr) };
+                assert_eq!(probe.calls, 1);
+                assert!(probe.reentered);
+                assert_eq!(probe.query_status, expected_query);
+                assert_eq!(probe.stage_status, expected_stage);
+                assert_ne!(probe.error_status, code::OK);
+
+                if expected_stage == code::OK {
+                    // Verify the packet staged during callback reentry survived in pending_inputs.
+                    assert_eq!(
+                        unsafe {
+                            lmflow_kernel_runner_add_input(runner, 0, lmflow_packet_from_i64(11, 0))
+                        },
+                        code::STATE
+                    );
+                }
+
+                unsafe { lmflow_kernel_runner_free(runner) };
+            }
+        }
     }
 }

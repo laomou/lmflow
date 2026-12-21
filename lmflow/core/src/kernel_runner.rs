@@ -155,6 +155,18 @@ impl KernelRunner {
     /// A failed Initialize is still an attempted Initialize and therefore owes one Shutdown.
     /// Missing required side packets fail before the attempt and owe no Shutdown.
     pub fn initialize(&mut self) -> Result<()> {
+        let (result, released) = self.initialize_deferring_releases();
+        drop(released);
+        result
+    }
+
+    pub(crate) fn initialize_deferring_releases(&mut self) -> (Result<()>, Vec<Packet>) {
+        let mut released = Vec::new();
+        let result = self.initialize_into(&mut released);
+        (result, released)
+    }
+
+    fn initialize_into(&mut self, released: &mut Vec<Packet>) -> Result<()> {
         if let Some(error) = &self.lifecycle_error {
             return Err(error.clone());
         }
@@ -180,12 +192,15 @@ impl KernelRunner {
             self.kernel
                 .initialize(&mut self.context as *mut _ as *mut c_void)
         };
-        if let Err(error) =
-            crate::invocation::finish(&mut self.context, &self.contract.output_types, status)
-        {
+        if let Err(error) = crate::invocation::finish_deferring_discarded(
+            &mut self.context,
+            &self.contract.output_types,
+            status,
+            released,
+        ) {
             self.lifecycle_error = Some(error.clone());
-            self.pending_inputs.fill(None);
-            let _ = self.shutdown();
+            self.take_pending_inputs(released);
+            let _ = self.shutdown_into(released);
             return Err(error);
         }
         self.initialized = true;
@@ -195,7 +210,19 @@ impl KernelRunner {
 
     /// Begin one run. Repeated calls while the run is active are idempotent.
     pub fn begin_run(&mut self) -> Result<()> {
-        self.initialize()?;
+        let (result, released) = self.begin_run_deferring_releases();
+        drop(released);
+        result
+    }
+
+    pub(crate) fn begin_run_deferring_releases(&mut self) -> (Result<()>, Vec<Packet>) {
+        let mut released = Vec::new();
+        let result = self.begin_run_into(&mut released);
+        (result, released)
+    }
+
+    fn begin_run_into(&mut self, released: &mut Vec<Packet>) -> Result<()> {
+        self.initialize_into(released)?;
         if let Some(error) = &self.lifecycle_error {
             return Err(error.clone());
         }
@@ -213,15 +240,18 @@ impl KernelRunner {
             self.kernel
                 .begin_run(&mut self.context as *mut _ as *mut c_void)
         };
-        if let Err(error) =
-            crate::invocation::finish(&mut self.context, &self.contract.output_types, status)
-        {
+        if let Err(error) = crate::invocation::finish_deferring_discarded(
+            &mut self.context,
+            &self.contract.output_types,
+            status,
+            released,
+        ) {
             self.context
                 .shared
                 .claim_termination(RunTermination::Error(error.clone()));
             self.lifecycle_error = Some(error.clone());
-            let _ = self.end_run(RunTermination::Error(error.clone()));
-            let _ = self.shutdown();
+            let _ = self.end_run_into(RunTermination::Error(error.clone()), released);
+            let _ = self.shutdown_into(released);
             return Err(error);
         }
         self.enqueue_staging();
@@ -235,15 +265,37 @@ impl KernelRunner {
     /// in-stream timestamps. Validation failures release the supplied inputs without calling the
     /// kernel's Process callback.
     pub fn process(&mut self, inputs: Vec<Option<Packet>>, timestamp: Timestamp) -> Result<()> {
-        if inputs.len() != self.context.inputs.len() {
+        let mut released = Vec::new();
+        let result = self.process_deferring_releases(inputs, timestamp, &mut released);
+        drop(released);
+        result
+    }
+
+    /// Process inputs while returning ownership of every released input and discarded staged output
+    /// to the caller. The C ABI keeps those packets alive until its mutable runner borrow has ended,
+    /// so native release callbacks may reenter the same runner handle.
+    fn process_deferring_releases(
+        &mut self,
+        inputs: Vec<Option<Packet>>,
+        timestamp: Timestamp,
+        released: &mut Vec<Packet>,
+    ) -> Result<()> {
+        let input_count = inputs.len();
+        if input_count != self.context.inputs.len() {
+            released.extend(inputs.into_iter().flatten());
             return Err(Error::InvalidArg(format!(
-                "kernel runner expected {} inputs, got {}",
-                self.context.inputs.len(),
-                inputs.len()
+                "kernel runner expected {} inputs, got {input_count}",
+                self.context.inputs.len()
             )));
         }
-        self.begin_run()?;
-        Self::validate_process_timestamps(&inputs, timestamp)?;
+        if let Err(error) = self.begin_run_into(released) {
+            released.extend(inputs.into_iter().flatten());
+            return Err(error);
+        }
+        if let Err(error) = Self::validate_process_timestamps(&inputs, timestamp) {
+            released.extend(inputs.into_iter().flatten());
+            return Err(error);
+        }
         self.context.reset();
         self.context.inputs = inputs
             .into_iter()
@@ -261,7 +313,7 @@ impl KernelRunner {
         if let Err(error) =
             crate::invocation::check_inputs(&self.context, &self.contract.input_types)
         {
-            self.context.clear_inputs();
+            self.take_inputs_for_release(released);
             return Err(match error {
                 Error::Kernel(message) => Error::InvalidArg(message),
                 other => other,
@@ -271,10 +323,36 @@ impl KernelRunner {
             self.kernel
                 .process(&mut self.context as *mut _ as *mut c_void)
         };
-        self.context.clear_inputs();
-        crate::invocation::finish(&mut self.context, &self.contract.output_types, status)?;
+        self.take_inputs_for_release(released);
+        crate::invocation::finish_deferring_discarded(
+            &mut self.context,
+            &self.contract.output_types,
+            status,
+            released,
+        )?;
         self.enqueue_staging();
         Ok(())
+    }
+
+    fn take_pending_inputs(&mut self, released: &mut Vec<Packet>) {
+        for slot in &mut self.pending_inputs {
+            if let Some(packet) = slot.take() {
+                released.push(packet);
+            }
+        }
+    }
+
+    fn take_inputs_for_release(&mut self, released: &mut Vec<Packet>) {
+        for slot in &mut self.context.inputs {
+            if let Some(packet) = slot.take() {
+                released.push(packet);
+            }
+        }
+        for batch in &mut self.context.input_batches {
+            released.append(batch);
+        }
+        // Preserve clear_inputs' batch cleanup without dropping any input packet here.
+        self.context.clear_inputs();
     }
 
     /// Stage one input for the next Process call; rejected after Shutdown with [`Error::State`].
@@ -306,10 +384,25 @@ impl KernelRunner {
 
     /// Process and clear all staged inputs using `timestamp` as the call timestamp.
     pub fn process_pending(&mut self, timestamp: Timestamp) -> Result<()> {
-        let inputs = std::mem::take(&mut self.pending_inputs);
-        let result = self.process(inputs, timestamp);
-        self.pending_inputs = (0..self.context.inputs.len()).map(|_| None).collect();
+        let (result, released) = self.process_pending_deferring_releases(timestamp);
+        drop(released);
         result
+    }
+
+    /// Process staged inputs and return every released input and discarded staged output to the
+    /// caller. Pending slots stay initialized with empty `None` entries so the C ABI can release
+    /// packets safely after ending its mutable borrow.
+    pub(crate) fn process_pending_deferring_releases(
+        &mut self,
+        timestamp: Timestamp,
+    ) -> (Result<()>, Vec<Packet>) {
+        let inputs = std::mem::replace(
+            &mut self.pending_inputs,
+            (0..self.context.inputs.len()).map(|_| None).collect(),
+        );
+        let mut released = Vec::new();
+        let result = self.process_deferring_releases(inputs, timestamp, &mut released);
+        (result, released)
     }
 
     /// Pop the next queued output from Initialize, BeginRun, Process, or EndRun.
@@ -325,10 +418,29 @@ impl KernelRunner {
     /// End the active run. Cleanup failures are retained in the report and never replace the
     /// first termination reason.
     pub fn end_run(&mut self, termination: RunTermination) -> Result<()> {
+        let (result, released) = self.end_run_deferring_releases(termination);
+        drop(released);
+        result
+    }
+
+    pub(crate) fn end_run_deferring_releases(
+        &mut self,
+        termination: RunTermination,
+    ) -> (Result<()>, Vec<Packet>) {
+        let mut released = Vec::new();
+        let result = self.end_run_into(termination, &mut released);
+        (result, released)
+    }
+
+    fn end_run_into(
+        &mut self,
+        termination: RunTermination,
+        released: &mut Vec<Packet>,
+    ) -> Result<()> {
         let termination = self.context.shared.claim_termination(termination);
         // Closing discards packets that have not entered Process, even when no run
         // ever became active (or Initialize failed).
-        self.pending_inputs.fill(None);
+        self.take_pending_inputs(released);
         if !self.run_active {
             return Ok(());
         }
@@ -340,9 +452,12 @@ impl KernelRunner {
                 .end_run(&mut self.context as *mut _ as *mut c_void, &termination)
         };
         self.run_active = false;
-        if let Err(error) =
-            crate::invocation::finish(&mut self.context, &self.contract.output_types, status)
-        {
+        if let Err(error) = crate::invocation::finish_deferring_discarded(
+            &mut self.context,
+            &self.contract.output_types,
+            status,
+            released,
+        ) {
             self.context.shared.record_cleanup(
                 CleanupPhase::EndRun,
                 Some("kernel_runner"),
@@ -362,12 +477,24 @@ impl KernelRunner {
     /// Pending inputs are cleared even when no run is active. Shutdown is invoked exactly once
     /// if Initialize was attempted, including when that attempt failed.
     pub fn shutdown(&mut self) -> Result<CleanupReport> {
+        let (result, released) = self.shutdown_deferring_releases();
+        drop(released);
+        result
+    }
+
+    pub(crate) fn shutdown_deferring_releases(&mut self) -> (Result<CleanupReport>, Vec<Packet>) {
+        let mut released = Vec::new();
+        let result = self.shutdown_into(&mut released);
+        (result, released)
+    }
+
+    fn shutdown_into(&mut self, released: &mut Vec<Packet>) -> Result<CleanupReport> {
         if self.shutdown {
             return Ok(self.cleanup_report());
         }
-        self.pending_inputs.fill(None);
+        self.take_pending_inputs(released);
         if self.run_active {
-            let _ = self.end_run(RunTermination::Normal);
+            let _ = self.end_run_into(RunTermination::Normal, released);
         }
         self.context.reset();
         self.context.input_ts = Timestamp::done();
@@ -378,9 +505,12 @@ impl KernelRunner {
                 self.kernel
                     .shutdown(&mut self.context as *mut _ as *mut c_void)
             };
-            if let Err(error) =
-                crate::invocation::finish(&mut self.context, &self.contract.output_types, status)
-            {
+            if let Err(error) = crate::invocation::finish_deferring_discarded(
+                &mut self.context,
+                &self.contract.output_types,
+                status,
+                released,
+            ) {
                 self.context.shared.record_cleanup(
                     CleanupPhase::Shutdown,
                     Some("kernel_runner"),
@@ -391,7 +521,7 @@ impl KernelRunner {
         }
         self.shutdown = true;
         // Shutdown ends the instance, not a run: its output cannot be published.
-        self.context.discard_staging();
+        self.context.take_staging(released);
         Ok(self.cleanup_report())
     }
 

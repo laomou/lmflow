@@ -19,6 +19,7 @@ unsafe extern "C" {
     pub fn lmflow_c_fixture_runner_side_packet_reentrant_test() -> c_int;
     pub fn lmflow_c_fixture_runner_rejected_side_packet_reentrant_test() -> c_int;
     pub fn lmflow_c_fixture_runner_pending_and_post_shutdown_test() -> c_int;
+    pub fn lmflow_c_fixture_runner_process_input_reentrant_test() -> c_int;
     pub fn lmflow_c_fixture_runner_timestamp_test() -> c_int;
     pub fn lmflow_c_fixture_runner_bound_test() -> c_int;
     pub fn lmflow_c_fixture_runner_lifecycle_test() -> c_int;
@@ -126,6 +127,10 @@ pub unsafe fn runner_rejected_side_packet_reentrant_test() -> c_int {
 
 pub unsafe fn runner_pending_and_post_shutdown_test() -> c_int {
     unsafe { lmflow_c_fixture_runner_pending_and_post_shutdown_test() }
+}
+
+pub unsafe fn runner_process_input_reentrant_test() -> c_int {
+    unsafe { lmflow_c_fixture_runner_process_input_reentrant_test() }
 }
 
 pub unsafe fn runner_timestamp_test() -> c_int {

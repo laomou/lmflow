@@ -80,6 +80,12 @@ fn native_c_shutdown_releases_pending_and_rejects_late_packets() {
 }
 
 #[test]
+fn native_c_process_releases_inputs_after_runner_borrow() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(unsafe { fixture::runner_process_input_reentrant_test() }, 0);
+}
+
+#[test]
 fn native_c_process_validates_raw_timestamps_before_callback() {
     let _guard = FIXTURE_LOCK.lock().unwrap();
     assert_eq!(unsafe { fixture::runner_timestamp_test() }, 0);
