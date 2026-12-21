@@ -53,7 +53,15 @@ lmflow check-config graph.yaml --json
 lmflow check-config graph.yaml --dot > plan.dot
 ```
 
-Use runtime diagnostics during a canary run:
+For self-contained CLI runs, export runtime diagnostic DOT and a Chrome Trace directly from `lmflow run`:
+
+```sh
+lmflow run graph.yaml --trace trace.json --diag-dot diag.dot --json
+```
+
+`--trace <path>` automatically enables a bounded trace ring (`65536` entries) when `trace_capacity` is unset in YAML (or preserves an explicit `trace_capacity`), and both `--trace` and `--diag-dot` are still written on controlled runtime failures so you can inspect failure timelines and backpressure state.
+
+Use runtime diagnostics from host code during a canary run:
 
 ```python
 graph.to_dot(lmflow.DotView.DIAGNOSTICS)
