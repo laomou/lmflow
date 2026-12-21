@@ -1407,10 +1407,6 @@ int lmflow_c_fixture_type_layout_validation_test(void) {
 }
 
 /* Borrowed input handles stay callback-scoped: clone before transferring ownership. */
-static void borrowed_clone_destroy(void *self) {
-  free(self);
-}
-
 static LMFlowStatus borrowed_clone_process(void *self, LMFlowContext *ctx) {
   LMFlowPacket borrowed;
   LMFlowPacket cloned;
@@ -1450,7 +1446,7 @@ static void borrowed_clone_get_contract(void *factory, LMFlowContract *contract)
 
 static LMFlowKernelVTable borrowed_clone_kernel = {
     NULL, borrowed_clone_get_contract, NULL, NULL,
-    borrowed_clone_process, NULL, NULL, borrowed_clone_destroy};
+    borrowed_clone_process, NULL, NULL, NULL};
 
 LMFlowStatus lmflow_c_fixture_borrowed_packet_clone_test(void) {
   static const char *name = "c-fixture-borrowed-packet-clone";
@@ -1486,6 +1482,7 @@ LMFlowStatus lmflow_c_fixture_borrowed_packet_clone_test(void) {
   return LMFLOW_OK;
 
 fail:
+  lmflow_packet_drop(&packet);
   if (runner != NULL) lmflow_kernel_runner_free(runner);
   return LMFLOW_ERR_KERNEL;
 }

@@ -3394,7 +3394,7 @@ fn graph_input_rejects_invalid_types_before_poller_and_observer() {
 
 #[test]
 fn observer_registration_and_user_data_survive_reset_until_graph_free() {
-    common::register_test_kernels();
+    register_test_kernels();
 
     struct ObserverState {
         seen: Arc<Mutex<Vec<i64>>>,
@@ -3419,7 +3419,12 @@ fn observer_registration_and_user_data_survive_reset_until_graph_free() {
         "executors:\n  - { name: manual, type: DelegatingExecutor }\nnodes:\n  - { name: n, kernel: CAbiI64Pass, executor: manual, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
     );
     let input = unsafe {
-        assert_eq!(lmflow_graph_init_from_yaml(graph, yaml.as_ptr()), 0);
+        assert_eq!(
+            lmflow_graph_init_from_yaml(graph, yaml.as_ptr()),
+            0,
+            "{}",
+            last_error()
+        );
         assert_eq!(
             lmflow_graph_observe(graph, c"out".as_ptr(), Some(on_packet), user.cast()),
             0,
@@ -3469,7 +3474,7 @@ fn observer_registration_and_user_data_survive_reset_until_graph_free() {
 
 #[test]
 fn graph_free_waits_for_an_active_observer_before_returning() {
-    common::register_test_kernels();
+    register_test_kernels();
 
     struct ObserverGate {
         entered: bool,
@@ -3477,10 +3482,12 @@ fn graph_free_waits_for_an_active_observer_before_returning() {
     }
     struct ObserverState {
         gate: Arc<(Mutex<ObserverGate>, Condvar)>,
+        calls: Arc<AtomicUsize>,
         completed: Arc<AtomicBool>,
     }
     unsafe extern "C" fn on_packet(user: *mut c_void, _packet: LMFlowPacket) {
         let state = unsafe { &*(user as *const ObserverState) };
+        state.calls.fetch_add(1, Ordering::AcqRel);
         let (mutex, changed) = &*state.gate;
         let mut gate = mutex.lock().expect("observer gate lock poisoned");
         gate.entered = true;
@@ -3498,19 +3505,29 @@ fn graph_free_waits_for_an_active_observer_before_returning() {
         }),
         Condvar::new(),
     ));
+    let calls = Arc::new(AtomicUsize::new(0));
     let completed = Arc::new(AtomicBool::new(false));
     let state = Box::new(ObserverState {
         gate: gate.clone(),
+        calls: calls.clone(),
         completed: completed.clone(),
     });
     let user = Box::into_raw(state);
     let graph = lmflow_graph_new();
     assert!(!graph.is_null());
+    // Run the node on a worker thread rather than pump_step so no GraphSlot operation
+    // is active during lmflow_graph_free; teardown must block inside host-callback
+    // quiescence itself while the observer is executing.
     let yaml = cs(
-        "executors:\n  - { name: manual, type: DelegatingExecutor }\nnodes:\n  - { name: n, kernel: CAbiI64Pass, executor: manual, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
+        "executors:\n  - { name: cpu, type: ThreadPoolExecutor, num_threads: 1 }\nnodes:\n  - { name: n, kernel: CAbiI64Pass, executor: cpu, input_ports: [in], output_ports: [out] }\ninput_ports: [in]\noutput_ports: [out]\n",
     );
     let input = unsafe {
-        assert_eq!(lmflow_graph_init_from_yaml(graph, yaml.as_ptr()), 0);
+        assert_eq!(
+            lmflow_graph_init_from_yaml(graph, yaml.as_ptr()),
+            0,
+            "{}",
+            last_error()
+        );
         assert_eq!(
             lmflow_graph_observe(graph, c"out".as_ptr(), Some(on_packet), user.cast()),
             0,
@@ -3523,10 +3540,6 @@ fn graph_free_waits_for_an_active_observer_before_returning() {
         assert_eq!(lmflow_input_send(input, lmflow_packet_from_i64(1, 0)), 0);
         input
     };
-    let pump_handle = graph as usize;
-    let pumper = std::thread::spawn(move || {
-        assert!(unsafe { lmflow_graph_pump_step(pump_handle as *mut LMFlowGraph) });
-    });
 
     let entered = {
         let (mutex, changed) = &*gate;
@@ -3545,15 +3558,14 @@ fn graph_free_waits_for_an_active_observer_before_returning() {
     });
     let free_returned_early = free_rx.recv_timeout(Duration::from_millis(100)).is_ok();
 
-    // Always release the callback and join both threads before asserting or reclaiming
-    // user state, so a failed liveness assertion cannot strand the detached pumper.
+    // Always release the callback and join the freer thread before asserting or
+    // reclaiming user state, so a failed liveness assertion cannot strand the worker.
     {
         let (mutex, changed) = &*gate;
         let mut gate = mutex.lock().expect("observer gate lock poisoned");
         gate.released = true;
         changed.notify_all();
     }
-    pumper.join().expect("observer pump thread panicked");
     let free_finished = free_returned_early || free_rx.recv_timeout(Duration::from_secs(5)).is_ok();
     freer.join().expect("graph free thread panicked");
 
@@ -3567,8 +3579,18 @@ fn graph_free_waits_for_an_active_observer_before_returning() {
         "graph_free did not finish after the observer returned"
     );
     assert!(completed.load(Ordering::Acquire));
-    unsafe { lmflow_input_free(input) };
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+
+    // Reclaim user storage immediately after lmflow_graph_free returns, even while a
+    // retained LMFlowInput handle outlives the graph. Late sends must fail cleanly
+    // without re-enabling observer callbacks.
     drop(unsafe { Box::from_raw(user) });
+    assert_eq!(
+        unsafe { lmflow_input_send(input, lmflow_packet_from_i64(2, 1)) },
+        lmflow::status::code::CLOSED
+    );
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    unsafe { lmflow_input_free(input) };
 }
 
 #[test]

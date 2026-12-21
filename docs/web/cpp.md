@@ -460,11 +460,12 @@ three forms, and what you must do differs in each:
 |---|---|---|
 | **Host-created** (`owner == NULL`) | you filled the struct in yourself, or a `lmflow_packet_from_*` constructor | the engine adopts it when you submit it; if you never submit it, `lmflow_packet_drop` it |
 | **Borrowed** | `lmflow_ctx_input`, `lmflow_ctx_input_at`, `lmflow_ctx_side_packet`, an observer callback argument | **never** drop it or let it outlive the callback/Context; clone it before transferring ownership |
-| **Transferred** | `lmflow_poller_next_status`, `_try_next_status`, `_next_timeout`, `lmflow_ctx_take_input`, `lmflow_ctx_take_input_at` | you **must** `lmflow_packet_drop` it, or it leaks |
+| **Transferred** | `lmflow_poller_next_status`, `_try_next_status`, `_next_timeout`, `lmflow_kernel_runner_try_next`, `lmflow_ctx_take_input`, `lmflow_ctx_take_input_at`, `lmflow_packet_clone` | you **must** `lmflow_packet_drop` it, or it leaks |
 
 A borrowed packet must **not** be passed directly to an ownership-consuming C API such as
 `lmflow_input_send`, `lmflow_input_try_send`, `lmflow_graph_add_packet`,
-`lmflow_graph_set_side_packet`, or `lmflow_ctx_emit`. Call `lmflow_packet_clone` first and
+`lmflow_graph_set_side_packet`, `lmflow_kernel_runner_add_input`,
+`lmflow_kernel_runner_set_side_packet`, or `lmflow_ctx_emit`. Call `lmflow_packet_clone` first and
 transfer the owned clone; the original borrowed handle remains valid only for its documented
 callback/Context lifetime. The C++ `flow.hpp` facade is different: `Packet::release` retains a
 borrowed payload automatically before transfer, so C++ callers do not need an explicit clone.
@@ -754,11 +755,11 @@ only once; BeginRun/EndRun output is emitted for each run and obeys internal que
 `KernelRunner` follows the same contract, including implicit Initialize/BeginRun when needed.
 Its `try_next` queue can return Initialize output once, then BeginRun/Process/EndRun output in run
 order. Queued output may remain available across run boundaries; Shutdown output is discarded.
-The raw C `lmflow_kernel_runner_try_next` output pointer must be NULL or point to an initialized,
-structurally empty `LMFlowPacket` (`payload == NULL`, `owner == NULL`, `drop_fn == NULL`; for
-example, `LMFlowPacket out = {0};`). A non-empty slot returns
-`LMFLOW_ERR_INVALID_ARG` without modifying or releasing the old packet and without consuming the
-next queued output; timestamp/type metadata alone does not make a slot non-empty.
+The raw C `lmflow_kernel_runner_try_next` output pointer must be non-NULL and point to an
+initialized, structurally empty `LMFlowPacket` (`payload == NULL`, `owner == NULL`,
+`drop_fn == NULL`; for example, `LMFlowPacket out = {0};`). Passing `NULL` or a non-empty slot
+returns `LMFLOW_ERR_INVALID_ARG` without modifying or releasing the old packet and without consuming
+the next queued output; timestamp/type metadata alone does not make a slot non-empty.
 Resetting a graph keeps initialized instances and runs BeginRun/EndRun again without rerunning
 Initialize.
 
@@ -777,10 +778,11 @@ without invoking Process, and no monotonicity between valid packets is required.
 `add_input` and `set_side_packet` return a State error; repeated Shutdown is idempotent and drops
 pending inputs even when no run is active.
 
-The C ABI function `lmflow_kernel_runner_set_side_packet` consumes the supplied packet on every return
-path, including an invalid runner handle or side-packet name; callers must not drop it after the
-call. A replaced packet is released only after the mutable runner borrow has ended, so its release
-callback may safely re-enter the same runner.
+The C ABI functions `lmflow_kernel_runner_set_side_packet` and `lmflow_kernel_runner_add_input`
+consume the supplied packet on every return path, including an invalid runner handle or side-packet
+name; callers must not drop it after the call, and must clone any borrowed packet with
+`lmflow_packet_clone` first. A replaced side packet is released only after the mutable runner borrow
+has ended, so its release callback may safely re-enter the same runner.
 
 ```cpp
 #include "lmflow/flow.hpp"

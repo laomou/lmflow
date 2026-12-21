@@ -40,7 +40,8 @@ to each GitHub Release.
   `LMFlowPacket out = {0};`, and `timestamp`-only structural slots are accepted.
 - **Borrowed C packet transfer.** The C ABI documentation now requires an explicit
   `lmflow_packet_clone` before passing a borrowed input, observer, or side-packet handle to any
-  ownership-consuming API (`send` / `try_send` / `emit` / `add_packet` / `set_side_packet`).
+  ownership-consuming API (`send` / `try_send` / `emit` / `add_packet` / `set_side_packet` /
+  `kernel_runner_add_input` / `kernel_runner_set_side_packet`).
   The original borrowed handle remains callback/Context-scoped. The C++ facade continues to
   retain borrowed payloads automatically in `Packet::release`, and a native C regression covers
   cloning and emitting while the original borrowed input remains readable.

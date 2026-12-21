@@ -99,7 +99,8 @@ typedef struct LMFlowMat LMFlowMat;           /* CPU 2D/HWC BUFFER 矩阵句柄 
  *     内部以引用计数持有,引用归零时调用一次 drop_fn。
  *  2) 引擎借出(lmflow_ctx_input / lmflow_ctx_side_packet / observer 回调):owner 非空,**借用**,
  *     调用方不得 drop、不得在回调结束后继续使用。**不得直接把借用包传给任何消费
- *     所有权的接口**(send / try_send / emit / add_packet / set_side_packet 等):
+ *     所有权的接口**(send / try_send / emit / add_packet / set_side_packet /
+ *     kernel_runner_add_input / kernel_runner_set_side_packet 等):
  *     必须先 lmflow_packet_clone,再移交那份调用方拥有的克隆;原借用包只在文档规定的
  *     回调 / Context 生命周期内有效。
  *  3) 引擎移交(lmflow_poller_next_status/timeout):owner 非空且已为宿主递增引用,
@@ -119,7 +120,7 @@ typedef struct {
 /* 释放一个由调用方持有的包。两种持有形态都能正确处理:
  *   owner != NULL  —— 归还引擎引用(引用归零时引擎调 drop_fn);
  *   owner == NULL  —— 直接调用 drop_fn(未提交的自建包)。
- * **借用**得来的包(lmflow_ctx_input / observer 回调参数)不得调用本函数;
+ * **借用**得来的包(lmflow_ctx_input / lmflow_ctx_input_at / lmflow_ctx_side_packet / observer 回调参数)不得调用本函数;
  * 需要取得一份可 drop / 可移交的所有权时,先调用 lmflow_packet_clone。
  * pkt 字段会在任何 drop_fn / 最终 release_fn 之前清零,因此释放回调可重入本函数;
  * 调用后 pkt 保持为空,可安全重复调用。 */
@@ -736,7 +737,7 @@ const char* lmflow_ctx_options_json(const LMFlowContext*);
  * Graph 与 KernelRunner 的 Context::reset 都会保留 side packet,因此 shutdown 回调内仍可读取。 */
 LMFlowStatus lmflow_graph_set_side_packet(LMFlowGraph*, const char* name, LMFlowPacket pkt);
 
-/* 算子在 initialize/begin_run/process/end_run/shutdown 内按名字读取(**借用**,不得 drop)。
+/* 算子在 initialize/begin_run/process/end_run/shutdown 内按名字读取(**借用**,不得 drop;需移交先 clone)。
  * 名字不存在时返回空包,可用 lmflow_ctx_has_side_packet 先判断。 */
 LMFlowPacket lmflow_ctx_side_packet(const LMFlowContext*, const char* name);
 bool lmflow_ctx_has_side_packet(const LMFlowContext*, const char* name);
@@ -869,13 +870,15 @@ void lmflow_kernel_runner_free(LMFlowKernelRunner*);
 LMFlowStatus lmflow_kernel_runner_set_options_json(
     LMFlowKernelRunner*, const char* options_json);
 /* 调用即消费 packet 所有权，无论返回成功或错误（包括 runner 为 NULL 或 name 无效）。
+ * 借用的 input / observer / side_packet 包不得直接传入;须先 lmflow_packet_clone 并移交克隆。
  * shutdown 后返回 LMFLOW_ERR_STATE。替换的旧 pkt 在释放内部借用后销毁,因此其 drop/release
  * 回调可以重入同一个 runner 句柄。 */
 LMFlowStatus lmflow_kernel_runner_set_side_packet(
     LMFlowKernelRunner*, const char* name, LMFlowPacket packet);
 LMFlowStatus lmflow_kernel_runner_initialize(LMFlowKernelRunner*);
 LMFlowStatus lmflow_kernel_runner_begin_run(LMFlowKernelRunner*);
-/* 调用即消费 packet 所有权，无论返回成功或错误。shutdown 后返回 LMFLOW_ERR_STATE。 */
+/* 调用即消费 packet 所有权，无论返回成功或错误。shutdown 后返回 LMFLOW_ERR_STATE。
+ * 借用的 input / observer / side_packet 包不得直接传入;须先 lmflow_packet_clone 并移交克隆。 */
 LMFlowStatus lmflow_kernel_runner_add_input(
     LMFlowKernelRunner*, size_t port, LMFlowPacket packet);
 /* 运行一次 process，使用 timestamp 作为本次调用的 input_timestamp。输入数量必须与构造时
@@ -886,8 +889,9 @@ LMFlowStatus lmflow_kernel_runner_add_input(
 LMFlowStatus lmflow_kernel_runner_process(LMFlowKernelRunner*, int64_t timestamp);
 /* 非阻塞读取 initialize/begin_run/process/end_run 产生的输出;暂无输出返回 LMFLOW_ERR_WOULD_BLOCK。
  * 输出按回调顺序排队并可跨 run 边界保留;shutdown 暂存的输出被丢弃。
- * out 必须为 NULL 或指向已初始化的结构空包(payload / owner 为 NULL 且 drop_fn 为空,
- * 例如 LMFlowPacket out = {0});否则返回 LMFLOW_ERR_INVALID_ARG,不修改或释放 out 中的旧包,
+ * out 必须非 NULL,且必须指向已初始化的结构空包(payload / owner 为 NULL 且 drop_fn 为空,
+ * 例如 LMFlowPacket out = {0};timestamp / type_id 可保留任意值)。
+ * out == NULL 或非空时返回 LMFLOW_ERR_INVALID_ARG,不修改或释放 out 中的旧包,
  * 也不消费 packet。 */
 LMFlowStatus lmflow_kernel_runner_try_next(
     LMFlowKernelRunner*, size_t port, LMFlowPacket* out);
@@ -914,7 +918,7 @@ LMFlowStatus lmflow_kernel_runner_termination(
  * (引擎按订阅者数递增引用计数,不复制 payload)。poller_free 可移除 poller;
  * observer 注册后不支持移除。
  *
- * 推模式:回调在工作线程执行,pkt 为**借用**(回调返回后失效,需要留存请自行深拷贝)。
+ * 推模式:回调在工作线程执行,pkt 为**借用**(回调返回后失效;需要留存或移交所有权请先 lmflow_packet_clone,需独立副本再自行深拷贝)。
  * 回调内不得调用 lmflow_graph_* 生命周期函数,否则死锁。
  *
  * 没有 observer 注销接口:reset 保留注册,后续每轮都可能再次回调。因此 cb 的代码

@@ -129,14 +129,8 @@ pub unsafe extern "C" fn lmflow_kernel_runner_try_next(
         let Some(handle) = runner_ref(p) else {
             return fail(Error::InvalidArg("kernel runner handle is null".into()));
         };
-        if out.is_null() {
-            return fail(Error::InvalidArg("output packet pointer is null".into()));
-        }
-        let packet = &*out;
-        if !packet.owner.is_null() || !packet.payload.is_null() || packet.drop_fn.is_some() {
-            return fail(Error::InvalidArg(
-                "output packet must be empty before receiving".into(),
-            ));
+        if let Err(error) = require_empty_output(out) {
+            return fail(error);
         }
         match handle.runner.try_output(port) {
             Ok(Some(packet)) => {
