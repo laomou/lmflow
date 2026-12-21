@@ -939,9 +939,11 @@ LMFlowStatus lmflow_graph_observe_ex(LMFlowGraph*, const char* port, bool observ
 
 /* Shutdown cancels/drains the active run, invokes EndRun obligations, then Shutdown once per
  * attempted Initialize in reverse order. Returns OK on success, LMFLOW_ERR_KERNEL when the
- * cleanup report contains failures, or the lifecycle error code when shutdown itself cannot
- * proceed (with details in lmflow_last_error()). Concurrent use/free of the same raw handle is
- * caller misuse; Input/Poller handles retain Graph resources. */
+ * cleanup report contains failures (setting lmflow_last_error() to the first cleanup failure
+ * while lmflow_graph_cleanup_report_json() retains every failure), or the lifecycle error code
+ * when shutdown itself cannot proceed (with details in lmflow_last_error()). Concurrent
+ * use/free of the same raw handle is caller misuse; Input/Poller handles retain Graph
+ * resources. */
 LMFlowStatus lmflow_graph_shutdown(LMFlowGraph*);
 /* Same thread-local JSON ownership rule as the runner report. */
 const char* lmflow_graph_cleanup_report_json(LMFlowGraph*);

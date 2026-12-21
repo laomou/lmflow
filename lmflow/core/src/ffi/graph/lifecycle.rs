@@ -188,9 +188,13 @@ pub unsafe extern "C" fn lmflow_graph_shutdown(g: *mut LMFlowGraph) -> i32 {
         with_graph(g, |graph| {
             match graph.shutdown() {
                 Ok(report) if report.is_empty() => code::OK,
-                Ok(_) => {
-                    // The primary termination remains available through termination; status
-                    // exposes that cleanup occurred while JSON retains every failure.
+                Ok(report) => {
+                    // The primary termination remains available through termination;
+                    // last_error surfaces the first cleanup failure while JSON retains every
+                    // failure.
+                    if let Some(error) = report.first_error() {
+                        last_error::set(&error.to_string());
+                    }
                     code::KERNEL
                 }
                 Err(error) => {
