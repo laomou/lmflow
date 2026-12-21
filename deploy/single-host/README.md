@@ -79,7 +79,8 @@ sudo install -d -o root -g lmflow -m 0750 /etc/lmflow
 sudo install -d -o lmflow -g lmflow -m 0750 /var/lib/lmflow
 sudo install -d -o root -g root -m 0755 /opt/lmflow/plugins
 sudo install -m 0755 dist/lmflow /usr/local/bin/lmflow
-sudo cp -a dist/kernels /usr/local/bin/kernels
+sudo install -d -o root -g root -m 0755 /usr/local/bin/kernels
+sudo cp -a dist/kernels/. /usr/local/bin/kernels/
 sudo chown -R root:root /usr/local/bin/kernels
 sudo install -m 0640 -o root -g lmflow examples/graph.yaml /etc/lmflow/graph.yaml
 sudo install -m 0640 -o root -g lmflow examples/input.txt /var/lib/lmflow/input.txt
