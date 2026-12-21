@@ -713,3 +713,188 @@ fn native_c_end_run_receives_embedded_nul_as_visible_escape() {
         Some((1, "bad\\0错误".as_bytes().to_vec()))
     );
 }
+
+#[derive(Default)]
+struct GraphCleanupFailureFirst;
+
+impl Kernel for GraphCleanupFailureFirst {
+    fn process(&mut self, _context: &mut KernelCtx) -> lmflow::status::Result<()> {
+        Ok(())
+    }
+
+    fn shutdown(&mut self, _context: &mut KernelCtx) -> lmflow::status::Result<()> {
+        Err(Error::Kernel("first-node shutdown\0boom".into()))
+    }
+}
+
+#[derive(Default)]
+struct GraphCleanupFailureSecond;
+
+impl Kernel for GraphCleanupFailureSecond {
+    fn process(&mut self, _context: &mut KernelCtx) -> lmflow::status::Result<()> {
+        Ok(())
+    }
+
+    fn shutdown(&mut self, _context: &mut KernelCtx) -> lmflow::status::Result<()> {
+        Err(Error::Kernel("second-node shutdown\0boom".into()))
+    }
+}
+
+#[derive(Default)]
+struct GraphEndRunContractFailure;
+
+impl Kernel for GraphEndRunContractFailure {
+    fn get_contract(c: &mut lmflow::KernelContract) {
+        c.output_type(0, lmflow::packet::type_id::I64);
+    }
+
+    fn process(&mut self, _context: &mut KernelCtx) -> lmflow::status::Result<()> {
+        Ok(())
+    }
+
+    fn end_run(
+        &mut self,
+        context: &mut KernelCtx,
+        _termination: lmflow::RunTermination,
+    ) -> lmflow::status::Result<()> {
+        context.emit(0, lmflow::Packet::from_f64(1.5).at(lmflow::Timestamp(0)))
+    }
+}
+
+#[test]
+fn graph_shutdown_cleanup_failures_set_last_error() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = register_kernel::<GraphCleanupFailureFirst>("GraphCleanupFailureFirst");
+    let _ = register_kernel::<GraphCleanupFailureSecond>("GraphCleanupFailureSecond");
+    let _ = register_kernel::<GraphEndRunContractFailure>("GraphEndRunContractFailure");
+
+    // Case 1: two nodes fail Shutdown in reverse topological order.
+    // lmflow_graph_shutdown must return LMFLOW_ERR_KERNEL, overwrite any stale
+    // thread-local last_error with the first cleanup failure (escaped for embedded NUL),
+    // preserve every failure in lmflow_graph_cleanup_report_json(), and keep the primary
+    // Normal termination intact.
+    let yaml = CString::new(
+        r#"
+nodes:
+  - {name: first, kernel: GraphCleanupFailureFirst, input_ports: [in], output_ports: [mid]}
+  - {name: second, kernel: GraphCleanupFailureSecond, input_ports: [mid], output_ports: [out]}
+input_ports: [in]
+output_ports: [out]
+"#,
+    )
+    .unwrap();
+    let graph = lmflow::ffi::lmflow_graph_new();
+    assert!(!graph.is_null());
+    assert_eq!(
+        unsafe { lmflow::ffi::lmflow_graph_init_from_yaml(graph, yaml.as_ptr()) },
+        0
+    );
+    assert_eq!(unsafe { lmflow::ffi::lmflow_graph_start(graph) }, 0);
+    unsafe { lmflow::ffi::lmflow_graph_close_all_inputs(graph) };
+    assert_eq!(
+        unsafe { lmflow::ffi::lmflow_graph_wait_done_timeout(graph, 2_000) },
+        0
+    );
+
+    lmflow::runtime::last_error::set("stale-error-before-shutdown");
+    assert_eq!(
+        unsafe { lmflow::ffi::lmflow_graph_shutdown(graph) },
+        lmflow::status::code::KERNEL
+    );
+    let last_err = unsafe { CStr::from_ptr(lmflow::ffi::lmflow_last_error()) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        last_err.contains("second-node shutdown\\0boom"),
+        "expected first cleanup failure (reverse shutdown order) in last_error, got: {last_err:?}"
+    );
+    assert!(
+        !last_err.contains("stale-error-before-shutdown"),
+        "stale last_error must be overwritten: {last_err:?}"
+    );
+
+    let report_json =
+        unsafe { CStr::from_ptr(lmflow::ffi::lmflow_graph_cleanup_report_json(graph)) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+    let report: serde_json::Value = serde_json::from_str(&report_json).unwrap();
+    let failures = report["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 2, "report: {report_json}");
+    assert_eq!(failures[0]["node"], "second");
+    assert_eq!(failures[0]["phase"], "shutdown");
+    assert_eq!(failures[1]["node"], "first");
+    assert_eq!(failures[1]["phase"], "shutdown");
+
+    // Primary run termination remains Normal.
+    let mut kind = u32::MAX;
+    let mut message = std::ptr::null();
+    assert_eq!(
+        unsafe { lmflow::ffi::lmflow_graph_termination(graph, &mut kind, &mut message) },
+        0
+    );
+    assert_eq!(kind, lmflow::ffi::TERMINATION_NORMAL);
+
+    // Repeated idempotent shutdown also refreshes last_error when cleanup failures exist.
+    lmflow::runtime::last_error::set("intervening-error");
+    assert_eq!(
+        unsafe { lmflow::ffi::lmflow_graph_shutdown(graph) },
+        lmflow::status::code::KERNEL
+    );
+    let repeated_err = unsafe { CStr::from_ptr(lmflow::ffi::lmflow_last_error()) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        repeated_err.contains("second-node shutdown\\0boom"),
+        "repeated shutdown should refresh last_error, got: {repeated_err:?}"
+    );
+    unsafe { lmflow::ffi::lmflow_graph_free(graph) };
+
+    // Case 2: EndRun cleanup failure (output type contract mismatch during shutdown-driven
+    // EndRun) also sets last_error and returns LMFLOW_ERR_KERNEL.
+    let contract_yaml = CString::new(
+        r#"
+nodes:
+  - {name: bad_end_run, kernel: GraphEndRunContractFailure, input_ports: [in], output_ports: [out]}
+input_ports: [in]
+output_ports: [out]
+"#,
+    )
+    .unwrap();
+    let graph = lmflow::ffi::lmflow_graph_new();
+    assert!(!graph.is_null());
+    assert_eq!(
+        unsafe { lmflow::ffi::lmflow_graph_init_from_yaml(graph, contract_yaml.as_ptr()) },
+        0
+    );
+    assert_eq!(unsafe { lmflow::ffi::lmflow_graph_start(graph) }, 0);
+    // Cancel active run without draining so shutdown drives EndRun directly.
+    lmflow::runtime::last_error::set("stale-before-contract-shutdown");
+    assert_eq!(
+        unsafe { lmflow::ffi::lmflow_graph_shutdown(graph) },
+        lmflow::status::code::KERNEL
+    );
+    let contract_err = unsafe { CStr::from_ptr(lmflow::ffi::lmflow_last_error()) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        contract_err.contains("I64") && contract_err.contains("F64"),
+        "expected EndRun contract mismatch in last_error, got: {contract_err:?}"
+    );
+    let report_json =
+        unsafe { CStr::from_ptr(lmflow::ffi::lmflow_graph_cleanup_report_json(graph)) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+    let report: serde_json::Value = serde_json::from_str(&report_json).unwrap();
+    let failures = report["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1, "report: {report_json}");
+    assert_eq!(failures[0]["phase"], "end_run");
+    assert_eq!(failures[0]["code"], lmflow::status::code::KERNEL);
+    unsafe { lmflow::ffi::lmflow_graph_free(graph) };
+}

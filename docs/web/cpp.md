@@ -278,8 +278,9 @@ or error result, and `wait_done` returns that claimed result. `pause` / `resume`
 start/reset/shutdown transitions, so an old run's control cannot leak into the next run.
 
 `lmflow_graph_shutdown` returns `LMFLOW_OK` on success, `LMFLOW_ERR_KERNEL` when the cleanup report
-contains EndRun/Shutdown failures, or the lifecycle error code when shutdown cannot proceed; the
-latter includes details in `lmflow_last_error()`.
+contains EndRun/Shutdown failures (recording the first cleanup failure in `lmflow_last_error()`
+while `lmflow_graph_cleanup_report_json()` retains every failure), or the lifecycle error code when
+shutdown cannot proceed (also with details in `lmflow_last_error()`).
 
 The C++ RAII wrapper keeps `start()` explicit: pollers, observers and side packets must be attached
 before kernel `Initialize()` / `BeginRun()` callbacks and source scheduling begin. It also provides two unambiguous
