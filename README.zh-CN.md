@@ -390,3 +390,7 @@ cp -R lmflow/core/target/doc/. site/rust/ && rm -f site/rust/.lock
 python -m pdoc lmflow -o site/python                # 需先 `pip install .`
 python -m http.server -d site 8000
 ```
+
+## 参与贡献
+
+欢迎贡献 —— 尤其是基于 Plugin ABI v3 的独立内核插件与 Tier 2 平台/后端能力。本地构建与测试命令、ABI 护栏请见 [`CONTRIBUTING.md`](CONTRIBUTING.md)，Tier 1 / Tier 2 平台与后端支持矩阵请见 [`docs/support-tiers.md`](docs/support-tiers.md)。

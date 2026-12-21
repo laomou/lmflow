@@ -1,0 +1,53 @@
+# Platform & Backend Support Tiers
+
+LMFlow uses an explicit **Tier 1 / Tier 2** support model so users know what is tested and packaged for production today, and contributors know where new demos, packaging, and hardware qualification are most valuable.
+
+## Tier Definitions
+
+- **Tier 1 (Primary):** Full CI execution coverage, first-class documentation, flagship demos, release artifacts (where applicable), and prompt regression fixes.
+- **Tier 2 (Community / CI Baseline):** Existing CI build and core/contract regressions are kept green so the platform or backend does not bit-rot; deeper packaging, hardware qualification, and real-device demos are tracked as `help wanted` community contributions.
+
+---
+
+## Platforms & Distribution Artifacts
+
+| Platform / Target | Tier | Release Artifacts | CI Verification Scope | Notes |
+|---|---|---|---|---|
+| **Linux x86_64** | **Tier 1** | crates.io `lmflow`, PyPI `pylmflow` wheels (Python 3.8–3.12), GitHub Release native SDK (`linux-x86_64`, `linux-x86_64-ffmpeg`) | Full Rust core + CLI, CMake static/shared SDK + `find_package` consumer, TSan (required), ASan/Miri (advisory), Python 3.8/3.11 + FFmpeg 7 isolation, OpenCV, Vulkan, OpenCL (POCL) | Primary development and benchmark target |
+| **Linux aarch64** | **Tier 1 (SDK)** | PyPI `pylmflow` manylinux aarch64 wheels, GitHub Release native SDK (`linux-aarch64`) | Release workflow cross-builds and archives SDK; wheels built via `cibuildwheel` | Edge Linux / ARM SBC target |
+| **macOS arm64** | **Tier 1** | PyPI `pylmflow` wheels (Python 3.8–3.12), GitHub Release native SDK (`macos-arm64`, `macos-arm64-ffmpeg`) | Native macOS Rust core tests, CLI + plugin integration, macOS FFmpeg runtime isolation test | Apple Silicon primary desktop target |
+| **Windows x64 (MSVC)** | **Tier 2** | Source build (no prebuilt release tarball/wheel yet) | MSVC C/C++ header checks, Debug & Release CMake SDK + static/shared `find_package` consumer, private-DLL plugin loader fixture, Python wheel build + unit tests (without FFmpeg plugins) | Full FFmpeg media packaging and release artifacts are `help wanted` |
+| **Android (arm64-v8a)** | **Tier 2** | GitHub Release static SDK (`android-arm64`, API 21) | NDK cross-compile of static core + C++ kernels (API 21) and Vulkan adapter link check (API 31) | Compile/link-only in CI; JNI hello-world example in `lmflow/examples/android/hello_world`; real-device camera/inference demos are `help wanted` |
+| **iOS (arm64)** | **Tier 2** | GitHub Release static SDK (`ios-arm64`) | Cross-compile of static core + C++ kernels on macOS runner | Compile/link-only in CI; Swift hello-world example in `lmflow/examples/ios/hello_world`; real-device demos are `help wanted` |
+| **HarmonyOS / OpenHarmony** | **Tier 2** | Source build | Shares Linux Rust target codepath (`target_os = "linux"`); no HarmonyOS SDK on CI runners | NAPI hello-world example in `lmflow/examples/harmonyos/hello_world`; device CI/demos are `help wanted` |
+
+---
+
+## Optional Plugins & Compute Adapters
+
+| Component | Tier | Enable Flag / Delivery | CI Verification Boundary | Known Limitations / Opportunities |
+|---|---|---|---|---|
+| **Bundled Base & Image Kernels** | **Tier 1** | Default runtime plugin (`liblmflow_cpp_plugin`) | Full CTest + CLI plugin + Python test suites on Linux, macOS, Windows | Core built-in C++ kernel set |
+| **FFmpeg Media Plugins** | **Tier 1 (Linux/macOS)** · **Tier 2 (Windows)** | `-DLMFLOW_BUILD_FFMPEG_PLUGINS=ON` (optional runtime plugin; wheels never redistribute FFmpeg binaries) | Linux & macOS FFmpeg 7.x build, runtime isolation, allocator/constructor/loader-cache regressions, audio/video graph round trips | No physical camera/microphone capture devices in CI; Windows FFmpeg packaging is Tier 2 |
+| **OpenCV Adapter** | **Tier 1** | `-DLMFLOW_BUILD_OPENCV_ADAPTER=ON` | C++ adapter tests, installed `find_package` consumer, Python NumPy -> C++ OpenCV zero-copy proof | First-class vision bridge |
+| **Vulkan Adapter** | **Tier 1 (Linux/desktop)** · **Tier 2 (Android/mobile runtime)** | `-DLMFLOW_BUILD_VULKAN_ADAPTER=ON` | Linux Vulkan adapter + shader/cache/failure tests, installed consumer, Android API 31 cross-link check | CI runners lack physical GPUs; software Vulkan is not physical GPU driver qualification |
+| **OpenCL Adapter** | **Tier 2** | `-DLMFLOW_BUILD_OPENCL_ADAPTER=ON` | Linux POCL CPU ICD adapter/failure/cache tests + installed consumer | POCL CPU ICD is not physical GPU qualification; additional GPU ops and real-device tests are `help wanted` |
+
+---
+
+## Verification Discipline
+
+LMFlow separates what CI proves from what requires real hardware:
+
+- **Compile/link-only** (Android/iOS SDKs, Android Vulkan API 31) verifies cross-compilation and exported symbols, not on-device execution.
+- **Software ICD / headless runners** (POCL OpenCL, software Vulkan, synthetic FFmpeg streams) verify API contracts, memory/resource lifecycle, and failure handling, not physical GPU or capture-device driver behavior.
+- **Skipped optional tests** are reported explicitly as skipped, never as passes.
+
+---
+
+## Contributing to Tier 2 Areas
+
+Want to help expand Windows FFmpeg packaging, OpenCL ops/hardware verification, or Android/iOS/HarmonyOS real-camera demos?
+
+1. Open a [Tier 2 Platform / Backend Contribution](https://github.com/laomou/lmflow/issues/new?template=tier2_contribution.yml) issue to align on scope and verification hardware.
+2. Follow [`CONTRIBUTING.md`](../CONTRIBUTING.md) for local build and PR requirements.

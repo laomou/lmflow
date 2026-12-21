@@ -1,0 +1,35 @@
+name: Tier 2 Platform / Backend Contribution
+description: Propose or coordinate work on Windows full media, OpenCL, or Android / iOS / HarmonyOS demos & packaging.
+labels: ["help wanted"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Tier 2 platforms and backends keep CI baselines green and welcome community ownership for packaging, ops, and real-device demos. See `docs/support-tiers.md`.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Tier 2 area
+      options:
+        - Windows full FFmpeg media packaging / release artifacts
+        - OpenCL ops & physical GPU verification
+        - Android real-device / camera / inference demo
+        - iOS real-device / camera / inference demo
+        - HarmonyOS / OpenHarmony demo & packaging
+        - Other platform or backend
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: Proposed deliverable
+      description: What concrete example, packaging step, kernel, or test coverage will this add?
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Target hardware & verification plan
+      description: What real devices, drivers, or CI runners can be used to verify this change? Note any parts that remain compile-only or software-ICD only.
+    validations:
+      required: true
