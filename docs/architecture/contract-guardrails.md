@@ -65,7 +65,7 @@ The authoritative source is `docs/design.md`, §1 “决策记录(ADR)”. The A
 | 34 | Statistics are tiered (`off/basic/full`); watchdog/trace force `full`. | Runtime diagnostics cost and configuration semantics. |
 | 35 | With `max_in_flight == 1`, skip ordered-reorder buffering and reuse staging storage. | Validated single-flight optimization. |
 | 36 | `try_claim` acquires each input queue lock once. | Scheduler lock-order/performance invariant. |
-| 37 | Per-node `on_error: abort|skip`, default `abort`; skip is counted/logged and advances downstream boundaries. | Per-packet errors differ from startup and cleanup failures. |
+| 37 | Per-node `on_error: abort / skip`, default `abort`; skip is counted/logged and advances downstream boundaries. | Per-packet errors differ from startup and cleanup failures. |
 | 38 | Source `rate: N` uses executor delayed scheduling, not worker-thread sleep. | Rate pacing and bounded thread usage. |
 | 39 | `reset` reuses initialized kernel instances and is guarded by quiescence and Run Admission. | Lifecycle generations and reset exclusivity. |
 | 40 | Implement F16 conversion in software for portable, deterministic IEEE behavior. | Cross-compiler/architecture numerical behavior. |
