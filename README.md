@@ -130,6 +130,29 @@ print(out.next(timeout=5.0).as_int())   # 42
 g.close_all_inputs(); g.wait_done(timeout=5.0)
 ```
 
+#### Prometheus metrics
+
+`lmflow.metrics.PrometheusExporter` exposes existing graph, node, and input-queue statistics as Prometheus text on demand. It uses no background polling and adds no work to the scheduler hot path.
+
+```python
+from lmflow.metrics import PrometheusExporter
+
+# Reuse the graph and poller constructed above.
+with PrometheusExporter(g, graph_label="doubler").serve(port=9099):
+    g.start()
+    g.input("in").send(21, ts=0)
+    print(out.next(timeout=5.0).as_int())   # 42
+    g.close_all_inputs(); g.wait_done(timeout=5.0)
+```
+
+Scrape it from another terminal:
+
+```bash
+curl -fsS http://127.0.0.1:9099/metrics
+```
+
+The response includes graph run state, per-node packet/error/latency metrics, and per-input-queue depth/peak/backpressure metrics with `graph`, `node`, `kernel`, `port`, and `producer` labels. The `serve()` context manager stops and joins the HTTP thread automatically; when using `start_http_server()` directly, call `server.stop()` during shutdown.
+
 <details>
 <summary>Python details: optional FFmpeg 7.x plugins, asyncio typed events, KernelRunner &amp; building from source</summary>
 
