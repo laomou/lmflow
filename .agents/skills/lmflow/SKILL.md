@@ -1,42 +1,45 @@
 ---
 name: lmflow
-description: Author, validate, run, and debug LMFlow dataflow graphs with the lmflow CLI. Use when working with LMFlow graph YAML, task parameters, graph ports, executors, input policies, conditional route nodes, inline blocks, subgraphs, feedback edges, FileSource/FileSink, bundled or FFmpeg kernels, or CLI JSON output.
+description: Author, validate, run, profile, and debug LMFlow graph YAML with the lmflow CLI. Use when editing graph configs, ports, executors, input policies, route/block nodes, subgraphs, feedback edges, task parameters, discovering installed kernels and port contracts (lmflow kernels --contracts), or inspecting bottlenecks and backpressure via --trace and --diag-dot.
 ---
 
 # LMFlow usage
 
 LMFlow is a dataflow-graph engine. A graph YAML file declares nodes, ports,
-executors, and scheduling policies. The `lmflow` CLI validates plans, runs
-self-contained graphs, and lists registered kernels.
+executors, and scheduling policies. The `lmflow` CLI discovers installed
+kernels and their static contracts, validates plans, runs self-contained graphs,
+and exports Chrome Trace and diagnostic DOT profiling artifacts.
 
 Download LMFlow from <https://github.com/laomou/lmflow/releases>.
 
-This skill covers **usage only**: author, validate, run, and debug graphs with
-an installed `lmflow` executable. Leave installers, download automation,
-release validation, and source builds out of scope unless the user asks for
-them.
+This skill covers **graph usage, validation, execution, and profiling** with an
+installed `lmflow` executable. When implementing custom Rust, C++, or Python
+kernels or building out-of-tree plugins, use the `lmflow-dev` skill instead.
 
 ## Preflight
 
 ```bash
 lmflow --version
-lmflow kernels --json
+lmflow kernels --json --contracts
 lmflow --help
 ```
 
-Treat `lmflow kernels --json` as the source of truth for kernels available in
-the current executable. The CLI registers built-in Rust `FileSource` and
-`FileSink` and loads shared-library plugins from `kernels/` beside the
-executable and from `LMFLOW_KERNEL_PATH` (the current working directory is
-never searched). `check-config`, `run`, and `kernels` all load plugins at
-startup; `--help` and `--version` do not.
+Treat `lmflow kernels --json --contracts` as the live source of truth for both
+the kernels available in the current executable (including out-of-tree plugins)
+and their declared input/output ports, payload types (`I64`, `Buffer`, `any`,
+registered custom types), dynamic/variadic arity, and `required_side_packets`.
+The CLI registers built-in Rust `FileSource` and `FileSink` and loads plugins
+from `kernels/` beside the executable and from `LMFLOW_KERNEL_PATH` (never the
+current working directory). `check-config`, `run`, and `kernels` all load
+plugins at startup; `--help` and `--version` do not.
 
 ## Standard workflow
 
-1. Inspect the graph YAML to identify sources, transforms, routes/blocks,
-   sinks, task `${key}` placeholders, and any top-level `input_ports` /
-   `output_ports`.
-2. Validate the plan before running:
+1. Discover available kernels and exact port contracts with
+   `lmflow kernels --json --contracts`, then inspect the graph YAML to identify
+   sources, transforms, routes/blocks, sinks, `${key}` task parameters, and any
+   top-level `input_ports` / `output_ports`.
+2. Validate the static plan before running:
 
    ```bash
    lmflow check-config graph.yaml --json
@@ -46,9 +49,8 @@ startup; `--help` and `--version` do not.
    `check-config` loads plugins, substitutes parameters, resolves `include`,
    expands subgraphs, and validates topology and constraints without
    instantiating kernels, querying the kernel registry, or starting threads.
-3. Fix every reported error and review every entry in `diagnostics` (such as
-   unconsumed ports, shadowed route rules, or batch queue-capacity warnings)
-   until no unexpected issues remain.
+3. Fix every reported error and resolve every unexpected entry in `diagnostics`
+   (unconsumed ports, shadowed route rules, batch queue-capacity warnings).
 4. Run a self-contained graph (empty top-level `input_ports` and
    `output_ports`):
 
@@ -56,26 +58,56 @@ startup; `--help` and `--version` do not.
    lmflow run graph.yaml --json
    ```
 
-   Host-driven graphs with top-level ports are valid for `check-config` but
-   must be driven through an SDK rather than `lmflow run`. `run` calls
-   `shutdown()` after completion, so cleanup failures also fail the command.
-5. Verify stdout JSON (`"ok": true`), reported counters, and produced output
-   files. JSON goes to stdout; engine and kernel logs go to stderr.
+   Host-driven graphs with top-level ports are valid for `check-config` and run
+   through an SDK rather than `lmflow run`. `run` calls `shutdown()` after
+   completion, so cleanup failures also exit `1`.
+5. Verify stdout JSON (`"ok": true`), `summary` (`processed_total`,
+   `error_total`, `peak_queue_depth`, `backpressure_block_events`,
+   `slowest_node`), `counters`, and produced output files. JSON goes to stdout;
+   engine and kernel logs go to stderr.
+
+## Profiling and bottleneck debugging
+
+When diagnosing slow nodes, queue buildup, stalls, or backpressure, run with
+`--trace` and `--diag-dot`:
+
+```bash
+lmflow run graph.yaml --json --trace trace.json --diag-dot diag.dot
+```
+
+1. Inspect stdout JSON `summary`: check `slowest_node`, `node_stats`,
+   `peak_queue_depth`, `backpressure_block_events`, and
+   `backpressure_blocked_us`.
+2. Inspect `diag.dot` (diagnostic Graphviz view with per-node timing and
+   queue/backpressure annotations) to locate congested edges and slow stages.
+   Passing `--diag-dot` enables `stats: full` automatically unless the YAML
+   already sets `stats` or `stats_timing`.
+3. Inspect `trace.json` (Chrome Trace Event JSON, viewable in
+   `chrome://tracing` or Perfetto UI) for per-thread timelines and scheduling
+   gaps. Passing `--trace` defaults `trace_capacity` to `65536` when the YAML
+   leaves it at `0`.
+4. Even when a graph fails during startup or mid-run, `lmflow run` still
+   exports any captured `--trace` / `--diag-dot` artifacts and reports their
+   paths under `artifacts` in the JSON output.
+5. Apply targeted fixes (dedicated `ThreadPoolExecutor`, `max_in_flight > 1`
+   for parallel-safe C++ kernels, inline `block` fusion for linear SISO chains,
+   `input_queues` / `input_policy` tuning) and re-run to verify improvement.
 
 ## CLI quick reference
 
 ```text
 lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]
-lmflow run <graph.yaml> [--json] [-- <key=value>...]
-lmflow kernels [--json]
+lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]
+lmflow kernels [--json] [--contracts]
 lmflow --help | --version
 ```
 
-Exit codes: `0` success, `1` plugin/configuration/runtime/shutdown failure,
-`2` usage error, `130` interrupted.
+Exit codes: `0` success, `1` plugin/configuration/runtime/shutdown/artifact
+write failure, `2` usage error, `130` interrupted.
 
 Read [references/cli.md](references/cli.md) for JSON output schemas (including
-numeric failure codes vs string warning codes), `${key}` task-parameter rules,
+`--contracts`, `--trace`/`--diag-dot` `summary`/`artifacts`, and numeric
+failure codes vs string warning codes), `${key}` task-parameter rules,
 `FileSource`/`FileSink` semantics, and plugin loading details.
 
 ## Graph authoring essentials
@@ -86,6 +118,9 @@ numeric failure codes vs string warning codes), `${key}` task-parameter rules,
 - Edges are implicit: matching an upstream `output_ports` name to a downstream
   `input_ports` name creates an edge. Every edge name has exactly one producer,
   and flat port indices follow YAML declaration order.
+- Match upstream and downstream payload types against
+  `lmflow kernels --json --contracts`. Use `TAG:name` or `TAG:index:name` when
+  a kernel declares tagged ports.
 - `FileSource` and `FileSink` exchange one `i64` per line and resolve relative
   `options.path` against the graph YAML file. All other file kernels
   (`ImageRead`, `ImageWrite`, `ImageSequence*`, FFmpeg file kernels) resolve
@@ -106,8 +141,9 @@ Read [references/graph.md](references/graph.md) when editing topology,
 - **Plugin load failure before validation:** `check-config`, `run`, and
   `kernels` load `kernels/` and `LMFLOW_KERNEL_PATH` at startup; an unreadable
   directory, missing symbol, or ABI mismatch exits `1` before parsing YAML.
-- **Unknown kernel:** verify exact case-sensitive names with
-  `lmflow kernels --json`.
+- **Unknown kernel or type/port mismatch:** check exact case-sensitive names,
+  port indices/tags, payload types, and `required_side_packets` with
+  `lmflow kernels --json --contracts`.
 - **Host-driven graph rejected by `run`:** remove top-level `input_ports` /
   `output_ports`, swap in file source/sink nodes, or run `check-config` only.
 - **Missing or duplicate producer:** match edge names exactly and keep one
@@ -126,13 +162,14 @@ Read [references/graph.md](references/graph.md) when editing topology,
 
 ## References
 
-- [references/cli.md](references/cli.md) — Open when parsing CLI JSON output,
-  using `${key}` task parameters, configuring `FileSource`/`FileSink`, or
-  debugging plugin/shutdown failures.
+- [references/cli.md](references/cli.md) — Open when parsing CLI JSON output
+  (`check-config`, `run` `summary`/`artifacts`, `kernels --contracts`), using
+  `${key}` task parameters, configuring `FileSource`/`FileSink`, or debugging
+  plugin/shutdown failures.
 - [references/graph.md](references/graph.md) — Open when authoring or fixing
   graph YAML: top-level/node fields, `type: route`, inline `block`, executors,
-  `input_policy`, `input_queues`, `include`/`subgraphs`, `back_edges`, and
-  the preflight validation checklist.
+  `input_policy`, `input_queues`, `include`/`subgraphs`, `back_edges`, and the
+  preflight validation checklist.
 - [references/kernels.md](references/kernels.md) — Open when selecting bundled
   or optional FFmpeg kernels, checking kernel options/caveats, or adapting
   complete YAML and Python recipes.

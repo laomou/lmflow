@@ -4,8 +4,8 @@
 
 ```text
 lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]
-lmflow run <graph.yaml> [--json] [-- <key=value>...]
-lmflow kernels [--json]
+lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]
+lmflow kernels [--json] [--contracts]
 lmflow --help | --version
 ```
 
@@ -14,16 +14,20 @@ lmflow --help | --version
   plan. It does not instantiate kernels, look up kernel names in the registry,
   or start worker threads.
 - `run` loads kernel plugins, builds and runs a self-contained graph, waits for
-  completion, and calls `graph.shutdown()`. Both runtime failures and
-  `shutdown()` cleanup failures return exit code `1`.
-- `kernels [--json]` loads kernel plugins and lists user-visible registered
-  kernels (internal primitives under the `__lmflow.` namespace such as
-  `__lmflow.route` and `__lmflow.block` are filtered out).
-- `--dot` is valid only with `check-config` and emits Graphviz DOT
-  (mutually exclusive with `--json`).
+  completion, exports requested `--trace` / `--diag-dot` artifacts, and calls
+  `graph.shutdown()`. Runtime, artifact-write, and `shutdown()` cleanup
+  failures return exit code `1`.
+- `kernels [--json] [--contracts]` loads kernel plugins and lists user-visible
+  registered kernels (internal primitives under `__lmflow.` such as
+  `__lmflow.route` and `__lmflow.block` are filtered out). Passing `--contracts`
+  statically probes each kernel's ports and `required_side_packets` without
+  instantiating kernels.
+- `--dot` is valid only with `check-config` (mutually exclusive with `--json`).
+- `--trace` and `--diag-dot` are valid only with `run` (accept both
+  `--flag <path>` and `--flag=<path>`, and compose freely with `--json`).
 
-Exit codes: `0` success, `1` plugin/configuration/runtime/shutdown failure,
-`2` usage error, `130` interrupted.
+Exit codes: `0` success, `1` plugin/configuration/runtime/shutdown/artifact
+write failure, `2` usage error, `130` interrupted.
 
 ## Plugin discovery
 
@@ -80,11 +84,12 @@ status code (`1` invalid arg/config, `2` not found, `3` kernel, `4` panic,
 unsupported, `11` state), whereas successful `check-config` warning codes are
 strings.
 
-## Run workflow (`run`)
+## Run workflow (`run`) and profiling artifacts
 
 ```bash
 lmflow run graph.yaml
 lmflow run graph.yaml --json
+lmflow run graph.yaml --json --trace trace.json --diag-dot diag.dot
 lmflow run task.yaml --json -- input=numbers.txt output=doubled.txt factor=2
 ```
 
@@ -92,7 +97,23 @@ lmflow run task.yaml --json -- input=numbers.txt output=doubled.txt factor=2
 `output_ports`. For host-driven graphs, validate with `check-config` and drive
 execution through an SDK.
 
-Successful `run --json` output:
+Profiling flags:
+
+- `--trace <path>` / `--trace=<path>`: writes Chrome Trace Event JSON
+  (`traceEvents` viewable in `chrome://tracing` or Perfetto UI). When the YAML
+  leaves `trace_capacity` at `0`, the CLI enables a bounded ring of `65536`
+  events (forcing `stats: full`). Any explicit non-zero `trace_capacity` in YAML
+  is preserved.
+- `--diag-dot <path>` / `--diag-dot=<path>`: writes a diagnostic Graphviz DOT
+  snapshot (`DotView::Diagnostics`) with per-node latency and queue/backpressure
+  annotations. When the YAML sets neither `stats` nor `stats_timing`, the CLI
+  enables `stats: full` automatically; explicit YAML `stats` settings are
+  preserved.
+- Both artifacts are exported after execution finishes on **both** success and
+  controlled startup/runtime failure paths, so post-mortem inspection still has
+  partial traces and queue depths.
+
+Successful `run --json` output (fields `summary` and `artifacts` are additive):
 
 ```json
 {
@@ -103,24 +124,42 @@ Successful `run --json` output:
   "counters": {
     "FileSource.records": 3,
     "FileSink.records": 3
+  },
+  "summary": {
+    "stats_level": "full",
+    "trace_capacity": 65536,
+    "processed_total": 6,
+    "error_total": 0,
+    "peak_queue_depth": 2,
+    "backpressure_block_events": 0,
+    "backpressure_blocked_us": 0,
+    "slowest_node": { "name": "scale", "processed": 3, "errors": 0, "avg_us": 14.2, "max_us": 21, "total_us": 42 },
+    "node_stats": []
+  },
+  "artifacts": {
+    "trace": "trace.json",
+    "diag_dot": "diag.dot"
   }
 }
 ```
 
-JSON is written exclusively to stdout; engine and kernel logs go to stderr.
-After the graph terminates, `run` calls `graph.shutdown()`: if the run succeeded
-but cleanup fails, `run` reports the first cleanup error and exits `1`. If the
-run already failed, cleanup warnings are printed to stderr while preserving the
-original run error.
+`artifacts` is included when `--trace` or `--diag-dot` was requested (including
+on post-build runtime/start failures). JSON is written exclusively to stdout;
+engine and kernel logs go to stderr. After the graph terminates, `run` calls
+`graph.shutdown()`: if the run succeeded but cleanup fails, `run` reports the
+first cleanup error and exits `1`. If the run already failed, cleanup warnings
+are printed to stderr while preserving the original run error.
 
-## Listing kernels (`kernels`)
+## Listing kernels and contracts (`kernels`)
 
 ```bash
 lmflow kernels
+lmflow kernels --contracts
 lmflow kernels --json
+lmflow kernels --json --contracts
 ```
 
-`kernels --json` output:
+`kernels --json` output (unchanged without `--contracts`):
 
 ```json
 {
@@ -131,6 +170,39 @@ lmflow kernels --json
   ]
 }
 ```
+
+`kernels --json --contracts` attaches a `contract` object to each kernel entry:
+
+```json
+{
+  "name": "SplitKernel",
+  "language": "C++",
+  "contract": {
+    "status": "dynamic",
+    "inputs": [
+      { "index": 0, "type": "any", "type_id": 0, "optional": false, "variadic": false }
+    ],
+    "outputs": [
+      { "index": 0, "type": "any", "type_id": 0, "optional": true, "variadic": true }
+    ],
+    "inputs_dynamic": false,
+    "outputs_dynamic": true,
+    "required_side_packets": []
+  }
+}
+```
+
+Contract fields:
+
+- `status`: `"declared"` (fixed static contract), `"undeclared"` (no
+  `get_contract` callback or empty declaration), `"dynamic"` (inspected port
+  counts/names or looped over variadic ports), or `"error"` (isolated contract
+  error in `contract.error`; other kernels still list cleanly).
+- Port objects carry either `index` (positional) or `tag` + `tag_index`
+  (tagged), plus `type` (`"any"`, built-in name, or registered custom type
+  name), `type_id`, `optional`, and `variadic`.
+- Human-readable `lmflow kernels --contracts` prints compact summaries such as
+  `in=[0?:Str] out=[0:Buffer] [dynamic]` or `in=[VIDEO:0:Buffer] side=[calibration]`.
 
 ## Task parameters
 
@@ -194,16 +266,19 @@ Other kernels do not get this rewrite.
 
 ## Debugging checklist
 
-1. Run `lmflow check-config graph.yaml --json` and inspect both errors and
+1. Run `lmflow kernels --json --contracts` to confirm plugin discovery, exact
+   kernel names, port indices/tags, payload types, and `required_side_packets`.
+2. Run `lmflow check-config graph.yaml --json` and inspect both errors and
    non-fatal `diagnostics`.
-2. Run `lmflow kernels --json` to confirm plugin discovery and exact kernel
-   names.
-3. Verify every edge name has exactly one producer.
+3. Verify every edge name has exactly one producer and compatible producer/
+   consumer port types.
 4. Verify `run` graphs have empty top-level `input_ports` and `output_ports`.
 5. Verify every `${key}` parameter is supplied once and used at least once.
 6. Verify relative paths (YAML-relative for `FileSource`/`FileSink`,
    CWD-relative for image/media kernels).
-7. Inspect stdout counters and stderr logs after `run` (including any shutdown
-   cleanup errors).
+7. Re-run slow or failing pipelines with
+   `lmflow run graph.yaml --json --trace trace.json --diag-dot diag.dot` and
+   inspect `summary.slowest_node`, `summary.backpressure_block_events`,
+   `diag.dot`, `trace.json`, `counters`, and stderr logs.
 8. If a multi-input node stalls, review its `input_policy`, `input_queues`,
-   and upstream timestamps.
+   and upstream timestamps or `set_next_bound` progression.

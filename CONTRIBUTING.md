@@ -25,7 +25,7 @@ Thank you for your interest in contributing to **LMFlow** (`lm-flow`). This guid
 | `lmflow/adapters/` | Optional zero-copy adapters (`opencv`, `vulkan`, `opencl`) |
 | `lmflow/benchmarks/` | Native C/C++, Python/NumPy, and repeatability/comparison benchmark tooling |
 | `docs/` | Architecture design (`docs/design.md`), plugin guide, support tiers, production readiness, web docs |
-| `.agents/skills/` | Agent skill definitions (`lmflow/`, etc.) |
+| `.agents/skills/` | Agent skill definitions (`lmflow/`, `lmflow-dev/`) |
 | `third_party/pybind11` | Git submodule used for building the Python extension |
 
 ---
