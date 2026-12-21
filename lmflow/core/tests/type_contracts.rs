@@ -4,7 +4,9 @@
 //! * 算子必须兑现自己的输出契约,包括直接连图输出的路径。
 
 use lmflow::packet::type_id;
-use lmflow::{register_kernel, Graph, Kernel, KernelContract, KernelCtx, Packet, Timestamp};
+use lmflow::{
+    register_kernel, Graph, Kernel, KernelContract, KernelCtx, KernelRunner, Packet, Timestamp,
+};
 
 #[derive(Default)]
 struct I64Identity;
@@ -173,6 +175,10 @@ fn any_input_rejects_unregistered_custom_packet_at_runtime() {
     unsafe extern "C" fn drop_i64(pointer: *mut std::ffi::c_void) {
         drop(unsafe { Box::from_raw(pointer as *mut i64) });
     }
+    let make_packet = |id: u64| {
+        let pointer = Box::into_raw(Box::new(7i64)) as *mut std::ffi::c_void;
+        unsafe { Packet::from_foreign(pointer, id, Some(drop_i64)) }.at(Timestamp(0))
+    };
     let graph = Graph::from_yaml(
         r#"
 nodes:
@@ -183,18 +189,38 @@ output_ports: [out]
     )
     .unwrap();
     graph.start().unwrap();
-    let pointer = Box::into_raw(Box::new(7i64)) as *mut std::ffi::c_void;
-    let packet =
-        unsafe { Packet::from_foreign(pointer, 0xdead_beef, Some(drop_i64)) }.at(Timestamp(0));
-    graph.input("in").unwrap().send(packet).unwrap();
-    graph.close_all_inputs();
-
-    let message = graph.wait_done().unwrap_err().to_string();
-    assert!(message.contains("unregistered custom type id"), "{message}");
+    let message = graph
+        .input("in")
+        .unwrap()
+        .send(make_packet(0xdead_beef))
+        .unwrap_err()
+        .to_string();
     assert!(
-        message.contains("dynamic") && message.contains("in"),
+        message.contains("graph input port `in`")
+            && message.contains("unregistered custom type id"),
         "{message}"
     );
+    graph.close_all_inputs();
+    graph.wait_done().unwrap();
+
+    // Defense in depth: direct invocation through KernelRunner still rejects
+    // reserved and unregistered custom payload types on an any-typed input port.
+    let mut runner = KernelRunner::new("TypeTestAnyIdentity", 1, 1).unwrap();
+    for (id, expected) in [
+        (8, "reserved"),
+        (15, "reserved"),
+        (0xdead_beef, "unregistered custom type id"),
+    ] {
+        let runner_message = runner
+            .process(vec![Some(make_packet(id))], Timestamp(0))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            runner_message.contains("input port") && runner_message.contains(expected),
+            "{runner_message}"
+        );
+        assert!(runner.try_output(0).unwrap().is_none());
+    }
 }
 
 #[test]

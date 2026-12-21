@@ -107,17 +107,18 @@ fn any_input_rejects_reserved_payload_type_in_both_hosts() {
     let graph = Graph::from_yaml(&yaml("ParityProbe", "{}")).unwrap();
     let output = graph.add_poller("out").unwrap();
     graph.start().unwrap();
-    graph
+    let error = graph
         .input("in")
         .unwrap()
         .send(reserved_packet().at(Timestamp(0)))
-        .unwrap();
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("graph input port `in`")
+            && error.to_string().contains("HOST_OBJECT"),
+        "{error}"
+    );
     graph.close_all_inputs();
-    assert!(graph
-        .wait_done_timeout(Duration::from_secs(2))
-        .unwrap_err()
-        .to_string()
-        .contains("HOST_OBJECT"));
+    graph.wait_done_timeout(Duration::from_secs(2)).unwrap();
     assert!(output.try_next().is_none());
     let mut runner = KernelRunner::new("ParityProbe", 1, 1).unwrap();
     let error = runner
