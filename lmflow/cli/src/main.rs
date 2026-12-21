@@ -15,7 +15,7 @@ use lmflow::kernel::{lookup, registered_names};
 use lmflow::packet::type_id;
 use lmflow::runtime::{set_log_callback, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_WARN};
 use lmflow::{
-    register_kernel, Error, Graph, Kernel, KernelContract, KernelCtx, Packet, Result,
+    register_kernel, DotView, Error, Graph, Kernel, KernelContract, KernelCtx, Packet, Result,
     RunTermination, State,
 };
 use serde_json::{json, Value};
@@ -24,6 +24,7 @@ use serde_yaml::Value as YamlValue;
 const FILE_SOURCE: &str = "FileSource";
 const FILE_SINK: &str = "FileSink";
 const INTERNAL_KERNEL_PREFIX: &str = "__lmflow.";
+const DEFAULT_CLI_TRACE_CAPACITY: usize = 65_536;
 
 mod plugin;
 
@@ -34,7 +35,7 @@ fn is_user_visible_kernel(name: &str) -> bool {
 }
 
 fn usage() -> &'static str {
-    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [-- <key=value>...]\n       lmflow kernels [--json]\n       lmflow --help | --version"
+    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]\n       lmflow kernels [--json]\n       lmflow --help | --version"
 }
 
 fn help() -> &'static str {
@@ -42,19 +43,19 @@ fn help() -> &'static str {
      Commands:\n  \
        check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n      \
            Parse, expand, and validate a graph without instantiating kernels or starting threads.\n  \
-       run <graph.yaml> [--json] [-- <key=value>...]\n      \
+       run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]\n      \
            Build and run a self-contained graph. FileSource/FileSink read and write I64 lines.\n  \
        kernels [--json]\n      \
            List registered kernels and their implementation language.\n      \
             Loads plugins from kernels/ next to the executable and LMFLOW_KERNEL_PATH.\n\n\
      Options:\n  \
-       -h, --help       Show this help\n  \
-       -V, --version    Show the version\n  \
-       --json           Emit machine-readable JSON on stdout\n  \
-       --dot            Emit Graphviz DOT (check-config only)\n      \
-\n  \
-       --               Separate LMFlow options from task key=value parameters
-\n  \
+       -h, --help         Show this help\n  \
+       -V, --version      Show the version\n  \
+       --json             Emit machine-readable JSON on stdout\n  \
+       --dot              Emit Graphviz DOT (check-config only)\n  \
+       --trace <path>     Write Chrome Trace JSON after execution (run only)\n  \
+       --diag-dot <path>  Write diagnostic Graphviz DOT after execution (run only)\n  \
+       --                 Separate LMFlow options from task key=value parameters\n\n\
       Task parameters:\n  \
         YAML scalars may reference ${key}. A whole-value placeholder preserves the\n  \
         YAML scalar type of the parameter value; embedded placeholders insert raw text.\n  \
@@ -104,11 +105,19 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraphCommandMode {
+    CheckConfig,
+    Run,
+}
+
 #[derive(Debug)]
 struct GraphArgs {
     path: String,
     json_output: bool,
     dot_output: bool,
+    trace_path: Option<PathBuf>,
+    diag_dot_path: Option<PathBuf>,
     params: BTreeMap<String, String>,
 }
 
@@ -127,9 +136,26 @@ fn is_valid_parameter_key(key: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
+fn set_path_option(
+    slot: &mut Option<PathBuf>,
+    option: &str,
+    value: &str,
+) -> std::result::Result<(), UsageError> {
+    if slot.is_some() {
+        return Err(UsageError(format!("duplicate option `{option}`")));
+    }
+    if value.trim().is_empty() {
+        return Err(UsageError(format!(
+            "option `{option}` requires a non-empty <path>"
+        )));
+    }
+    *slot = Some(PathBuf::from(value));
+    Ok(())
+}
+
 fn parse_graph_args(
     args: &[String],
-    allow_dot: bool,
+    mode: GraphCommandMode,
 ) -> std::result::Result<GraphArgs, UsageError> {
     let separator = args.iter().position(|arg| arg == "--");
     let (options, task_args) = match separator {
@@ -139,16 +165,55 @@ fn parse_graph_args(
     let mut path = None;
     let mut json_output = false;
     let mut dot_output = false;
-    for arg in options {
+    let mut trace_path = None;
+    let mut diag_dot_path = None;
+    let mut index = 0;
+    while index < options.len() {
+        let arg = &options[index];
         match arg.as_str() {
             "--json" => json_output = true,
-            "--dot" if allow_dot => dot_output = true,
+            "--dot" if mode == GraphCommandMode::CheckConfig => dot_output = true,
+            "--trace" if mode == GraphCommandMode::Run => {
+                let value = options
+                    .get(index + 1)
+                    .ok_or_else(|| UsageError("missing <path> for option `--trace`".into()))?;
+                if value.starts_with('-') {
+                    return Err(UsageError(
+                        "missing <path> for option `--trace` (use `--trace=<path>` for paths starting with `-`)"
+                            .into(),
+                    ));
+                }
+                set_path_option(&mut trace_path, "--trace", value)?;
+                index += 1;
+            }
+            "--diag-dot" if mode == GraphCommandMode::Run => {
+                let value = options
+                    .get(index + 1)
+                    .ok_or_else(|| UsageError("missing <path> for option `--diag-dot`".into()))?;
+                if value.starts_with('-') {
+                    return Err(UsageError(
+                        "missing <path> for option `--diag-dot` (use `--diag-dot=<path>` for paths starting with `-`)"
+                            .into(),
+                    ));
+                }
+                set_path_option(&mut diag_dot_path, "--diag-dot", value)?;
+                index += 1;
+            }
+            _ if mode == GraphCommandMode::Run && arg.starts_with("--trace=") => {
+                let value = &arg["--trace=".len()..];
+                set_path_option(&mut trace_path, "--trace", value)?;
+            }
+            _ if mode == GraphCommandMode::Run && arg.starts_with("--diag-dot=") => {
+                let value = &arg["--diag-dot=".len()..];
+                set_path_option(&mut diag_dot_path, "--diag-dot", value)?;
+            }
             _ if arg.starts_with('-') => {
                 return Err(UsageError(format!("unexpected option `{arg}`")));
             }
             _ if path.is_none() => path = Some(arg.clone()),
             _ => return Err(UsageError(format!("unexpected argument `{arg}`"))),
         }
+        index += 1;
     }
     let path = path.ok_or_else(|| UsageError("missing <graph.yaml>".into()))?;
     if json_output && dot_output {
@@ -171,6 +236,8 @@ fn parse_graph_args(
         path,
         json_output,
         dot_output,
+        trace_path,
+        diag_dot_path,
         params,
     })
 }
@@ -536,7 +603,7 @@ fn report_error(
 }
 
 fn check_config(args: &[String]) -> ExitCode {
-    let parsed = match parse_graph_args(args, true) {
+    let parsed = match parse_graph_args(args, GraphCommandMode::CheckConfig) {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("{}", usage());
@@ -548,6 +615,8 @@ fn check_config(args: &[String]) -> ExitCode {
         path,
         json_output,
         dot_output,
+        trace_path: _,
+        diag_dot_path: _,
         params,
     } = parsed;
 
@@ -614,7 +683,7 @@ fn list_kernels(args: &[String]) -> ExitCode {
 }
 
 fn run_graph_command(args: &[String]) -> ExitCode {
-    let parsed = match parse_graph_args(args, false) {
+    let parsed = match parse_graph_args(args, GraphCommandMode::Run) {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("{}", usage());
@@ -622,10 +691,169 @@ fn run_graph_command(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    run_graph(&parsed.path, parsed.json_output, &parsed.params)
+    run_graph(
+        &parsed.path,
+        parsed.json_output,
+        parsed.trace_path.as_deref(),
+        parsed.diag_dot_path.as_deref(),
+        &parsed.params,
+    )
 }
 
-fn run_graph(path: &str, json_output: bool, params: &BTreeMap<String, String>) -> ExitCode {
+#[derive(Debug, Default)]
+struct RunArtifacts {
+    trace: Option<String>,
+    diag_dot: Option<String>,
+    errors: Vec<Error>,
+}
+
+impl RunArtifacts {
+    fn as_json(&self) -> Value {
+        json!({
+            "trace": self.trace,
+            "diag_dot": self.diag_dot,
+        })
+    }
+}
+
+fn export_run_artifacts(
+    graph: &Graph,
+    trace_path: Option<&Path>,
+    diag_dot_path: Option<&Path>,
+) -> RunArtifacts {
+    let mut artifacts = RunArtifacts::default();
+    if let Some(dest) = trace_path {
+        let trace = graph.to_chrome_trace();
+        match std::fs::write(dest, trace) {
+            Ok(()) => artifacts.trace = Some(dest.to_string_lossy().into_owned()),
+            Err(error) => artifacts.errors.push(Error::InvalidArg(format!(
+                "cannot write trace to {}: {error}",
+                dest.display()
+            ))),
+        }
+    }
+    if let Some(dest) = diag_dot_path {
+        let dot = graph.to_dot_with_view(DotView::Diagnostics);
+        match std::fs::write(dest, dot) {
+            Ok(()) => artifacts.diag_dot = Some(dest.to_string_lossy().into_owned()),
+            Err(error) => artifacts.errors.push(Error::InvalidArg(format!(
+                "cannot write diagnostic DOT to {}: {error}",
+                dest.display()
+            ))),
+        }
+    }
+    artifacts
+}
+
+fn collect_counters(graph: &Graph) -> BTreeMap<String, i64> {
+    graph
+        .counter_names()
+        .into_iter()
+        .map(|name| {
+            let value = graph.counter_value(&name);
+            (name, value)
+        })
+        .collect()
+}
+
+fn run_summary_json(graph: &Graph, stats_level: StatsLevel, trace_capacity: usize) -> Value {
+    let mut processed_total = 0u64;
+    let mut error_total = 0u64;
+    let mut peak_queue_depth = 0usize;
+    let mut backpressure_block_events = 0u64;
+    let mut backpressure_blocked_us = 0u64;
+    let mut slowest: Option<(String, String, u64, i64, i64, i64)> = None;
+    let mut node_stats = Vec::with_capacity(graph.node_count());
+
+    for index in 0..graph.node_count() {
+        let Some(stats) = graph.node_stats(index) else {
+            continue;
+        };
+        let mut node_block_events = 0u64;
+        let mut node_blocked_us = 0u64;
+        for port in 0..graph.node_input_port_count(index) {
+            if let Some(queue) = graph.input_queue_stats(index, port) {
+                node_block_events = node_block_events.saturating_add(queue.block_events);
+                node_blocked_us = node_blocked_us.saturating_add(queue.total_blocked_us);
+            }
+        }
+        let avg_process_us = if stats.processed > 0 {
+            stats.total_process_us / stats.processed as i64
+        } else {
+            0
+        };
+        processed_total = processed_total.saturating_add(stats.processed);
+        error_total = error_total.saturating_add(stats.errors);
+        peak_queue_depth = peak_queue_depth.max(stats.peak_queue_depth);
+        backpressure_block_events = backpressure_block_events.saturating_add(node_block_events);
+        backpressure_blocked_us = backpressure_blocked_us.saturating_add(node_blocked_us);
+
+        if stats_level == StatsLevel::Full && stats.processed > 0 {
+            let candidate = (
+                stats.node_name.clone(),
+                stats.kernel_name.clone(),
+                stats.processed,
+                avg_process_us,
+                stats.max_process_us,
+                stats.total_process_us,
+            );
+            let replace = match &slowest {
+                None => true,
+                Some(current) => {
+                    (candidate.3, candidate.4, candidate.5) > (current.3, current.4, current.5)
+                }
+            };
+            if replace {
+                slowest = Some(candidate);
+            }
+        }
+
+        node_stats.push(json!({
+            "name": stats.node_name,
+            "kernel": stats.kernel_name,
+            "processed": stats.processed,
+            "errors": stats.errors,
+            "packets_in": stats.packets_in,
+            "packets_out": stats.packets_out,
+            "total_process_us": stats.total_process_us,
+            "avg_process_us": avg_process_us,
+            "max_process_us": stats.max_process_us,
+            "peak_queue_depth": stats.peak_queue_depth,
+            "backpressure_block_events": node_block_events,
+            "backpressure_blocked_us": node_blocked_us,
+        }));
+    }
+
+    let slowest_node = slowest.map(|(name, kernel, processed, avg_us, max_us, _)| {
+        json!({
+            "name": name,
+            "kernel": kernel,
+            "processed": processed,
+            "avg_process_us": avg_us,
+            "max_process_us": max_us,
+        })
+    });
+
+    json!({
+        "stats_level": stats_name(stats_level),
+        "trace_capacity": trace_capacity,
+        "processed_total": processed_total,
+        "error_total": error_total,
+        "peak_queue_depth": peak_queue_depth,
+        "backpressure_block_events": backpressure_block_events,
+        "backpressure_blocked_us": backpressure_blocked_us,
+        "slowest_node": slowest_node,
+        "node_stats": node_stats,
+    })
+}
+
+fn run_graph(
+    path: &str,
+    json_output: bool,
+    trace_path: Option<&Path>,
+    diag_dot_path: Option<&Path>,
+    params: &BTreeMap<String, String>,
+) -> ExitCode {
     install_log_sink();
     if let Err(error) = register_file_kernels() {
         return report_error("run", Some(path), json_output, &error, 1);
@@ -647,27 +875,34 @@ fn run_graph(path: &str, json_output: bool, params: &BTreeMap<String, String>) -
     if let Err(error) = prepare_run_config(&mut config, Path::new(path)) {
         return report_error("run", Some(path), json_output, &error, 1);
     }
+    if trace_path.is_some() && config.trace_capacity == 0 {
+        config.trace_capacity = DEFAULT_CLI_TRACE_CAPACITY;
+    }
+    if diag_dot_path.is_some() && config.stats.is_none() && config.stats_timing.is_none() {
+        config.stats = Some(StatsLevel::Full);
+    }
+    let effective_stats = config.effective_stats_level();
+    let effective_trace_capacity = config.trace_capacity;
+
     let graph = match Graph::from_config(config) {
         Ok(graph) => graph,
         Err(error) => return report_error("run", Some(path), json_output, &error, 1),
     };
-    if let Err(error) = graph.start() {
-        return report_error("run", Some(path), json_output, &error, 1);
-    }
-
-    let wait_result = wait_for_graph(&graph, &interrupted);
-    let result = finish_graph_run(&graph, wait_result);
-    match result {
+    let result = match graph.start() {
         Ok(()) => {
-            let elapsed_ms = started.elapsed().as_millis();
-            let counters: BTreeMap<String, i64> = graph
-                .counter_names()
-                .into_iter()
-                .map(|name| {
-                    let value = graph.counter_value(&name);
-                    (name, value)
-                })
-                .collect();
+            let wait_result = wait_for_graph(&graph, &interrupted);
+            finish_graph_run(&graph, wait_result)
+        }
+        Err(error) => Err(error),
+    };
+
+    let elapsed_ms = started.elapsed().as_millis();
+    let artifacts = export_run_artifacts(&graph, trace_path, diag_dot_path);
+    let counters = collect_counters(&graph);
+    let summary = run_summary_json(&graph, effective_stats, effective_trace_capacity);
+
+    match result {
+        Ok(()) if artifacts.errors.is_empty() => {
             if json_output {
                 println!(
                     "{}",
@@ -677,6 +912,8 @@ fn run_graph(path: &str, json_output: bool, params: &BTreeMap<String, String>) -
                         "nodes": graph.node_count(),
                         "elapsed_ms": elapsed_ms,
                         "counters": counters,
+                        "summary": summary,
+                        "artifacts": artifacts.as_json(),
                     })
                 );
             } else {
@@ -685,12 +922,84 @@ fn run_graph(path: &str, json_output: bool, params: &BTreeMap<String, String>) -
                 for (name, value) in counters {
                     println!("  {name}: {value}");
                 }
+                if let Some(trace) = &artifacts.trace {
+                    println!("trace: {trace}");
+                }
+                if let Some(diag_dot) = &artifacts.diag_dot {
+                    println!("diag-dot: {diag_dot}");
+                }
             }
             ExitCode::SUCCESS
         }
+        Ok(()) => {
+            for error in &artifacts.errors {
+                eprintln!("run {path}: [code {}] {error}", error.code());
+            }
+            if json_output {
+                let diagnostics: Vec<Value> = artifacts
+                    .errors
+                    .iter()
+                    .map(|error| {
+                        json!({
+                            "message": error.to_string(),
+                            "code": error.code(),
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "path": path,
+                        "nodes": graph.node_count(),
+                        "elapsed_ms": elapsed_ms,
+                        "counters": counters,
+                        "summary": summary,
+                        "artifacts": artifacts.as_json(),
+                        "diagnostics": diagnostics,
+                    })
+                );
+            }
+            ExitCode::from(1)
+        }
         Err(error) => {
-            let exit_code = if error == Error::Cancelled { 130 } else { 1 };
-            report_error("run", Some(path), json_output, &error, exit_code)
+            for artifact_error in &artifacts.errors {
+                eprintln!("run: warning: {artifact_error}");
+            }
+            eprintln!("run {path}: [code {}] {error}", error.code());
+            if !json_output {
+                if let Some(trace) = &artifacts.trace {
+                    eprintln!("run: wrote trace to {trace}");
+                }
+                if let Some(diag_dot) = &artifacts.diag_dot {
+                    eprintln!("run: wrote diagnostic DOT to {diag_dot}");
+                }
+            } else {
+                let mut diagnostics = vec![json!({
+                    "message": error.to_string(),
+                    "code": error.code(),
+                })];
+                for artifact_error in &artifacts.errors {
+                    diagnostics.push(json!({
+                        "message": artifact_error.to_string(),
+                        "code": artifact_error.code(),
+                    }));
+                }
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "path": path,
+                        "nodes": graph.node_count(),
+                        "elapsed_ms": elapsed_ms,
+                        "counters": counters,
+                        "summary": summary,
+                        "artifacts": artifacts.as_json(),
+                        "diagnostics": diagnostics,
+                    })
+                );
+            }
+            ExitCode::from(if error == Error::Cancelled { 130 } else { 1 })
         }
     }
 }
