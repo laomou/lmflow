@@ -871,8 +871,8 @@ LMFlowStatus lmflow_kernel_runner_set_options_json(
     LMFlowKernelRunner*, const char* options_json);
 /* 调用即消费 packet 所有权，无论返回成功或错误（包括 runner 为 NULL 或 name 无效）。
  * 借用的 input / observer / side_packet 包不得直接传入;须先 lmflow_packet_clone 并移交克隆。
- * shutdown 后返回 LMFLOW_ERR_STATE。替换的旧 pkt 在释放内部借用后销毁,因此其 drop/release
- * 回调可以重入同一个 runner 句柄。 */
+ * shutdown 后返回 LMFLOW_ERR_STATE。替换的旧 pkt 和被拒绝的 pkt 都在释放内部借用后销毁，
+ * 因此其 drop/release 回调可以重入同一个 runner 句柄。 */
 LMFlowStatus lmflow_kernel_runner_set_side_packet(
     LMFlowKernelRunner*, const char* name, LMFlowPacket packet);
 LMFlowStatus lmflow_kernel_runner_initialize(LMFlowKernelRunner*);

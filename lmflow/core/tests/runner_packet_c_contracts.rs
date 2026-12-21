@@ -62,6 +62,15 @@ fn native_c_replacing_side_packet_allows_runner_reentry() {
 }
 
 #[test]
+fn native_c_rejected_side_packet_allows_runner_reentry() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    assert_eq!(
+        unsafe { fixture::runner_rejected_side_packet_reentrant_test() },
+        0
+    );
+}
+
+#[test]
 fn native_c_shutdown_releases_pending_and_rejects_late_packets() {
     let _guard = FIXTURE_LOCK.lock().unwrap();
     assert_eq!(

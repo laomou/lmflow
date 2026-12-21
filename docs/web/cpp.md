@@ -781,8 +781,9 @@ pending inputs even when no run is active.
 The C ABI functions `lmflow_kernel_runner_set_side_packet` and `lmflow_kernel_runner_add_input`
 consume the supplied packet on every return path, including an invalid runner handle or side-packet
 name; callers must not drop it after the call, and must clone any borrowed packet with
-`lmflow_packet_clone` first. A replaced side packet is released only after the mutable runner borrow
-has ended, so its release callback may safely re-enter the same runner.
+`lmflow_packet_clone` first. Both replaced and rejected side packets are released only after the
+mutable runner borrow has ended, so their drop/release callbacks may safely re-enter the same
+runner.
 
 ```cpp
 #include "lmflow/flow.hpp"
