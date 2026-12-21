@@ -2,6 +2,8 @@
 Description=LMFlow single-host graph workload
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=60s
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -14,9 +16,6 @@ ExecStart=/usr/local/bin/lmflow run /etc/lmflow/graph.yaml --json
 Restart=on-failure
 RestartSec=5s
 RestartPreventExitStatus=2 130
-StartLimitIntervalSec=60s
-StartLimitBurst=5
-
 KillSignal=SIGINT
 TimeoutStopSec=30s
 UMask=0027
