@@ -37,10 +37,25 @@ pub(super) struct PollerInner {
     pub(super) observe_timestamp_bounds: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: runs after `PollerInner::push` passes its unlocked check and before
+    /// it acquires `self.queue` to commit an ordinary packet.
+    static BEFORE_POLLER_PUSH_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 impl PollerInner {
+    fn rejects_ordinary_data(&self, graph: &GraphInner) -> bool {
+        !self.accepting_data.load(Ordering::SeqCst)
+            || graph.shared.is_cancelled()
+            || graph.shared.has_error()
+    }
+
     pub(super) fn push(&self, graph: &GraphInner, packet: Packet) -> bool {
         let mut deadline: Option<Instant> = None;
         let mut blocked = false;
+        let is_done = is_done_event(&packet);
         loop {
             if !self.active.load(Ordering::SeqCst) {
                 if blocked {
@@ -48,11 +63,19 @@ impl PollerInner {
                 }
                 return false;
             }
-            if !self.accepting_data.load(Ordering::SeqCst) && !is_done_event(&packet) {
+            if !is_done && self.rejects_ordinary_data(graph) {
                 if blocked {
                     self.finish_block(graph, false);
                 }
                 return false;
+            }
+            #[cfg(test)]
+            if !is_done {
+                BEFORE_POLLER_PUSH_LOCK_HOOK.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().take() {
+                        hook();
+                    }
+                });
             }
             let before = graph.activity_gen();
             let mut queue = self.queue.lock().expect("poller lock poisoned");
@@ -63,7 +86,7 @@ impl PollerInner {
                 }
                 return false;
             }
-            if !self.accepting_data.load(Ordering::SeqCst) && !is_done_event(&packet) {
+            if !is_done && self.rejects_ordinary_data(graph) {
                 drop(queue);
                 if blocked {
                     self.finish_block(graph, false);
@@ -91,7 +114,7 @@ impl PollerInner {
                         self.begin_block(graph, queued);
                     }
                     if !self.active.load(Ordering::SeqCst)
-                        || (!self.accepting_data.load(Ordering::SeqCst) && !is_done_event(&packet))
+                        || (!self.accepting_data.load(Ordering::SeqCst) && !is_done)
                         || graph.shared.is_cancelled()
                         || graph.shared.has_error()
                     {
@@ -1105,5 +1128,327 @@ output_ports: [out]
             Some(crate::OutputEvent::Done)
         ));
         assert!(poller.next_event().is_none());
+    }
+
+    #[test]
+    fn graph_output_dispatch_racing_cancel_rejects_post_cancel_poller_append() {
+        use std::sync::{mpsc, Mutex, Once};
+
+        type HookSlot = Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>;
+        static HOOK_STATE: Mutex<HookSlot> = Mutex::new(None);
+        static REGISTER: Once = Once::new();
+
+        #[derive(Default)]
+        struct RaceOutProducer;
+        impl crate::Kernel for RaceOutProducer {
+            fn process(&mut self, cc: &mut crate::KernelCtx) -> Result<()> {
+                let pkt = cc.input(0).expect("missing input 0").clone();
+                if pkt.as_i64() == Some(2) {
+                    if let Some((entered_tx, release_rx)) = HOOK_STATE.lock().unwrap().take() {
+                        BEFORE_POLLER_PUSH_LOCK_HOOK.with(|slot| {
+                            *slot.borrow_mut() = Some(Box::new(move || {
+                                entered_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                            }));
+                        });
+                    }
+                }
+                cc.emit(0, pkt)
+            }
+        }
+        REGISTER.call_once(|| {
+            crate::register_kernel::<RaceOutProducer>("SubIssue507RaceOutProducer").unwrap();
+        });
+
+        // Test every ordinary-data path that reaches PollerInner::push without blocking:
+        // unbounded (non-full), timestamp-bounds (preserving Done), and full DropOldest /
+        // DropNewest / Latest (must not evict pre-cancel packet or increment dropped).
+        #[derive(Clone, Copy)]
+        enum Mode {
+            Unbounded,
+            BlockNonFull,
+            TimestampBounds,
+            Lossy(PollerOverflow),
+        }
+
+        for mode in [
+            Mode::Unbounded,
+            Mode::BlockNonFull,
+            Mode::TimestampBounds,
+            Mode::Lossy(PollerOverflow::DropOldest),
+            Mode::Lossy(PollerOverflow::DropNewest),
+            Mode::Lossy(PollerOverflow::Latest),
+        ] {
+            let graph = crate::Graph::from_yaml(
+                r#"
+executors: [{name: pool, type: ThreadPoolExecutor, num_threads: 1}]
+nodes:
+  - {name: prod, kernel: SubIssue507RaceOutProducer, executor: pool, input_ports: [in], output_ports: [out]}
+input_ports: [in]
+output_ports: [out]
+"#,
+            )
+            .unwrap();
+            let poller = match mode {
+                Mode::Unbounded => graph.add_poller("out").unwrap(),
+                Mode::BlockNonFull => graph
+                    .add_poller_with_options("out", PollerOptions::new(2, PollerOverflow::Block))
+                    .unwrap(),
+                Mode::TimestampBounds => graph.add_poller_with_timestamp_bounds("out").unwrap(),
+                Mode::Lossy(overflow) => graph
+                    .add_poller_with_options("out", PollerOptions::new(1, overflow))
+                    .unwrap(),
+            };
+            // Observers run after pollers inside dispatch_host, so observing pkt1 proves pkt1
+            // is already queued in `poller` without draining it.
+            let (first_published_tx, first_published_rx) = mpsc::channel();
+            graph
+                .observe("out", move |pkt| {
+                    if pkt.as_i64() == Some(1) {
+                        let _ = first_published_tx.send(());
+                    }
+                })
+                .unwrap();
+
+            graph.start().unwrap();
+            let input = graph.input("in").unwrap();
+            input.send(Packet::from_i64(1).at(Timestamp(0))).unwrap();
+            first_published_rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("first packet was not published before cancel");
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            *HOOK_STATE.lock().unwrap() = Some((entered_tx, release_rx));
+            input.send(Packet::from_i64(2).at(Timestamp(1))).unwrap();
+
+            entered_rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("worker dispatch did not reach PollerInner::push seam");
+            graph.cancel();
+            release_tx.send(()).unwrap();
+
+            assert!(matches!(graph.wait_done(), Err(Error::Cancelled)));
+
+            match mode {
+                Mode::Unbounded | Mode::BlockNonFull => {
+                    let first = poller
+                        .next_result()
+                        .unwrap()
+                        .expect("pre-cancel packet must remain drainable");
+                    assert_eq!(first.as_i64(), Some(1));
+                    assert!(matches!(poller.next_result(), Err(Error::Cancelled)));
+                }
+                Mode::TimestampBounds => {
+                    let first = poller
+                        .next_event_timeout(Duration::from_secs(15))
+                        .unwrap()
+                        .expect("pre-cancel packet must remain drainable");
+                    assert!(
+                        matches!(first, crate::OutputEvent::Packet(p) if p.as_i64() == Some(1))
+                    );
+                    // Pre-cancel packet 1 advanced the published bound to Timestamp(1) before
+                    // packet 2 reached the push seam; post-cancel packet 2 and Timestamp(2)
+                    // must never appear, while terminal Done must still be preserved.
+                    let bound = poller
+                        .next_event_timeout(Duration::from_secs(15))
+                        .unwrap()
+                        .expect("pre-cancel timestamp bound must remain drainable");
+                    assert!(
+                        matches!(bound, crate::OutputEvent::TimestampBound(Timestamp(1))),
+                        "unexpected event after pre-cancel packet: {bound:?}"
+                    );
+                    let done = poller
+                        .next_event_timeout(Duration::from_secs(15))
+                        .unwrap()
+                        .expect("terminal Done event must be preserved");
+                    assert!(
+                        matches!(done, crate::OutputEvent::Done),
+                        "expected Done after pre-cancel events, got: {done:?}"
+                    );
+                    assert!(matches!(poller.next_result(), Err(Error::Cancelled)));
+                }
+                Mode::Lossy(_) => {
+                    assert_eq!(
+                        poller.dropped_count(),
+                        0,
+                        "post-cancel rejection must not evict or count as overflow drop"
+                    );
+                    let first = poller
+                        .next_result()
+                        .unwrap()
+                        .expect("pre-cancel packet must not be evicted by post-cancel push");
+                    assert_eq!(first.as_i64(), Some(1));
+                    assert!(matches!(poller.next_result(), Err(Error::Cancelled)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn graph_output_dispatch_racing_error_rejects_post_error_poller_append() {
+        use std::sync::{mpsc, Mutex, Once};
+
+        type HookSlot = Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>;
+        static HOOK_STATE: Mutex<HookSlot> = Mutex::new(None);
+        static REGISTER: Once = Once::new();
+
+        #[derive(Default)]
+        struct RaceOutErrProducer;
+        impl crate::Kernel for RaceOutErrProducer {
+            fn process(&mut self, cc: &mut crate::KernelCtx) -> Result<()> {
+                let pkt = cc.input(0).expect("missing input 0").clone();
+                if pkt.as_i64() == Some(2) {
+                    if let Some((entered_tx, release_rx)) = HOOK_STATE.lock().unwrap().take() {
+                        BEFORE_POLLER_PUSH_LOCK_HOOK.with(|slot| {
+                            *slot.borrow_mut() = Some(Box::new(move || {
+                                entered_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                            }));
+                        });
+                    }
+                }
+                cc.emit(0, pkt)
+            }
+        }
+        REGISTER.call_once(|| {
+            crate::register_kernel::<RaceOutErrProducer>("SubIssue507RaceOutErrProducer").unwrap();
+        });
+
+        let graph = crate::Graph::from_yaml(
+            r#"
+executors: [{name: pool, type: ThreadPoolExecutor, num_threads: 1}]
+nodes:
+  - {name: prod, kernel: SubIssue507RaceOutErrProducer, executor: pool, input_ports: [in], output_ports: [out]}
+input_ports: [in]
+output_ports: [out]
+"#,
+        )
+        .unwrap();
+        let poller = graph.add_poller("out").unwrap();
+        let (first_tx, first_rx) = mpsc::channel();
+        graph
+            .observe("out", move |pkt| {
+                if pkt.as_i64() == Some(1) {
+                    let _ = first_tx.send(());
+                }
+            })
+            .unwrap();
+
+        graph.start().unwrap();
+        let input = graph.input("in").unwrap();
+        input.send(Packet::from_i64(1).at(Timestamp(0))).unwrap();
+        first_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("first packet was not published before error");
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *HOOK_STATE.lock().unwrap() = Some((entered_tx, release_rx));
+        input.send(Packet::from_i64(2).at(Timestamp(1))).unwrap();
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("worker dispatch did not reach PollerInner::push seam");
+        graph
+            .inner
+            .shared
+            .record_error(Error::Kernel("injected fatal error".into()));
+        release_tx.send(()).unwrap();
+
+        let err = graph.wait_done().unwrap_err();
+        assert!(
+            matches!(err, Error::Kernel(ref msg) if msg.contains("injected fatal error")),
+            "unexpected wait_done result: {err:?}"
+        );
+        let first = poller
+            .next_result()
+            .unwrap()
+            .expect("pre-error packet must remain drainable");
+        assert_eq!(first.as_i64(), Some(1));
+        assert!(
+            matches!(poller.next_result(), Err(Error::Kernel(ref msg)) if msg.contains("injected fatal error"))
+        );
+    }
+
+    #[test]
+    fn graph_input_poller_and_internal_consumer_both_reject_packet_after_cancel() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{mpsc, Once};
+
+        static PROCESSED: AtomicUsize = AtomicUsize::new(0);
+        static REGISTER: Once = Once::new();
+
+        #[derive(Default)]
+        struct CountingPassThrough;
+        impl crate::Kernel for CountingPassThrough {
+            fn process(&mut self, cc: &mut crate::KernelCtx) -> Result<()> {
+                PROCESSED.fetch_add(1, Ordering::SeqCst);
+                cc.forward(0, 0)
+            }
+        }
+        REGISTER.call_once(|| {
+            crate::register_kernel::<CountingPassThrough>("SubIssue507CountingPassThrough")
+                .unwrap();
+        });
+        PROCESSED.store(0, Ordering::SeqCst);
+
+        let graph = crate::Graph::from_yaml(
+            r#"
+executors: [{name: pool, type: ThreadPoolExecutor, num_threads: 1}]
+nodes:
+  - {name: pass, kernel: SubIssue507CountingPassThrough, executor: pool, input_ports: [in], output_ports: [out]}
+input_ports: [in]
+output_ports: [in, out]
+"#,
+        )
+        .unwrap();
+        let in_poller = graph.add_poller("in").unwrap();
+        let out_poller = graph.add_poller("out").unwrap();
+        graph.start().unwrap();
+
+        let input = graph.input("in").unwrap();
+        input.send(Packet::from_i64(1).at(Timestamp(0))).unwrap();
+        assert_eq!(
+            out_poller
+                .next_timeout(Duration::from_secs(15))
+                .unwrap()
+                .and_then(|p| p.as_i64()),
+            Some(1)
+        );
+        assert_eq!(PROCESSED.load(Ordering::SeqCst), 1);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let sender_input = input;
+        let sender = std::thread::spawn(move || {
+            BEFORE_POLLER_PUSH_LOCK_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }));
+            });
+            sender_input.send(Packet::from_i64(2).at(Timestamp(1)))
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("input send did not reach PollerInner::push seam");
+        graph.cancel();
+        release_tx.send(()).unwrap();
+
+        let _ = sender.join().unwrap();
+        assert!(matches!(graph.wait_done(), Err(Error::Cancelled)));
+
+        // Neither the internal consumer nor the graph-input Poller may accept packet 2
+        // after cancellation; packet 1 already buffered in `in_poller` remains drainable.
+        assert_eq!(PROCESSED.load(Ordering::SeqCst), 1);
+        let first = in_poller
+            .next_result()
+            .unwrap()
+            .expect("pre-cancel packet in graph-input poller must remain drainable");
+        assert_eq!(first.as_i64(), Some(1));
+        assert!(matches!(in_poller.next_result(), Err(Error::Cancelled)));
+        assert!(matches!(out_poller.next_result(), Err(Error::Cancelled)));
     }
 }
