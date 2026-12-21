@@ -4,8 +4,8 @@ version = "0.5.0"
 description = "Command-line interface for the lmflow dataflow graph engine"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/laomou/lm-flow"
-homepage = "https://laomou.github.io/lm-flow/"
+repository = "https://github.com/laomou/lmflow"
+homepage = "https://laomou.github.io/lmflow/"
 # Distributed through the native desktop archives and built from source with
 # `cargo install --path lmflow/cli`; keep crates.io publishing on the core crate.
 publish = false
