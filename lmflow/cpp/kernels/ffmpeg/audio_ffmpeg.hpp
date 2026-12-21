@@ -55,6 +55,10 @@ inline bool ExtractAudioPacket(const lmflow::Packet& packet, AudioFrame* frame,
     if (error) *error = "audio input must be a BUFFER packet";
     return false;
   }
+  if (buffer.device != LMFLOW_DEVICE_CPU) {
+    if (error) *error = "audio BUFFER must reside on CPU";
+    return false;
+  }
   if (buffer.ndim != 2 || buffer.dtype != LMFLOW_DTYPE_F32 || !buffer.data ||
       buffer.shape[0] < 0 || buffer.shape[1] <= 0 ||
       buffer.strides[0] < 0 || buffer.strides[1] <= 0) {
@@ -243,26 +247,62 @@ inline bool FillAudioFrame(AVFrame* frame, const float* samples, int frames,
 
 class AudioDecoder {
  public:
-  ~AudioDecoder() { av_channel_layout_uninit(&input_layout_); }
+  ~AudioDecoder() { Close(); }
+
+  void Close() {
+    // Destroy codec and format before memory_: format_->pb borrows memory_'s AVIOContext.
+    pending_frames_.clear();
+    resampler_.reset();
+    codec_.reset();
+    format_.reset();
+    memory_.reset();
+    av_channel_layout_uninit(&input_layout_);
+    input_layout_ = AVChannelLayout{};
+    stream_index_ = -1;
+    input_sample_rate_ = 0;
+    input_channels_ = 0;
+    output_sample_rate_ = 0;
+    output_channels_ = 0;
+    resampler_input_format_ = -1;
+    input_samples_since_origin_ = 0;
+    output_samples_since_origin_ = 0;
+    has_input_timeline_ = false;
+    has_output_timeline_ = false;
+    resampler_flushed_ = false;
+    eof_ = false;
+  }
 
   bool OpenMemory(const std::vector<uint8_t>& bytes, int target_sample_rate,
                   int target_channels, std::string* error,
                   AVCodecID expected_codec = AV_CODEC_ID_NONE,
                   const char* expected_format = nullptr) {
+    Close();
     memory_ = std::make_unique<MemoryInput>(bytes);
     AVFormatContext* format = nullptr;
-    if (!memory_->Open(&format, error)) return false;
+    if (!memory_->Open(&format, error)) {
+      Close();
+      return false;
+    }
     format_.reset(format);
-    return OpenCodec(target_sample_rate, target_channels, error, expected_codec,
-                     expected_format);
+    if (!OpenCodec(target_sample_rate, target_channels, error, expected_codec,
+                   expected_format)) {
+      Close();
+      return false;
+    }
+    return true;
   }
 
   bool OpenDevice(const char* input_format, const char* path,
                   int target_sample_rate, int target_channels, std::string* error) {
+    Close();
     AVFormatContext* format = nullptr;
     if (!OpenInputDevice(input_format, path, &format, error)) return false;
     format_.reset(format);
-    return OpenCodec(target_sample_rate, target_channels, error);
+    if (!OpenCodec(target_sample_rate, target_channels, error)) {
+      Close();
+      return false;
+    }
+    return true;
   }
 
   bool NextFrame(AudioFrame* output, bool* eof, std::string* error) {

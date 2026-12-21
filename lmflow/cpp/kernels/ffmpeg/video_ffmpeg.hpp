@@ -73,6 +73,10 @@ inline bool ExtractVideoPacket(const lmflow::Packet& packet, VideoFrame* frame,
     if (error) *error = "video input must be a BUFFER packet";
     return false;
   }
+  if (buffer.device != LMFLOW_DEVICE_CPU) {
+    if (error) *error = "video BUFFER must reside on CPU";
+    return false;
+  }
   if (buffer.ndim != 3 || buffer.dtype != LMFLOW_DTYPE_U8 || !buffer.data ||
       buffer.shape[0] <= 0 || buffer.shape[1] <= 0 || buffer.shape[2] != 3 ||
       buffer.strides[0] < 0 || buffer.strides[1] < 0 || buffer.strides[2] <= 0) {
@@ -154,22 +158,51 @@ inline lmflow::Packet MakeVideoPacket(const VideoFrame& frame) {
 
 class VideoDecoder {
  public:
-  ~VideoDecoder() = default;
+  ~VideoDecoder() { Close(); }
+
+  void Close() {
+    // Destroy codec and format before memory_: format_->pb borrows memory_'s AVIOContext.
+    scaler_.reset();
+    codec_.reset();
+    format_.reset();
+    memory_.reset();
+    stream_index_ = -1;
+    width_ = 0;
+    height_ = 0;
+    fps_num_ = 30;
+    fps_den_ = 1;
+    input_format_ = -1;
+    timestamp_tracker_ = VideoTimestampTracker{};
+    eof_ = false;
+  }
 
   bool OpenMemory(const std::vector<uint8_t>& bytes, std::string* error,
                   AVCodecID expected_codec = AV_CODEC_ID_NONE) {
+    Close();
     memory_ = std::make_unique<MemoryInput>(bytes);
     AVFormatContext* format = nullptr;
-    if (!memory_->Open(&format, error)) return false;
+    if (!memory_->Open(&format, error)) {
+      Close();
+      return false;
+    }
     format_.reset(format);
-    return OpenCodec(error, expected_codec);
+    if (!OpenCodec(error, expected_codec)) {
+      Close();
+      return false;
+    }
+    return true;
   }
 
   bool OpenDevice(const char* input_format, const char* path, std::string* error) {
+    Close();
     AVFormatContext* format = nullptr;
     if (!OpenInputDevice(input_format, path, &format, error)) return false;
     format_.reset(format);
-    return OpenCodec(error);
+    if (!OpenCodec(error)) {
+      Close();
+      return false;
+    }
+    return true;
   }
 
   bool NextFrame(VideoFrame* output, bool* eof, std::string* error) {

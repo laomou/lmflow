@@ -109,6 +109,45 @@ def main():
             struct.pack_into("<I", data, 48 + index * 24 + 8, 0xFFFFFFFF)
         expect_rejected(cli, soname, new_cache, data, "bad value offsets")
 
+        # Multilib regression: a foreign-ABI entry (bits 8..15 altered) must be skipped
+        # in favor of the host-ABI entry, and a cache with only foreign-ABI entries rejected.
+        entry_count = struct.unpack_from("<I", new_data, 20)[0]
+        if entry_count >= 1:
+            host_flags = struct.unpack_from("<i", new_data, 48)[0]
+            foreign_arch = 0x0000 if (host_flags & 0xFF00) != 0 else 0x0300
+            foreign_flags = (host_flags & 0x00FF) | foreign_arch
+
+            # Cache containing only a foreign-arch entry must not match.
+            foreign_only = bytearray(new_data)
+            for index in range(entry_count):
+                struct.pack_into("<i", foreign_only, 48 + index * 24, foreign_flags)
+            expect_rejected(cli, soname, new_cache, foreign_only, "foreign arch flags only")
+
+            # Synthetic new-format cache with foreign-arch entry BEFORE host-arch entry.
+            key_bytes = soname.encode("utf-8") + b"\x00"
+            bad_val = b"/nonexistent/wrong-arch/" + key_bytes
+            good_val = str(library).encode("utf-8") + b"\x00"
+            strtab = key_bytes + bad_val + good_val
+            header = bytearray(48)
+            header[0:20] = b"glibc-ld.so.cache1.1"
+            struct.pack_into("<II", header, 20, 2, len(strtab))
+            header[28] = 2 if sys.byteorder == "little" else 3
+            # Exact 24-byte glibc file_entry_new layout: (int32 flags, uint32 key, uint32 value, uint32 osversion, uint64 hwcap).
+            entries = bytearray(2 * 24)
+            key_off = 48 + 2 * 24
+            bad_off = key_off + len(key_bytes)
+            good_off = bad_off + len(bad_val)
+            struct.pack_into("<iIIIQ", entries, 0, foreign_flags, key_off, bad_off, 0, 0)
+            struct.pack_into("<iIIIQ", entries, 24, host_flags, key_off, good_off, 0, 0)
+            multilib_cache = root / "ld.so.cache.multilib"
+            multilib_cache.write_bytes(bytes(header) + bytes(entries) + strtab)
+            found = Path(run([cli, "find", soname, multilib_cache]))
+            if found.resolve() != library.resolve():
+                raise AssertionError(
+                    "multilib cache resolved {} instead of {}".format(found, library)
+                )
+            print("validated multilib arch-flag filtering")
+
         old_cache = root / "ld.so.cache.old"
         data = bytearray(old_cache.read_bytes())
         struct.pack_into("<I", data, 12, 0xFFFFFFFF)

@@ -1634,6 +1634,43 @@ void TestCaptureGraphResetReuse() {
   std::printf("ffmpeg_graph_test: capture graph reset reuse passed\n");
 }
 
+void TestDecoderReopenMemoryIsSafe(const TempDir& dir) {
+  const fs::path wav_path = dir.path() / "reopen.wav";
+  const std::vector<int16_t> pcm(400, 1000);
+  WriteWav(wav_path, 8000, 1, pcm);
+  const std::vector<uint8_t> wav_bytes = ReadFile(wav_path);
+  const std::vector<uint8_t> invalid_bytes = {0x00, 0x01, 0x02, 0x03};
+
+  std::string error;
+  lmflow::ffmpeg::AudioDecoder audio_decoder;
+  Require(audio_decoder.OpenMemory(wav_bytes, 0, 0, &error),
+          "first AudioDecoder::OpenMemory failed: " + error);
+  // Re-opening must close format_ before replacing memory_ (no UAF on format_->pb).
+  Require(audio_decoder.OpenMemory(wav_bytes, 0, 0, &error),
+          "second AudioDecoder::OpenMemory failed: " + error);
+  Require(!audio_decoder.OpenMemory(invalid_bytes, 0, 0, &error),
+          "corrupt AudioDecoder::OpenMemory should fail cleanly");
+  audio_decoder.Close();
+
+  if (HasEncoder("libx264")) {
+    std::vector<uint8_t> h264;
+    lmflow::ffmpeg::VideoEncoder encoder(AV_CODEC_ID_H264, "mp4");
+    for (const auto& frame : MakeVideoFrames()) {
+      Require(encoder.AddFrame(frame, &error), "encode reopen fixture failed: " + error);
+    }
+    Require(encoder.Finish(&h264, &error), "finish reopen fixture failed: " + error);
+    lmflow::ffmpeg::VideoDecoder video_decoder;
+    Require(video_decoder.OpenMemory(h264, &error, AV_CODEC_ID_H264),
+            "first VideoDecoder::OpenMemory failed: " + error);
+    Require(video_decoder.OpenMemory(h264, &error, AV_CODEC_ID_H264),
+            "second VideoDecoder::OpenMemory failed: " + error);
+    Require(!video_decoder.OpenMemory(invalid_bytes, &error, AV_CODEC_ID_H264),
+            "corrupt VideoDecoder::OpenMemory should fail cleanly");
+    video_decoder.Close();
+  }
+  std::printf("ffmpeg_graph_test: decoder reopen safety passed\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1685,6 +1722,7 @@ int main(int argc, char** argv) {
     TestMediaMux(dir);
     TestMediaMuxGraphResetReuse(dir);
     TestCaptureGraphResetReuse();
+    TestDecoderReopenMemoryIsSafe(dir);
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "ffmpeg_graph_test: %s\n", error.what());
