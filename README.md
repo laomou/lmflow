@@ -283,7 +283,7 @@ and dynamic subgraph names remain authoritative in the runtime preflight.
 C/C++ and mobile hosts don't use pip — they use the **headers + library** directly. Each tagged GitHub Release ships per-platform `lmflow-<version>-<platform>.tar.gz` (Linux x86_64/aarch64, macOS arm64, iOS arm64, Android arm64):
 
 ```text
-lmflow-v0.5.0-linux-x86_64/
+lmflow-v0.5.1-linux-x86_64/
 ├── bin/lmflow          executable CLI (desktop archives)
 ├── bin/kernels/       liblmflow_cpp_plugin + optional media plugins
 ├── FFMPEG-ABI.txt     exact native FFmpeg runtime ABI requirements (FFmpeg variants)
