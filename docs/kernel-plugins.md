@@ -311,12 +311,6 @@ If a plugin is suspected compromised, stop deploying it, remove it from trusted 
 A manifest may describe publisher, version, required Core/Plugin ABI, source/release URL, and integrity metadata. Coordinate any manifest shape with the existing out-of-tree plugin template and its options/README convention; do not create a competing format. A manifest is descriptive metadata unless a host-side verifier is explicitly implemented.
 
 
-Loading a plugin executes native code inside the CLI process. A plugin has the same privileges as
-the host and can crash it. Only install plugins from trusted sources. Do not use a writable shared
-directory or the working directory as a plugin path. ABI checks are compatibility checks, **not**
-signature verification. Use OS-level permissions and code-signing policy to protect plugin
-locations.
-
 ## Tests
 
 Configure with `-DLMFLOW_BUILD_CLI=ON -DLMFLOW_BUILD_TESTS=ON` and run:
