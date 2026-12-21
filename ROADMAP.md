@@ -23,7 +23,7 @@ Going forward, the project focuses on a dual-track wedge:
 - **Plugin authoring as the primary contributor runway:** Writing an out-of-tree kernel plugin with `KernelRunner` tests and a focused agent skill (`lmflow-dev`) is the fastest, lowest-friction way to contribute to LMFlow.
 - **Dual agent skill split:**
   - `lmflow` (`.agents/skills/lmflow/`) stays compact and focused on authoring, validating, running, and profiling YAML graphs with the CLI.
-  - `lmflow-dev` (planned in `v0.5.1`) focuses on authoring Rust/C++/Python kernels, `KernelRunner` testing, Plugin ABI v3 verification, and out-of-tree packaging.
+  - `lmflow-dev` (`.agents/skills/lmflow-dev/`) focuses on authoring Rust/C++/Python kernels, `KernelRunner` testing, Plugin ABI v3 verification, and out-of-tree packaging.
 
 ---
 
@@ -66,8 +66,8 @@ Close the **discover -> author -> validate -> run -> profile -> tune** loop with
 
 Deliver the concrete developer proof point: 5-minute out-of-tree plugin creation and a flagship real-time vision inference demo.
 
-- **5-minute plugin template (`lmflow-plugin-template`)** ([#528](https://github.com/laomou/lmflow/issues/528)): standalone CMake template built against the prebuilt `v0.5.x` SDK tarball (no monorepo build), including a C++ kernel, `KernelRunner` test, sample YAML, options doc convention, and CI smoke test.
-- **Flagship `lmflow-onnx` real-time vision pipeline** ([#529](https://github.com/laomou/lmflow/issues/529)): out-of-tree ONNX Runtime plugin + end-to-end real-time vision graph (video/camera -> preprocessing -> ONNX detection -> `type: route` confidence branching -> output), demonstrating Python prototyping and zero-Python native/CLI deployment on the exact same YAML with reproducible latency, throughput, and drop-rate measurements.
+- **5-minute plugin template ([`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template))** ([#528](https://github.com/laomou/lmflow/issues/528)): standalone GitHub Template repository built against the prebuilt `v0.5.1+` SDK tarball (`lmflow::plugin`, `lmflow_add_plugin()`, `lmflow::cli`, no monorepo build), including a C++17 kernel, `KernelRunner` test, sample YAML, options doc convention, and CI smoke test.
+- **Flagship [`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx) real-time vision pipeline** ([#529](https://github.com/laomou/lmflow/issues/529)): out-of-tree ONNX Runtime plugin (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`) + end-to-end real-time vision graph (frames -> preprocessing -> ONNX detection -> `type: route` confidence branching -> output), demonstrating Python prototyping (`@lmflow.kernel` + `lmflow.load_plugin()`) and zero-Python native/CLI deployment on the exact same YAML with reproducible 4-arm latency, throughput, RSS, and `--trace` / `--diag-dot` measurements.
 
 **Exit criteria:** Clean-machine walkthrough builds an out-of-tree plugin against released `v0.5.x` SDK artifacts and runs the ONNX real-time vision demo in both Python and native CLI modes.
 
