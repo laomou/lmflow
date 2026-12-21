@@ -15,7 +15,7 @@ with existing kernels via the CLI, use the `lmflow` skill instead.
 |---|---|---|
 | **Python (`@lmflow.kernel`)** | Rapid prototyping, NumPy/AI glue, host-driven Python graphs | Runs under the GIL; assign Python nodes to `DelegatingExecutor` to avoid GIL contention with C++ pool threads. Exchanges built-in types and zero-copy NumPy buffers across the C++ boundary. |
 | **Rust (`lmflow::Kernel`)** | Embedded safe kernels in a Rust host binary/crate | `Kernel: Default + 'static`; graph registration requires `Send` and runs serialized (`max_in_flight: 1`). |
-| **C++ plugin (`lmflow/plugin.hpp`)** | Production native throughput, custom C++ packet structs, `max_in_flight > 1`, drop-in CLI/Python extension | Shared library (`.so`/`.dylib`/`.dll`) discovered from `kernels/` beside `lmflow` or `LMFLOW_KERNEL_PATH`; zero rebuild of LMFlow required. |
+| **C++ plugin (`lmflow/plugin.hpp`)** | Production native throughput, custom C++ packet structs, `max_in_flight > 1`, drop-in CLI/Python extension | Shared library (`.so`/`.dylib`/`.dll`) built via `lmflow_add_plugin()` / `lmflow::plugin`, loaded from `kernels/` / `LMFLOW_KERNEL_PATH` (CLI) or `lmflow.load_plugin(path)` (Python); zero rebuild of LMFlow required. |
 
 ## Standard authoring workflow
 

@@ -1855,6 +1855,10 @@ static void pybind11_init__lmflow(py::module_ &m) {
   m.def("load_kernels", &lmflow::LoadKernelPlugins,
         py::arg("directory"), py::arg("load_ffmpeg") = true,
         "Load the bundled base/image plugin and optional FFmpeg plugins.");
+  m.def("load_plugin", &lmflow::LoadPlugin,
+        py::arg("path"),
+        py::call_guard<py::gil_scoped_release>(),
+        "Load an out-of-tree Plugin ABI v3 / Core ABI v6 kernel plugin.");
   m.def("has_ffmpeg_kernels", &lmflow::HasFfmpegKernels,
         "Whether optional FFmpeg audio/video kernels were loaded successfully.");
   m.def("ffmpeg_kernel_load_error",

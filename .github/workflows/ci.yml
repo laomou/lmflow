@@ -196,6 +196,8 @@ jobs:
             -Dlmflow_DIR=/tmp/sdk/lib/cmake/lmflow
           cmake --build /tmp/ex
           /tmp/ex/sdk_raii_smoke
+          LMFLOW_KERNEL_PATH=/tmp/ex/plugins /tmp/sdk/bin/lmflow kernels --json --contracts \
+            | jq -e 'any(.kernels[]; .name == "SdkSmokeScale" and .contract.status == "declared")' > /dev/null
       - name: 动态完整库(core-only)
         run: |
           cmake -B build-shared -DCMAKE_BUILD_TYPE=Release \
@@ -415,6 +417,9 @@ jobs:
           if (-not (Test-Path "$env:RUNNER_TEMP\lmflow-sdk\include\lmflow\plugin.hpp")) {
             throw "installed SDK is missing include/lmflow/plugin.hpp"
           }
+          if (-not (Test-Path "$env:RUNNER_TEMP\lmflow-sdk\lib\lmflow_cli.lib")) {
+            throw "installed SDK is missing lib/lmflow_cli.lib"
+          }
 
       - name: Windows 动态完整库
         shell: pwsh
@@ -445,6 +450,12 @@ jobs:
           & "$env:RUNNER_TEMP\sdk-consumer-build\Debug\sdk_raii_smoke.exe"
           cmake --build "$env:RUNNER_TEMP\sdk-consumer-build" --config Release --parallel
           & "$env:RUNNER_TEMP\sdk-consumer-build\Release\sdk_raii_smoke.exe"
+          $env:LMFLOW_KERNEL_PATH = "$env:RUNNER_TEMP\sdk-consumer-build\plugins\Release"
+          $kernelsJson = & "$env:RUNNER_TEMP\lmflow-sdk\bin\lmflow.exe" kernels --json --contracts | ConvertFrom-Json
+          $sdkKernel = $kernelsJson.kernels | Where-Object { $_.name -eq "SdkSmokeScale" -and $_.contract.status -eq "declared" }
+          if (-not $sdkKernel) {
+            throw "installed CLI failed to discover/probe SdkSmokeScale from out-of-tree SDK plugin"
+          }
 
       - name: Windows wheel 构建 + Python 测试
         timeout-minutes: 10
@@ -532,6 +543,13 @@ jobs:
           cmake --install /tmp/lmflow-macos --prefix /tmp/lmflow-macos-sdk
           test -s /tmp/lmflow-macos-sdk/include/lmflow/plugin.h
           test -s /tmp/lmflow-macos-sdk/include/lmflow/plugin.hpp
+          cmake -S ../lmflow/cpp/tests/sdk_consumer -B /tmp/lmflow-macos-consumer \
+            -Dlmflow_DIR=/tmp/lmflow-macos-sdk/lib/cmake/lmflow
+          cmake --build /tmp/lmflow-macos-consumer --parallel
+          /tmp/lmflow-macos-consumer/sdk_raii_smoke
+          LMFLOW_KERNEL_PATH=/tmp/lmflow-macos-consumer/plugins \
+            /tmp/lmflow-macos-sdk/bin/lmflow kernels --json --contracts \
+            | jq -e 'any(.kernels[]; .name == "SdkSmokeScale" and .contract.status == "declared")' > /dev/null
       # iOS:交叉编译纯 Rust core + CMake C++ kernels。
       - name: 交叉编译到 iOS
         run: |

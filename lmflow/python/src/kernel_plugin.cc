@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "kernel_plugin.h"
 
 #include "lmflow/plugin.h"
@@ -9,9 +13,11 @@
 #endif
 
 #include <cstdint>
+#include <filesystem>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace lmflow {
@@ -62,6 +68,7 @@ bool g_base_loaded = false;
 bool g_plugin_loaded[kPluginCount] = {};
 std::string g_base_error;
 std::string g_ffmpeg_error;
+std::unordered_set<std::string> g_loaded_canonical_paths;
 thread_local std::string tls_plugin_error;
 
 void SetErrorCallback(const char* message);
@@ -133,21 +140,114 @@ void SetErrorCallback(const char* message) {
   tls_plugin_error = message == nullptr ? "" : message;
 }
 
-void* OpenPlugin(const std::string& path, std::string* error) {
 #ifdef _WIN32
+bool Utf8ToWide(const std::string& input, std::wstring* output) {
   const int wide_length = MultiByteToWideChar(
-      CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-  if (wide_length <= 0) {
-    *error = "could not convert plugin path to UTF-16: " + path;
-    return nullptr;
-  }
-  std::vector<wchar_t> wide_path(static_cast<size_t>(wide_length));
-  if (MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wide_path.data(),
+      CP_UTF8, 0, input.c_str(), -1, nullptr, 0);
+  if (wide_length <= 0) return false;
+  std::wstring wide(static_cast<size_t>(wide_length), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, 0, input.c_str(), -1, wide.data(),
                           wide_length) == 0) {
+    return false;
+  }
+  if (!wide.empty() && wide.back() == L'\0') wide.pop_back();
+  *output = std::move(wide);
+  return true;
+}
+
+bool WideToUtf8(const std::wstring& input, std::string* output) {
+  if (input.empty()) {
+    output->clear();
+    return true;
+  }
+  const int utf8_length = WideCharToMultiByte(
+      CP_UTF8, 0, input.c_str(), static_cast<int>(input.size()), nullptr, 0,
+      nullptr, nullptr);
+  if (utf8_length <= 0) return false;
+  std::string utf8(static_cast<size_t>(utf8_length), '\0');
+  if (WideCharToMultiByte(CP_UTF8, 0, input.c_str(),
+                          static_cast<int>(input.size()), utf8.data(),
+                          utf8_length, nullptr, nullptr) == 0) {
+    return false;
+  }
+  *output = std::move(utf8);
+  return true;
+}
+#endif
+
+bool TryCanonicalPath(const std::string& path, std::string* canonical_out,
+                      std::string* error_out) {
+  std::filesystem::path fs_path;
+#ifdef _WIN32
+  std::wstring wide;
+  if (!Utf8ToWide(path, &wide)) {
+    if (error_out != nullptr) {
+      *error_out = "could not convert plugin path to UTF-16: " + path;
+    }
+    return false;
+  }
+  fs_path = std::filesystem::path(wide);
+#else
+  fs_path = std::filesystem::path(path);
+#endif
+  std::error_code ec;
+  const std::filesystem::path canonical = std::filesystem::canonical(fs_path, ec);
+  if (ec) {
+    if (error_out != nullptr) {
+      *error_out = "cannot resolve kernel plugin " + path + ": " + ec.message();
+    }
+    return false;
+  }
+#ifdef _WIN32
+  if (!WideToUtf8(canonical.wstring(), canonical_out)) {
+    if (error_out != nullptr) {
+      *error_out = "could not convert canonical plugin path to UTF-8: " + path;
+    }
+    return false;
+  }
+#else
+  *canonical_out = canonical.string();
+#endif
+  return true;
+}
+
+#ifndef _WIN32
+void PromoteCoreSymbolsToGlobalUnlocked() {
+  static bool promoted = false;
+  if (promoted) return;
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<const void*>(&lmflow_abi_version), &info) != 0 &&
+      info.dli_fname != nullptr && info.dli_fname[0] != '\0') {
+    dlerror();
+    // Promote the already-mapped host core DSO without loading a new library so
+    // out-of-tree plugins built with lmflow::plugin (unresolved lmflow_* symbols)
+    // resolve C ABI entry points identically under Python and the CLI. Retain the
+    // handle for process lifetime so RTLD_GLOBAL is never demoted.
+    void* core = dlopen(info.dli_fname, RTLD_NOW | RTLD_GLOBAL | RTLD_NOLOAD);
+    if (core != nullptr) {
+      g_plugin_manager.Retain(core);
+      promoted = true;
+    } else {
+      dlerror();
+    }
+  }
+}
+#endif
+
+void* OpenPlugin(const std::string& path, bool use_plugin_dir_search,
+                 std::string* error) {
+#ifdef _WIN32
+  std::wstring wide_path;
+  if (!Utf8ToWide(path, &wide_path)) {
     *error = "could not convert plugin path to UTF-16: " + path;
     return nullptr;
   }
-  HMODULE handle = LoadLibraryW(wide_path.data());
+  HMODULE handle =
+      use_plugin_dir_search
+          ? LoadLibraryExW(
+                wide_path.c_str(), nullptr,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+          : LoadLibraryW(wide_path.c_str());
   if (handle == nullptr) {
     *error = "could not load " + path + " (Windows error " +
              std::to_string(GetLastError()) + ")";
@@ -155,6 +255,7 @@ void* OpenPlugin(const std::string& path, std::string* error) {
   }
   return static_cast<void*>(handle);
 #else
+  (void)use_plugin_dir_search;
   dlerror();
   void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (handle == nullptr) {
@@ -217,6 +318,108 @@ std::string RegistrationError(const std::string& path, LMFlowStatus status) {
   return message;
 }
 
+LMFlowKernelPluginApi MakePluginApi() {
+  LMFlowKernelPluginApi api{};
+  api.struct_size = sizeof(api);
+  api.abi_version = LMFLOW_KERNEL_PLUGIN_ABI_VERSION;
+  api.register_kernel = &RegisterKernelCallback;
+  api.register_type = &RegisterTypeCallback;
+  api.set_error = &SetErrorCallback;
+  api.core_abi_version = &lmflow_kernel_abi_version;
+  return api;
+}
+
+bool LoadAndRegisterPluginUnlocked(const std::string& path,
+                                   const LMFlowKernelPluginApi& api,
+                                   bool use_plugin_dir_search,
+                                   std::string* plugin_error) {
+  void* handle = OpenPlugin(path, use_plugin_dir_search, plugin_error);
+  if (handle == nullptr) return false;
+  // dlopen runs static constructors. Retain the DSO immediately so no constructor or ABI
+  // probe can leave registry pointers into a library that a later error path unloads.
+  g_plugin_manager.Retain(handle);
+
+  using AbiFunction = uint32_t (*)();
+  using RegisterFunction = LMFlowStatus (*)(const LMFlowKernelPluginApi*);
+  AbiFunction abi_version = ResolvePluginSymbol<AbiFunction>(
+      handle, "lmflow_kernel_plugin_abi_version", path, plugin_error);
+  if (abi_version == nullptr) return false;
+  if (abi_version() != LMFLOW_KERNEL_PLUGIN_ABI_VERSION) {
+    *plugin_error = path + " has an incompatible LMFlow plugin ABI version";
+    return false;
+  }
+
+  // Plugin ABI 3 is unchanged by the core ABI v6 break. Check the plugin's independent core
+  // ABI declaration before resolving register so a v5 plugin cannot run registration or any
+  // kernel callback in a v6 host.
+  AbiFunction core_abi_version = ResolvePluginSymbol<AbiFunction>(
+      handle, "lmflow_kernel_plugin_core_abi_version", path, plugin_error);
+  if (core_abi_version == nullptr) return false;
+  const uint32_t plugin_core_abi = core_abi_version();
+  if (plugin_core_abi != LMFLOW_ABI_VERSION) {
+    *plugin_error = path + " requires core ABI version " +
+                    std::to_string(plugin_core_abi) +
+                    ", incompatible with host core ABI version " +
+                    std::to_string(LMFLOW_ABI_VERSION);
+    return false;
+  }
+
+  RegisterFunction register_plugin = ResolvePluginSymbol<RegisterFunction>(
+      handle, "lmflow_kernel_plugin_register", path, plugin_error);
+  if (register_plugin == nullptr) return false;
+
+  std::vector<StagedKernel> staged_kernels;
+  std::vector<StagedType> staged_types;
+  tls_staged_kernels = &staged_kernels;
+  tls_staged_types = &staged_types;
+  tls_plugin_error.clear();
+  LMFlowStatus register_status = LMFLOW_OK;
+  {
+    [[maybe_unused]] StagingScope staging_scope;
+    try {
+      register_status = register_plugin(&api);
+    } catch (const std::exception& error) {
+      SetErrorCallback(error.what());
+      register_status = LMFLOW_ERR_KERNEL;
+    } catch (...) {
+      SetErrorCallback("plugin registration threw an unknown exception");
+      register_status = LMFLOW_ERR_KERNEL;
+    }
+  }
+  if (register_status != LMFLOW_OK) {
+    *plugin_error = RegistrationError(path, register_status);
+    // No registry mutation has happened yet. Keep the DSO resident conservatively in case
+    // plugin registration code violated the callback-only contract.
+    return false;
+  }
+
+  std::vector<LMFlowKernelRegistration> kernel_entries;
+  kernel_entries.reserve(staged_kernels.size());
+  for (const auto& entry : staged_kernels) {
+    kernel_entries.push_back(LMFlowKernelRegistration{
+        entry.name.c_str(), &entry.vtable, entry.factory, entry.language});
+  }
+  std::vector<LMFlowTypeRegistration> type_entries;
+  type_entries.reserve(staged_types.size());
+  for (const auto& entry : staged_types) {
+    type_entries.push_back(
+        LMFlowTypeRegistration{entry.type_id, entry.name.c_str(), entry.size, entry.align});
+  }
+
+  // Clear any plugin error text recorded during registration before committing the batch
+  // so a batch failure reports lmflow_last_error() instead of a stale plugin message.
+  tls_plugin_error.clear();
+  // The process-wide PluginManager already owns this DSO before publication exposes callbacks.
+  const LMFlowStatus batch_status = lmflow_register_plugin_batch(
+      kernel_entries.data(), kernel_entries.size(), type_entries.data(), type_entries.size());
+  if (batch_status != LMFLOW_OK) {
+    *plugin_error = RegistrationError(path, batch_status);
+    return false;
+  }
+
+  return true;
+}
+
 }  // namespace
 
 void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
@@ -229,13 +432,7 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
   g_base_error.clear();
   g_ffmpeg_error.clear();
 
-  LMFlowKernelPluginApi api{};
-  api.struct_size = sizeof(api);
-  api.abi_version = LMFLOW_KERNEL_PLUGIN_ABI_VERSION;
-  api.register_kernel = &RegisterKernelCallback;
-  api.register_type = &RegisterTypeCallback;
-  api.set_error = &SetErrorCallback;
-  api.core_abi_version = &lmflow_kernel_abi_version;
+  const LMFlowKernelPluginApi api = MakePluginApi();
 
   for (size_t i = 0; i < kPluginCount; ++i) {
     const PluginSpec& spec = kPlugins[i];
@@ -245,107 +442,8 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
         spec.optional ? directory + "/kernels" : directory;
     const std::string path = plugin_directory + "/" + spec.filename;
     std::string plugin_error;
-    void* handle = OpenPlugin(path, &plugin_error);
-    if (handle == nullptr) {
-      if (spec.optional) {
-        AppendFfmpegError(plugin_error);
-        continue;
-      }
-      g_base_error = plugin_error;
-      throw std::runtime_error(g_base_error);
-    }
-    // dlopen runs static constructors. Retain the DSO immediately so no constructor or ABI
-    // probe can leave registry pointers into a library that a later error path unloads.
-    g_plugin_manager.Retain(handle);
-
-    using AbiFunction = uint32_t (*)();
-    using RegisterFunction = LMFlowStatus (*)(const LMFlowKernelPluginApi*);
-    AbiFunction abi_version = ResolvePluginSymbol<AbiFunction>(
-        handle, "lmflow_kernel_plugin_abi_version", path, &plugin_error);
-    if (abi_version == nullptr) {
-      if (spec.optional) {
-        AppendFfmpegError(plugin_error);
-      } else {
-        g_base_error = plugin_error;
-      }
-      if (!spec.optional) throw std::runtime_error(g_base_error);
-      continue;
-    }
-    if (abi_version() != LMFLOW_KERNEL_PLUGIN_ABI_VERSION) {
-      plugin_error = path + " has an incompatible LMFlow plugin ABI version";
-      if (spec.optional) {
-        AppendFfmpegError(plugin_error);
-      } else {
-        g_base_error = plugin_error;
-      }
-
-      if (!spec.optional) throw std::runtime_error(g_base_error);
-      continue;
-    }
-
-    // Plugin ABI 3 is unchanged by the core ABI v6 break. Check the plugin's independent core
-    // ABI declaration before resolving register so a v5 plugin cannot run registration or any
-    // kernel callback in a v6 host.
-    AbiFunction core_abi_version = ResolvePluginSymbol<AbiFunction>(
-        handle, "lmflow_kernel_plugin_core_abi_version", path, &plugin_error);
-    if (core_abi_version == nullptr) {
-      if (spec.optional) {
-        AppendFfmpegError(plugin_error);
-      } else {
-        g_base_error = plugin_error;
-      }
-      if (!spec.optional) throw std::runtime_error(g_base_error);
-      continue;
-    }
-    const uint32_t plugin_core_abi = core_abi_version();
-    if (plugin_core_abi != LMFLOW_ABI_VERSION) {
-      plugin_error = path + " requires core ABI version " +
-                     std::to_string(plugin_core_abi) +
-                     ", incompatible with host core ABI version " +
-                     std::to_string(LMFLOW_ABI_VERSION);
-      if (spec.optional) {
-        AppendFfmpegError(plugin_error);
-      } else {
-        g_base_error = plugin_error;
-      }
-      if (!spec.optional) throw std::runtime_error(g_base_error);
-      continue;
-    }
-
-    RegisterFunction register_plugin = ResolvePluginSymbol<RegisterFunction>(
-        handle, "lmflow_kernel_plugin_register", path, &plugin_error);
-    if (register_plugin == nullptr) {
-      if (spec.optional) {
-        AppendFfmpegError(plugin_error);
-      } else {
-        g_base_error = plugin_error;
-      }
-      if (!spec.optional) throw std::runtime_error(g_base_error);
-      continue;
-    }
-
-    std::vector<StagedKernel> staged_kernels;
-    std::vector<StagedType> staged_types;
-    tls_staged_kernels = &staged_kernels;
-    tls_staged_types = &staged_types;
-    tls_plugin_error.clear();
-    LMFlowStatus register_status = LMFLOW_OK;
-    {
-      [[maybe_unused]] StagingScope staging_scope;
-      try {
-        register_status = register_plugin(&api);
-      } catch (const std::exception& error) {
-        SetErrorCallback(error.what());
-        register_status = LMFLOW_ERR_KERNEL;
-      } catch (...) {
-        SetErrorCallback("plugin registration threw an unknown exception");
-        register_status = LMFLOW_ERR_KERNEL;
-      }
-    }
-    if (register_status != LMFLOW_OK) {
-      plugin_error = RegistrationError(path, register_status);
-      // No registry mutation has happened yet. Keep the DSO resident conservatively in case
-      // plugin registration code violated the callback-only contract.
+    if (!LoadAndRegisterPluginUnlocked(path, api, /*use_plugin_dir_search=*/false,
+                                       &plugin_error)) {
       if (spec.optional) {
         AppendFfmpegError(plugin_error);
         continue;
@@ -354,38 +452,63 @@ void LoadKernelPlugins(const std::string& directory, bool load_ffmpeg) {
       throw std::runtime_error(g_base_error);
     }
 
-    std::vector<LMFlowKernelRegistration> kernel_entries;
-    kernel_entries.reserve(staged_kernels.size());
-    for (const auto& entry : staged_kernels) {
-      kernel_entries.push_back(LMFlowKernelRegistration{
-          entry.name.c_str(), &entry.vtable, entry.factory, entry.language});
+    std::string canonical;
+    if (TryCanonicalPath(path, &canonical, nullptr)) {
+      g_loaded_canonical_paths.insert(std::move(canonical));
     }
-    std::vector<LMFlowTypeRegistration> type_entries;
-    type_entries.reserve(staged_types.size());
-    for (const auto& entry : staged_types) {
-      type_entries.push_back(
-          LMFlowTypeRegistration{entry.type_id, entry.name.c_str(), entry.size, entry.align});
-    }
-
-    // Clear any plugin error text recorded during registration before committing the batch
-    // so a batch failure reports lmflow_last_error() instead of a stale plugin message.
-    tls_plugin_error.clear();
-    // The process-wide PluginManager already owns this DSO before publication exposes callbacks.
-    const LMFlowStatus batch_status = lmflow_register_plugin_batch(
-        kernel_entries.data(), kernel_entries.size(), type_entries.data(), type_entries.size());
-    if (batch_status != LMFLOW_OK) {
-      plugin_error = RegistrationError(path, batch_status);
-      if (spec.optional) {
-        AppendFfmpegError(plugin_error);
-        continue;
-      }
-      g_base_error = plugin_error;
-      throw std::runtime_error(g_base_error);
-    }
-
     g_plugin_loaded[i] = true;
     if (!spec.optional) g_base_loaded = true;
   }
+}
+
+void LoadPlugin(const std::string& path) {
+  if (path.empty()) {
+    throw std::runtime_error("kernel plugin path must not be empty");
+  }
+
+  std::filesystem::path fs_path;
+#ifdef _WIN32
+  std::wstring wide;
+  if (!Utf8ToWide(path, &wide)) {
+    throw std::runtime_error("could not convert plugin path to UTF-16: " + path);
+  }
+  fs_path = std::filesystem::path(wide);
+#else
+  fs_path = std::filesystem::path(path);
+#endif
+
+  std::error_code ec;
+  if (!std::filesystem::exists(fs_path, ec)) {
+    throw std::runtime_error("kernel plugin does not exist: " + path);
+  }
+  if (!std::filesystem::is_regular_file(fs_path, ec)) {
+    throw std::runtime_error("kernel plugin path is not a regular file: " + path);
+  }
+
+  std::string canonical_path;
+  std::string resolve_error;
+  if (!TryCanonicalPath(path, &canonical_path, &resolve_error)) {
+    throw std::runtime_error(resolve_error);
+  }
+
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_loaded_canonical_paths.find(canonical_path) != g_loaded_canonical_paths.end()) {
+    return;
+  }
+
+#ifndef _WIN32
+  PromoteCoreSymbolsToGlobalUnlocked();
+#endif
+
+  const LMFlowKernelPluginApi api = MakePluginApi();
+  std::string plugin_error;
+  if (!LoadAndRegisterPluginUnlocked(canonical_path, api,
+                                     /*use_plugin_dir_search=*/true,
+                                     &plugin_error)) {
+    throw std::runtime_error(plugin_error);
+  }
+
+  g_loaded_canonical_paths.insert(std::move(canonical_path));
 }
 
 bool HasFfmpegKernels() {
