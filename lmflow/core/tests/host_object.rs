@@ -284,3 +284,100 @@ fn side_packet_carrying_host_object_is_rejected() {
         "应指出非法 side packet: {msg}"
     );
 }
+
+#[derive(Default)]
+struct RequiredSideProbe;
+impl Kernel for RequiredSideProbe {
+    fn get_contract(c: &mut KernelContract) {
+        c.require_side_packet("native");
+    }
+    fn initialize(&mut self, cc: &mut KernelCtx) -> lmflow::Result<()> {
+        if cc
+            .side_packet("native")
+            .is_some_and(|p| p.type_id() == type_id::HOST_OBJECT)
+        {
+            return Err(cc.fail("HOST_OBJECT leaked into Initialize"));
+        }
+        Ok(())
+    }
+    fn begin_run(&mut self, cc: &mut KernelCtx) -> lmflow::Result<()> {
+        if cc
+            .side_packet("native")
+            .is_some_and(|p| p.type_id() == type_id::HOST_OBJECT)
+        {
+            return Err(cc.fail("HOST_OBJECT leaked into BeginRun"));
+        }
+        Ok(())
+    }
+    fn process(&mut self, cc: &mut KernelCtx) -> lmflow::Result<()> {
+        if cc
+            .side_packet("native")
+            .is_some_and(|p| p.type_id() == type_id::HOST_OBJECT)
+        {
+            return Err(cc.fail("HOST_OBJECT leaked into Process"));
+        }
+        Ok(())
+    }
+}
+
+/// 入口五:KernelRunner::set_side_packet 与 Graph::set_side_packet 必须保持一致,
+/// 在注入时拒绝 HOST_OBJECT、释放拒绝包且不覆盖已有合法 side packet。
+#[test]
+fn kernel_runner_side_packet_carrying_host_object_is_rejected() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Once;
+
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        register_kernel::<RequiredSideProbe>("HostObjectRunnerSideProbe").unwrap();
+    });
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn drop_counted(p: *mut std::ffi::c_void) {
+        DROPS.fetch_add(1, Ordering::SeqCst);
+        drop(unsafe { Box::from_raw(p as *mut i64) });
+    }
+
+    DROPS.store(0, Ordering::SeqCst);
+    let mut runner = KernelRunner::new("HostObjectRunnerSideProbe", 0, 0).unwrap();
+    let ptr = Box::into_raw(Box::new(1i64)) as *mut std::ffi::c_void;
+    let err = runner
+        .set_side_packet("native", unsafe {
+            Packet::from_foreign(ptr, type_id::HOST_OBJECT, Some(drop_counted))
+        })
+        .unwrap_err();
+    assert!(matches!(err, lmflow::Error::InvalidArg(_)), "{err:?}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("side packet `native`") && msg.contains("HOST_OBJECT"),
+        "应指出非法 side packet: {msg}"
+    );
+    assert_eq!(
+        DROPS.load(Ordering::SeqCst),
+        1,
+        "被拒绝的 HOST_OBJECT side packet 应立即释放一次"
+    );
+    // 被拒绝的 side packet 不应满足必需 side packet 契约,也不应暴露给 Initialize/BeginRun/Process。
+    let init_err = runner.initialize().unwrap_err();
+    assert!(
+        init_err.to_string().contains("native"),
+        "被拒绝后必需 side packet 仍应缺失: {init_err}"
+    );
+
+    // 注入合法值后,再尝试覆盖为 HOST_OBJECT 必须被拒且保留原有合法值。
+    runner
+        .set_side_packet("native", Packet::from_i64(42))
+        .unwrap();
+    let ptr = Box::into_raw(Box::new(2i64)) as *mut std::ffi::c_void;
+    let err = runner
+        .set_side_packet("native", unsafe {
+            Packet::from_foreign(ptr, type_id::HOST_OBJECT, Some(drop_counted))
+        })
+        .unwrap_err();
+    assert!(matches!(err, lmflow::Error::InvalidArg(_)), "{err:?}");
+    assert_eq!(DROPS.load(Ordering::SeqCst), 2);
+    runner.initialize().unwrap();
+    runner.begin_run().unwrap();
+    runner.process(vec![], Timestamp(0)).unwrap();
+    runner.end_run(lmflow::RunTermination::Normal).unwrap();
+    runner.shutdown().unwrap();
+}

@@ -378,11 +378,26 @@ mod tests {
             }))
         }
 
-        unsafe fn make_packet(
-            probe: *mut ReentryProbe,
-            bytes: &mut [u8; 4],
-            adopted: bool,
-        ) -> LMFlowPacket {
+        let valid_custom_type = crate::packet::fnv1a_type_id("lmflow.test.SidePacketReentryType");
+        crate::packet::register_type_descriptor(
+            valid_custom_type,
+            "lmflow.test.SidePacketReentryType",
+            std::mem::size_of::<usize>(),
+            std::mem::align_of::<usize>(),
+        )
+        .unwrap();
+
+        unsafe fn make_external_packet(probe: *mut ReentryProbe, type_id: u64) -> LMFlowPacket {
+            LMFlowPacket {
+                payload: probe.cast::<c_void>(),
+                type_id,
+                timestamp: crate::timestamp::Timestamp::unset().0,
+                owner: std::ptr::null_mut(),
+                drop_fn: Some(on_release),
+            }
+        }
+
+        let make_packet = |probe: *mut ReentryProbe, bytes: &mut [u8; 4], adopted: bool| unsafe {
             let ptr = probe.cast::<c_void>();
             if adopted {
                 let mut buffer = LMFlowBuffer {
@@ -398,18 +413,49 @@ mod tests {
                 assert!(!packet.owner.is_null());
                 packet
             } else {
-                LMFlowPacket {
-                    payload: ptr,
-                    type_id: 42,
-                    timestamp: crate::timestamp::Timestamp::unset().0,
-                    owner: std::ptr::null_mut(),
-                    drop_fn: Some(on_release),
-                }
+                make_external_packet(probe, valid_custom_type)
             }
-        }
+        };
 
         let runner = unsafe { lmflow_kernel_runner_new(c"DiagnosticProbe".as_ptr(), 0, 0) };
         assert!(!runner.is_null());
+
+        // Invalid payload type-ID rejections (HOST_OBJECT, reserved 8/15, unregistered custom)
+        // must fail before storing the packet, preserve any existing valid side packet, and defer
+        // the rejected packet's release callback until after the mutable runner borrow ends.
+        assert_eq!(
+            unsafe {
+                lmflow_kernel_runner_set_side_packet(
+                    runner,
+                    c"keep".as_ptr(),
+                    lmflow_packet_from_i64(99, 0),
+                )
+            },
+            code::OK
+        );
+        for (bad_type_id, expected_diag) in [
+            (crate::packet::type_id::HOST_OBJECT, "HOST_OBJECT"),
+            (8, "reserved"),
+            (15, "reserved"),
+            (0xdead_beef, "unregistered custom type id"),
+        ] {
+            let probe_ptr = make_probe(runner, true);
+            let packet = unsafe { make_external_packet(probe_ptr, bad_type_id) };
+            let status =
+                unsafe { lmflow_kernel_runner_set_side_packet(runner, c"keep".as_ptr(), packet) };
+            let probe = unsafe { Box::from_raw(probe_ptr) };
+            assert_eq!(status, code::INVALID_ARG);
+            let error = unsafe { CStr::from_ptr(last_error::get()) }.to_string_lossy();
+            assert!(
+                error.contains("side packet `keep`") && error.contains(expected_diag),
+                "unexpected error for type_id {bad_type_id}: {error}"
+            );
+            assert_eq!(probe.calls, 1);
+            assert!(probe.reentered);
+            assert_eq!(probe.query_status, code::WOULD_BLOCK);
+            assert_eq!(probe.mutate_status, code::OK);
+            assert_eq!(probe.error_status, code::INVALID_ARG);
+        }
 
         let invalid_utf8 = b"\xc3\x28\0";
         let invalid_names = [std::ptr::null(), invalid_utf8.as_ptr().cast()];
@@ -419,7 +465,7 @@ mod tests {
             for name in invalid_names {
                 let mut bytes = [1u8, 2, 3, 4];
                 let probe_ptr = make_probe(runner, true);
-                let packet = unsafe { make_packet(probe_ptr, &mut bytes, adopted) };
+                let packet = make_packet(probe_ptr, &mut bytes, adopted);
                 let status = unsafe { lmflow_kernel_runner_set_side_packet(runner, name, packet) };
                 let probe = unsafe { Box::from_raw(probe_ptr) };
                 assert_eq!(status, code::INVALID_ARG);
@@ -440,7 +486,7 @@ mod tests {
         for adopted in [false, true] {
             let mut bytes = [1u8, 2, 3, 4];
             let probe_ptr = make_probe(runner, true);
-            let old = unsafe { make_packet(probe_ptr, &mut bytes, adopted) };
+            let old = make_packet(probe_ptr, &mut bytes, adopted);
             assert_eq!(
                 unsafe { lmflow_kernel_runner_set_side_packet(runner, c"replace".as_ptr(), old) },
                 code::OK
@@ -468,7 +514,7 @@ mod tests {
         for adopted in [false, true] {
             let mut bytes = [1u8, 2, 3, 4];
             let probe_ptr = make_probe(runner, false);
-            let packet = unsafe { make_packet(probe_ptr, &mut bytes, adopted) };
+            let packet = make_packet(probe_ptr, &mut bytes, adopted);
             let status = unsafe {
                 lmflow_kernel_runner_set_side_packet(runner, c"post-init".as_ptr(), packet)
             };
@@ -490,7 +536,7 @@ mod tests {
         for adopted in [false, true] {
             let mut bytes = [1u8, 2, 3, 4];
             let probe_ptr = make_probe(runner, false);
-            let packet = unsafe { make_packet(probe_ptr, &mut bytes, adopted) };
+            let packet = make_packet(probe_ptr, &mut bytes, adopted);
             let status = unsafe {
                 lmflow_kernel_runner_set_side_packet(runner, c"post-shutdown".as_ptr(), packet)
             };
