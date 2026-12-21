@@ -183,7 +183,13 @@ inline Packet PacketFromMat(const cv::Mat& m) {
   src.strides[0] = static_cast<int64_t>(m.step[0]);
   src.strides[1] = static_cast<int64_t>(m.elemSize());
   src.strides[2] = static_cast<int64_t>(m.elemSize1());
-  return Packet::Adopt(lmflow_packet_from_buffer(&src, LMFLOW_TS_UNSET));
+  Packet packet = Packet::Adopt(lmflow_packet_from_buffer(&src, LMFLOW_TS_UNSET));
+  if (packet.IsEmpty()) {
+    const char* detail = lmflow_last_error();
+    throw std::runtime_error(std::string("flow: PacketFromMat failed") +
+                             (detail && *detail ? ": " + std::string(detail) : ""));
+  }
+  return packet;
 }
 
 namespace detail {

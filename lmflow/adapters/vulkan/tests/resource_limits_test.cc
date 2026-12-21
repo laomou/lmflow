@@ -181,6 +181,51 @@ int TestStorageBufferRange(const std::shared_ptr<lmflow::vk::Context>& context) 
   return EXIT_SUCCESS;
 }
 
+int TestDescriptorPoolExactCapacityReusesPool(
+    const std::shared_ptr<lmflow::vk::Context>& context) {
+  constexpr size_t words = sizeof(kScaleSpv) / sizeof(kScaleSpv[0]);
+  const auto initial = context->descriptor_pool_stats();
+  CHECK(initial.pools == 1);
+  CHECK(initial.retired_pools == 0);
+  CHECK(initial.in_use == 0);
+  const size_t kExactCapacity = static_cast<size_t>(initial.capacity);
+  CHECK(kExactCapacity == 1024);
+
+  const int64_t shape[1] = {1};
+  lmflow::vk::Image input = lmflow::vk::Image::Allocate(context, LMFLOW_DTYPE_F32, 1, shape);
+  const ScaleParams params{1.0f, 1};
+
+  for (int round = 0; round < 2; ++round) {
+    std::vector<lmflow::vk::Image> outputs;
+    outputs.reserve(kExactCapacity);
+    for (size_t i = 0; i < kExactCapacity; ++i) {
+      outputs.emplace_back(
+          lmflow::vk::EnqueueUnary(input, kScaleSpv, words, "main", &params, sizeof(params)));
+    }
+    auto stats = context->descriptor_pool_stats();
+    CHECK(stats.pools == 1);
+    CHECK(stats.retired_pools == 0);
+    CHECK(stats.in_use == kExactCapacity);
+    CHECK(stats.capacity == initial.capacity);
+
+    const uint64_t last_ready = outputs.back().ready();
+    outputs.clear();
+    context->WaitTimeline(last_ready);
+    {
+      std::lock_guard<std::mutex> guard(context->submit_mutex());
+      context->ReclaimCompletedLocked();
+    }
+    stats = context->descriptor_pool_stats();
+    CHECK(stats.pools == 1);
+    CHECK(stats.retired_pools == 0);
+    CHECK(stats.in_use == 0);
+    CHECK(stats.capacity == initial.capacity);
+  }
+
+  CleanupImage(context, &input);
+  return EXIT_SUCCESS;
+}
+
 int TestDescriptorPoolGrowth(const std::shared_ptr<lmflow::vk::Context>& context) {
   constexpr size_t words = sizeof(kScaleSpv) / sizeof(kScaleSpv[0]);
   constexpr size_t kHeldOutputs = 1025;
@@ -367,6 +412,7 @@ int main() {
 
   const std::shared_ptr<lmflow::vk::Context>& context = lmflow::vk::Context::Shared();
   CHECK(TestStorageBufferRange(context) == EXIT_SUCCESS);
+  CHECK(TestDescriptorPoolExactCapacityReusesPool(context) == EXIT_SUCCESS);
   CHECK(TestDescriptorPoolGrowth(context) == EXIT_SUCCESS);
   CHECK(TestDescriptorPoolExhaustion(context, VK_ERROR_OUT_OF_POOL_MEMORY) == EXIT_SUCCESS);
   CHECK(TestDescriptorPoolExhaustion(context, VK_ERROR_FRAGMENTED_POOL) == EXIT_SUCCESS);

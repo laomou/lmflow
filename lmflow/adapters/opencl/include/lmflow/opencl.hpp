@@ -223,6 +223,11 @@ class Context {
   /// 新来者、留住已有的那几个)在尺寸单调增长的负载下会让池彻底失效:池被一堆再也匹配不上的
   /// 小 buffer 占满,每个新的大 buffer 一归还就被释放,于是既永不命中、又白占着设备内存。
   void RecycleImageLocked(const ImageSlot& slot) noexcept {
+    if (!slot.mem) return;
+    if (slot.capacity == 0) {
+      clReleaseMemObject(slot.mem);
+      return;
+    }
     try {
       image_pool_.push_back(slot);
     } catch (...) {
@@ -436,7 +441,9 @@ class Image {
   Image(std::shared_ptr<Context> context, cl_mem mem, cl_event ready, int32_t dtype, int ndim,
         const int64_t* shape)
       : context_(std::move(context)), mem_(mem), ready_(ready), dtype_(dtype), ndim_(ndim) {
-    for (int i = 0; i < ndim && i < kMaxNdim; ++i) shape_[i] = shape[i];
+    if (shape != nullptr) {
+      for (int i = 0; i < ndim && i < kMaxNdim; ++i) shape_[i] = shape[i];
+    }
   }
 
   Image(Image&& other) noexcept { MoveFrom(std::move(other)); }
@@ -505,6 +512,7 @@ class Image {
     image.host_mapped_ = want_host_mapped;
     image.capacity_ = slot.capacity;
     image.flags_ = slot.flags;
+    image.recycle_on_reset_.store(true, std::memory_order_relaxed);
     return image;
   }
 
@@ -574,7 +582,7 @@ class Image {
     mem_ = nullptr;
     std::shared_ptr<Context> context = std::move(context_);
     if (mem) {
-      if (context && recycle_on_reset_.load(std::memory_order_relaxed)) {
+      if (context && capacity_ > 0 && recycle_on_reset_.load(std::memory_order_relaxed)) {
         Context::ImageSlot slot;
         slot.mem = mem;
         slot.capacity = capacity_;  // 真实创建大小,**不是** byte_size()(见 ImageSlot 注释)
@@ -594,7 +602,7 @@ class Image {
     dtype_ = 0;
     ndim_ = 0;
     host_mapped_ = false;
-    recycle_on_reset_.store(true, std::memory_order_relaxed);
+    recycle_on_reset_.store(false, std::memory_order_relaxed);
   }
 
   void MoveFrom(Image&& other) noexcept {
@@ -614,7 +622,7 @@ class Image {
     other.capacity_ = 0;
     other.flags_ = 0;
     other.ndim_ = 0;
-    other.recycle_on_reset_.store(true, std::memory_order_relaxed);
+    other.recycle_on_reset_.store(false, std::memory_order_relaxed);
   }
 
   std::shared_ptr<Context> context_;
@@ -626,7 +634,7 @@ class Image {
   /// 本 buffer 的真实创建字节数与生效 flags —— 归还池时按它们记录,复用据此匹配。
   size_t capacity_ = 0;
   cl_mem_flags flags_ = 0;
-  mutable std::atomic<bool> recycle_on_reset_{true};
+  mutable std::atomic<bool> recycle_on_reset_{false};
   int64_t shape_[kMaxNdim] = {0, 0, 0, 0};
 };
 

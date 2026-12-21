@@ -789,7 +789,14 @@ class Context {
       const VkResult result = vkAllocateDescriptorSets(device_, &set_alloc, &allocated);
       if (result == VK_SUCCESS) {
         ++pool.used;
-        if (pool.used == pool.capacity) pool.retired = true;
+        // Only retire previously full pools once a replacement pool has actually been created and
+        // allocated from. Hitting pool.capacity at steady state must keep the pool reusable once
+        // in-flight sets retire, rather than triggering unbounded pool doubling and destruction.
+        if (created_pool) {
+          for (size_t i = 0; i < descriptor_pools_.size(); ++i) {
+            if (i != pool_index) descriptor_pools_[i].retired = true;
+          }
+        }
         *command_buffer = allocated_command;
         *descriptor_set = allocated;
         *descriptor_pool = pool.handle;

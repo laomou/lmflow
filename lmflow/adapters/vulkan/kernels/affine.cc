@@ -11,6 +11,7 @@
 //
 // 限制:F32(与 VkResize 一致)。dtype 转换交给 CPU cast,GPU 侧只做同 dtype 的数值变换。
 #include <cstdint>
+#include <limits>
 #include <lmflow/vulkan.hpp>
 
 #include "affine_spv.h"
@@ -56,10 +57,15 @@ class VkAffineKernel : public lmflow::Kernel {
       return cc.Fail("VkAffine currently supports LMFLOW_DTYPE_F32 only");
     }
 
+    const size_t element_count = image->element_count();
+    if (element_count > std::numeric_limits<uint32_t>::max()) {
+      return cc.Fail("VkAffine element count exceeds UINT32_MAX");
+    }
+
     AffineParams params{};
     params.scale = scale_;
     params.shift = shift_;
-    params.count = static_cast<uint32_t>(image->element_count());
+    params.count = static_cast<uint32_t>(element_count);
 
     // 同形逐元素:EnqueueUnary 输出与输入同形同类型、按元素数铺 1 维。分配 / 绑 binding 0-1 /
     // 推 push constant / 按生产者时间线值提交 / 记同步点与延迟回收都由它负责。

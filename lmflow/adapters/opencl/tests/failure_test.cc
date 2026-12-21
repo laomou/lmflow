@@ -261,6 +261,28 @@ void TestMappedHandoffUnmapFailureBypassesPool() {
   CHECK(context->image_pool_stats().slots == slots_after_failure + 1);
 }
 
+void TestExternalImageConstructorDoesNotRecycleIntoPool() {
+  const auto &context = lmflow::ocl::Context::Shared();
+  const int64_t shape[] = {16};
+  const size_t slots_before = context->image_pool_stats().slots;
+  const size_t bytes_before = context->image_pool_stats().bytes;
+  const int released_before = g.mems_released;
+
+  cl_int status = CL_SUCCESS;
+  cl_mem raw = clCreateBuffer(context->context(), CL_MEM_READ_WRITE, 16,
+                              nullptr, &status);
+  CHECK(status == CL_SUCCESS && raw != nullptr);
+  {
+    lmflow::ocl::Image external(context, raw, nullptr, LMFLOW_DTYPE_U8, 1,
+                                shape);
+    CHECK(external.valid());
+  }
+
+  CHECK(g.mems_released == released_before + 1);
+  CHECK(context->image_pool_stats().slots == slots_before);
+  CHECK(context->image_pool_stats().bytes == bytes_before);
+}
+
 void TestKernelCacheClearWaitsForQueueAndCanRecover() {
   const auto &context = lmflow::ocl::Context::Shared();
   static_cast<void>(context->ClearKernelCache());
@@ -731,6 +753,7 @@ int main() {
     TestDispatchValidationHappensBeforeAllocation();
     TestMappedHandoffAllocationFailureUnmaps();
     TestMappedHandoffUnmapFailureBypassesPool();
+    TestExternalImageConstructorDoesNotRecycleIntoPool();
     TestKernelCacheClearWaitsForQueueAndCanRecover();
     TestKernelCacheEnqueueClearCriticalSection();
     TestKernelCacheAllocationFailureReleasesHandles();

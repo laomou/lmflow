@@ -165,6 +165,21 @@ int main() {
     }
     Check(rejected, "拒绝超过 INT32_MAX 的 out_h");
   }
+  {
+    const char* yaml =
+        "executors:\n  - { name: gpu, type: ThreadPoolExecutor, num_threads: 1 }\n"
+        "nodes:\n  - { name: rs, kernel: VkResize, executor: gpu, "
+        "input_ports: [in], output_ports: [out], options: { out_h: 100000, out_w: 100000 } }\n"
+        "input_ports: [in]\noutput_ports: [out]\n";
+    bool rejected = false;
+    try {
+      lmflow::Graph graph = lmflow::Graph::from_yaml(yaml);
+      rejected = !graph.start().ok();
+    } catch (const std::exception&) {
+      rejected = true;
+    }
+    Check(rejected, "拒绝 out_h * out_w 超过 UINT32_MAX 的输出尺寸");
+  }
 
   try {
     lmflow::vk::Context::Shared();

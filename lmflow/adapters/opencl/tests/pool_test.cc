@@ -111,7 +111,25 @@ int main() {
     CHECK(allocations == 1);
   }
 
-  // ── 4. 池的两个上限都不被突破 ────────────────────────────────────────
+  // ── 4. 公开构造函数包进来的外部 cl_mem 不得进入内部 buffer 池 ────────
+  {
+    const Context::PoolStats before = context->image_pool_stats();
+    const int64_t shape[1] = {64};
+    cl_int status = CL_SUCCESS;
+    cl_mem raw = clCreateBuffer(context->context(), CL_MEM_READ_WRITE,
+                                64 * sizeof(float), nullptr, &status);
+    CHECK(status == CL_SUCCESS && raw != nullptr);
+    {
+      Image external(context, raw, nullptr, LMFLOW_DTYPE_F32, 1, shape);
+      CHECK(external.valid());
+    }
+    const Context::PoolStats after = context->image_pool_stats();
+    CHECK(after.slots == before.slots);
+    CHECK(after.bytes == before.bytes);
+    std::printf("  ok  : 外部构造的 Image 销毁时直接释放,不向池里塞 0-capacity 槽位\n");
+  }
+
+  // ── 5. 池的两个上限都不被突破 ────────────────────────────────────────
   {
     const Context::PoolStats stats = context->image_pool_stats();
     std::printf("  ok  : 池占用 %zu 槽 / %zu 字节(上限 %zu 槽 / %zu 字节)\n", stats.slots,

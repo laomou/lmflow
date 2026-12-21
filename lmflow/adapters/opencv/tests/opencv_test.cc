@@ -388,6 +388,21 @@ int main() {
     CHECK(lmflow::CvView(packet).at<uint8_t>(0, 0) == 99);
   }
 
+  // 22) PacketFromMat 失败时必须抛异常并带出引擎错误,不能静默返回空 Packet
+  {
+    uint8_t storage[4] = {};
+    cv::Mat broken(2, 2, CV_8UC1, storage);
+    broken.data = nullptr;
+    bool rejected = false;
+    try {
+      (void)lmflow::PacketFromMat(broken);
+    } catch (const std::runtime_error& error) {
+      rejected = std::string(error.what()).find("PacketFromMat failed") !=
+                 std::string::npos;
+    }
+    CHECK(rejected);
+  }
+
   std::printf("all lmflow OpenCV adapter tests passed\n");
   return EXIT_SUCCESS;
 }
