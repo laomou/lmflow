@@ -273,15 +273,11 @@ pub unsafe extern "C" fn lmflow_register_plugin_batch(
 
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_contract_num_inputs(c: *const LMFlowContract) -> usize {
-    guard_val(0, || {
-        contract_mut(c as *mut LMFlowContract).map_or(0, |x| x.inputs.len())
-    })
+    guard_val(0, || contract_ref(c).map_or(0, |x| x.inputs.len()))
 }
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_contract_num_outputs(c: *const LMFlowContract) -> usize {
-    guard_val(0, || {
-        contract_mut(c as *mut LMFlowContract).map_or(0, |x| x.outputs.len())
-    })
+    guard_val(0, || contract_ref(c).map_or(0, |x| x.outputs.len()))
 }
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_contract_input_id(
@@ -290,7 +286,7 @@ pub unsafe extern "C" fn lmflow_contract_input_id(
     index: usize,
 ) -> usize {
     guard_val(INVALID_ID, || {
-        let Some(x) = contract_mut(c as *mut LMFlowContract) else {
+        let Some(x) = contract_ref(c) else {
             return INVALID_ID;
         };
         x.inputs
@@ -305,7 +301,7 @@ pub unsafe extern "C" fn lmflow_contract_output_id(
     index: usize,
 ) -> usize {
     guard_val(INVALID_ID, || {
-        let Some(x) = contract_mut(c as *mut LMFlowContract) else {
+        let Some(x) = contract_ref(c) else {
             return INVALID_ID;
         };
         x.outputs
@@ -319,7 +315,7 @@ pub unsafe extern "C" fn lmflow_contract_input_index(
     name: *const c_char,
 ) -> usize {
     guard_val(INVALID_ID, || {
-        let Some(x) = contract_mut(c as *mut LMFlowContract) else {
+        let Some(x) = contract_ref(c) else {
             return INVALID_ID;
         };
         x.inputs
@@ -333,7 +329,7 @@ pub unsafe extern "C" fn lmflow_contract_output_index(
     name: *const c_char,
 ) -> usize {
     guard_val(INVALID_ID, || {
-        let Some(x) = contract_mut(c as *mut LMFlowContract) else {
+        let Some(x) = contract_ref(c) else {
             return INVALID_ID;
         };
         x.outputs
@@ -355,7 +351,7 @@ pub unsafe extern "C" fn lmflow_contract_input_name(
     idx: usize,
 ) -> *const c_char {
     guard_val(c"".as_ptr(), || {
-        contract_mut(c as *mut LMFlowContract)
+        contract_ref(c)
             .and_then(|x| x.inputs.name(idx).map(|s| contract_arena().intern(s)))
             .unwrap_or(c"".as_ptr())
     })
@@ -366,7 +362,7 @@ pub unsafe extern "C" fn lmflow_contract_output_name(
     idx: usize,
 ) -> *const c_char {
     guard_val(c"".as_ptr(), || {
-        contract_mut(c as *mut LMFlowContract)
+        contract_ref(c)
             .and_then(|x| x.outputs.name(idx).map(|s| contract_arena().intern(s)))
             .unwrap_or(c"".as_ptr())
     })
@@ -466,4 +462,46 @@ pub unsafe extern "C" fn lmflow_contract_set_error(c: *mut LMFlowContract, messa
             x.record_error(message);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    #[test]
+    fn contract_read_only_accessors_work_through_shared_const_ref() {
+        use std::sync::Arc;
+        let inputs = Arc::new(
+            crate::kernel::PortTable::build(&["A:in_a".into(), "in_b".into()], "test").unwrap(),
+        );
+        let outputs =
+            Arc::new(crate::kernel::PortTable::build(&["OUT:out_a".into()], "test").unwrap());
+        let contract = Contract::new(inputs, outputs);
+        // Taking a genuinely shared `&Contract` reference guarantees Miri rejects any
+        // hidden `&mut Contract` fabrication under Stacked/Tree Borrows.
+        let shared: &Contract = &contract;
+        let ptr = shared as *const Contract as *const LMFlowContract;
+
+        unsafe {
+            assert_eq!(lmflow_contract_num_inputs(ptr), 2);
+            assert_eq!(lmflow_contract_num_outputs(ptr), 1);
+            assert_eq!(lmflow_contract_input_id(ptr, c"A".as_ptr(), 0), 0);
+            assert_eq!(lmflow_contract_output_id(ptr, c"OUT".as_ptr(), 0), 0);
+            assert_eq!(lmflow_contract_input_index(ptr, c"in_b".as_ptr()), 1);
+            assert_eq!(lmflow_contract_output_index(ptr, c"out_a".as_ptr()), 0);
+            assert_eq!(
+                CStr::from_ptr(lmflow_contract_input_name(ptr, 0))
+                    .to_str()
+                    .unwrap(),
+                "in_a"
+            );
+            assert_eq!(
+                CStr::from_ptr(lmflow_contract_output_name(ptr, 0))
+                    .to_str()
+                    .unwrap(),
+                "out_a"
+            );
+        }
+    }
 }

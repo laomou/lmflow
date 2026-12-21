@@ -230,14 +230,27 @@ pub unsafe extern "C" fn lmflow_ctx_take_input_at(
 pub unsafe extern "C" fn lmflow_ctx_emit(c: *mut LMFlowContext, out_idx: usize, pkt: LMFlowPacket) {
     guard_val((), || {
         let p = take_packet(pkt);
-        if let Some(x) = ctx_mut(c) {
-            if let Err(e) = x.emit(out_idx, p) {
-                if !x.output_failed {
-                    x.set_error(&e.to_string());
+        let rejected = if let Some(x) = ctx_mut(c) {
+            match x.emit_returning_rejected(out_idx, p) {
+                Ok(()) => None,
+                Err((e, rejected)) => {
+                    if !x.output_failed {
+                        x.set_error(&e.to_string());
+                    }
+                    x.output_failed = true;
+                    Some((e, rejected))
                 }
-                x.output_failed = true;
-                last_error::set(&e.to_string());
             }
+        } else {
+            drop(p);
+            return;
+        };
+        // Drop the rejected packet after ending the `&mut Context` borrow so a custom
+        // release callback can re-enter `lmflow_ctx_*` without aliasing UB, and record
+        // `lmflow_last_error` afterwards so the callback cannot clobber it.
+        if let Some((e, rejected)) = rejected {
+            drop(rejected);
+            last_error::set(&e.to_string());
         }
     });
 }
@@ -724,5 +737,152 @@ mod tests {
         assert_eq!(first.get::<i32>(), Some(&10));
         assert_eq!(last.get::<i32>(), Some(&12));
         assert_eq!(ctx.input_count(0), 0);
+    }
+
+    #[test]
+    fn ctx_emit_rejected_packet_release_may_reenter_context_and_preserves_last_error() {
+        use std::ffi::CStr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReenterState {
+            ctx: *mut LMFlowContext,
+            drops: AtomicUsize,
+            observed_outputs: AtomicUsize,
+        }
+
+        unsafe extern "C" fn reenter_drop(payload: *mut c_void) {
+            let state = &*(payload as *const ReenterState);
+            state.drops.fetch_add(1, Ordering::SeqCst);
+            // Reentering lmflow_ctx_* during drop would violate Rust's &mut Context
+            // aliasing rules under Miri if the rejected packet dropped while the
+            // mutable reference in lmflow_ctx_emit was still active.
+            let n = lmflow_ctx_num_outputs(state.ctx as *const LMFlowContext);
+            state.observed_outputs.store(n, Ordering::SeqCst);
+            // Trigger an unrelated FFI error to verify lmflow_ctx_emit preserves its own.
+            let mut out = std::ptr::null();
+            let _ = lmflow_packet_metadata_str(std::ptr::null(), c"k".as_ptr(), &mut out);
+        }
+
+        unsafe extern "C" fn reenter_release(user: *mut c_void) {
+            reenter_drop(user);
+        }
+
+        let make_ctx = || {
+            let config: crate::config::GraphConfig = serde_yaml::from_str("{}").unwrap();
+            let out_ports =
+                Arc::new(crate::kernel::PortTable::build(&["out".into()], "test").unwrap());
+            crate::context::Context::new(
+                "node".into(),
+                "kernel".into(),
+                Arc::new(crate::kernel::PortTable::default()),
+                out_ports,
+                Arc::new(crate::context::Options::new(serde_yaml::Value::Null)),
+                Arc::new(BTreeMap::new()),
+                Arc::new(crate::runtime::GraphShared::new(config)),
+            )
+        };
+
+        let mut storage = [1u8, 2, 3, 4];
+        let mut buf_desc = LMFlowBuffer {
+            data: storage.as_mut_ptr() as *mut c_void,
+            ndim: 1,
+            dtype: 0, /* U8 */
+            ..LMFlowBuffer::default()
+        };
+        buf_desc.shape[0] = 4;
+        buf_desc.strides[0] = 1;
+
+        // 1. External drop_fn packet rejected on out-of-range port.
+        {
+            let mut ctx = make_ctx();
+            let c = &mut ctx as *mut crate::context::Context as *mut LMFlowContext;
+            let state = Box::new(ReenterState {
+                ctx: c,
+                drops: AtomicUsize::new(0),
+                observed_outputs: AtomicUsize::new(0),
+            });
+            let raw = LMFlowPacket {
+                payload: (&*state as *const ReenterState) as *mut c_void,
+                type_id: crate::packet::type_id::I64,
+                timestamp: 5,
+                owner: std::ptr::null_mut(),
+                drop_fn: Some(reenter_drop),
+            };
+            unsafe { lmflow_ctx_emit(c, 9, raw) };
+            assert_eq!(state.drops.load(Ordering::SeqCst), 1);
+            assert_eq!(state.observed_outputs.load(Ordering::SeqCst), 1);
+            assert!(ctx.output_failed);
+            let err = unsafe {
+                CStr::from_ptr(last_error::get())
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            assert!(
+                err.contains("emit output port index 9 out of range"),
+                "got: {err}"
+            );
+        }
+
+        // 2. Adopted buffer release_fn packet rejected on sentinel timestamp.
+        {
+            let mut ctx = make_ctx();
+            let c = &mut ctx as *mut crate::context::Context as *mut LMFlowContext;
+            let state = Box::new(ReenterState {
+                ctx: c,
+                drops: AtomicUsize::new(0),
+                observed_outputs: AtomicUsize::new(0),
+            });
+            let raw = unsafe {
+                lmflow_packet_adopt_buffer(
+                    &buf_desc,
+                    Timestamp::done().0,
+                    Some(reenter_release),
+                    (&*state as *const ReenterState) as *mut c_void,
+                )
+            };
+            assert!(!raw.owner.is_null());
+            unsafe { lmflow_ctx_emit(c, 0, raw) };
+            assert_eq!(state.drops.load(Ordering::SeqCst), 1);
+            assert_eq!(state.observed_outputs.load(Ordering::SeqCst), 1);
+            assert!(ctx.output_failed);
+            let err = unsafe {
+                CStr::from_ptr(last_error::get())
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            assert!(err.contains("has invalid packet timestamp"), "got: {err}");
+        }
+
+        // 3. Adopted buffer release_fn packet rejected on next_bound violation.
+        {
+            let mut ctx = make_ctx();
+            let c = &mut ctx as *mut crate::context::Context as *mut LMFlowContext;
+            unsafe { lmflow_ctx_set_next_ts_bound(c, 0, 10) };
+            assert!(!ctx.output_failed);
+            let state = Box::new(ReenterState {
+                ctx: c,
+                drops: AtomicUsize::new(0),
+                observed_outputs: AtomicUsize::new(0),
+            });
+            let raw = unsafe {
+                lmflow_packet_adopt_buffer(
+                    &buf_desc,
+                    5,
+                    Some(reenter_release),
+                    (&*state as *const ReenterState) as *mut c_void,
+                )
+            };
+            assert!(!raw.owner.is_null());
+            unsafe { lmflow_ctx_emit(c, 0, raw) };
+            assert_eq!(state.drops.load(Ordering::SeqCst), 1);
+            assert_eq!(state.observed_outputs.load(Ordering::SeqCst), 1);
+            assert!(ctx.output_failed);
+            let err = unsafe {
+                CStr::from_ptr(last_error::get())
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            assert!(err.contains("precedes explicit bound"), "got: {err}");
+        }
     }
 }

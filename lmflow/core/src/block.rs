@@ -165,6 +165,11 @@ impl BlockRuntime {
 
     pub(crate) fn begin_run(&self, outer: &mut Context) -> Result<()> {
         self.with_state(|state| {
+            for stage in &mut state.stages {
+                stage.run_attempted = false;
+                stage.run_active = false;
+                stage.run_ended = false;
+            }
             let mut attempted = Vec::new();
             let mut begin_outputs = Vec::new();
             for index in 0..state.stages.len() {
@@ -230,21 +235,28 @@ impl BlockRuntime {
                 }
                 stage.run_active = false;
                 stage.run_ended = true;
-                let node_name = stage.context.node_name.clone();
-                let kernel_name = stage.kernel.kernel_name().to_owned();
-                let result =
-                    invoke_end_run(stage, outer, termination.clone()).and_then(|packets| {
-                        let outputs = process_from(&mut state.stages, index + 1, packets, outer)?;
-                        outer.staging[0].extend(outputs);
-                        Ok(())
-                    });
-                if let Err(error) = result {
-                    outer.shared.record_cleanup(
-                        CleanupPhase::EndRun,
-                        Some(&node_name),
-                        &kernel_name,
-                        error,
-                    );
+                let packets = match invoke_end_run(stage, outer, termination.clone()) {
+                    Ok(packets) => packets,
+                    Err(error) => {
+                        record_cleanup(outer, stage, CleanupPhase::EndRun, error);
+                        continue;
+                    }
+                };
+                // Forced terminations (Error / Cancelled) discard EndRun output rather
+                // than driving downstream stages, matching graph-level maybe_close semantics.
+                if !matches!(termination, RunTermination::Normal) || packets.is_empty() {
+                    continue;
+                }
+                match process_from_detailed(&mut state.stages, index + 1, packets, outer) {
+                    Ok(outputs) => outer.staging[0].extend(outputs),
+                    Err((failed_index, error)) => {
+                        record_cleanup(
+                            outer,
+                            &state.stages[failed_index],
+                            CleanupPhase::EndRun,
+                            error,
+                        );
+                    }
                 }
             }
             Ok(())
@@ -398,13 +410,24 @@ fn record_cleanup(outer: &Context, stage: &BlockStage, phase: CleanupPhase, erro
 fn process_from(
     stages: &mut [BlockStage],
     start: usize,
-    mut packets: Vec<Packet>,
+    packets: Vec<Packet>,
     outer: &Context,
 ) -> Result<Vec<Packet>> {
-    for stage in &mut stages[start..] {
+    process_from_detailed(stages, start, packets, outer).map_err(|(_, error)| error)
+}
+
+fn process_from_detailed(
+    stages: &mut [BlockStage],
+    start: usize,
+    mut packets: Vec<Packet>,
+    outer: &Context,
+) -> std::result::Result<Vec<Packet>, (usize, Error)> {
+    for (offset, stage) in stages[start..].iter_mut().enumerate() {
         let mut next = Vec::new();
         for packet in packets {
-            next.extend(invoke_process(stage, packet, outer)?);
+            next.extend(
+                invoke_process(stage, packet, outer).map_err(|error| (start + offset, error))?,
+            );
         }
         packets = next;
     }
