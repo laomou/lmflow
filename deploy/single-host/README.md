@@ -65,7 +65,7 @@ docker run --name lmflow-smoke \
   lmflow-single-host:local
 ```
 
-For a persistent deployment, replace the sample graph with a long-running graph and use an explicit restart policy such as `--restart unless-stopped`. The example command mounts `/opt/lmflow/plugins` read-only and sets `LMFLOW_KERNEL_PATH`; leave that mount out if no external plugins are required. Ensure mounted state/output directories are writable by UID/GID 10001. Docker's stop timeout is a hard upper bound: if the graph does not finish cleanup in time, the container runtime may force-kill it.
+For a persistent deployment, replace the sample graph with a long-running graph, name the container `lmflow-service`, and change the run flag to `--restart unless-stopped`. The example command mounts `/opt/lmflow/plugins` read-only and sets `LMFLOW_KERNEL_PATH`; leave that mount out if no external plugins are required. Ensure mounted state/output directories are writable by UID/GID 10001. Docker's stop timeout is a hard upper bound: if the graph does not finish cleanup in time, the container runtime may force-kill it.
 
 The image sets `STOPSIGNAL SIGINT` to match the CLI's installed Ctrl-C handler. The handler requests graph cancellation; the CLI waits for graph completion and runs shutdown cleanup before returning. Do not assume this can interrupt a kernel callback that never returns.
 
