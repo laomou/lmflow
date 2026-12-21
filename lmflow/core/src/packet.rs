@@ -485,6 +485,20 @@ impl AlignedBytes {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    /// Fallible clone used by copy-on-write paths so allocation failures surface
+    /// as `Err` rather than panicking.
+    pub fn try_clone(&self) -> Result<Self> {
+        let cloned = Self::alloc_uninit(self.len).ok_or_else(|| {
+            Error::InvalidArg(format!("cannot allocate {} buffer bytes", self.len))
+        })?;
+        if self.len > 0 {
+            // SAFETY: both allocations hold `self.len` non-overlapping bytes, and
+            // copying every byte initializes `cloned` completely before returning.
+            unsafe { std::ptr::copy_nonoverlapping(self.ptr, cloned.ptr, self.len) };
+        }
+        Ok(cloned)
+    }
 }
 
 impl Deref for AlignedBytes {
@@ -518,13 +532,7 @@ impl AsMut<[u8]> for AlignedBytes {
 
 impl Clone for AlignedBytes {
     fn clone(&self) -> Self {
-        let cloned = Self::alloc_uninit(self.len).expect("aligned buffer allocation failed");
-        if self.len > 0 {
-            // SAFETY: both allocations hold `self.len` non-overlapping bytes, and
-            // copying every byte initializes `cloned` completely before returning.
-            unsafe { std::ptr::copy_nonoverlapping(self.ptr, cloned.ptr, self.len) };
-        }
-        cloned
+        self.try_clone().expect("aligned buffer allocation failed")
     }
 }
 
@@ -558,6 +566,16 @@ pub struct BufferData {
 }
 
 impl BufferData {
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            bytes: self.bytes.try_clone()?,
+            shape: self.shape,
+            strides: self.strides,
+            ndim: self.ndim,
+            dtype: self.dtype,
+        })
+    }
+
     pub(crate) fn checked_layout(
         shape: &[i64],
         dt: i32,
@@ -917,6 +935,17 @@ pub enum Builtin {
 }
 
 impl Builtin {
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        Ok(match self {
+            Builtin::Bytes(v) => Builtin::Bytes(v.clone()),
+            Builtin::I64(v) => Builtin::I64(*v),
+            Builtin::F64(v) => Builtin::F64(*v),
+            Builtin::Bool(v) => Builtin::Bool(*v),
+            Builtin::Str(s) => Builtin::Str(s.clone()),
+            Builtin::Buffer(b) => Builtin::Buffer(b.try_clone()?),
+        })
+    }
+
     pub fn type_id(&self) -> u64 {
         match self {
             Builtin::Bytes(_) => type_id::BYTES,
@@ -1480,39 +1509,57 @@ impl Packet {
     }
 
     pub(crate) fn make_mutable_buffer(&mut self) -> Result<BufferView> {
-        let body = Arc::make_mut(self.data.as_mut().ok_or_else(|| {
+        // Validate the payload kind and complete any fallible CoW copy before
+        // calling Arc::make_mut so rejected or failed calls never detach a shared
+        // PacketBody.
+        let body_arc = self.data.as_ref().ok_or_else(|| {
             Error::InvalidArg("cannot get a writable view of an empty packet".into())
-        })?);
-        let arc = &mut body.payload;
-        let external = match arc.as_ref() {
+        })?;
+        let external = match body_arc.payload.as_ref() {
             Payload::Native(value) => value.downcast_ref::<ExternalBuffer>(),
             _ => None,
         };
-        let must_copy =
-            Arc::strong_count(arc) > 1 || external.is_some_and(|buffer| buffer.readonly);
-        if must_copy {
-            let owned = match arc.as_ref() {
+        let is_builtin_buffer = matches!(
+            body_arc.payload.as_ref(),
+            Payload::Builtin(Builtin::Buffer(_))
+        );
+        if !is_builtin_buffer && external.is_none() {
+            return Err(Error::InvalidArg(
+                "this packet is not an LMFlowBuffer".into(),
+            ));
+        }
+
+        let must_copy = Arc::strong_count(body_arc) > 1
+            || Arc::strong_count(&body_arc.payload) > 1
+            || external.is_some_and(|buffer| buffer.readonly);
+        let copied = if must_copy {
+            let owned = match body_arc.payload.as_ref() {
                 Payload::Builtin(Builtin::Buffer(buffer)) => {
+                    let cloned = buffer.try_clone()?;
                     record_cow_copy(buffer.bytes.len() as u64);
-                    buffer.clone()
+                    cloned
                 }
                 Payload::Native(value) if value.is::<ExternalBuffer>() => {
                     let buffer = value
                         .downcast_ref::<ExternalBuffer>()
                         .expect("type checked above");
+                    let cloned = buffer.copy_to_owned()?;
                     record_cow_copy(buffer.byte_size());
-                    buffer.copy_to_owned()?
+                    cloned
                 }
-                _ => {
-                    return Err(Error::InvalidArg(
-                        "this packet is not an LMFlowBuffer".into(),
-                    ))
-                }
+                _ => unreachable!("buffer payload kind validated above"),
             };
-            *arc = Arc::new(Payload::Builtin(Builtin::Buffer(owned)));
+            Some(Arc::new(Payload::Builtin(Builtin::Buffer(owned))))
+        } else {
+            None
+        };
+
+        let body = Arc::make_mut(self.data.as_mut().expect("packet checked non-empty above"));
+        if let Some(new_payload) = copied {
+            body.payload = new_payload;
         }
 
-        match Arc::get_mut(arc).expect("buffer payload is exclusive after CoW") {
+        match Arc::get_mut(&mut body.payload).expect("buffer payload is exclusive after CoW") {
             Payload::Builtin(Builtin::Buffer(buffer)) => Ok(BufferView {
                 data: buffer.bytes.as_mut_ptr() as *mut c_void,
                 shape: buffer.shape,
@@ -1534,9 +1581,7 @@ impl Packet {
                     readonly: false,
                 })
             }
-            _ => Err(Error::InvalidArg(
-                "this packet is not an LMFlowBuffer".into(),
-            )),
+            _ => unreachable!("buffer payload kind validated above"),
         }
     }
 
@@ -1545,32 +1590,37 @@ impl Packet {
     /// 独占(引用数 1)→ 原地返回,**零拷贝**;被共享 → 复制一份后返回副本的可写引用。
     /// 仅支持 `Builtin` payload；adopt 的外部 Buffer 走专用 `make_mutable_buffer`。
     pub fn make_mutable_builtin(&mut self) -> Result<&mut Builtin> {
-        let body = Arc::make_mut(self.data.as_mut().ok_or_else(|| {
+        let body_arc = self.data.as_ref().ok_or_else(|| {
             Error::InvalidArg("cannot get a writable view of an empty packet".into())
-        })?);
-        let arc = &mut body.payload;
+        })?;
+        let must_copy = Arc::strong_count(body_arc) > 1 || Arc::strong_count(&body_arc.payload) > 1;
+        let copied = match body_arc.payload.as_ref() {
+            Payload::Builtin(b) if must_copy => {
+                let cloned = b.try_clone()?;
+                record_cow_copy(b.byte_size());
+                Some(Arc::new(Payload::Builtin(cloned)))
+            }
+            Payload::Builtin(_) => None,
+            _ if must_copy => {
+                return Err(Error::InvalidArg(
+                    "custom payload cannot be copied by the engine (only builtin types support CoW)".into(),
+                ));
+            }
+            _ => {
+                return Err(Error::InvalidArg(
+                    "this packet is not a builtin payload; CoW not supported".into(),
+                ));
+            }
+        };
 
-        if Arc::get_mut(arc).is_none() {
-            // 被共享:只有内建 payload 能复制
-            let copy = match arc.as_ref() {
-                Payload::Builtin(b) => {
-                    record_cow_copy(b.byte_size());
-                    Payload::Builtin(b.clone())
-                }
-                _ => {
-                    return Err(Error::InvalidArg(
-                        "custom payload cannot be copied by the engine (only builtin types support CoW)".into(),
-                    ))
-                }
-            };
-            *arc = Arc::new(copy);
+        let body = Arc::make_mut(self.data.as_mut().expect("packet checked non-empty above"));
+        if let Some(new_payload) = copied {
+            body.payload = new_payload;
         }
         // 此处必然独占
-        match Arc::get_mut(arc).expect("just guaranteed exclusive") {
+        match Arc::get_mut(&mut body.payload).expect("just guaranteed exclusive") {
             Payload::Builtin(b) => Ok(b),
-            _ => Err(Error::InvalidArg(
-                "this packet is not a builtin payload; CoW not supported".into(),
-            )),
+            _ => unreachable!("builtin payload kind validated above"),
         }
     }
 
@@ -1982,5 +2032,63 @@ mod tests {
         assert!(shared.has_metadata("category"));
         assert!(std::ptr::eq(payload, packet.payload().unwrap()));
         assert!(std::ptr::eq(payload, shared.payload().unwrap()));
+    }
+
+    #[test]
+    fn make_mutable_buffer_and_builtin_do_not_detach_shared_body_on_type_error() {
+        let mut int_pkt = Packet::from_i64(42);
+        let int_clone = int_pkt.clone();
+        assert!(Arc::ptr_eq(
+            int_pkt.data.as_ref().unwrap(),
+            int_clone.data.as_ref().unwrap()
+        ));
+        assert!(matches!(
+            int_pkt.make_mutable_buffer(),
+            Err(Error::InvalidArg(_))
+        ));
+        assert!(
+            Arc::ptr_eq(
+                int_pkt.data.as_ref().unwrap(),
+                int_clone.data.as_ref().unwrap()
+            ),
+            "failed make_mutable_buffer must not detach shared PacketBody"
+        );
+
+        #[derive(Debug)]
+        struct CustomVal;
+        let mut native_pkt = Packet::new(CustomVal);
+        let native_clone = native_pkt.clone();
+        assert!(Arc::ptr_eq(
+            native_pkt.data.as_ref().unwrap(),
+            native_clone.data.as_ref().unwrap()
+        ));
+        let err = native_pkt.make_mutable_builtin().unwrap_err();
+        assert!(matches!(err, Error::InvalidArg(_)));
+        assert!(
+            Arc::ptr_eq(
+                native_pkt.data.as_ref().unwrap(),
+                native_clone.data.as_ref().unwrap()
+            ),
+            "failed make_mutable_builtin must not detach shared PacketBody"
+        );
+    }
+
+    #[test]
+    fn make_mutable_buffer_cow_copies_shared_builtin_buffer() {
+        let mut buf =
+            Packet::from_builtin(Builtin::Buffer(BufferData::new(&[4], dtype::U8).unwrap()));
+        let view = buf.make_mutable_buffer().unwrap();
+        unsafe { std::slice::from_raw_parts_mut(view.data as *mut u8, 4) }
+            .copy_from_slice(&[1, 2, 3, 4]);
+        let shared = buf.clone();
+        let view2 = buf.make_mutable_buffer().unwrap();
+        unsafe { std::slice::from_raw_parts_mut(view2.data as *mut u8, 4)[0] = 99 };
+
+        let shared_view = shared.buffer_view().unwrap();
+        let buf_view = buf.buffer_view().unwrap();
+        let shared_bytes = unsafe { std::slice::from_raw_parts(shared_view.data as *const u8, 4) };
+        let buf_bytes = unsafe { std::slice::from_raw_parts(buf_view.data as *const u8, 4) };
+        assert_eq!(shared_bytes, &[1, 2, 3, 4]);
+        assert_eq!(buf_bytes, &[99, 2, 3, 4]);
     }
 }

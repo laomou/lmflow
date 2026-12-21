@@ -890,8 +890,14 @@ pub(crate) fn planned_node_name(node: &NodeConfig, index: usize) -> String {
     } else {
         let kind = if node.r#type == "route" {
             "route"
-        } else {
+        } else if !node.kernel.is_empty() {
             node.kernel.as_str()
+        } else if node.block.is_some() {
+            "block"
+        } else if !node.r#type.is_empty() {
+            node.r#type.as_str()
+        } else {
+            "node"
         };
         format!("{kind}#{index}")
     }
@@ -1339,23 +1345,32 @@ fn validate_preflight_executors(config: &GraphConfig) -> Result<()> {
             )));
         }
         if node.max_in_flight > 1 {
-            let threads = if node.executor.is_empty() {
-                std::thread::available_parallelism()
+            let (threads, detail) = if node.executor.is_empty() {
+                let threads = std::thread::available_parallelism()
                     .map(|value| value.get())
-                    .unwrap_or(1)
+                    .unwrap_or(1);
+                (threads, format!("provides {threads}"))
             } else {
-                config
+                match config
                     .executors
                     .iter()
                     .find(|executor| executor.name == node.executor)
-                    .map(|executor| executor.num_threads.max(1))
-                    .unwrap_or(1)
+                {
+                    Some(executor) if executor.r#type == "DelegatingExecutor" => {
+                        (0, "is a DelegatingExecutor (0 worker threads)".to_string())
+                    }
+                    Some(executor) => {
+                        let threads = executor.num_threads.max(1);
+                        (threads, format!("provides {threads}"))
+                    }
+                    None => (1, "provides 1".to_string()),
+                }
             };
             if threads < 2 {
                 return Err(Error::InvalidArg(format!(
                     "{node_path}.max_in_flight={} needs an executor with more than one thread, \
-                     but the selected executor provides {} -- there would be no parallelism",
-                    node.max_in_flight, threads
+                     but the selected executor {detail} -- there would be no parallelism",
+                    node.max_in_flight
                 )));
             }
         }
@@ -2233,5 +2248,47 @@ nodes:
             assert_eq!(err.code(), crate::status::code::INVALID_ARG, "{label}");
             assert!(err.to_string().contains("block"), "{label}: {err}");
         }
+    }
+
+    #[test]
+    fn delegating_executor_max_in_flight_reports_zero_worker_threads() {
+        let yaml = r#"
+executors:
+  - { name: host, type: DelegatingExecutor }
+input_ports: [in]
+output_ports: [out]
+nodes:
+  - name: work
+    kernel: PassThrough
+    executor: host
+    max_in_flight: 2
+    input_ports: [in]
+    output_ports: [out]
+"#;
+        let err = GraphConfig::from_yaml(yaml)
+            .and_then(GraphPlan::build)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("DelegatingExecutor (0 worker threads)"),
+            "expected DelegatingExecutor 0-thread diagnostic, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn unnamed_manual_block_gets_block_prefixed_planned_name() {
+        let yaml = r#"
+input_ports: [in]
+output_ports: [out]
+nodes:
+  - input_ports: [in]
+    output_ports: [out]
+    block:
+      - kernel: PassThrough
+        input_ports: [in]
+        output_ports: [out]
+"#;
+        let cfg = GraphConfig::from_yaml(yaml).unwrap();
+        assert_eq!(planned_node_name(&cfg.nodes[0], 0), "block#0");
     }
 }

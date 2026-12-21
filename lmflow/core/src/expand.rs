@@ -433,14 +433,18 @@ fn reassemble(spec: &PortSpec, name: &str) -> String {
     }
 }
 
-/// 节点的展示名(名字优先,其次 kernel,再次 type)。
+/// 节点的展示名(名字优先,其次 kernel,再次 block/type)。
 fn node_label(n: &NodeConfig) -> String {
     if !n.name.is_empty() {
         n.name.clone()
     } else if !n.kernel.is_empty() {
         n.kernel.clone()
-    } else {
+    } else if n.block.is_some() {
+        "block".to_string()
+    } else if !n.r#type.is_empty() {
         n.r#type.clone()
+    } else {
+        "node".to_string()
     }
 }
 
@@ -757,5 +761,23 @@ output_ports: [b]
             error.contains("nesting exceeds maximum depth 64"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn unnamed_block_node_uses_block_label_during_expansion() {
+        let stage = NodeConfig {
+            kernel: "PassThrough".into(),
+            input_ports: vec!["in".into()],
+            output_ports: vec!["out".into()],
+            ..Default::default()
+        };
+        let block_node = NodeConfig {
+            input_ports: vec!["in".into()],
+            output_ports: vec!["out".into()],
+            block: Some(vec![stage]),
+            ..Default::default()
+        };
+        assert_eq!(node_label(&block_node), "block");
+        assert_eq!(node_who(&block_node, "sub/"), "sub/block");
     }
 }
