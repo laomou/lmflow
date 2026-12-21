@@ -5,6 +5,7 @@
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -22,12 +23,14 @@ LMFlowStatus noop_register_type(uint64_t, const char *, size_t, size_t) {
 }
 
 int g_errors = 0;
+std::string g_last_error;
 void capture_error(const char *message) {
-  require(message && std::strcmp(
-                         message, "LMFlow kernel plugin ABI version mismatch") == 0,
-          "unexpected plugin ABI diagnostic");
+  g_last_error = message ? message : "";
   ++g_errors;
 }
+
+uint32_t wrong_core_abi_version() { return LMFLOW_ABI_VERSION + 1; }
+uint32_t matching_core_abi_version() { return LMFLOW_ABI_VERSION; }
 
 } // namespace
 
@@ -48,11 +51,27 @@ int main() {
     require(lmflow::RegisterKernelPlugin(&api) == LMFLOW_ERR_ABI,
             "a full plugin API with a bad ABI version must be rejected");
     require(g_errors == 1, "the present set_error callback must be called exactly once");
+    require(g_last_error == "LMFlow kernel plugin ABI version mismatch",
+            "unexpected plugin ABI diagnostic");
 
-    // ABI v3 callbacks are valid only during the registration entry point.
+    // Missing or mismatched core_abi_version must be rejected per plugin.h.
     api.abi_version = LMFLOW_KERNEL_PLUGIN_ABI_VERSION;
     api.register_kernel = noop_register_kernel;
     api.register_type = noop_register_type;
+    api.core_abi_version = nullptr;
+    require(lmflow::RegisterKernelPlugin(&api) == LMFLOW_ERR_ABI,
+            "missing api->core_abi_version must be rejected");
+    require(g_errors == 2 && g_last_error == "LMFlow engine ABI version mismatch",
+            "missing core_abi_version must report engine ABI mismatch");
+
+    api.core_abi_version = wrong_core_abi_version;
+    require(lmflow::RegisterKernelPlugin(&api) == LMFLOW_ERR_ABI,
+            "mismatched api->core_abi_version must be rejected");
+    require(g_errors == 3 && g_last_error == "LMFlow engine ABI version mismatch",
+            "mismatched core_abi_version must report engine ABI mismatch");
+
+    // ABI v3 callbacks are valid only during the registration entry point.
+    api.core_abi_version = matching_core_abi_version;
     require(lmflow::RegisterKernelPlugin(&api) == LMFLOW_OK,
             "a valid plugin API must be accepted");
     require(!lmflow::plugin_detail::ActiveApi().has_value(),

@@ -131,6 +131,7 @@ void RetainLibrary(const std::string &path, Staging *staging) {
   api.register_kernel = RegisterKernelCallback;
   api.register_type = RegisterTypeCallback;
   api.set_error = CapturePluginError;
+  api.core_abi_version = &lmflow_abi_version;
   const LMFlowStatus status = register_fn(&api);
   g_active_staging = nullptr;
   Require(status == LMFLOW_OK,
