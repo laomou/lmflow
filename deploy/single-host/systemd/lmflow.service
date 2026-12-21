@@ -1,0 +1,32 @@
+[Unit]
+Description=LMFlow single-host graph workload
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=lmflow
+Group=lmflow
+WorkingDirectory=/var/lib/lmflow
+EnvironmentFile=-/etc/lmflow/lmflow.env
+ExecStart=/usr/local/bin/lmflow run /etc/lmflow/graph.yaml --json
+
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=2 130
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+KillSignal=SIGINT
+TimeoutStopSec=30s
+UMask=0027
+
+StandardOutput=journal
+StandardError=journal
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/lmflow
+ReadOnlyPaths=/etc/lmflow
