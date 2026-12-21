@@ -65,7 +65,22 @@ docker run --name lmflow-smoke \
   lmflow-single-host:local
 ```
 
-For a persistent deployment, replace the sample graph with a long-running graph, name the container `lmflow-service`, and change the run flag to `--restart unless-stopped`. The example command mounts `/opt/lmflow/plugins` read-only and sets `LMFLOW_KERNEL_PATH`; leave that mount out if no external plugins are required. Ensure mounted state/output directories are writable by UID/GID 10001. Docker's stop timeout is a hard upper bound: if the graph does not finish cleanup in time, the container runtime may force-kill it.
+For a persistent deployment, replace the sample graph with a long-running graph. With external plugins, use a command like this (omit the plugin mount and environment variable when they are not required):
+
+```sh
+docker run -d --name lmflow-service \
+  --init --restart unless-stopped --stop-timeout 30 \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  --cap-drop=ALL --security-opt=no-new-privileges:true \
+  --user 10001:10001 \
+  --mount type=bind,src=/etc/lmflow,dst=/etc/lmflow,readonly \
+  --mount type=bind,src=/var/lib/lmflow,dst=/var/lib/lmflow \
+  --mount type=bind,src=/opt/lmflow/plugins,dst=/opt/lmflow/plugins,readonly \
+  --env LMFLOW_KERNEL_PATH=/opt/lmflow/plugins \
+  lmflow-single-host:local
+```
+
+Ensure mounted state/output directories are writable by UID/GID 10001, and keep the plugin directory administrator-owned and non-writable by the workload. Docker's stop timeout is a hard upper bound: if the graph does not finish cleanup in time, the container runtime may force-kill it.
 
 The image sets `STOPSIGNAL SIGINT` to match the CLI's installed Ctrl-C handler. The handler requests graph cancellation; the CLI waits for graph completion and runs shutdown cleanup before returning. Do not assume this can interrupt a kernel callback that never returns.
 
