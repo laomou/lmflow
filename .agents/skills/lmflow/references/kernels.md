@@ -1,16 +1,15 @@
 # LMFlow bundled kernels
 
-Always confirm availability in the current executable:
+Confirm availability in the current executable first:
 
 ```bash
 lmflow kernels --json
 ```
 
-A CLI-enabled distribution loads the bundled C++ kernels below from a
-`kernels/` directory beside the executable. The CLI also registers `FileSource`
-and `FileSink` as built-in Rust adapters. Optional FFmpeg audio/video kernels are
-listed separately and require an FFmpeg plugin pack. Kernel names are
-case-sensitive.
+A CLI distribution registers built-in Rust `FileSource` and `FileSink` and
+loads bundled C++ kernels from `kernels/` beside the executable (plus any
+directories in `LMFLOW_KERNEL_PATH`). Optional FFmpeg audio/video kernels load
+as separate plugins when installed. Kernel names are case-sensitive.
 
 ## Kernel catalog
 
@@ -30,8 +29,8 @@ case-sensitive.
 | `InvertKernel` | Invert supported image/buffer values. |
 | `PassThroughKernel` | Forward packets without copying. |
 | `SplitKernel` | Fan one input out to multiple outputs. |
-| `ZipKernel` | Add two timestamp-aligned `i64` inputs and emit their sum. |
-| `SumKernel` | Accumulate `i64` inputs and emit the total at stream close. |
+| `ZipKernel` | Add two timestamp-aligned `i64` inputs (optional `A:`/`B:` tags, default declaration order `0`/`1`). |
+| `SumKernel` | Accumulate `i64` inputs and emit the total at normal stream close (omits output on error/cancel). |
 | `FilterKernel` | Conditionally filter `i64` values. |
 | `ReduceKernel` | Reduce a buffer to an `f64` result. |
 | `MuxKernel` | Select one data input using an `i64` control input. |
@@ -55,9 +54,12 @@ case-sensitive.
 ### Optional FFmpeg audio/video kernels
 
 Install an FFmpeg-enabled release, or build with `LMFLOW_BUILD_FFMPEG_PLUGINS=ON`
-after installing the target-platform FFmpeg development libraries. CLI media
-kernels load as plugins; Python wheels load compatible host FFmpeg 7.x libraries
-at runtime and skip media kernels when unavailable. Confirm the names with
+against target-platform FFmpeg 7.x libraries. CLI media kernels load as plugins;
+Python wheels resolve compatible host FFmpeg 7.x libraries at runtime and record
+missing/incompatible libraries without failing `import lmflow` (inspect via
+`lmflow.has_ffmpeg_kernels()` and `lmflow.ffmpeg_kernel_load_error()`;
+override search directory with `LMFLOW_FFMPEG_LIBRARY_DIR` or disable with
+`LMFLOW_DISABLE_FFMPEG_KERNELS=1`). Confirm available names with
 `lmflow kernels --json`.
 
 | Kernel | Purpose |
@@ -122,7 +124,7 @@ nodes:
     options: { path: output.txt }
 ```
 
-This writes `0`, `2`, `4`, `6`, `8`, one per line.
+Writes `0`, `2`, `4`, `6`, `8`, one per line.
 
 ### Fan-out
 
@@ -196,7 +198,7 @@ nodes:
     options: { path: total.txt }
 ```
 
-`SumKernel` emits its result when the input stream closes.
+`SumKernel` emits its total only when the input stream closes normally.
 
 ### Image resize and write
 
@@ -229,10 +231,9 @@ nodes:
 ```
 
 Only `FileSource` and `FileSink` paths are rewritten relative to the YAML
-file by the CLI. Other kernel paths, including `ImageRead`,
-`ImageWrite`, `ImageSequenceRead`, `ImageSequenceWrite`, and FFmpeg file
-kernels, are used as written; prefer absolute paths when the working
-directory is uncertain.
+file by `lmflow run`. Other kernel paths (`ImageRead`, `ImageWrite`,
+`ImageSequenceRead`, `ImageSequenceWrite`, and FFmpeg file kernels) are used
+as written; prefer absolute paths when the working directory is uncertain.
 
 ### Numbered image sequence
 
@@ -257,15 +258,14 @@ nodes:
 ```
 
 With `count: 0`, `ImageSequenceRead` stops at the first missing file after at
-least one successful read. An explicit positive count fails if a requested
-file is missing. `ImageSequenceWrite` creates parent directories.
+least one successful read; a positive `count` fails on any missing file.
+`ImageSequenceWrite` creates parent directories.
 
 ### Generic frame-to-ASCII
 
-`ImageToAscii` accepts the same packed U8 grayscale `[h, w]` or HWC
-`[h, w, channels]` buffers as the image kernels, including RGB24 frames from
-`VideoDecode`. Use a host poller because the CLI has no built-in `STRING`
-file sink:
+`ImageToAscii` accepts packed U8 grayscale `[h, w]` or HWC
+`[h, w, channels]` buffers (including RGB24 frames from `VideoDecode`). Use a
+host poller because the CLI has no built-in `STRING` file sink:
 
 ```python
 import lmflow
@@ -322,16 +322,16 @@ inputs.
 
 ## Choosing a kernel
 
-- Use `FileSource`/`FileSink` for line-oriented integer pipelines.
-- Use `RangeSourceKernel` for synthetic finite integer streams.
+- Use `FileSource`/`FileSink` for line-oriented `i64` pipelines.
+- Use `RangeSourceKernel` for synthetic finite `i64` streams.
 - Use `ScaleKernel` for `i64` multiplication; use `AddScalarKernel` or
   `MultiplyScalarKernel` for `f32` buffers.
 - Use `SplitKernel` for fan-out and `ZipKernel` for timestamp-aligned addition.
-- Use `SinkKernel` when output should be discarded.
-- Use image kernels for `BUFFER` image data; do not connect them directly to
-  `FileSource`/`FileSink` because those kernels exchange `i64`.
+- Use `SinkKernel` to discard outputs.
+- Use image kernels for `BUFFER` image data (do not wire them directly to
+  `i64` `FileSource`/`FileSink` ports).
 - Use `ImageSequenceRead`/`ImageSequenceWrite` for numbered image files.
 - Use `ImageToAscii` for terminal previews of images or decoded video frames.
 - Use `MediaMux` to combine already-encoded audio and video without re-encoding.
-- Inspect `lmflow check-config graph.yaml --json` for port and policy mistakes
-  before running.
+- Run `lmflow check-config graph.yaml --json` before executing to catch port,
+  policy, and queue mistakes early.
