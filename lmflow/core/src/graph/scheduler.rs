@@ -2,6 +2,46 @@
 
 use super::*;
 
+/// Mutable owned packet batch passed through `dispatch` so the final recipient
+/// (a single poller or the last internal consumer) can take ownership directly
+/// without retaining an extra producer reference or allocating a temporary `Vec`.
+pub(super) enum PacketBatch<'a> {
+    One(&'a mut Option<Packet>),
+    Many(&'a mut Vec<Packet>),
+}
+
+impl PacketBatch<'_> {
+    pub(super) fn as_slice(&self) -> &[Packet] {
+        match self {
+            Self::One(slot) => slot.as_ref().map_or(&[][..], std::slice::from_ref),
+            Self::Many(vec) => vec.as_slice(),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub(super) fn last_timestamp(&self) -> Option<Timestamp> {
+        self.as_slice().last().map(Packet::timestamp)
+    }
+
+    pub(super) fn drain_into(&mut self, mut sink: impl FnMut(Packet)) {
+        match self {
+            Self::One(slot) => {
+                if let Some(pkt) = slot.take() {
+                    sink(pkt);
+                }
+            }
+            Self::Many(vec) => {
+                for pkt in vec.drain(..) {
+                    sink(pkt);
+                }
+            }
+        }
+    }
+}
+
 /// RAII token shared by delegated `Process` and `EndRun` callbacks. The graph-wide
 /// atomic is what makes a DelegatingExecutor genuinely serial even when several
 /// host threads enter blocking APIs or call `pump_step` concurrently.
@@ -47,7 +87,10 @@ impl GraphInner {
         }
     }
 
-    pub(super) fn send(&self, edge: EdgeId, mut pkt: Packet, blocking: bool) -> Result<()> {
+    pub(super) fn send(&self, edge: EdgeId, pkt: Packet, blocking: bool) -> Result<()> {
+        // Keep the owned packet slot declared before `admission` so any rejected or
+        // unmoved packet still drops after `ingress` and `admission` are released.
+        let mut pkt = Some(pkt);
         // The lease covers the initial state check, every backpressure wait, and
         // the final ingress commit. Reset cannot advance the generation until it
         // is dropped, so a Run-N send can never commit into Run N+1.
@@ -70,20 +113,24 @@ impl GraphInner {
         if self.edges[edge].is_closed() {
             return Err(Error::Closed);
         }
-        // Stream data cannot carry internal lifecycle/bound sentinels.
-        if !pkt.timestamp().is_allowed_in_stream() {
-            return Err(Error::InvalidArg(
-                format!("packets on a graph input port must carry an explicit timestamp in the legal stream range (UNSET and other internal sentinels are invalid): {}", pkt.timestamp()),
-            ));
+        {
+            let packet = pkt.as_ref().expect("input packet present before dispatch");
+            // Stream data cannot carry internal lifecycle/bound sentinels.
+            if !packet.timestamp().is_allowed_in_stream() {
+                return Err(Error::InvalidArg(format!(
+                    "packets on a graph input port must carry an explicit timestamp in the legal stream range (UNSET and other internal sentinels are invalid): {}",
+                    packet.timestamp()
+                )));
+            }
+            // Reject disabled/reserved/unregistered payload types before backpressure,
+            // ingress ownership, timestamp history, or host dispatch.
+            crate::packet::validate_type_id(packet.type_id()).map_err(|error| {
+                Error::InvalidArg(format!(
+                    "graph input port `{}` carries an invalid type: {error}",
+                    self.edges[edge].name
+                ))
+            })?;
         }
-        // Reject disabled/reserved/unregistered payload types before backpressure,
-        // ingress ownership, timestamp history, or host dispatch.
-        crate::packet::validate_type_id(pkt.type_id()).map_err(|error| {
-            Error::InvalidArg(format!(
-                "graph input port `{}` carries an invalid type: {error}",
-                self.edges[edge].name
-            ))
-        })?;
 
         // Reject callback reentry before pumping delegated work for backpressure.
         if self.edges[edge].is_ingress_owner() {
@@ -154,14 +201,17 @@ impl GraphInner {
             if let Some(error) = self.shared.first_error() {
                 return Err(error);
             }
-            // 时间戳单调性:图输入口强制校验(ADR #23)
-            self.check_input_monotonic(edge, &pkt)?;
-            if self.full_stats() {
-                pkt.rebase_ingress_us(self.epoch_us());
+            {
+                let packet = pkt.as_mut().expect("input packet present before dispatch");
+                // 时间戳单调性:图输入口强制校验(ADR #23)
+                self.check_input_monotonic(edge, packet)?;
+                if self.full_stats() {
+                    packet.rebase_ingress_us(self.epoch_us());
+                }
             }
 
-            // 分发给该边的所有消费者(各自一份引用)与 poller/observer
-            self.dispatch(edge, std::slice::from_ref(&pkt)); // 单包不必为它分配 Vec
+            // 分发给该边的所有消费者与 poller/observer；单接收方路径直接移交所有权
+            self.dispatch(edge, &mut PacketBatch::One(&mut pkt));
             self.schedule_consumers(edge);
             Ok(())
         })();
@@ -199,20 +249,25 @@ impl GraphInner {
     }
 
     /// 把一批包投递到边的消费者与订阅者。
-    /// 把一批包投递到边的每个消费者队列。**只读 `packets`**(逐个 `clone` 引用计数),
-    /// 故取切片而非 `Vec` —— 让调用方保留缓冲的所有权与容量。
-    pub(super) fn dispatch(&self, edge_id: EdgeId, packets: &[Packet]) {
+    ///
+    /// 对最后一个接收方（无下游消费者且无 observer 时的最后一个 poller，或最后一个内部消费者）
+    /// 直接移交 `Packet` 所有权而非 `clone`，在保留调用方缓冲容量的同时避免 producer
+    /// 残留引用导致下游或宿主 `make_mutable` 触发静默 CoW。
+    pub(super) fn dispatch(&self, edge_id: EdgeId, packets: &mut PacketBatch<'_>) {
         let edge = &self.edges[edge_id];
+        let last_ts = packets.last_timestamp();
         if edge.is_graph_output && self.full_stats() {
-            for pkt in packets {
+            for pkt in packets.as_slice() {
                 self.record_e2e(pkt);
             }
         }
 
-        edge.subscription.dispatch_host(self, edge_id, packets);
+        edge.subscription
+            .dispatch_host(self, edge_id, packets, edge.consumers.is_empty());
 
-        // 内部消费者:每个输入口一份(仅克隆引用计数)
-        for &(node, port) in &edge.consumers {
+        // 内部消费者:前 N-1 个克隆引用计数，最后一个直接移交所有权
+        let last_consumer = edge.consumers.len().saturating_sub(1);
+        for (idx, &(node, port)) in edge.consumers.iter().enumerate() {
             let consumer = &self.nodes[node];
             let input = &consumer.input_ports[port];
             let cap = if input.is_back_edge {
@@ -227,19 +282,19 @@ impl GraphInner {
             // prefix. Serialize that mutation with try_claim's readiness+pop
             // critical section; the lock order is always consumer sched -> queue.
             let sched = cap.map(|_| consumer.sched.lock().expect("scheduler lock poisoned"));
-            let outcome = input.enqueue(
-                packets,
-                cap,
-                &self.shared,
-                self.basic_stats().then_some(&consumer.stats),
-            );
+            let stats = self.basic_stats().then_some(&consumer.stats);
+            let outcome = if idx == last_consumer {
+                input.enqueue_owned(packets, cap, &self.shared, stats)
+            } else {
+                input.enqueue(packets.as_slice(), cap, &self.shared, stats)
+            };
             drop(sched);
             let Some((depth, dropped, evicted, cause)) = outcome else {
                 continue;
             };
             // 入队后,该口不会再来 <= 最后这个包时间戳的数据
-            if let Some(last) = packets.last() {
-                input.advance_bound(last.timestamp().next_allowed_in_stream());
+            if let Some(ts) = last_ts {
+                input.advance_bound(ts.next_allowed_in_stream());
             }
             // Publish the aggregate counter before releasing evicted payloads:
             // a foreign destructor may reenter and inspect dropped_count.
@@ -251,8 +306,7 @@ impl GraphInner {
             drop(evicted);
             self.warn_if_over_soft_limit(edge_id, depth);
         }
-        if let Some(last) = packets.last() {
-            let timestamp = last.timestamp();
+        if let Some(timestamp) = last_ts {
             // Debug/test builds commit during the all-output preflight. Release
             // builds must retain the same history before a later explicit bound
             // can be checked against data emitted by this dispatch.
@@ -1423,7 +1477,8 @@ output_ports: [good, bad]
         let dispatch_inner = Arc::clone(&inner);
         let worker = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
-            dispatch_inner.dispatch(edge, &[Packet::from_i64(1).at(Timestamp(0))]);
+            let mut pkt = Some(Packet::from_i64(1).at(Timestamp(0)));
+            dispatch_inner.dispatch(edge, &mut PacketBatch::One(&mut pkt));
         });
         started_rx.recv().unwrap();
 

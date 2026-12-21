@@ -543,10 +543,10 @@ impl GraphInner {
                     ctx.next_bounds[i].take(),
                 )
             };
-            let dispatched = self.flush_one(n, edge, &packets, explicit_bound, input_ts);
+            let dispatched = self.flush_one(n, edge, &mut packets, explicit_bound, input_ts);
             // 归还缓冲:清空后放回 staging,容量得以复用 —— 否则下次产出要重新分配。
-            // 必须先清掉 producer 的引用再唤醒消费者；线程池 worker 否则可能在这里
-            // 抢先执行下游 make_mutable，看见 staging 仍持有同一 payload 而触发 CoW。
+            // 单接收方路径已直接移交所有权；这里再清理可能残留的引用（例如存在 observer
+            // 或被取消/拒收的包），然后才唤醒消费者。
             packets.clear();
             unsafe { node.ctx_slot(slot) }.staging[i] = packets;
             if dispatched {
@@ -757,7 +757,7 @@ impl GraphInner {
         &self,
         n: NodeId,
         edge: EdgeId,
-        packets: &[Packet],
+        packets: &mut Vec<Packet>,
         explicit_bound: Option<Timestamp>,
         input_ts: Timestamp,
     ) -> bool {
@@ -768,7 +768,7 @@ impl GraphInner {
                     .packets_out
                     .fetch_add(packets.len() as u64, Ordering::Relaxed);
             }
-            self.dispatch(edge, packets);
+            self.dispatch(edge, &mut PacketBatch::Many(packets));
             // flush_staging propagates any explicit bound after clearing packets.
             return true;
         }
