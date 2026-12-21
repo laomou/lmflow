@@ -843,7 +843,7 @@ mod tests {
                         code::WOULD_BLOCK,
                         code::OK,
                     ),
-                    Case::EndRun => (code::OK, None, code::OK, code::OK),
+                    Case::EndRun => (code::OK, None, code::WOULD_BLOCK, code::OK),
                     Case::Shutdown => (code::OK, None, code::WOULD_BLOCK, code::STATE),
                 };
 

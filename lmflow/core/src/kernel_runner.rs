@@ -449,13 +449,13 @@ impl KernelRunner {
         termination: RunTermination,
         released: &mut Vec<Packet>,
     ) -> Result<()> {
-        let termination = self.context.shared.claim_termination(termination);
         // Closing discards packets that have not entered Process, even when no run
         // ever became active (or Initialize failed).
         self.take_pending_inputs(released);
         if !self.run_active {
             return Ok(());
         }
+        let termination = self.context.shared.claim_termination(termination);
         self.context.reset();
         self.context.termination_kind = termination.termination_kind();
         self.context.input_ts = Timestamp::done();
@@ -476,7 +476,6 @@ impl KernelRunner {
                 self.kernel.kernel_name(),
                 error.clone(),
             );
-            self.enqueue_valid_staging();
             // EndRun failures are cleanup-only: they must not poison the next run.
             return Err(error);
         }
@@ -565,12 +564,6 @@ impl KernelRunner {
             output.extend(staged.drain(..));
         }
     }
-
-    fn enqueue_valid_staging(&mut self) {
-        // finish() has already discarded invalid staged output; retain any sibling output that was
-        // validated before the failure so teardown remains observable.
-        self.enqueue_staging();
-    }
 }
 
 impl Drop for KernelRunner {
@@ -636,5 +629,26 @@ mod tests {
         assert_eq!(runner.context.shared.total_queued(), 0);
         assert!(runner.context.shared.cleanup_report().is_empty());
         assert_eq!(runner.context.shared.termination(), None);
+    }
+
+    #[test]
+    fn end_run_when_inactive_does_not_claim_termination() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            register_kernel::<SharedResetProbe>("SharedResetProbeInactiveEndRun").unwrap()
+        });
+        let mut runner = KernelRunner::new("SharedResetProbeInactiveEndRun", 0, 0).unwrap();
+        assert_eq!(runner.termination(), None);
+
+        // Ending before any run starts must remain a no-op on termination state.
+        runner.end_run(RunTermination::Cancelled).unwrap();
+        assert_eq!(runner.termination(), None);
+
+        // Ending after shutdown must also leave termination untouched.
+        runner.shutdown().unwrap();
+        runner
+            .end_run(RunTermination::Error(Error::Kernel("late".into())))
+            .unwrap();
+        assert_eq!(runner.termination(), None);
     }
 }

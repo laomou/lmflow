@@ -1381,7 +1381,6 @@ static LMFlowStatus run_process_release_case(int adopted,
       expected_error = "output port";
       break;
     case PROCESS_RELEASE_END_RUN:
-      expected_runner_status = LMFLOW_OK;
       expected_process_calls = 0;
       break;
     case PROCESS_RELEASE_SHUTDOWN:

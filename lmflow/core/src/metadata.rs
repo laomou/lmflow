@@ -202,27 +202,29 @@ impl MetadataPredicate {
             Self::Not { not } => Ok(!not.evaluate(metadata, timestamp)?),
             Self::Timestamp {
                 timestamp: condition,
-            } => compare_i64(
-                timestamp.0,
-                condition.op,
-                condition.value.expect("validated timestamp condition"),
-            ),
+            } => {
+                let Some(expected) = condition.value else {
+                    return Err(Error::InvalidArg(
+                        "timestamp condition requires a numeric value".into(),
+                    ));
+                };
+                compare_i64(timestamp.0, condition.op, expected)
+            }
             Self::Metadata(condition) => {
                 let actual = metadata.get(&condition.metadata);
                 if condition.op == ComparisonOp::Exists {
                     return Ok(actual.is_some());
                 }
+                let Some(expected) = condition.value.as_ref() else {
+                    return Err(Error::InvalidArg(format!(
+                        "metadata condition on `{}` requires a value",
+                        condition.metadata
+                    )));
+                };
                 let Some(actual) = actual else {
                     return Ok(false);
                 };
-                compare_metadata(
-                    actual,
-                    condition.op,
-                    condition
-                        .value
-                        .as_ref()
-                        .expect("validated metadata condition"),
-                )
+                compare_metadata(actual, condition.op, expected)
             }
         }
     }
@@ -529,5 +531,29 @@ all:
             ("category".into(), MetadataValue::String("vehicle".into())),
         ]);
         assert!(predicate.evaluate(&metadata, Timestamp(100)).unwrap());
+    }
+
+    #[test]
+    fn evaluate_returns_invalid_arg_instead_of_panicking_on_unvalidated_predicates() {
+        let missing_ts = MetadataPredicate::Timestamp {
+            timestamp: TimestampComparison {
+                op: ComparisonOp::Eq,
+                value: None,
+            },
+        };
+        assert!(matches!(
+            missing_ts.evaluate(&Metadata::new(), Timestamp(10)),
+            Err(Error::InvalidArg(_))
+        ));
+
+        let missing_meta = MetadataPredicate::Metadata(MetadataCondition {
+            metadata: "score".into(),
+            op: ComparisonOp::Gt,
+            value: None,
+        });
+        assert!(matches!(
+            missing_meta.evaluate(&Metadata::new(), Timestamp(10)),
+            Err(Error::InvalidArg(_))
+        ));
     }
 }
