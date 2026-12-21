@@ -198,6 +198,7 @@ jobs:
           /tmp/ex/sdk_raii_smoke
           LMFLOW_KERNEL_PATH=/tmp/ex/plugins /tmp/sdk/bin/lmflow kernels --json --contracts \
             | jq -e 'any(.kernels[]; .name == "SdkSmokeScale" and .contract.status == "declared")' > /dev/null
+          LMFLOW_BIN=/tmp/sdk/bin/lmflow sh deploy/single-host/scripts/validate.sh
       - name: 动态完整库(core-only)
         run: |
           cmake -B build-shared -DCMAKE_BUILD_TYPE=Release \
