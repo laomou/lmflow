@@ -224,6 +224,30 @@ def mutate_sysv_chain(elf):
     raise AssertionError(f"{elf.path}: SysV table has no nonempty bucket")
 
 
+def mutate_sysv_chain_past_odd_index(elf):
+    offset, buckets, chains = elf.sysv_hash()
+    # Pick an unused odd symbol index so the chain walks bucket -> index -> odd -> OOB.
+    # A validator confusing SysV DT_HASH with GNU hash stops at (odd & 1) and misses OOB.
+    bucket_heads = {
+        elf.u32(offset + 8 + b * 4)
+        for b in range(buckets)
+        if elf.u32(offset + 8 + b * 4) != 0
+    }
+    odd_hop = next(
+        (idx for idx in range(1, chains, 2) if idx not in bucket_heads),
+        None,
+    )
+    if odd_hop is None:
+        raise AssertionError(f"{elf.path}: no spare odd symbol index in SysV table")
+    for bucket in range(buckets):
+        index = elf.u32(offset + 8 + bucket * 4)
+        if index and index != odd_hop:
+            elf.write32(offset + 8 + buckets * 4 + index * 4, odd_hop)
+            elf.write32(offset + 8 + buckets * 4 + odd_hop * 4, chains)
+            return
+    raise AssertionError(f"{elf.path}: SysV table has no nonempty bucket")
+
+
 def mutate_gnu_bucket(elf):
     _, _, _, buckets_offset, _ = elf.gnu_hash()
     elf.write32(buckets_offset, 0xFFFFFF00)
@@ -311,6 +335,9 @@ def main():
 
     expect_mutation(args.elf_test, args.sysv, mutate_sysv_bucket, "invalid symbol index")
     expect_mutation(args.elf_test, args.sysv, mutate_sysv_chain, "invalid symbol index")
+    expect_mutation(
+        args.elf_test, args.sysv, mutate_sysv_chain_past_odd_index, "invalid symbol index"
+    )
     expect_mutation(args.elf_test, args.gnu, mutate_gnu_bucket, "GNU hash chain is out of bounds")
     expect_mutation(args.elf_test, args.gnu, mutate_gnu_bloom_count, "GNU hash table is malformed")
     expect_mutation(args.elf_test, args.gnu, mutate_gnu_unterminated, "unterminated chain")

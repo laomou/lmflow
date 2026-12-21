@@ -1,4 +1,7 @@
 #include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
 
 #include "lmflow/flow.h"
 
@@ -77,5 +80,82 @@ output_ports: [out]
     return 7;
   }
   lmflow_graph_free(graph);
+
+  // Verify SinkKernel resets its internal packet count across Graph::reset().
+  {
+    std::vector<std::string> logs;
+    auto capture_log = [](void* user, LMFlowLogLevel, const char* msg) {
+      if (user && msg) static_cast<std::vector<std::string>*>(user)->emplace_back(msg);
+    };
+    lmflow_set_log_callback(capture_log, &logs);
+
+    LMFlowGraph* sink_graph = lmflow_graph_new();
+    if (!sink_graph) return 8;
+    const char* sink_yaml = R"(
+nodes:
+  - { name: sink, kernel: SinkKernel, input_ports: [in] }
+input_ports: [in]
+)";
+    if (lmflow_graph_init_from_yaml(sink_graph, sink_yaml) != LMFLOW_OK) {
+      lmflow_set_log_callback(nullptr, nullptr);
+      lmflow_graph_free(sink_graph);
+      return 9;
+    }
+    LMFlowInput* in = lmflow_graph_input(sink_graph, "in");
+    if (!in) {
+      lmflow_set_log_callback(nullptr, nullptr);
+      lmflow_graph_free(sink_graph);
+      return 10;
+    }
+
+    // Run 1: send 2 packets
+    if (lmflow_graph_start(sink_graph) != LMFLOW_OK ||
+        lmflow_input_send(in, lmflow_packet_from_i64(1, 0)) != LMFLOW_OK ||
+        lmflow_input_send(in, lmflow_packet_from_i64(2, 1)) != LMFLOW_OK) {
+      lmflow_input_free(in);
+      lmflow_set_log_callback(nullptr, nullptr);
+      lmflow_graph_free(sink_graph);
+      return 11;
+    }
+    lmflow_graph_close_all_inputs(sink_graph);
+    if (lmflow_graph_wait_done(sink_graph) != LMFLOW_OK) {
+      lmflow_input_free(in);
+      lmflow_set_log_callback(nullptr, nullptr);
+      lmflow_graph_free(sink_graph);
+      return 12;
+    }
+
+    // Run 2: reset and send 1 packet — SinkKernel must log "processed 1 packets in total"
+    logs.clear();
+    if (lmflow_graph_reset(sink_graph) != LMFLOW_OK ||
+        lmflow_graph_start(sink_graph) != LMFLOW_OK ||
+        lmflow_input_send(in, lmflow_packet_from_i64(3, 0)) != LMFLOW_OK) {
+      lmflow_input_free(in);
+      lmflow_set_log_callback(nullptr, nullptr);
+      lmflow_graph_free(sink_graph);
+      return 13;
+    }
+    lmflow_graph_close_all_inputs(sink_graph);
+    if (lmflow_graph_wait_done(sink_graph) != LMFLOW_OK) {
+      lmflow_input_free(in);
+      lmflow_set_log_callback(nullptr, nullptr);
+      lmflow_graph_free(sink_graph);
+      return 14;
+    }
+    lmflow_input_free(in);
+    lmflow_set_log_callback(nullptr, nullptr);
+    lmflow_graph_free(sink_graph);
+
+    bool saw_one = false;
+    for (const auto& line : logs) {
+      if (line.find("processed 1 packets in total") != std::string::npos) {
+        saw_one = true;
+      }
+    }
+    if (!saw_one) {
+      std::fprintf(stderr, "SinkKernel did not reset count_ across Graph::reset()\n");
+      return 15;
+    }
+  }
   return 0;
 }

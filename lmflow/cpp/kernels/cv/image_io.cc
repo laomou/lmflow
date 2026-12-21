@@ -46,12 +46,21 @@ void SwapRedBlue(uint8_t *pixels, size_t pixel_count, int channels) {
   }
 }
 
-void StbWriteCallback(void *context, void *data, int size) {
-  if (size <= 0)
+struct StbWriteState {
+  std::vector<uint8_t> *output = nullptr;
+  bool failed = false;
+};
+
+void StbWriteCallback(void *context, void *data, int size) noexcept {
+  auto *state = static_cast<StbWriteState *>(context);
+  if (!state || state->failed || size <= 0 || !data)
     return;
-  auto *output = static_cast<std::vector<uint8_t> *>(context);
-  const auto *bytes = static_cast<const uint8_t *>(data);
-  output->insert(output->end(), bytes, bytes + size);
+  try {
+    const auto *bytes = static_cast<const uint8_t *>(data);
+    state->output->insert(state->output->end(), bytes, bytes + size);
+  } catch (...) {
+    state->failed = true;
+  }
 }
 
 bool BuildDecodedImage(uint8_t *data, int width, int height, int channels,
@@ -60,8 +69,10 @@ bool BuildDecodedImage(uint8_t *data, int width, int height, int channels,
   std::unique_ptr<uint8_t, decltype(&stbi_image_free)> owner(data,
                                                              &stbi_image_free);
   if (!owner) {
+    const char *reason = stbi_failure_reason();
     if (error)
-      *error = "failed to decode image: " + std::string(stbi_failure_reason());
+      *error = "failed to decode image: " +
+               std::string(reason ? reason : "unknown error");
     return false;
   }
   if (width <= 0 || height <= 0 || channels < 1 || channels > 4) {
@@ -239,15 +250,17 @@ bool EncodeImage(const uint8_t *pixels, int width, int height, int channels,
   }
 
   encoded->clear();
+  StbWriteState state{encoded, false};
   int ok = 0;
   if (normalized == "png") {
-    ok = stbi_write_png_to_func(StbWriteCallback, encoded, width, height,
+    ok = stbi_write_png_to_func(StbWriteCallback, &state, width, height,
                                 channels, pixels, width * channels);
   } else {
-    ok = stbi_write_jpg_to_func(StbWriteCallback, encoded, width, height,
+    ok = stbi_write_jpg_to_func(StbWriteCallback, &state, width, height,
                                 channels, pixels, quality);
   }
-  if (!ok) {
+  if (!ok || state.failed) {
+    encoded->clear();
     if (error)
       *error = "failed to encode image";
     return false;

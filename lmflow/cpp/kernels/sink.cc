@@ -7,6 +7,10 @@ namespace {
 class SinkKernel : public lmflow::Kernel {
  public:
   static void GetContract(lmflow::Contract& c) { c.InputSetAny(0); }
+  lmflow::Status BeginRun(lmflow::Context&) override {
+    count_ = 0;
+    return lmflow::Status::Ok();
+  }
   lmflow::Status Process(lmflow::Context& cc) override {
     // 走引擎日志而非 printf:库不该抢占宿主的 stdout
     char buf[64];

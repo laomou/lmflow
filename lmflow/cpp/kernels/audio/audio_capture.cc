@@ -82,6 +82,16 @@ class AudioCaptureKernel : public lmflow::Kernel {
     return lmflow::Status::Ok();
   }
 
+  lmflow::Status EndRun(lmflow::Context&) override {
+    decoder_.Close();
+    return lmflow::Status::Ok();
+  }
+
+  lmflow::Status Shutdown(lmflow::Context&) override {
+    decoder_.Close();
+    return lmflow::Status::Ok();
+  }
+
  private:
   int64_t DurationLimitFrames(int sample_rate) const {
     if (duration_ms_ <= 0 || sample_rate <= 0) return 0;

@@ -64,6 +64,16 @@ class VideoCaptureKernel : public lmflow::Kernel {
     return lmflow::Status::Ok();
   }
 
+  lmflow::Status EndRun(lmflow::Context&) override {
+    decoder_.Close();
+    return lmflow::Status::Ok();
+  }
+
+  lmflow::Status Shutdown(lmflow::Context&) override {
+    decoder_.Close();
+    return lmflow::Status::Ok();
+  }
+
  private:
   bool DurationReached() const {
     if (duration_ms_ <= 0) return false;

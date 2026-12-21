@@ -135,24 +135,37 @@ bool SanitizerRuntimeActive() {
 
 bool AllocatorInterposed() {
 #if defined(__GLIBC__)
-  struct SymbolVersion {
-    const char* name;
-    const char* version;
-  };
-  const SymbolVersion symbols[] = {
-      {"malloc", "GLIBC_2.2.5"},         {"free", "GLIBC_2.2.5"},
-      {"calloc", "GLIBC_2.2.5"},         {"realloc", "GLIBC_2.2.5"},
-      {"posix_memalign", "GLIBC_2.2.5"}, {"aligned_alloc", "GLIBC_2.16"},
-      {"memalign", "GLIBC_2.2.5"},
-  };
-  for (const auto& symbol : symbols) {
+  // Resolve glibc's own allocator symbols directly from the already-loaded
+  // libc handle instead of hardcoding x86_64 symbol versions (GLIBC_2.2.5),
+  // which do not exist on aarch64/riscv64 (GLIBC_2.17 / GLIBC_2.27).
+  dlerror();
+  void* libc = dlopen("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
+  (void)dlerror();
+  if (libc == nullptr) {
     dlerror();
-    void* current = dlsym(RTLD_DEFAULT, symbol.name);
+    libc = dlopen("libc.so.6.1", RTLD_LAZY | RTLD_NOLOAD);
+    (void)dlerror();
+  }
+  if (libc == nullptr) return false;
+  struct DlCloser {
+    void* handle = nullptr;
+    ~DlCloser() {
+      if (handle != nullptr) dlclose(handle);
+    }
+  } libc_closer{libc};
+
+  const char* symbols[] = {
+      "malloc",         "free",          "calloc",  "realloc",
+      "posix_memalign", "aligned_alloc", "memalign",
+  };
+  for (const char* name : symbols) {
+    dlerror();
+    void* current = dlsym(RTLD_DEFAULT, name);
     const char* current_error = dlerror();
     if (current_error || current == nullptr) continue;
 
     dlerror();
-    void* libc_symbol = dlvsym(RTLD_DEFAULT, symbol.name, symbol.version);
+    void* libc_symbol = dlsym(libc, name);
     const char* libc_error = dlerror();
     if (libc_error || libc_symbol == nullptr) continue;
     if (current != libc_symbol) return true;
@@ -318,7 +331,87 @@ bool ResolveSymbol(void* handle, const char* name, Function* target,
   return true;
 }
 
+void ResetSymbols() {
+  av_channel_layout_copy = nullptr;
+  av_channel_layout_compare = nullptr;
+  av_channel_layout_default = nullptr;
+  av_channel_layout_uninit = nullptr;
+  av_dict_free = nullptr;
+  av_frame_alloc = nullptr;
+  av_frame_free = nullptr;
+  av_frame_get_buffer = nullptr;
+  av_frame_make_writable = nullptr;
+  av_free = nullptr;
+  av_freep = nullptr;
+  av_get_bytes_per_sample = nullptr;
+  av_malloc = nullptr;
+  av_opt_set = nullptr;
+  av_packet_alloc = nullptr;
+  av_packet_free = nullptr;
+  av_packet_rescale_ts = nullptr;
+  av_packet_unref = nullptr;
+  av_rescale_q = nullptr;
+  av_rescale_q_rnd = nullptr;
+  av_rescale_rnd = nullptr;
+  av_sample_fmt_is_planar = nullptr;
+  av_samples_set_silence = nullptr;
+  av_strerror = nullptr;
+  avio_alloc_context = nullptr;
+  avio_context_free = nullptr;
+  avio_flush = nullptr;
+  avutil_version = nullptr;
+
+  avcodec_alloc_context3 = nullptr;
+  avcodec_find_decoder = nullptr;
+  avcodec_find_encoder = nullptr;
+  avcodec_find_encoder_by_name = nullptr;
+  avcodec_free_context = nullptr;
+  avcodec_open2 = nullptr;
+  avcodec_parameters_copy = nullptr;
+  avcodec_parameters_from_context = nullptr;
+  avcodec_parameters_to_context = nullptr;
+  avcodec_receive_frame = nullptr;
+  avcodec_receive_packet = nullptr;
+  avcodec_send_frame = nullptr;
+  avcodec_send_packet = nullptr;
+  avcodec_version = nullptr;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+  avcodec_get_supported_config = nullptr;
+#endif
+
+  av_find_best_stream = nullptr;
+  av_find_input_format = nullptr;
+  av_interleaved_write_frame = nullptr;
+  av_read_frame = nullptr;
+  av_write_trailer = nullptr;
+  avformat_alloc_context = nullptr;
+  avformat_alloc_output_context2 = nullptr;
+  avformat_close_input = nullptr;
+  avformat_find_stream_info = nullptr;
+  avformat_free_context = nullptr;
+  avformat_new_stream = nullptr;
+  avformat_open_input = nullptr;
+  avformat_write_header = nullptr;
+  avformat_version = nullptr;
+
+  avdevice_register_all = nullptr;
+  avdevice_version = nullptr;
+
+  swr_alloc_set_opts2 = nullptr;
+  swr_convert = nullptr;
+  swr_free = nullptr;
+  swr_get_delay = nullptr;
+  swr_init = nullptr;
+  swresample_version = nullptr;
+
+  sws_freeContext = nullptr;
+  sws_getContext = nullptr;
+  sws_scale = nullptr;
+  swscale_version = nullptr;
+}
+
 void CloseLibraries() {
+  ResetSymbols();
   for (size_t i = kLibraryCount; i > 0; --i) {
     if (g_handles[i - 1] != nullptr) {
       dlclose(g_handles[i - 1]);

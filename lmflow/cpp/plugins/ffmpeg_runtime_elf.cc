@@ -708,9 +708,7 @@ bool ValidateElfLibrary(const std::string& path,
                           std::to_string(index) + ")");
         }
         visited[index] = true;
-        const ElfW(Word) chain = hash[2 + bucket_count + index];
-        if ((chain & 1u) != 0) break;
-        index = chain;
+        index = hash[2 + bucket_count + index];
       }
     }
     symbol_count = chain_count;

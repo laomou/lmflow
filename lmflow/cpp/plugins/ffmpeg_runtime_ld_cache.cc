@@ -168,17 +168,52 @@ bool EntryAt(const CacheView& view, size_t index, CacheEntry* entry) {
   return true;
 }
 
+constexpr int32_t kFlagTypeMask = 0x00ff;
+constexpr int32_t kFlagRequiredMask = 0xff00;
+
+// glibc ldconfig architecture flags (sysdeps/generic/ldconfig.h).
+constexpr int32_t ExpectedArchFlags() {
+#if defined(__x86_64__) && defined(__ILP32__)
+  return 0x0800;  // FLAG_X8664_LIBX32
+#elif defined(__x86_64__)
+  return 0x0300;  // FLAG_X8664_LIB64
+#elif defined(__aarch64__)
+  return 0x0a00;  // FLAG_AARCH64_LIB64
+#elif defined(__arm__) && defined(__ARM_PCS_VFP)
+  return 0x0900;  // FLAG_ARM_LIBHF
+#elif defined(__riscv) && (__riscv_xlen == 64)
+#if defined(__riscv_float_abi_double)
+  return 0x1000;  // FLAG_RISCV_FLOAT_ABI_DOUBLE
+#else
+  return 0x0f00;  // FLAG_RISCV_FLOAT_ABI_SOFT
+#endif
+#elif defined(__powerpc64__)
+  return 0x0500;  // FLAG_POWERPC_LIB64
+#elif defined(__s390x__)
+  return 0x0600;  // FLAG_S390_LIB64
+#elif defined(__i386__)
+  return 0x0000;
+#else
+  return -1;
+#endif
+}
+
 bool SelectEntry(const CacheView& view, const std::string& name,
                  CacheEntry* selected) {
   bool found = false;
+  const int32_t expected_arch = ExpectedArchFlags();
   // glibc accepts flags 1 and 3, with 3 being the default ID and therefore the
-  // preferred generic entry. Restrict selection to hwcap-independent records;
-  // architecture-specific cache entries require loader-internal capability
-  // tables that are not available through the public libc API.
+  // preferred generic entry. Also require the host ABI arch bits in 8..15 so
+  // multilib caches do not select a foreign-ABI entry (e.g. i386 on x86_64).
+  // Restrict selection to hwcap-independent records; hardware capability bits
+  // require loader-internal tables unavailable through the public libc API.
   for (int32_t wanted_flags : {3, 1}) {
     for (uint32_t i = 0; i < view.count; ++i) {
       CacheEntry entry;
-      if (!EntryAt(view, i, &entry) || (entry.flags & 0xff) != wanted_flags ||
+      if (!EntryAt(view, i, &entry) ||
+          (entry.flags & kFlagTypeMask) != wanted_flags ||
+          (expected_arch >= 0 &&
+           (entry.flags & kFlagRequiredMask) != expected_arch) ||
           entry.hwcap != 0 || !NameMatches(view, entry.key, name)) {
         continue;
       }
