@@ -1,15 +1,17 @@
 # LMFlow bundled kernels
 
-Confirm availability in the current executable first:
+Confirm availability and exact port contracts in the current executable first:
 
 ```bash
-lmflow kernels --json
+lmflow kernels --json --contracts
 ```
 
 A CLI distribution registers built-in Rust `FileSource` and `FileSink` and
 loads bundled C++ kernels from `kernels/` beside the executable (plus any
 directories in `LMFLOW_KERNEL_PATH`). Optional FFmpeg audio/video kernels load
-as separate plugins when installed. Kernel names are case-sensitive.
+as separate plugins when installed. Use `--contracts` to inspect port indices,
+tags, payload types, dynamic arity, and `required_side_packets` for both
+bundled and out-of-tree plugins. Kernel names are case-sensitive.
 
 ## Kernel catalog
 
