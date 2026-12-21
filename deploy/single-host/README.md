@@ -28,7 +28,7 @@ Do not copy plugins from untrusted or user-writable locations. Keep the exact re
 From this directory:
 
 ```sh
-./scripts/validate.sh
+sh scripts/validate.sh
 ```
 
 If a compatible CLI is installed locally, set `LMFLOW_BIN=/absolute/path/to/lmflow` to additionally run `check-config` against the sample graph. The script performs deterministic static checks by default; it does not claim to execute Docker, systemd, or the workload.
@@ -65,7 +65,7 @@ docker run --name lmflow-smoke \
   lmflow-single-host:local
 ```
 
-For a persistent deployment, replace the sample graph with a long-running graph and use an explicit restart policy such as `--restart unless-stopped`. Add a read-only plugin mount and set `LMFLOW_KERNEL_PATH=/opt/lmflow/plugins` only when the graph needs those plugins. Ensure mounted state/output directories are writable by UID/GID 10001. Docker's stop timeout is a hard upper bound: if the graph does not finish cleanup in time, the container runtime may force-kill it.
+For a persistent deployment, replace the sample graph with a long-running graph and use an explicit restart policy such as `--restart unless-stopped`. The example command mounts `/opt/lmflow/plugins` read-only and sets `LMFLOW_KERNEL_PATH`; leave that mount out if no external plugins are required. Ensure mounted state/output directories are writable by UID/GID 10001. Docker's stop timeout is a hard upper bound: if the graph does not finish cleanup in time, the container runtime may force-kill it.
 
 The image sets `STOPSIGNAL SIGINT` to match the CLI's installed Ctrl-C handler. The handler requests graph cancellation; the CLI waits for graph completion and runs shutdown cleanup before returning. Do not assume this can interrupt a kernel callback that never returns.
 
@@ -108,6 +108,8 @@ sudo systemctl stop lmflow.service
 sudo systemctl start lmflow.service
 sudo systemctl restart lmflow.service
 ```
+
+For a container running a persistent graph, use `docker stop lmflow-service`, `docker start lmflow-service`, and `docker restart lmflow-service` to exercise the same lifecycle operations. Use `docker logs -f lmflow-service` to follow stdout/stderr.
 
 The unit uses `KillSignal=SIGINT` and a bounded `TimeoutStopSec=30s`. A normal stop requests cancellation and lets the CLI run its graph shutdown path. If that grace period expires, systemd may send SIGKILL; no cleanup guarantee is possible after forced termination. Increase the timeout only after measuring the graph's real shutdown behavior.
 
