@@ -308,7 +308,11 @@ For a production release, retain the plugin's exact version, source repository a
 
 If a plugin is suspected compromised, stop deploying it, remove it from trusted plugin paths, block the affected version/artifact in deployment policy, preserve the artifact and logs for investigation, and roll hosts to a known-good release. Because loaded native libraries remain resident for process lifetime, revocation requires restarting affected host processes after removing the compromised plugin. Rebuild/redeploy only after verifying the replacement artifact and its provenance.
 
-A manifest may describe publisher, version, required Core/Plugin ABI, source/release URL, and integrity metadata. Coordinate any manifest shape with the existing out-of-tree plugin template and its options/README convention; do not create a competing format. A manifest is descriptive metadata unless a host-side verifier is explicitly implemented.
+### Manifest and release provenance
+
+The out-of-tree [`lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template) already defines the `plugin.yaml` convention (schema version, plugin name/version/license, Core and Plugin ABI requirements, library target, kernel contracts, options, metadata, and counters). Use that file as the plugin's descriptive manifest; do not introduce a second manifest format or duplicate its options/README convention.
+
+The current template manifest does **not** establish publisher identity or artifact integrity, and the LMFlow loaders do not parse it or verify signatures/checksums. Keep provenance and integrity evidence in the release channel for now: publish from a controlled source repository, use immutable version tags/releases, provide checksums for downloadable artifacts, and publish signatures or build attestations when available. Operators should record the source commit and verify evidence independently. Any future addition of publisher/source/integrity fields to `plugin.yaml`, or any host-side verification, must be coordinated with issue #528 and separately reviewed; it must not be described as enforced until the loader actually implements and tests it.
 
 
 ## Tests
