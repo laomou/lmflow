@@ -4,7 +4,7 @@ This directory contains reference packaging for running an LMFlow CLI graph on o
 
 ## Scope and assumptions
 
-- Use a released Linux CLI archive built for a compatible glibc baseline. The example runtime image is Debian Bookworm; rebuild the image on a compatible base if your release targets a different baseline.
+- Use a released Linux CLI archive built for a compatible glibc baseline. Official Linux release archives are built on Ubuntu 24.04 (`glibc >= 2.38`, required by `liblmflow_cpp_plugin.so`), so the reference Dockerfile uses `ubuntu:24.04`; switch the base image only if you build the CLI and plugins against an older glibc.
 - The CLI executable and its adjacent `kernels/` directory are a unit. The CLI loads bundled C++ kernels from that directory and optional native plugins from `LMFLOW_KERNEL_PATH`.
 - Keep graph configuration and plugin directories read-only to the service. Give the process write access only to its state/output directory.
 - Native plugins execute with the host process's privileges. Apply the trust and provenance guidance in [docs/kernel-plugins.md](../../docs/kernel-plugins.md) before mounting plugins.
@@ -31,7 +31,7 @@ From this directory:
 sh scripts/validate.sh
 ```
 
-If a compatible CLI is installed locally, set `LMFLOW_BIN=/absolute/path/to/lmflow` to additionally run `check-config` against the sample graph. The script performs deterministic static checks by default; it does not claim to execute Docker, systemd, or the workload.
+If a compatible CLI is installed locally, set `LMFLOW_BIN=/absolute/path/to/lmflow` to additionally run `check-config` and an isolated temporary `lmflow run` smoke test against the sample graph. The script performs deterministic static checks by default; it does not claim to execute Docker or systemd.
 
 ## 3. Docker
 
@@ -82,7 +82,7 @@ docker run -d --name lmflow-service \
 
 Ensure mounted state/output directories are writable by UID/GID 10001, and keep the plugin directory administrator-owned and non-writable by the workload. Docker's stop timeout is a hard upper bound: if the graph does not finish cleanup in time, the container runtime may force-kill it.
 
-The image sets `STOPSIGNAL SIGINT` to match the CLI's installed Ctrl-C handler. The handler requests graph cancellation; the CLI waits for graph completion and runs shutdown cleanup before returning. Do not assume this can interrupt a kernel callback that never returns.
+The image sets `STOPSIGNAL SIGINT` to match the CLI's installed Ctrl-C handler. The handler requests graph cancellation; the CLI waits for graph completion and runs shutdown cleanup before returning. Note that the current CLI handles `SIGINT` (not `SIGTERM`), so orchestrators or scripts that send `SIGTERM` directly will terminate the process immediately without invoking `cancel()` / `shutdown()`. Do not assume cancellation can interrupt a kernel callback that never returns.
 
 ## 4. systemd
 
@@ -96,6 +96,7 @@ sudo install -d -o root -g root -m 0755 /opt/lmflow/plugins
 sudo install -m 0755 dist/lmflow /usr/local/bin/lmflow
 sudo install -d -o root -g root -m 0755 /usr/local/bin/kernels
 sudo cp -a dist/kernels/. /usr/local/bin/kernels/
+sudo rm -f /usr/local/bin/kernels/.gitkeep
 sudo chown -R root:root /usr/local/bin/kernels
 sudo install -m 0640 -o root -g lmflow examples/graph.yaml /etc/lmflow/graph.yaml
 sudo install -m 0640 -o root -g lmflow examples/input.txt /var/lib/lmflow/input.txt

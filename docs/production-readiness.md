@@ -153,7 +153,7 @@ Rust exposes `Graph::termination() -> Option<RunTermination>` and `Graph::cleanu
 
 Cleanup failures are collected independently in `CleanupReport` (for example, `EndRun` or `Shutdown` callback failures). Do not overwrite a primary `Error` or `Cancelled` result with a cleanup error, and do not report a normal completion as fully clean if the cleanup report is non-empty. Hosts should publish both fields separately, for example `termination=normal` and `cleanup_failures=1`.
 
-The stable C ABI provides corresponding surfaces: `lmflow_graph_termination()` with `LMFLOW_TERMINATION_NORMAL/ERROR/CANCELLED`, `lmflow_graph_cleanup_report_json()`, and `lmflow_graph_last_error()`. Use `lmflow_graph_last_error()` for graph-associated diagnostics; `lmflow_last_error()` is thread-local and is not a substitute for reading an error produced on a worker thread.
+The stable C ABI provides corresponding surfaces: `lmflow_graph_termination()` with `LMFLOW_TERMINATION_NORMAL/ERROR/CANCELLED` (returning `LMFLOW_ERR_WOULD_BLOCK` until a termination reason has been claimed), `lmflow_graph_cleanup_report_json()`, and `lmflow_graph_last_error()`. Strings returned through `error_out` and `lmflow_graph_cleanup_report_json()` point to thread-local engine-owned buffers that are overwritten by subsequent calls on the same thread; copy them if they must outlive the call. Use `lmflow_graph_last_error()` for graph-associated diagnostics; `lmflow_last_error()` is thread-local and is not a substitute for reading an error produced on a worker thread.
 
 ### Backpressure is not automatically failure
 
