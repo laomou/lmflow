@@ -39,14 +39,25 @@ namespace {
 
 /// 与 shaders/resize.comp 的 push_constant 块**逐字段对应**,顺序与类型不可动。
 struct ResizeParams {
-  int32_t in_h;
-  int32_t in_w;
-  int32_t out_h;
-  int32_t out_w;
-  int32_t channels;
+  uint32_t in_h;
+  uint32_t in_w;
+  uint32_t out_h;
+  uint32_t out_w;
+  uint32_t channels;
   float scale_y;
   float scale_x;
 };
+
+bool FitsInUint32Product(int64_t a, int64_t b, int64_t c) {
+  if (a <= 0 || b <= 0 || c <= 0) return false;
+  const uint64_t ua = static_cast<uint64_t>(a);
+  const uint64_t ub = static_cast<uint64_t>(b);
+  const uint64_t uc = static_cast<uint64_t>(c);
+  const uint64_t limit = std::numeric_limits<uint32_t>::max();
+  if (ua > limit || ub > limit / ua) return false;
+  const uint64_t ab = ua * ub;
+  return uc <= limit / ab;
+}
 
 /// 与 shader 的 local_size 必须一致 —— 不一致会导致覆盖不全或越界读。
 constexpr uint32_t kLocalSize = 8;
@@ -73,6 +84,9 @@ class VkResizeKernel : public lmflow::Kernel {
         out_w_ > std::numeric_limits<int32_t>::max()) {
       return cc.Fail("VkResize dimensions must not exceed INT32_MAX");
     }
+    if (!FitsInUint32Product(out_h_, out_w_, 1)) {
+      return cc.Fail("VkResize output pixel count exceeds UINT32_MAX");
+    }
     return lmflow::Status::Ok();
   }
 
@@ -96,17 +110,23 @@ class VkResizeKernel : public lmflow::Kernel {
         in_w > kMaxDimension || channels > kMaxDimension) {
       return cc.Fail("VkResize input dimensions must be within [1, INT32_MAX]");
     }
+    if (!FitsInUint32Product(in_h, in_w, channels)) {
+      return cc.Fail("VkResize input element count exceeds UINT32_MAX");
+    }
+    if (!FitsInUint32Product(out_h_, out_w_, channels)) {
+      return cc.Fail("VkResize output element count exceeds UINT32_MAX");
+    }
 
     ResizeParams params{};
-    params.in_h = static_cast<int32_t>(in_h);
-    params.in_w = static_cast<int32_t>(in_w);
-    params.out_h = static_cast<int32_t>(out_h_);
-    params.out_w = static_cast<int32_t>(out_w_);
-    params.channels = static_cast<int32_t>(channels);
+    params.in_h = static_cast<uint32_t>(in_h);
+    params.in_w = static_cast<uint32_t>(in_w);
+    params.out_h = static_cast<uint32_t>(out_h_);
+    params.out_w = static_cast<uint32_t>(out_w_);
+    params.channels = static_cast<uint32_t>(channels);
     params.scale_y = static_cast<float>(params.in_h) / static_cast<float>(params.out_h);
     params.scale_x = static_cast<float>(params.in_w) / static_cast<float>(params.out_w);
 
-    int64_t out_shape[3] = {params.out_h, params.out_w, params.channels};
+    int64_t out_shape[3] = {out_h_, out_w_, channels};
 
     // 输出与输入不同形,故用 DispatchSpec 指定输出形状与 2 维工作规模;分配 descriptor set /
     // 命令缓冲、绑 binding 0/1、推 push constants、按生产者时间线值提交、记同步点与延迟回收
