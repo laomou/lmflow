@@ -1,0 +1,57 @@
+# LMFlow real-time Android CameraX vision graph
+#
+# Pipeline:
+#   camera_rgba [H, W, 4] U8 (zero-copy CameraX ImageProxy DirectByteBuffer,
+#                              arbitrary rowStride supported natively)
+#     -> preprocess (ResizeKernel from prebuilt liblmflow_kernels.a -> 320x240 RGBA)
+#     -> analyze (CameraVisionKernel: Sobel edges + motion + ROI + pooled RGBA overlay)
+#     -> metrics_json (STR) + edge_rgba (BUFFER [240, 320, 4] U8)
+#
+# Backpressure contract:
+#   - max_queue_size: 2       soft warning watermark
+#   - max_queued_packets: 4   hard ingress watermark (2 LATEST poller slots + up to 2
+#                             queued pipeline packets) -> try_send returns WOULD_BLOCK
+#                             so CameraX preview & analyzer threads never stall
+#   - input_policy fixed_size(2) on each node drops stale frames instead of queueing lag
+#   - output pollers use capacity=1 + LMFLOW_POLLER_LATEST (never block workers)
+#   - buffer_pool_max_bytes: 8 MiB reuses 320x240x4 overlay buffers across frames
+
+executors:
+  - name: vision_pool
+    type: ThreadPoolExecutor
+    num_threads: 2
+
+max_queue_size: 2
+max_queued_packets: 4
+buffer_pool_max_bytes: 8388608
+stats: full
+
+nodes:
+  - name: preprocess
+    kernel: ResizeKernel
+    executor: vision_pool
+    input_ports: [camera_rgba]
+    output_ports: [resized_rgba]
+    input_policy:
+      type: fixed_size
+      capacity: 2
+    options:
+      width: 320
+      height: 240
+      interpolation: nearest
+
+  - name: analyze
+    kernel: CameraVisionKernel
+    executor: vision_pool
+    input_ports: [resized_rgba]
+    output_ports: [metrics_json, edge_rgba]
+    input_policy:
+      type: fixed_size
+      capacity: 2
+    on_error: skip
+    options:
+      edge_threshold: 48
+      overlay_alpha: 185
+
+input_ports: [camera_rgba]
+output_ports: [metrics_json, edge_rgba]

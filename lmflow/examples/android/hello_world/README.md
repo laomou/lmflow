@@ -46,7 +46,6 @@ examples/android/
 `liblmflow_jni.so`** —— 证明 C ABI + JNI 桥在 Android 工具链下能编能链。
 (完整 APK 构建需要 Gradle/签名,不在 CI 内;引擎到 Android 的可移植性由此 job 保证。)
 
-## 真实数据
+## 真实数据与完整 CameraX 示例
 
-示例走 I64 只为最简。相机/推理场景把每帧按 `LMFLOW_TYPE_BUFFER` 送入,
-C++ 算子零拷贝读成 `cv::Mat` / 张量 —— 桥接方式不变,只是 packet 构造换成 buffer。
+本目录走 I64 只为最简冒烟。需要完整的 Android Studio / Gradle 工程（直接消费预编 `lmflow-v0.5.1-android-arm64.tar.gz`、CameraX `ImageAnalysis` 零拷贝 `LMFlowBuffer`、有界背压、`logcat` 桥接、`Graph::reset()` 生命周期与实时叠加渲染），请看 [`../camerax_vision`](../camerax_vision)。

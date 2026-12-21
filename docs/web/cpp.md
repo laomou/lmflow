@@ -1645,7 +1645,8 @@ LMFLOW_KERNEL_PATH=./build lmflow run pipeline.yaml --json --trace trace.json --
 
 Link the **static** library. Working integrations:
 
-- [Android (JNI)](https://github.com/laomou/lmflow/tree/main/lmflow/examples/android/hello_world)
+- [Android CameraX Real-Time Vision (JNI + Prebuilt SDK)](https://github.com/laomou/lmflow/tree/main/lmflow/examples/android/camerax_vision)
+- [Android Minimal Hello World (JNI)](https://github.com/laomou/lmflow/tree/main/lmflow/examples/android/hello_world)
 - [iOS (Swift)](https://github.com/laomou/lmflow/tree/main/lmflow/examples/ios/hello_world)
 - [HarmonyOS (NAPI)](https://github.com/laomou/lmflow/tree/main/lmflow/examples/harmonyos/hello_world)
 

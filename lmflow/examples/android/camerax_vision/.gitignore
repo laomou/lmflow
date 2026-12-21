@@ -1,0 +1,8 @@
+.gradle/
+.idea/
+build/
+app/build/
+app/.cxx/
+app/.lmflow-sdk/
+local.properties
+*.iml

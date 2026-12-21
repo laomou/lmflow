@@ -280,7 +280,7 @@ cmake --install build --prefix /opt/lmflow
 - `LMFLOW_BUILD_PYTHON=ON`: builds the Python extension (requires `LMFLOW_BUILD_SHARED_LIBS=ON`).
 - `LMFLOW_BUILD_FFMPEG_PLUGINS=ON` (default `OFF`): builds all 11 audio/video kernels as runtime plugins (CLI requires FFmpeg 5.1+ dev libs at build time and matching ABI majors listed in `FFMPEG-ABI.txt` at runtime; Python compiles against FFmpeg 7.x headers and loads host FFmpeg 7.x at runtime).
 - Exported CMake targets: `lmflow::kernels` (core + static bundled kernels), `lmflow::lmflow` (core only), `lmflow::core` / `lmflow::core_static`, `lmflow::plugin` + `lmflow_add_plugin()` (out-of-tree Plugin ABI v3 helper), `lmflow::cli`, and opt-in `lmflow::opencv`.
-- Mobile integrations (link static libraries + `lmflow::InstallPlatformLogSink()`): [`lmflow/examples/android/hello_world`](lmflow/examples/android/hello_world) (JNI), [`lmflow/examples/ios/hello_world`](lmflow/examples/ios/hello_world) (Swift), [`lmflow/examples/harmonyos/hello_world`](lmflow/examples/harmonyos/hello_world) (NAPI).
+- Mobile integrations (link static libraries + `lmflow::InstallPlatformLogSink()`): [`lmflow/examples/android/camerax_vision`](lmflow/examples/android/camerax_vision) (Android CameraX real-time zero-copy vision app), [`lmflow/examples/android/hello_world`](lmflow/examples/android/hello_world) (minimal JNI), [`lmflow/examples/ios/hello_world`](lmflow/examples/ios/hello_world) (Swift), [`lmflow/examples/harmonyos/hello_world`](lmflow/examples/harmonyos/hello_world) (NAPI).
 
 </details>
 
