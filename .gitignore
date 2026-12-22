@@ -33,6 +33,24 @@ buildpy/
 # 文档站产物(docs/web/build.py + cargo doc + pdoc 合出来的 site/)
 /site/
 
+# Mobile SDK builds (Android Gradle/Prefab & Apple SwiftPM/XCFramework)
+/lmflow/android/.gradle/
+/lmflow/android/build/
+/lmflow/android/*/build/
+/lmflow/android/*/.cxx/
+/lmflow/android/.sdk/
+/lmflow/android/smoke-app/*/.cxx/
+/dist/
+/lmflow/android/local.properties
+/lmflow/android/smoke-app/.gradle/
+/lmflow/android/smoke-app/build/
+/lmflow/android/smoke-app/*/build/
+/lmflow/android/smoke-app/local.properties
+/lmflow/apple/.build/
+/lmflow/apple/.swiftpm/
+/lmflow/apple/CLmFlow.xcframework/
+/build-android-aar-sdk/
+
 # 编辑器 / 工具
 .vscode/
 .idea/

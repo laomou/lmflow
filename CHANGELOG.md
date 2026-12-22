@@ -10,6 +10,12 @@ to each GitHub Release.
 
 ## [Unreleased]
 
+### Added
+
+- **First-Class Mobile SDK Packaging — Android Prefab AAR & Apple XCFramework (#586):**
+  - **Android Prefab AAR + Kotlin SDK (`lmflow/android`, `scripts/build_android_aar.sh`):** Publishes `io.github.lmflow-ai:lmflow-android` (`arm64-v8a`, minSdk 24) bundling Kotlin bindings (`dev.lmflow.{LmFlow,Graph,Packet,Input,Poller,BufferData}`), 26 built-in C++ kernels, consumer ProGuard/R8 rules, and STL-agnostic Prefab C/C++ headers + `liblmflow.so` (`stl: "none"`, pure-C `lmflow_*` export map, 16 KB page-aligned for Android 15+). Verified end-to-end with a 1-line Prefab consumer app (`lmflow/android/smoke-app`) in both `ANDROID_STL=c++_shared` and `c++_static` modes on physical `arm64-v8a` hardware and in CI.
+  - **Apple `CLmFlow.xcframework` + SwiftPM (`lmflow/apple`, `scripts/build_apple_xcframework.sh`):** Packages `ios-arm64`, `ios-arm64-simulator`, and `macos-arm64` dynamic frameworks (`_lmflow_*` exported symbol hygiene, `PrivacyInfo.xcprivacy`, full C/C++ headers) with an idiomatic Swift wrapper (`import LmFlow`), `XCTest` suite, and release-ready SwiftPM bundle wired into CI and GitHub Releases.
+
 ## [0.8.0] — 2026-12-22
 
 Multimodal Runtime & Zero-Friction Ecosystem release built on **Core ABI v6** (`LMFLOW_ABI_VERSION == 6`) and **Plugin ABI v3** (`LMFLOW_KERNEL_PLUGIN_ABI_VERSION == 3`) with **zero ABI breaking changes** relative to `v0.5.0`/`v0.5.1`/`v0.7.0`. All new C/C++/Python streaming hooks are strictly additive; existing plugins compiled against `v0.5.x`–`v0.7.x` headers load unmodified into `v0.8.0` CLI, Python, and SDK hosts.

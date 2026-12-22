@@ -22,10 +22,10 @@
 #endif
 
 #ifdef LMFLOW_KERNEL_PLUGIN
-#include "lmflow/plugin.h"
+#include "plugin.h"
 #endif
-#include "lmflow/flow.hpp"
-#include "lmflow/gpu_buffer.h"
+#include "flow.hpp"
+#include "gpu_buffer.h"
 
 LMFLOW_DECLARE_TYPE_NAME(LMFlowGpuBuffer, LMFLOW_GPU_BUFFER_TYPE_NAME)
 

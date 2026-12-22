@@ -28,7 +28,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "lmflow/flow.h"
+#include "flow.h"
 
 #ifdef __cplusplus
 extern "C" {
