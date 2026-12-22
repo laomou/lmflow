@@ -1,0 +1,43 @@
+schema_version: 1
+name: lmflow-image
+version: 0.1.0
+license: Apache-2.0
+abi:
+  core_abi_version: 6
+  plugin_abi_version: 3
+  min_lmflow_version: "0.5.1"
+library_target: lmflow_image_plugin
+kernels:
+  - name: LetterboxResize
+    summary: Resize a U8 HWC Buffer with aspect-preserving bilinear interpolation and centered padding.
+    inputs:
+      - { index: 0, type: Buffer, optional: false }
+    outputs:
+      - { index: 0, type: Buffer, optional: false }
+    options:
+      - { name: width, type: int, description: "Target width in pixels; must be positive." }
+      - { name: height, type: int, description: "Target height in pixels; must be positive." }
+      - { name: pad_value, type: int, default: 0, description: "Padding value in the inclusive range 0..255." }
+      - { name: emit_metadata, type: bool, default: true, description: "Attach scale, resized dimensions, and padding metadata." }
+    metadata_emitted:
+      - { key: scale, type: float, description: "Uniform scale factor applied to the input image." }
+      - { key: scaled_width, type: int, description: "Width of the resized image before padding." }
+      - { key: scaled_height, type: int, description: "Height of the resized image before padding." }
+      - { key: pad_left, type: int, description: "Left padding in pixels." }
+      - { key: pad_top, type: int, description: "Top padding in pixels." }
+      - { key: pad_right, type: int, description: "Right padding in pixels." }
+      - { key: pad_bottom, type: int, description: "Bottom padding in pixels." }
+    counters: [images_processed]
+  - name: ImageToTensor
+    summary: Convert a U8 HWC Buffer into a normalized F32 NCHW or NHWC tensor.
+    inputs:
+      - { index: 0, type: Buffer, optional: false }
+    outputs:
+      - { index: 0, type: Buffer, optional: false }
+    options:
+      - { name: layout, type: string, default: NCHW, description: "Output layout, NCHW or NHWC (case-insensitive)." }
+      - { name: mean, type: number, default: 0, description: "Scalar or channel-wise mean; arrays must have one or C entries." }
+      - { name: std, type: number, default: 1, description: "Scalar or channel-wise standard deviation; entries must be finite and non-zero." }
+      - { name: bgr_to_rgb, type: bool, default: false, description: "Swap the first and third channels before normalization." }
+    metadata_emitted: []
+    counters: [images_processed]

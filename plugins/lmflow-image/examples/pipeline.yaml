@@ -1,0 +1,41 @@
+stats: full
+
+nodes:
+  - name: source
+    kernel: ImageSequenceRead
+    output_ports: [raw_image]
+    options:
+      pattern: "${input_pattern}"
+      count: 2
+      color_order: bgr
+
+  - name: resize
+    kernel: LetterboxResize
+    input_ports: [raw_image]
+    output_ports: [resized_image]
+    options:
+      width: 4
+      height: 4
+      pad_value: 0
+      emit_metadata: true
+
+  - name: tensor
+    kernel: ImageToTensor
+    input_ports: [resized_image]
+    output_ports: [tensor]
+    options:
+      layout: NCHW
+      mean: [0, 0, 0]
+      std: [1, 1, 1]
+      bgr_to_rgb: true
+
+  - name: tensor_sink
+    kernel: SinkKernel
+    input_ports: [tensor]
+
+  - name: writer
+    kernel: ImageSequenceWrite
+    input_ports: [resized_image]
+    options:
+      pattern: "${output_pattern}"
+      quality: 100
