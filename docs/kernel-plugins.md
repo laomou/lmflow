@@ -57,19 +57,22 @@ The loader requires plugin ABI 3 and core ABI 6. Every plugin must export `lmflo
 
 A present `create` callback must return a non-NULL instance pointer. Returning NULL reports construction failure and is rejected before any lifecycle callback or `destroy`; stateless kernels must set `create` to NULL. Core ABI 6 makes this allocation contract explicit. Plugins built for core ABI 5 must be rebuilt against the v6 headers and host; they are rejected during loading rather than interpreted through a compatibility adapter. Plugins that used a present `create` returning NULL as a stateless shortcut must set `create` to NULL. The bundled C++ helper and Python adapter already treat NULL as construction failure.
 
-### ABI Stability Commitment (0.5.x)
+### ABI Stability Commitment (0.5.x–0.7.x)
 
-Starting with **v0.5.0**, **Core ABI v6** (`LMFLOW_ABI_VERSION == 6` in `lmflow/flow.h`) and
-**Plugin ABI v3** (`LMFLOW_KERNEL_PLUGIN_ABI_VERSION == 3` in `lmflow/plugin.h`) are **frozen as
-additive-only binary interfaces** for the entire `0.5.x` release line:
+Starting with **v0.5.0** and explicitly preserved through **v0.7.0** and the **`0.7.x`** line,
+**Core ABI v6** (`LMFLOW_ABI_VERSION == 6` in `lmflow/flow.h`) and **Plugin ABI v3**
+(`LMFLOW_KERNEL_PLUGIN_ABI_VERSION == 3` in `lmflow/plugin.h`) remain **frozen as additive-only
+binary interfaces**:
 
 - No existing C struct layout, enum discriminant, vtable slot, exported symbol signature, or
-  lifecycle/ownership contract will change across `0.5.x`.
-- Out-of-tree plugins compiled against `v0.5.0` headers remain binary-compatible with later
-  `0.5.x` CLI, Python, and native SDK hosts without recompilation.
-- New capabilities in `0.5.x` (such as CLI introspection and diagnostics) either layer on top of
-  existing ABI v6 contracts or use strictly additive, version-checked symbols.
-- Any future breaking ABI change requires at least a minor version bump (`0.6.0+`), an explicit
+  lifecycle/ownership contract changed between `v0.5.0`, `v0.5.1`, and `v0.7.0`, and none will
+  change across `0.7.x`.
+- Out-of-tree plugins compiled against `v0.5.0` or `v0.5.1` headers remain binary-compatible with
+  `v0.7.x` CLI, Python, and native SDK hosts without recompilation.
+- New capabilities across `0.5.x`–`0.7.x` (CLI introspection/profiling, Prometheus stats export,
+  OpenCL kernels, Windows FFmpeg runtime loading, and standalone plugins) layer on top of
+  existing ABI v6 / Plugin ABI v3 contracts or strictly additive host APIs.
+- Any future breaking ABI change requires at least a minor version bump (`0.8.0+`), an explicit
   increment to `LMFLOW_ABI_VERSION` and/or `LMFLOW_KERNEL_PLUGIN_ABI_VERSION`, and a migration
   note in `CHANGELOG.md`.
 

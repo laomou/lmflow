@@ -195,6 +195,11 @@ jobs:
           path: assets
           pattern: wheels-*
           merge-multiple: true
+      - name: 生成 SHA-256 校验清单
+        working-directory: assets
+        run: |
+          LC_ALL=C sha256sum *.tar.gz *.whl > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3.0.2
         with:
           files: assets/*

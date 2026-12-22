@@ -1,5 +1,5 @@
 <section class="hero">
-  <div class="hero-eyebrow">v0.5.1 &middot; Core ABI v6 &middot; Plugin ABI v3 &middot; Zero Bazel</div>
+  <div class="hero-eyebrow">v0.7.0 &middot; Core ABI v6 &middot; Plugin ABI v3 &middot; Zero Bazel</div>
   <h1>Real-time multimodal &amp; AI dataflow graphs, <span class="accent-text">built in Rust.</span></h1>
   <p class="hero-lead">
     <strong>lmflow</strong> is a single-process, multi-threaded dataflow-graph compute engine behind a frozen
@@ -32,7 +32,7 @@
   </div>
   <div class="metric-card">
     <div class="metric-value">ABI v6 / v3</div>
-    <div class="metric-label">Frozen Across 0.5.x</div>
+    <div class="metric-label">Frozen Across 0.5.x–0.7.x</div>
     <div class="metric-note">Additive-only binary contract &middot; TSan-gated concurrency</div>
   </div>
 </section>
@@ -202,7 +202,7 @@ let graph = Graph::from_yaml(yaml)?;
 ```
 
 <!-- tab: C++ & Out-of-Tree Plugin -->
-Consume a released SDK tarball (`lmflow-v0.5.1-<platform>.tar.gz`) with standard CMake — no monorepo checkout needed:
+Consume a released SDK tarball (`lmflow-v0.7.0-<platform>.tar.gz`) with standard CMake — no monorepo checkout needed:
 
 ```cmake
 find_package(lmflow REQUIRED)

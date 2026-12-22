@@ -6,8 +6,8 @@ else is optional convenience layered on top of it:
 
 | Header | Purpose | Part of the ABI? |
 |---|---|---|
-| [`flow.h`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/flow.h) | Core ABI v6 — graphs, packets, kernels, contexts. Pure C, includable from C and C++. | **Yes — frozen for 0.5.x** |
-| [`plugin.h`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/plugin.h) | Plugin ABI v3 — versioned entrypoint for runtime-loadable shared-library plugins. | **Yes — frozen for 0.5.x** |
+| [`flow.h`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/flow.h) | Core ABI v6 — graphs, packets, kernels, contexts. Pure C, includable from C and C++. | **Yes — frozen for 0.5.x–0.7.x** |
+| [`plugin.h`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/plugin.h) | Plugin ABI v3 — versioned entrypoint for runtime-loadable shared-library plugins. | **Yes — frozen for 0.5.x–0.7.x** |
 | [`flow.hpp`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/flow.hpp) | Header-only C++ sugar for writing hosts and kernels: `lmflow::Graph`, `Kernel`, `Packet`, `Context`, `Contract`, `KernelRunner`. Zero runtime overhead — built on `flow.h`. | No |
 | [`plugin.hpp`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/plugin.hpp) | Header-only C++ helper macros (`LMFLOW_DEFINE_PLUGIN`) for Plugin ABI v3 shared libraries. | No |
 | [`mat.hpp`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/mat.hpp) | Header-only RAII for the Rust-native `Mat`: typed views, direct buffer writes, clone/CoW and `Packet` conversion through `LMFlowMat`. | No |
@@ -23,7 +23,7 @@ Each tagged release ships a per-platform SDK tarball — Linux x86_64 / aarch64,
 iOS arm64, Android arm64:
 
 ```text
-lmflow-v0.5.1-linux-x86_64/
+lmflow-v0.7.0-linux-x86_64/
 ├── include/lmflow/   flow.h · flow.hpp · mat.hpp · flow_platform_log.hpp
 └── lib/              liblmflow_core.a · liblmflow_kernels.a · liblmflow.so
 ```

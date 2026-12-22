@@ -20,7 +20,7 @@ flowchart TB
   K2["C++ 算子\n(flow.hpp · 26 个内置)"]
   K3["Python 算子\n(@lmflow.kernel)"]
   K4["独立仓库插件\n(ONNX · FFmpeg · 自定义)"]
-  H -- "Core ABI v6 (lmflow/flow.h — 0.5.x 冻结)" --> E
+  H -- "Core ABI v6 (lmflow/flow.h — 0.5.x–0.7.x 冻结)" --> E
   E -- "Plugin ABI v3 (lmflow/plugin.h)" --> K1 & K2 & K3 & K4
 ```
 
@@ -192,7 +192,7 @@ cd ../.. && cmake -B build && cmake --build build && ctest --test-dir build
 
 ### 4. C++ 算子与独立仓库插件（预编译 SDK + CMake）
 
-直接消费已发布的 `lmflow-v0.5.1-<platform>.tar.gz` 归档：
+直接消费已发布的 `lmflow-v0.7.0-<platform>.tar.gz` 归档：
 
 ```cmake
 find_package(lmflow REQUIRED)
@@ -255,7 +255,7 @@ lmflow --help | --version
 每个 tag 的 [GitHub Release](https://github.com/laomou/lmflow/releases) 发布各平台预编译归档（`linux-x86_64`、`linux-aarch64`、`macos-arm64`、`ios-arm64`、`android-arm64`，以及桌面版 `linux-x86_64-ffmpeg` 与 `macos-arm64-ffmpeg`）：
 
 ```text
-lmflow-v0.5.1-linux-x86_64/
+lmflow-v0.7.0-linux-x86_64/
 ├── bin/lmflow          可执行 CLI（桌面归档）
 ├── bin/kernels/        liblmflow_cpp_plugin + 可选 FFmpeg 音视频插件
 ├── FFMPEG-ABI.txt      原生 FFmpeg 运行时 ABI 主版本清单（FFmpeg 变体）
