@@ -724,6 +724,8 @@ class Context {
     }
     lmflow_ctx_source_yield(c_, static_cast<uint64_t>(milliseconds));
   }
+  void continue_streaming() const { lmflow_ctx_request_continue(c_); }
+  uint64_t continuation_step() const { return lmflow_ctx_continuation_step(c_); }
   void counter_add(const std::string& n, int64_t d) const {
     lmflow_ctx_counter_add(c_, n.c_str(), d);
   }
@@ -1177,6 +1179,19 @@ class KernelRunner {
       status = lmflow_kernel_runner_process(h_, timestamp);
     }
     check(status, "KernelRunner.process");
+  }
+  bool wants_continue() {
+    Operation operation(*this);
+    return lmflow_kernel_runner_wants_continue(h_);
+  }
+  void continue_process() {
+    Operation operation(*this);
+    LMFlowStatus status;
+    {
+      py::gil_scoped_release unlock;
+      status = lmflow_kernel_runner_continue_process(h_);
+    }
+    check(status, "KernelRunner.continue_process");
   }
   py::object try_next(std::size_t port) {
     Operation operation(*this);
@@ -2073,6 +2088,10 @@ static void pybind11_init__lmflow(py::module_ &m) {
            "invoking it and closes its outputs, ending the graph.")
       .def("source_yield", &Context::source_yield, py::arg("delay_seconds") = 0.0,
            "Source kernel (0 inputs): release the worker and retry after the delay.")
+      .def("continue_streaming", &Context::continue_streaming,
+           "Request cooperative streaming continuation: flush staged outputs now and invoke process() again on the same input slot (requires non-source node with max_in_flight == 1).")
+      .def("continuation_step", &Context::continuation_step,
+           "Return the 0-based continuation step counter for the active input.")
       .def("counter_add", &Context::counter_add, py::arg("name"), py::arg("delta") = 1,
            "Add to a self-reported counter (for diagnostics).");
 
@@ -2113,6 +2132,8 @@ static void pybind11_init__lmflow(py::module_ &m) {
       .def("add_input", &KernelRunner::add_input, py::arg("port"), py::arg("value"),
            py::arg("ts") = std::nullopt)
       .def("process", &KernelRunner::process, py::arg("timestamp"))
+      .def("wants_continue", &KernelRunner::wants_continue)
+      .def("continue_process", &KernelRunner::continue_process)
       .def("try_next", &KernelRunner::try_next, py::arg("port") = 0)
       .def("end_run", &KernelRunner::end_run, py::arg("kind") = static_cast<uint32_t>(LMFLOW_TERMINATION_KIND_NORMAL),
              py::arg("error") = nullptr)

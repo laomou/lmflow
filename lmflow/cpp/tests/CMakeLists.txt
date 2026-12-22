@@ -74,6 +74,12 @@ target_link_libraries(host_raii_test PRIVATE lmflow::kernels)
 add_dependencies(host_raii_test flow_engine)
 add_test(NAME host_raii_test COMMAND host_raii_test)
 
+add_executable(scheduler_test scheduler_test.cc)
+target_include_directories(scheduler_test PRIVATE "${LMFLOW_SRC}/include")
+target_link_libraries(scheduler_test PRIVATE lmflow::kernels)
+add_dependencies(scheduler_test flow_engine)
+add_test(NAME scheduler_test COMMAND scheduler_test)
+
 add_executable(packet_transfer_test packet_transfer_test.cc)
 target_include_directories(packet_transfer_test PRIVATE "${LMFLOW_SRC}/include")
 target_link_libraries(packet_transfer_test PRIVATE lmflow::kernels)

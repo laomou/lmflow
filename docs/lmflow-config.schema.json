@@ -170,6 +170,7 @@
           "enum": ["sync", "immediate", "fixed_size", "sync_set", "batch"]
         },
         "capacity": { "type": "integer", "minimum": 0 },
+        "max_wait_ms": { "type": "integer", "minimum": 0 },
         "sets": {
           "type": "array",
           "items": {
@@ -199,6 +200,30 @@
             "required": ["sets"],
             "properties": { "sets": { "minItems": 1 } }
           }
+        },
+        {
+          "if": {
+            "properties": { "max_wait_ms": { "minimum": 1 } },
+            "required": ["max_wait_ms"]
+          },
+          "then": {
+            "required": ["type"],
+            "properties": { "type": { "const": "batch" } }
+          }
+        }
+      ]
+    },
+    "stickyInput": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["port"],
+          "properties": {
+            "port": { "type": "string", "minLength": 1 },
+            "require_initial": { "type": "boolean" }
+          }
         }
       ]
     },
@@ -226,6 +251,7 @@
           "properties": {
             "type": { "const": "sync" },
             "capacity": { "const": 0 },
+            "max_wait_ms": { "const": 0 },
             "sets": { "maxItems": 0 }
           }
         }
@@ -257,6 +283,7 @@
         "input_policy": { "$ref": "#/$defs/blockInputPolicy" },
         "input_queues": { "$ref": "#/$defs/blockInputQueues" },
         "back_edges": { "type": "array", "maxItems": 0 },
+        "sticky_inputs": { "type": "array", "maxItems": 0 },
         "on_error": { "const": "" },
         "rate": { "const": 0 },
         "mode": { "const": "first" },
@@ -280,6 +307,7 @@
         "input_policy": { "$ref": "#/$defs/inputPolicy" },
         "input_queues": { "$ref": "#/$defs/inputQueues" },
         "back_edges": { "type": "array", "items": { "type": "string" } },
+        "sticky_inputs": { "type": "array", "items": { "$ref": "#/$defs/stickyInput" } },
         "on_error": { "enum": ["", "abort", "skip"] },
         "rate": { "type": "number", "minimum": 0 },
         "mode": { "enum": ["first", "all"] },

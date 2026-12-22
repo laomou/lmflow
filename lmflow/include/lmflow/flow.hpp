@@ -765,6 +765,16 @@ class KernelRunner {
     ensure_handle();
     return Status(lmflow_kernel_runner_process(handle_, timestamp));
   }
+  /// 上一次 process / continue_process 是否请求了协作式流式续跑。
+  bool wants_continue() {
+    ensure_handle();
+    return lmflow_kernel_runner_wants_continue(handle_);
+  }
+  /// 执行协作式流式续跑的下一步;若未请求续跑返回 State。
+  Status continue_process() {
+    ensure_handle();
+    return Status(lmflow_kernel_runner_continue_process(handle_));
+  }
   /// 按 initialize/begin_run/process/end_run 的顺序读取输出;输出可跨 run 保留,
   /// Shutdown 暂存的输出被丢弃。暂无输出返回 nullopt。
   std::optional<Packet> try_next(size_t port = 0) {
@@ -923,6 +933,10 @@ class Context {
   void SourceDone() const { lmflow_ctx_source_done(c_); }
   /// 源算子协作式让出 worker，并在 delay_ms 后再次触发。
   void SourceYield(uint64_t delay_ms) const { lmflow_ctx_source_yield(c_, delay_ms); }
+  /// 协作式流式续跑: 立即刷出本次暂存输出并在同输入槽继续下一次 Process(仅非源节点且 max_in_flight == 1)。
+  void ContinueStreaming() const { lmflow_ctx_request_continue(c_); }
+  /// 当前流式续跑步数(首次调用为 0,每次续跑 +1)。
+  uint64_t ContinuationStep() const { return lmflow_ctx_continuation_step(c_); }
 
   /* 按 tag 定位端口,避免依赖 YAML 书写顺序 */
   size_t InputId(const char* tag, size_t index = 0) const { return lmflow_ctx_input_id(c_, tag, index); }

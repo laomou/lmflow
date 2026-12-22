@@ -69,6 +69,7 @@ impl Kernel for RunningGain {
   `take_input(i)`, `take_input_at(i, k)`, `input_timestamp()`,
   `input_is_done(i)`, `emit(o, pkt)`, `forward(i, o)`, `forward_at(i, k, o)`,
   `set_next_bound(o, ts)`, `source_done()`, `source_yield(delay)`,
+  `continue_streaming()`, `continuation_step()`,
   `option_i64/f64/bool/str`, `has_option`, `side_packet`, `has_side_packet`,
   `counter_add`, `log_enabled` + `log`, `fail(msg)`.
 - **Concurrency:** Rust `Kernel` callbacks take `&mut self`; the engine

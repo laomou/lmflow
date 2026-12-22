@@ -68,6 +68,7 @@ impl GraphInner {
         // 每节点每输入口是否为 back-edge(按口名匹配 config.back_edges)。反馈寄存器口不参与
         // 拓扑成环判定 / 就绪 / 终止 / 对齐。
         let back_edge_mask = plan.back_edge_mask.clone();
+        let sticky_input_mask = plan.sticky_input_mask.clone();
 
         // ---- 按计划创建执行器 ----
         //
@@ -194,11 +195,18 @@ impl GraphInner {
                 .into_iter()
                 .zip(ins.names().iter())
                 .zip(back_edge_mask[idx].iter().copied())
-                .map(|((edge, port_name), is_back_edge)| {
+                .zip(sticky_input_mask[idx].iter().copied())
+                .map(|(((edge, port_name), is_back_edge), sticky_flag)| {
+                    let (is_sticky, sticky_require_initial) = match sticky_flag {
+                        Some(require_initial) => (true, require_initial),
+                        None => (false, false),
+                    };
                     InputPort::new(
                         edge,
                         n.input_queues.effective_capacity(port_name),
                         is_back_edge,
+                        is_sticky,
+                        sticky_require_initial,
                     )
                 })
                 .collect();
@@ -215,7 +223,12 @@ impl GraphInner {
                 outputs: output_edges,
                 in_ports: ins.clone(),
                 executor,
-                policy: InputPolicy::from_config(&n.input_policy, &ins, &n.back_edges)?,
+                policy: InputPolicy::from_config(
+                    &n.input_policy,
+                    &ins,
+                    &n.back_edges,
+                    &n.sticky_inputs,
+                )?,
                 input_types: contract.input_types.clone(),
                 output_types: contract.output_types.clone(),
                 kernel,
@@ -227,6 +240,7 @@ impl GraphInner {
                 input_ports,
                 on_error: OnError::from_config(&n.on_error),
                 source: SourcePacer::new(min_period),
+                batch_wake_gen: AtomicU64::new(0),
             });
             // 记录该算子声明的必需 side packet,start 时校验
             for name in &contract.required_side_packets {

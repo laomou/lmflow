@@ -137,6 +137,18 @@ pub unsafe extern "C" fn lmflow_ctx_source_yield(c: *const LMFlowContext, delay_
     });
 }
 #[no_mangle]
+pub unsafe extern "C" fn lmflow_ctx_request_continue(c: *const LMFlowContext) {
+    guard_val((), || {
+        if let Some(x) = ctx_mut(c as *mut LMFlowContext) {
+            x.continue_streaming = true;
+        }
+    });
+}
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_ctx_continuation_step(c: *const LMFlowContext) -> u64 {
+    guard_val(0, || ctx_ref(c).map_or(0, |x| x.continuation_step))
+}
+#[no_mangle]
 pub unsafe extern "C" fn lmflow_ctx_termination_kind(c: *const LMFlowContext) -> i32 {
     guard_val(0, || ctx_ref(c).map_or(0, |x| x.termination_kind))
 }

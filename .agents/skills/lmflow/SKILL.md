@@ -130,11 +130,16 @@ failure codes vs string warning codes), `${key}` task-parameter rules,
   `DelegatingExecutor` nodes require serial execution (`max_in_flight: 1`).
 - `back_edges` turns a cyclic input into a capacity-1 latest-value register
   excluded from triggering, alignment, and termination; the node still needs at
-  least one forward input.
+  least one driving input.
+- `sticky_inputs` marks an acyclic input (string name or `{ port, require_initial }`)
+  as a non-consuming capacity-1 latest-value cache for multi-rate fusion
+  (orthogonal to `input_policy`; does not break cycles or affect termination).
+- `input_policy: { type: batch, capacity: N, max_wait_ms: M }` flushes partial
+  batches after `M` ms (requires `ThreadPoolExecutor`, rejected on `DelegatingExecutor`).
 
 Read [references/graph.md](references/graph.md) when editing topology,
 `type: route`, `block`, executors, `input_policy`, `input_queues`,
-`include`/`subgraphs`, or `back_edges`.
+`include`/`subgraphs`, `back_edges`, or `sticky_inputs`.
 
 ## Common failure modes
 
@@ -152,8 +157,9 @@ Read [references/graph.md](references/graph.md) when editing topology,
   keep at least one forward input on that node.
 - **Executor / policy / block / route preflight rejection:** check `rate`
   (source-only, `max_in_flight <= 1`), `DelegatingExecutor` (no threads, no
-  source nodes, `max_in_flight <= 1`), `input_queues` (mutually exclusive with
-  `fixed_size` and `back_edges`), and `stats` vs legacy `stats_timing`.
+  source nodes, `max_in_flight <= 1`, no `batch.max_wait_ms > 0`), `input_queues`
+  (mutually exclusive with `fixed_size`, `back_edges`, and `sticky_inputs`),
+  and `stats` vs legacy `stats_timing`.
 - **Parameter error:** pass every `${key}` as `key=value` after `--`, omit
   unused keys, and place placeholders only in scalar values (never mapping keys).
 - **Unexpected file path:** only `FileSource`/`FileSink` resolve relative paths

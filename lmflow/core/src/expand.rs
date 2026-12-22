@@ -339,6 +339,9 @@ fn remap_input_named_fields(
         .into_iter()
         .map(|(name, limits)| (remap_name(&name, prefix, rename), limits))
         .collect();
+    for sticky in &mut node.sticky_inputs {
+        sticky.port = remap_name(&sticky.port, prefix, rename);
+    }
 }
 
 /// Reject node-level controls that only have meaning on an individual kernel node.
@@ -357,6 +360,7 @@ fn reject_instance_node_fields(node: &NodeConfig, node_path: &str) -> Result<()>
     }
     if node.input_policy.r#type != "sync"
         || node.input_policy.capacity != 0
+        || node.input_policy.max_wait_ms != 0
         || !node.input_policy.sets.is_empty()
     {
         fields.push("input_policy");
@@ -366,6 +370,9 @@ fn reject_instance_node_fields(node: &NodeConfig, node_path: &str) -> Result<()>
     }
     if !node.back_edges.is_empty() {
         fields.push("back_edges");
+    }
+    if !node.sticky_inputs.is_empty() {
+        fields.push("sticky_inputs");
     }
     if !node.on_error.is_empty() {
         fields.push("on_error");
