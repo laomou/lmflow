@@ -4,7 +4,7 @@ Self-contained Android Studio / Gradle project demonstrating **zero-copy real-ti
 
 ## Highlights
 
-- **Prebuilt SDK consumption (out-of-tree)**: Gradle automatically downloads and verifies `lmflow-v0.5.1-android-arm64.tar.gz` from GitHub Releases (or consumes a local SDK via `-PlmflowSdkDir=/path/to/sdk` / `LMFLOW_SDK_DIR`) and links `lmflow::kernels` via standard `find_package(lmflow REQUIRED CONFIG)`.
+- **Prebuilt SDK consumption (out-of-tree)**: Gradle automatically downloads and verifies `lmflow-v0.7.0-android-arm64.tar.gz` from GitHub Releases (or consumes a local SDK via `-PlmflowSdkDir=/path/to/sdk` / `LMFLOW_SDK_DIR`) and links `lmflow::kernels` via standard `find_package(lmflow REQUIRED CONFIG)`.
 - **Zero-copy CameraX `ImageProxy` → `LMFlowBuffer`**: `ImageAnalysis` delivers `RGBA_8888` direct `ByteBuffer` planes straight to JNI. Native code wraps the buffer pointer + `rowStride`/`pixelStride` in a read-only `LMFlowBuffer` via `lmflow_packet_adopt_buffer()` — zero Java `byte[]` copies. When the last packet reference drops (after processing, under backpressure, or on pause), `ReleaseImageProxyLease()` closes the `ImageProxy` from any worker thread using a `pthread_key_t` auto-detach JVM hook.
 - **Bundled SDK kernel + custom C++17 kernel**: Chains `ResizeKernel` from `liblmflow_kernels.a` (handling padded CameraX `rowStride` natively) into `CameraVisionKernel` (Sobel edge detector + frame-to-frame motion + hotspot ROI + pooled `320x240` RGBA overlay via `Packet::NewBufferUninitialized()` backed by `buffer_pool_max_bytes: 8388608`).
 - **Multi-layer bounded backpressure (preview never stalls)**:
@@ -53,7 +53,7 @@ camerax_vision/
 ├── build.gradle.kts / settings.gradle.kts / gradle.properties
 ├── gradle/wrapper/gradle-wrapper.properties
 └── app/
-    ├── build.gradle.kts                  # Auto-downloads v0.5.1 android-arm64 SDK + wires CMake
+    ├── build.gradle.kts                  # Auto-downloads v0.7.0 android-arm64 SDK + wires CMake
     └── src/main/
         ├── AndroidManifest.xml
         ├── assets/vision_pipeline.yaml   # Graph config (backpressure + buffer pool + stats: full)
@@ -76,7 +76,7 @@ camerax_vision/
 ### Option 1 — Android Studio (Recommended)
 
 1. Open `lmflow/examples/android/camerax_vision` directly in Android Studio (AGP 8.7+, JDK 17+, Android SDK 35, Android NDK r26+ / r27+, CMake 3.22.1+).
-2. Sync Gradle: task `:app:downloadLmflowSdk` automatically downloads `lmflow-v0.5.1-android-arm64.tar.gz` (8.8 MiB), verifies its SHA-256, and extracts it to `app/.lmflow-sdk/`.
+2. Sync Gradle: task `:app:downloadLmflowSdk` automatically downloads `lmflow-v0.7.0-android-arm64.tar.gz`, verifies its SHA-256, and extracts it to `app/.lmflow-sdk/`.
 3. Connect an `arm64-v8a` Android device (API 24+) or ARM64 emulator and click **Run**.
 4. Inspect live engine + kernel logs in `logcat`:
    ```bash
@@ -88,11 +88,11 @@ camerax_vision/
 ```bash
 cd lmflow/examples/android/camerax_vision
 
-# Default: auto-download v0.5.1 android-arm64 SDK
+# Default: auto-download v0.7.0 android-arm64 SDK
 gradle :app:assembleDebug
 
 # Or point to an already-unpacked SDK (offline / locally built):
-gradle :app:assembleDebug -PlmflowSdkDir=/path/to/lmflow-v0.5.1-android-arm64
+gradle :app:assembleDebug -PlmflowSdkDir=/path/to/lmflow-v0.7.0-android-arm64
 ```
 
 Install on a connected device:
@@ -103,11 +103,11 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ### Option 3 — Standalone NDK Cross-Compile & Device Native Benchmark (No Gradle Required)
 
-You can cross-compile both `liblmflow_camerax_jni.so` and the standalone `lmflow_camerax_bench` test/benchmark executable directly with CMake + Android NDK against `lmflow-v0.5.1-android-arm64.tar.gz`:
+You can cross-compile both `liblmflow_camerax_jni.so` and the standalone `lmflow_camerax_bench` test/benchmark executable directly with CMake + Android NDK against `lmflow-v0.7.0-android-arm64.tar.gz`:
 
 ```bash
 # 1. Unpack the prebuilt Android SDK
-tar -xzf lmflow-v0.5.1-android-arm64.tar.gz -C /tmp
+tar -xzf lmflow-v0.7.0-android-arm64.tar.gz -C /tmp
 
 # 2. Cross-compile JNI library + arm64 native benchmark
 cmake -S app/src/main/cpp -B /tmp/lmflow-camerax-arm64 \
@@ -116,7 +116,7 @@ cmake -S app/src/main/cpp -B /tmp/lmflow-camerax-arm64 \
   -DANDROID_PLATFORM=android-24 \
   -DANDROID_STL=c++_static \
   -DCMAKE_BUILD_TYPE=Release \
-  -DLMFLOW_SDK_DIR=/tmp/lmflow-v0.5.1-android-arm64 \
+  -DLMFLOW_SDK_DIR=/tmp/lmflow-v0.7.0-android-arm64 \
   -DLMFLOW_BUILD_NATIVE_BENCH=ON
 cmake --build /tmp/lmflow-camerax-arm64 --parallel
 

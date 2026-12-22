@@ -6,7 +6,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val lmflowSdkVersion: String = providers.gradleProperty("lmflowSdkVersion").orElse("0.5.1").get()
+val lmflowSdkVersion: String = providers.gradleProperty("lmflowSdkVersion").orElse("0.7.0").get()
 val lmflowSdkSha256: String = providers.gradleProperty("lmflowSdkSha256").orElse("").get()
 val externalSdkOverride: String? =
     providers.gradleProperty("lmflowSdkDir").orNull
@@ -74,13 +74,16 @@ val downloadLmflowSdk by tasks.registering {
 android {
     namespace = "dev.lmflow.camerax"
     compileSdk = 35
+    providers.gradleProperty("lmflowNdkVersion").orNull?.takeIf { it.isNotBlank() }?.let {
+        ndkVersion = it
+    }
 
     defaultConfig {
         applicationId = "dev.lmflow.camerax"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.5.1"
+        versionCode = 2
+        versionName = "0.7.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
