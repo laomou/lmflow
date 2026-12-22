@@ -1643,7 +1643,12 @@ LMFLOW_KERNEL_PATH=./build lmflow run pipeline.yaml --json --trace trace.json --
 
 ## Mobile embedding
 
-Link the **static** library. Working integrations:
+First-class packaged SDKs:
+
+- **Android Prefab AAR + Kotlin SDK** ([`lmflow/android`](https://github.com/lmflow-ai/lmflow/tree/main/lmflow/android)) — 1-line Gradle dependency (`io.github.lmflow-ai:lmflow-android`) exposing `dev.lmflow.*` Kotlin bindings plus STL-agnostic (`stl: "none"`) Prefab C/C++ target `lmflow-android::lmflow` (16 KB page-aligned for Android 15+).
+- **Apple `CLmFlow.xcframework` + SwiftPM** ([`lmflow/apple`](https://github.com/lmflow-ai/lmflow/tree/main/lmflow/apple)) — single XCFramework covering `ios-arm64`, `ios-arm64-simulator`, and `macos-arm64` with `import LmFlow` Swift wrapper and C/C++ headers (`<CLmFlow/flow.h>`, `<CLmFlow/flow.hpp>`).
+
+Static-link examples:
 
 - [Android CameraX Real-Time Vision (JNI + Prebuilt SDK)](https://github.com/lmflow-ai/lmflow/tree/main/lmflow/examples/android/camerax_vision)
 - [Android Minimal Hello World (JNI)](https://github.com/lmflow-ai/lmflow/tree/main/lmflow/examples/android/hello_world)

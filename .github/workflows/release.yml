@@ -105,11 +105,17 @@ jobs:
               -DANDROID_PLATFORM=android-21
             )
           fi
+          if [ "${{ matrix.name }}" = "macos-arm64" ]; then
+            export MACOSX_DEPLOYMENT_TARGET=13.0
+            ARGS+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0)
+          fi
           if [ "${{ matrix.ios }}" = "true" ]; then
+            export IPHONEOS_DEPLOYMENT_TARGET=15.0
             ARGS+=(
               -DCMAKE_SYSTEM_NAME=iOS
               -DCMAKE_OSX_SYSROOT=iphoneos
               -DCMAKE_OSX_ARCHITECTURES=arm64
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
             )
           fi
           cmake "${ARGS[@]}"
@@ -177,10 +183,90 @@ jobs:
           name: sdk-${{ matrix.name }}
           path: "*.tar.gz"
 
-  # 打 tag 时:把原生 SDK 与 Python wheel 挂到 GitHub Release。
+  # Android Prefab AAR + Maven 仓库包（复用 native job 产出的 android-arm64 静态 SDK）
+  android-aar:
+    name: mobile android-prefab-aar
+    needs: [native]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdk-android-arm64
+          path: /tmp/android-sdk-tar
+      - name: 构建并校验 Android Prefab AAR
+        run: |
+          tar xzf /tmp/android-sdk-tar/*.tar.gz -C /tmp/android-sdk-tar
+          SDK_DIR="$(find /tmp/android-sdk-tar -maxdepth 1 -mindepth 1 -type d | head -n1)"
+          VER="${{ github.ref_name }}"
+          VER="${VER//\//-}"
+          ./scripts/build_android_aar.sh \
+            --version "${VER#v}" \
+            --sdk-dir "$SDK_DIR" \
+            --out-dir dist/android
+          NDK_VER="$(basename "$ANDROID_NDK_LATEST_HOME")"
+          REPO_ROOT="$PWD"
+          (cd lmflow/android/smoke-app && ../gradlew :app:assembleDebug \
+            -PlmflowVersion="${VER#v}" \
+            -PlmflowMavenRepo="$REPO_ROOT/dist/android/maven-repo" \
+            -PlmflowNdkVersion="$NDK_VER" \
+            -PsmokeStl=c++_shared \
+            --no-daemon)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mobile-android
+          path: |
+            dist/android/*.aar
+            dist/android/*-maven.zip
+
+  # Apple XCFramework (ios-arm64 + ios-arm64-simulator + macos-arm64) + SwiftPM 包
+  apple-xcframework:
+    name: mobile apple-xcframework
+    needs: [native]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: aarch64-apple-ios-sim }
+      - uses: ./.github/actions/rust-cache
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdk-ios-arm64
+          path: /tmp/ios-sdk-tar
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdk-macos-arm64
+          path: /tmp/macos-sdk-tar
+      - name: 构建并验证 Apple XCFramework + SwiftPM
+        run: |
+          tar xzf /tmp/ios-sdk-tar/*.tar.gz -C /tmp/ios-sdk-tar
+          tar xzf /tmp/macos-sdk-tar/*.tar.gz -C /tmp/macos-sdk-tar
+          IOS_SDK="$(find /tmp/ios-sdk-tar -maxdepth 1 -mindepth 1 -type d | head -n1)"
+          MACOS_SDK="$(find /tmp/macos-sdk-tar -maxdepth 1 -mindepth 1 -type d | head -n1)"
+          VER="${{ github.ref_name }}"
+          VER="${VER//\//-}"
+          ./scripts/build_apple_xcframework.sh \
+            --version "$VER" \
+            --ios-sdk-dir "$IOS_SDK" \
+            --macos-sdk-dir "$MACOS_SDK" \
+            --out-dir dist/apple \
+            --install-package-xcframework
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mobile-apple
+          path: |
+            dist/apple/CLmFlow-*.xcframework.zip
+            dist/apple/CLmFlow-*.xcframework.zip.sha256
+            dist/apple/lmflow-*-apple-swiftpm.zip
+
+  # 打 tag 时:把原生 SDK、移动端 SDK (AAR / XCFramework) 与 Python wheel 挂到 GitHub Release。
   github-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [native, wheels]
+    needs: [native, wheels, android-aar, apple-xcframework]
     runs-on: ubuntu-latest
     permissions:
       contents: write        # 创建/更新 Release 并上传资产
@@ -195,10 +281,15 @@ jobs:
           path: assets
           pattern: wheels-*
           merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+          pattern: mobile-*
+          merge-multiple: true
       - name: 生成 SHA-256 校验清单
         working-directory: assets
         run: |
-          LC_ALL=C sha256sum *.tar.gz *.whl > SHA256SUMS.txt
+          LC_ALL=C sha256sum *.tar.gz *.whl *.aar *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3.0.2
         with:
