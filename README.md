@@ -20,7 +20,7 @@ flowchart TB
   K2["C++ Kernels\n(flow.hpp · 26 built-ins)"]
   K3["Python Kernels\n(@lmflow.kernel)"]
   K4["Out-of-Tree Plugins\n(ONNX · FFmpeg · Custom)"]
-  H -- "Core ABI v6 (lmflow/flow.h — frozen for 0.5.x)" --> E
+  H -- "Core ABI v6 (lmflow/flow.h — frozen for 0.5.x–0.7.x)" --> E
   E -- "Plugin ABI v3 (lmflow/plugin.h)" --> K1 & K2 & K3 & K4
 ```
 
@@ -219,7 +219,7 @@ cd ../.. && cmake -B build && cmake --build build && ctest --test-dir build
 
 ### 4. C++ Kernel & Out-of-Tree Plugin (Prebuilt SDK + CMake)
 
-Consume any released `lmflow-v0.5.1-<platform>.tar.gz` archive with standard CMake:
+Consume any released `lmflow-v0.7.0-<platform>.tar.gz` archive with standard CMake:
 
 ```cmake
 find_package(lmflow REQUIRED)
@@ -282,7 +282,7 @@ lmflow --help | --version
 Each tagged [GitHub Release](https://github.com/laomou/lmflow/releases) ships per-platform archives (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `ios-arm64`, `android-arm64`, plus `linux-x86_64-ffmpeg` and `macos-arm64-ffmpeg` desktop variants):
 
 ```text
-lmflow-v0.5.1-linux-x86_64/
+lmflow-v0.7.0-linux-x86_64/
 ├── bin/lmflow          executable CLI (desktop archives)
 ├── bin/kernels/        liblmflow_cpp_plugin + optional FFmpeg media plugins
 ├── FFMPEG-ABI.txt      exact native FFmpeg runtime ABI majors (FFmpeg variants)

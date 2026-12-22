@@ -10,12 +10,34 @@ to each GitHub Release.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-22
+
+Feature and production-readiness release built directly on **Core ABI v6** (`LMFLOW_ABI_VERSION == 6`) and **Plugin ABI v3** (`LMFLOW_KERNEL_PLUGIN_ABI_VERSION == 3`) with **zero ABI breaking changes** relative to `v0.5.0`/`v0.5.1`. Both ABIs remain frozen (additive-only) across the `0.7.x` line; plugins compiled against `v0.5.x` headers load unmodified into `v0.7.x` CLI, Python, and SDK hosts. Note: `0.6.0` was intentionally skipped so the next release reflects the combined plugin ecosystem, operational hardening, and cross-platform milestones.
+
 ### Added
 
-- **Prometheus exporter for live graph statistics.** Python hosts can expose graph run state and per-node/per-input-queue packet, error, queue-depth, latency, and backpressure metrics at `/metrics` using read-only snapshots, with no scheduler hot-path changes (#553).
-- **OpenCL adapter image & tensor compute kernels.** Added GPU-resident `OclColorConvert`, `OclGaussianBlur`, and `OclToTensor` kernels to `lmflow::opencl_kernels` with `KernelRunner` CPU-parity tests, fixed `DispatchSpec::dtype` sentinel handling so `LMFLOW_DTYPE_U8` (0) outputs are respected instead of inheriting input dtype, and expanded the PoCL OpenCL CI job to execute the full adapter test suite (#555).
-- **Windows FFmpeg runtime plugins & MSVC CI verification.** Added a Win32 `LoadLibraryExW`/`GetProcAddress` runtime loader in `ffmpeg_runtime.cc` (`LMFLOW_FFMPEG_LIBRARY_DIR` → `PATH` → `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`), cross-platform `LMFLOW_FFMPEG_ROOT` CMake discovery, optional Windows Python FFmpeg plugins (`lmflow_ffmpeg_{audio,video}_plugin.dll`) with zero link-time FFmpeg dependencies, and end-to-end MSVC CLI + Python CI verification for both FFmpeg-present and FFmpeg-absent environments (#554).
-- **RTSP live stream source plugin (`plugins/lmflow-rtsp/`).** Added a zero-external-dependency Plugin ABI v3 `RtspSource` kernel supporting RFC 2326 RTSP 1.0 (TCP interleaved & UDP unicast, Basic & MD5 Digest auth), RFC 6184 H.264 Annex-B depacketization, wraparound-safe strictly monotonic timestamps across reconnects, cooperative `SourceYield` cancellation, and a bounded latest-frame YAML pipeline (#552).
+- **In-repo Plugin ABI v3 plugins (`plugins/`).** Added three self-contained C++17 plugins built and CTest-verified against the installed SDK on Linux and macOS:
+  - `plugins/lmflow-jsonl/` — `JsonlSource` and `JsonlSink` streaming JSON Lines kernels with strict monotonic timestamps, RFC 3629 UTF-8 validation, and JSON output safety (#548, #569).
+  - `plugins/lmflow-image/` — `ImageLetterbox` and `ImageToTensor` preprocessing kernels with metadata forwarding, BGR/RGB channel selection, and strict `mean`/`std` validation (#549, #570).
+  - `plugins/lmflow-rtsp/` — zero-external-dependency `RtspSource` kernel implementing RFC 2326 RTSP 1.0 (TCP interleaved & UDP unicast, Basic & MD5 Digest auth), RFC 6184 H.264 Annex-B depacketization, wraparound-safe strictly monotonic timestamps across reconnects, cooperative `SourceYield` cancellation, and a bounded latest-frame YAML pipeline (#552, #573).
+- **Prometheus exporter for live graph statistics.** Added `lmflow.metrics` (`PrometheusMetricsExporter`, `PrometheusMetricsServer`) and read-only Python stats snapshots (`Graph.node_count`, `Graph.node_input_port_count`, `Graph.node_stats`, `Graph.input_queue_stats`, `NodeStats`, `InputQueueStats`) to expose `/metrics` without touching scheduler hot paths (#553, #568).
+- **OpenCL adapter image & tensor compute kernels.** Added GPU-resident `OclColorConvert`, `OclGaussianBlur`, and `OclToTensor` kernels to `lmflow::opencl_kernels` with `KernelRunner` CPU-parity tests and expanded the PoCL OpenCL CI job to execute the full adapter test suite (#555, #571).
+- **Windows FFmpeg 7.x runtime plugins & MSVC CI verification.** Added a Win32 `LoadLibraryExW`/`GetProcAddress` runtime loader in `ffmpeg_runtime.cc` (`LMFLOW_FFMPEG_LIBRARY_DIR` → `PATH` → `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`), cross-platform `LMFLOW_FFMPEG_ROOT` CMake discovery, optional Windows Python FFmpeg plugins (`lmflow_ffmpeg_{audio,video}_plugin.dll`) with zero link-time FFmpeg dependencies, and end-to-end MSVC CLI + Python CI verification for both FFmpeg-present and FFmpeg-absent environments (#554, #572).
+- **Android CameraX real-time zero-copy vision demo.** Added a self-contained Android Studio project (`lmflow/examples/android/camerax_vision/`) bridging CameraX `ImageProxy` planes into `LMFlowBuffer` over JNI without intermediate copies, plus NDK API 24 JNI cross-compile CI checks (#556, #567).
+- **Single-host deployment reference & host health/readiness contract.** Added `deploy/single-host/` (hardened `ubuntu:24.04` Dockerfile, `systemd/lmflow.service` unit with `SIGINT` graceful stop and `RestartPreventExitStatus=2 130`, `scripts/validate.sh`, and smoke/restart/read-only examples) and documented the explicit split between static preflight (`lmflow check-config --json`) and embedded host runtime health (`Graph::state()`, `RunTermination`, `CleanupReport`) (#558, #559, #565).
+- **Plugin trust boundary & provenance policy.** Documented Official / Community / Experimental provenance tiers, directory trust rules, and revocation procedures in `docs/kernel-plugins.md` (#557).
+- **Release SHA-256 checksum manifest.** `.github/workflows/release.yml` now generates and uploads `SHA256SUMS.txt` alongside all native SDK tarballs and Python wheels (#566).
+- **Zero-dependency documentation portal & README refresh.** Rebuilt the GitHub Pages site (`docs/web/`) with zero external build dependencies and refreshed `README.md`, `README.zh-CN.md`, and `docs/support-tiers.md` (#543, #561).
+
+### Fixed
+
+- **OpenCL `DispatchSpec::dtype` U8 sentinel handling.** Changed `DispatchSpec::dtype` default from `0` (which collided with `LMFLOW_DTYPE_U8 == 0`) to `-1` so explicit cast-to-U8 outputs are honored instead of silently inheriting the input dtype (#571).
+- **Support-tier release artifact documentation.** Aligned `docs/support-tiers.md` with the actual release workflow matrix (Linux x86_64 wheels `cp38–cp312`, macOS arm64 wheels `cp39–cp312`, Linux aarch64 native SDK only) (#566).
+
+### Distribution Artifacts & Known Limitations
+
+- **Published artifacts:** `lmflow 0.7.0` on crates.io; `pylmflow 0.7.0` wheels on PyPI for Linux `manylinux_2_28_x86_64` (`cp38–cp312`) and macOS `arm64` (`cp39–cp312`, zero bundled FFmpeg binaries); 7 native SDK tarballs on GitHub Releases (`linux-x86_64`, `linux-x86_64-ffmpeg`, `linux-aarch64`, `macos-arm64`, `macos-arm64-ffmpeg`, `android-arm64`, `ios-arm64`) plus `SHA256SUMS.txt`.
+- **Known boundaries:** No Linux `aarch64` or Windows prebuilt PyPI wheels/SDK tarballs yet (Windows x64 MSVC builds and FFmpeg runtime plugins are CI-verified from source). Android/iOS CI coverage is compile/link-only; physical GPU, camera, and mobile hardware qualification remains tracked in #534. The `lmflow` CLI does not serve a live HTTP health endpoint — use an embedded Rust/C++/Python host (such as `lmflow.metrics.PrometheusMetricsServer`) for HTTP liveness/readiness.
 
 ## [0.5.1] — 2026-12-21
 
@@ -843,6 +865,8 @@ cross-compilation to Android / iOS / HarmonyOS.
 Note: the `v0.1.0` git tag and its GitHub Release were removed after publication; the
 crates.io and PyPI artifacts remain available.
 
+[Unreleased]: https://github.com/laomou/lmflow/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/laomou/lmflow/releases/tag/v0.7.0
 [0.5.1]: https://github.com/laomou/lmflow/releases/tag/v0.5.1
 [0.5.0]: https://github.com/laomou/lmflow/releases/tag/v0.5.0
 [0.4.2]: https://github.com/laomou/lmflow/releases/tag/v0.4.2
