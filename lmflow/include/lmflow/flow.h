@@ -449,6 +449,29 @@ typedef struct {
   size_t align;
 } LMFlowTypeRegistration;
 
+/* Additive Core ABI v6 optional kernel hooks (v0.8.x).
+ * LMFlowKernelVTable stays fixed at 8 function pointers (64 bytes on 64-bit).
+ * Kernels that support zero-downtime live option updates attach this descriptor via
+ * lmflow_register_kernel_hooks() or LMFlowKernelPluginApi::register_kernel_hooks().
+ *
+ * on_options_updated runs on an engine worker thread with NO internal locks held,
+ * strictly serialized against Process/BeginRun/EndRun on the same kernel instance
+ * (even when max_in_flight > 1). Inside on_options_updated, ctx exposes the candidate
+ * options and version; emit()/forward()/set_next_ts_bound() are disallowed. Returning
+ * non-OK rolls back that update without dropping in-flight packets or failing the graph. */
+typedef LMFlowStatus (*LMFlowOnOptionsUpdatedFn)(void* self, LMFlowContext* ctx);
+
+typedef struct {
+  /* Must be >= sizeof(LMFlowKernelHooks) (or at least offsetof(on_options_updated) + ptr size). */
+  uint32_t struct_size;
+  LMFlowOnOptionsUpdatedFn on_options_updated;
+} LMFlowKernelHooks;
+
+typedef struct {
+  const char* name;
+  const LMFlowKernelHooks* hooks;
+} LMFlowKernelHooksRegistration;
+
 /* 生命周期契约:仅 process 必填。create 为 NULL 时表示无状态算子,self 为 NULL;create
  * 非 NULL 时必须返回非 NULL 实例指针,返回 NULL 表示构造失败,引擎会在任何生命周期回调前
  * 拒绝该实例且不调用 destroy。Initialize 每个 Graph/KernelRunner 实例一次;BeginRun/EndRun
@@ -476,6 +499,13 @@ LMFlowStatus lmflow_register_kernel_with_language(
 LMFlowStatus lmflow_register_plugin_batch(
     const LMFlowKernelRegistration* kernels, size_t kernel_count,
     const LMFlowTypeRegistration* types, size_t type_count);
+/* Attach optional additive hooks (e.g. on_options_updated) to an already-registered kernel. */
+LMFlowStatus lmflow_register_kernel_hooks(const char* name, const LMFlowKernelHooks* hooks);
+/* Atomic plugin batch registration including optional additive kernel hooks. */
+LMFlowStatus lmflow_register_plugin_batch_with_hooks(
+    const LMFlowKernelRegistration* kernels, size_t kernel_count,
+    const LMFlowTypeRegistration* types, size_t type_count,
+    const LMFlowKernelHooksRegistration* hooks, size_t hooks_count);
 
 /* ---------- Contract:在 get_contract 里声明端口类型约束 ----------
  * 端口的数量与名字来自 YAML,故此处可查询后再逐个声明。
@@ -667,8 +697,10 @@ size_t lmflow_ctx_option_f64_array(const LMFlowContext*, const char* key, double
 /* 字符串数组:out[i] 指向引擎持有的字符串,生命周期随 graph */
 size_t lmflow_ctx_option_str_array(const LMFlowContext*, const char* key, const char** out, size_t cap);
 
-/* 整个 options 子树的 JSON;无 options 时返回 "{}"。生命周期随 graph。 */
+/* 整个 options 子树的 JSON;无 options 时返回 "{}"。生命周期随当前回调。 */
 const char* lmflow_ctx_options_json(const LMFlowContext*);
+/* 当前生效的 options 版本号(初始配置为 0,每次成功提交 live update 单调递增 1)。 */
+uint64_t lmflow_ctx_options_version(const LMFlowContext*);
 
 /* ---------- 执行器与算子的归属 ----------
  * 图在 YAML 里定义**命名执行器**,节点按名字选择在哪个执行器上跑:
@@ -766,6 +798,28 @@ LMFlowStatus lmflow_graph_init_from_yaml(LMFlowGraph*, const char* yaml);
 /* 同上,从文件读取(读文件失败亦返回错误并置 lmflow_last_error)。 */
 LMFlowStatus lmflow_graph_init_from_yaml_file(LMFlowGraph*, const char* path);
 LMFlowStatus lmflow_graph_start(LMFlowGraph*);
+
+/* ---------- 零停机运行时参数热更新(Runtime Control Plane)----------
+ * 允许宿主在图运行期间(或启动前)动态修改节点 options 或 route 节点路由规则,无需重建图。
+ *   - LMFLOW_OPTIONS_MERGE_PATCH (0): RFC 7396 JSON Merge Patch(对象递归合并,null 删除键)
+ *   - LMFLOW_OPTIONS_REPLACE (1):     整棵 options 子树替换为给定 JSON 对象
+ *   - effective_ts == LMFLOW_TS_UNSET: 立即对下一次调度的调用生效
+ *   - effective_ts in [LMFLOW_TS_PRE_STREAM, LMFLOW_TS_POST_STREAM]: 定时生效,仅对
+ *     input_timestamp >= effective_ts 的调用生效(不得 <= 该节点已认领的最新时间戳)。
+ * 对 block 节点内部阶段可使用 "<block_name>/<stage_name>" 寻址。非阻塞,不持锁调算子回调。 */
+#define LMFLOW_OPTIONS_MERGE_PATCH 0u
+#define LMFLOW_OPTIONS_REPLACE 1u
+
+LMFlowStatus lmflow_graph_update_node_options(
+    LMFlowGraph*, const char* node, const char* options_json);
+LMFlowStatus lmflow_graph_update_node_options_ex(
+    LMFlowGraph*, const char* node, const char* options_json,
+    uint32_t mode, int64_t effective_ts, uint64_t* version_out);
+/* 读取节点当前已生效的 options JSON 与版本号(json_out 为线程局部借用字符串,有效至下一次
+ * 本线程返回字符串类 API 调用;version_out 可为 NULL)。 */
+LMFlowStatus lmflow_graph_node_options_json(
+    LMFlowGraph*, const char* node, const char** json_out, uint64_t* version_out);
+
 /* 复位已结束的图,使其可再次 start —— **保留已 Initialize 的算子实例**(省掉每会话
  * 重建图 + 重跑模型初始化),但每个新 run 都会重新 BeginRun。图须处于 Terminated
  * 且静止(通常先 lmflow_graph_wait_done),否则返回 LMFLOW_ERR_STATE。
@@ -875,6 +929,10 @@ LMFlowKernelRunner* lmflow_kernel_runner_new(
 void lmflow_kernel_runner_free(LMFlowKernelRunner*);
 LMFlowStatus lmflow_kernel_runner_set_options_json(
     LMFlowKernelRunner*, const char* options_json);
+/* 在 Initialize 前或运行期间热更新选项(Initialize 后同步触发 on_options_updated,失败则回滚)。 */
+LMFlowStatus lmflow_kernel_runner_update_options_json(
+    LMFlowKernelRunner*, const char* options_json, uint32_t mode, uint64_t* version_out);
+uint64_t lmflow_kernel_runner_options_version(LMFlowKernelRunner*);
 /* 调用即消费 packet 所有权，无论返回成功或错误（包括 runner 为 NULL 或 name 无效）。
  * 借用的 input / observer / side_packet 包不得直接传入;须先 lmflow_packet_clone 并移交克隆。
  * shutdown 后返回 LMFLOW_ERR_STATE。替换的旧 pkt 和被拒绝的 pkt 都在释放内部借用后销毁，

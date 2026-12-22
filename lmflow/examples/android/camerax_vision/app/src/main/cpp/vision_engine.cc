@@ -192,6 +192,56 @@ bool VisionEngine::Resume(std::string* error_out) {
   return true;
 }
 
+bool VisionEngine::UpdateNodeOptions(
+    const std::string& node_name,
+    const std::string& options_json,
+    uint32_t mode,
+    int64_t effective_ts,
+    uint64_t* version_out,
+    std::string* error_out) {
+  std::shared_lock<std::shared_mutex> lock(lifecycle_mu_);
+  if (!graph_ || state_ == State::kDestroyed) {
+    if (error_out) *error_out = "engine already destroyed";
+    return false;
+  }
+  const LMFlowStatus st = lmflow_graph_update_node_options_ex(
+      graph_, node_name.c_str(), options_json.c_str(), mode, effective_ts, version_out);
+  if (st != LMFLOW_OK) {
+    if (error_out) {
+      const char* err = lmflow_last_error();
+      *error_out = (err && err[0]) ? err : "lmflow_graph_update_node_options_ex failed";
+    }
+    return false;
+  }
+  return true;
+}
+
+bool VisionEngine::NodeOptionsJson(
+    const std::string& node_name,
+    std::string* json_out,
+    uint64_t* version_out,
+    std::string* error_out) const {
+  std::shared_lock<std::shared_mutex> lock(lifecycle_mu_);
+  if (!graph_ || state_ == State::kDestroyed) {
+    if (error_out) *error_out = "engine already destroyed";
+    return false;
+  }
+  const char* raw = nullptr;
+  const LMFlowStatus st = lmflow_graph_node_options_json(
+      graph_, node_name.c_str(), json_out ? &raw : nullptr, version_out);
+  if (st != LMFLOW_OK) {
+    if (error_out) {
+      const char* err = lmflow_last_error();
+      *error_out = (err && err[0]) ? err : "lmflow_graph_node_options_json failed";
+    }
+    return false;
+  }
+  if (json_out) {
+    json_out->assign(raw ? raw : "");
+  }
+  return true;
+}
+
 PolledFrame VisionEngine::PollLatest() {
   PolledFrame out;
   std::shared_lock<std::shared_mutex> lock(lifecycle_mu_);

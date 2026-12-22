@@ -121,8 +121,116 @@ class TestByteCollectorKernel : public lmflow::Kernel {
   }
 };
 
+// Downstream desktop analytics kernel with live confidence_threshold and ROI options.
+class RtspLiveAnalyticsKernel final : public lmflow::Kernel {
+ public:
+  static void GetContract(lmflow::Contract& c) {
+    c.InputSetBuiltin(0, LMFLOW_TYPE_BYTES);
+    c.OutputSetBuiltin(0, LMFLOW_TYPE_BYTES);
+  }
+
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
+    return LoadOptions(cc);
+  }
+
+  lmflow::Status OnOptionsUpdated(lmflow::Context& cc) override {
+    return LoadOptions(cc);
+  }
+
+  lmflow::Status Process(lmflow::Context& cc) override {
+    const lmflow::Packet in_pkt = cc.Input(0);
+    const void* data = nullptr;
+    size_t len = 0;
+    if (!in_pkt.AsBytes(&data, &len) || len == 0) {
+      return cc.Fail("expected non-empty BYTES packet");
+    }
+    const uint8_t frame_id = static_cast<const uint8_t*>(data)[0];
+    // Deterministic score = 0.60 so lowering/raising confidence_threshold around 0.60
+    // cleanly flips detection state without dropping any frame.
+    const double score = 0.60;
+    const int64_t alert = (score >= confidence_threshold_) ? 1 : 0;
+
+    lmflow::Packet out = in_pkt.Clone();
+    out.SetMetadata("analytics.frame_id", static_cast<int64_t>(frame_id));
+    out.SetMetadata("analytics.alert", alert);
+    out.SetMetadata("analytics.roi_w", roi_w_);
+    out.SetMetadata("analytics.threshold", confidence_threshold_);
+    out.SetMetadata("analytics.options_version", static_cast<int64_t>(cc.OptionsVersion()));
+    cc.Emit(0, std::move(out).At(cc.InputTimestamp()));
+    return lmflow::Status::Ok();
+  }
+
+ private:
+  lmflow::Status LoadOptions(lmflow::Context& cc) {
+    const double next_thr = cc.OptionF64("confidence_threshold", 0.5);
+    const int64_t next_roi_w = cc.OptionI64("roi_width", 640);
+    if (next_thr < 0.0 || next_thr > 1.0) {
+      return cc.Fail("confidence_threshold must be in [0.0, 1.0]");
+    }
+    if (next_roi_w <= 0) {
+      return cc.Fail("roi_width must be positive");
+    }
+    confidence_threshold_ = next_thr;
+    roi_w_ = next_roi_w;
+    return lmflow::Status::Ok();
+  }
+
+  double confidence_threshold_ = 0.5;
+  int64_t roi_w_ = 640;
+};
+
+struct RtspRouteCollectorState {
+  std::mutex mu;
+  std::vector<int64_t> frame_ids;
+  std::vector<int64_t> roi_ws;
+  std::vector<int64_t> reconnects;
+
+  void Clear() {
+    std::lock_guard<std::mutex> lock(mu);
+    frame_ids.clear();
+    roi_ws.clear();
+    reconnects.clear();
+  }
+};
+
+RtspRouteCollectorState g_rtsp_alerts;
+RtspRouteCollectorState g_rtsp_archive;
+
+class RtspBranchCollectorKernel final : public lmflow::Kernel {
+ public:
+  static void GetContract(lmflow::Contract& c) {
+    c.InputSetBuiltin(0, LMFLOW_TYPE_BYTES);
+  }
+
+  lmflow::Status BeginRun(lmflow::Context& cc) override {
+    branch_ = cc.OptionStr("branch", "alert");
+    return lmflow::Status::Ok();
+  }
+
+  lmflow::Status Process(lmflow::Context& cc) override {
+    const lmflow::Packet pkt = cc.Input(0);
+    int64_t fid = -1;
+    int64_t roi_w = -1;
+    int64_t rec = -1;
+    (void)pkt.Metadata("analytics.frame_id", &fid);
+    (void)pkt.Metadata("analytics.roi_w", &roi_w);
+    (void)pkt.Metadata("rtsp.reconnect_count", &rec);
+    auto& target = (branch_ == "alert") ? g_rtsp_alerts : g_rtsp_archive;
+    std::lock_guard<std::mutex> lock(target.mu);
+    target.frame_ids.push_back(fid);
+    target.roi_ws.push_back(roi_w);
+    target.reconnects.push_back(rec);
+    return lmflow::Status::Ok();
+  }
+
+ private:
+  std::string branch_;
+};
+
 LMFLOW_REGISTER_KERNEL_AS(RtspSourceKernel, "RtspSource");
 LMFLOW_REGISTER_KERNEL_AS(TestByteCollectorKernel, "TestByteCollector");
+LMFLOW_REGISTER_KERNEL_AS(RtspLiveAnalyticsKernel, "RtspLiveAnalytics");
+LMFLOW_REGISTER_KERNEL_AS(RtspBranchCollectorKernel, "RtspBranchCollector");
 
 // ---- 1. Pure protocol & timestamp unit tests ----
 
@@ -576,6 +684,161 @@ void TestBoundedDropAndGraphReset() {
   server.Stop();
 }
 
+// ---- 7. Live zero-downtime control plane on desktop RTSP pipeline (0 dropped frames) ----
+
+void TestLiveControlPlaneZeroDroppedFrames() {
+  constexpr int kTotalFrames = 60;
+  MockRtspConfig cfg;
+  cfg.codec = "RAW";
+  cfg.payload_type = 96;
+  cfg.clock_rate = 90000;
+
+  std::vector<MockRtpPacketSpec> stream;
+  stream.reserve(kTotalFrames);
+  for (int i = 0; i < kTotalFrames; ++i) {
+    stream.push_back(
+        {{static_cast<uint8_t>(i)},
+         static_cast<uint32_t>(90000 + i * 3000),
+         static_cast<uint16_t>(i + 1),
+         96,
+         true,
+         8});
+  }
+  cfg.sessions = {stream};
+
+  MockRtspServer server(cfg);
+  CHECK(server.Start());
+
+  g_rtsp_alerts.Clear();
+  g_rtsp_archive.Clear();
+
+  const std::string yaml =
+      "executors:\n"
+      "  - { name: rtsp_pool, num_threads: 3 }\n"
+      "max_queue_size: 64\n"
+      "nodes:\n"
+      "  - name: src\n"
+      "    kernel: RtspSource\n"
+      "    executor: rtsp_pool\n"
+      "    output_ports: [raw_frame]\n"
+      "    options:\n"
+      "      url: \"" + server.Url("/live") + "\"\n"
+      "      transport: tcp\n"
+      "      reconnect_delay_ms: 50\n"
+      "      max_retries: 2\n"
+      "      io_timeout_ms: 2000\n"
+      "      poll_interval_ms: 10\n"
+      "      max_frames: 60\n"
+      "      depacketize: false\n"
+      "  - name: detect\n"
+      "    kernel: RtspLiveAnalytics\n"
+      "    executor: rtsp_pool\n"
+      "    input_ports: [raw_frame]\n"
+      "    output_ports: [analyzed]\n"
+      "    options:\n"
+      "      confidence_threshold: 0.5\n"
+      "      roi_width: 640\n"
+      "  - name: router\n"
+      "    type: route\n"
+      "    executor: rtsp_pool\n"
+      "    input_ports: [analyzed]\n"
+      "    output_ports: [alert_out, archive_out]\n"
+      "    mode: first\n"
+      "    routes:\n"
+      "      - to: alert_out\n"
+      "        when:\n"
+      "          metadata: analytics.alert\n"
+      "          op: eq\n"
+      "          value: 1\n"
+      "      - to: archive_out\n"
+      "        default: true\n"
+      "  - name: alert_sink\n"
+      "    kernel: RtspBranchCollector\n"
+      "    executor: rtsp_pool\n"
+      "    input_ports: [alert_out]\n"
+      "    options:\n"
+      "      branch: alert\n"
+      "  - name: archive_sink\n"
+      "    kernel: RtspBranchCollector\n"
+      "    executor: rtsp_pool\n"
+      "    input_ports: [archive_out]\n"
+      "    options:\n"
+      "      branch: archive\n";
+
+  lmflow::Graph g;
+  CHECK(g.init_from_yaml(yaml.c_str()).ok());
+  CHECK(g.start().ok());
+
+  CHECK(WaitForCondition([] {
+    std::lock_guard<std::mutex> lock(g_rtsp_alerts.mu);
+    return g_rtsp_alerts.frame_ids.size() >= 10u;
+  }, 3000));
+
+  // 1) Live-update RtspSource operational option (poll_interval_ms) + invalid URL rollback.
+  CHECK(g.update_node_options("src", R"({"poll_interval_ms":5,"io_timeout_ms":3000})").ok());
+  CHECK(g.update_node_options("src", R"({"url":"rtsp://127.0.0.1:9/forbidden"})").ok());
+
+  // 2) Live-update detector confidence_threshold above score (0.85 > 0.60) + ROI width 320,
+  //    plus invalid negative threshold (must roll back cleanly).
+  CHECK(g.update_node_options("detect", R"({"confidence_threshold":0.85,"roi_width":320})").ok());
+  CHECK(g.update_node_options("detect", R"({"confidence_threshold":-1.0})").ok());
+
+  CHECK(WaitForCondition([] {
+    std::lock_guard<std::mutex> lock(g_rtsp_archive.mu);
+    return g_rtsp_archive.frame_ids.size() >= 10u;
+  }, 3000));
+
+  // 3) Live-update route node rules so alert==0 now routes back to alert_out.
+  CHECK(g.update_node_options(
+      "router",
+      R"({"routes":[{"to":"alert_out","when":{"metadata":"analytics.alert","op":"eq","value":0}},{"to":"archive_out","default":true}]})")
+      .ok());
+
+  CHECK(g.wait_done().ok());
+  server.Stop();
+
+  std::vector<int> seen(kTotalFrames, 0);
+  bool saw_roi_640 = false;
+  bool saw_roi_320 = false;
+  size_t total_alerts = 0;
+  size_t total_archives = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_rtsp_alerts.mu);
+    total_alerts = g_rtsp_alerts.frame_ids.size();
+    for (size_t i = 0; i < g_rtsp_alerts.frame_ids.size(); ++i) {
+      const int64_t fid = g_rtsp_alerts.frame_ids[i];
+      CHECK(fid >= 0 && fid < kTotalFrames);
+      if (fid >= 0 && fid < kTotalFrames) ++seen[static_cast<size_t>(fid)];
+      if (g_rtsp_alerts.roi_ws[i] == 640) saw_roi_640 = true;
+      if (g_rtsp_alerts.roi_ws[i] == 320) saw_roi_320 = true;
+      CHECK(g_rtsp_alerts.reconnects[i] == 0);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_rtsp_archive.mu);
+    total_archives = g_rtsp_archive.frame_ids.size();
+    for (size_t i = 0; i < g_rtsp_archive.frame_ids.size(); ++i) {
+      const int64_t fid = g_rtsp_archive.frame_ids[i];
+      CHECK(fid >= 0 && fid < kTotalFrames);
+      if (fid >= 0 && fid < kTotalFrames) ++seen[static_cast<size_t>(fid)];
+      if (g_rtsp_archive.roi_ws[i] == 320) saw_roi_320 = true;
+      CHECK(g_rtsp_archive.reconnects[i] == 0);
+    }
+  }
+
+  CHECK(total_alerts + total_archives == static_cast<size_t>(kTotalFrames));
+  CHECK(total_alerts >= 15u && total_archives >= 10u);
+  CHECK(saw_roi_640 && saw_roi_320);
+  for (int i = 0; i < kTotalFrames; ++i) {
+    CHECK(seen[static_cast<size_t>(i)] == 1);
+  }
+  const std::string src_json = g.node_options_json("src");
+  CHECK(!src_json.empty());
+  CHECK(src_json.find("forbidden") == std::string::npos);
+  std::cout << "[PASS] Desktop RTSP live control plane (" << total_alerts
+            << " alert + " << total_archives << " archive = " << kTotalFrames
+            << "/" << kTotalFrames << " frames, 0 drops, 0 reconnects)\n";
+}
 }  // namespace
 
 int main() {
@@ -586,6 +849,7 @@ int main() {
   TestMaxRetriesExhausted();
   TestResponsiveCancelOnStalledStream();
   TestBoundedDropAndGraphReset();
+  TestLiveControlPlaneZeroDroppedFrames();
 
   if (g_failures == 0) {
     std::cout << "rtsp_kernel_test: ALL TESTS PASSED\n";

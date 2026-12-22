@@ -556,6 +556,9 @@ impl GraphInner {
         if s.blocked_flush.is_some() {
             return ClaimOutcome::NotReady; // 先把已完成调用的 staging 刷出去,再认领新输入
         }
+        if s.options.hook_active {
+            return ClaimOutcome::NotReady; // exclusive on_options_updated hook in progress (R3)
+        }
         // 优先继续协作式流式续跑(`continue_streaming`):槽位与输入仍留在原 Context,
         // `s.in_flight` 已保持为 1,只需分配新 seq 再次派发即可。
         if let Some(slot) = s.continuing.take() {
@@ -613,6 +616,22 @@ impl GraphInner {
             }
             super::node::ReadinessOutcome::NotReady => return ClaimOutcome::NotReady,
         };
+        let inv_ts = if let Some(plan) = &ready.batch {
+            plan.last_ts
+        } else if node.is_source() {
+            Timestamp(s.next_seq as i64)
+        } else {
+            ready.ts
+        };
+        let has_due_node_opts = s.options.has_due_updates(inv_ts);
+        let has_due_block_opts = s
+            .block_stage_options
+            .iter()
+            .any(|stage| stage.has_due_updates(inv_ts));
+        if has_due_node_opts && node.kernel.has_options_hook() && s.in_flight > 0 {
+            // Wait for concurrent slots to drain before running on_options_updated exclusively (R3).
+            return ClaimOutcome::NotReady;
+        }
         let cancel_batch_wake_gen = s.batch_wait.take().map(|wait| {
             node.batch_wake_gen.fetch_add(1, Ordering::AcqRel);
             wait.generation
@@ -631,6 +650,51 @@ impl GraphInner {
         // 仍持 sched 锁弹入输入 —— 保证 readiness+pop 原子。该槽此刻独占(刚从 free 取出)。
         let ctx = unsafe { node.ctx_slot(slot) };
         ctx.reset();
+        s.options.note_claimed_ts(inv_ts);
+        if has_due_node_opts {
+            let due = s.options.drain_due(inv_ts);
+            if node.kernel.has_options_hook() {
+                ctx.options = s.options.active.clone();
+                ctx.options_version = s.options.active_version;
+                ctx.pending_option_updates = due;
+                ctx.options_hook_claimed = true;
+                s.options.hook_active = true;
+            } else {
+                let (applied, last_route) = s.options.apply_due_without_hook(due);
+                if applied > 0 {
+                    node.stats
+                        .options_updates_applied
+                        .fetch_add(applied as u64, Ordering::Relaxed);
+                }
+                ctx.options = s.options.active.clone();
+                ctx.options_version = s.options.active_version;
+                if let Some(cfg) = last_route {
+                    ctx.route_generation = node.kernel.swap_route_config(cfg);
+                } else if node.kernel.is_route() {
+                    ctx.route_generation = node.kernel.route_generation();
+                }
+            }
+        } else {
+            ctx.options = s.options.active.clone();
+            ctx.options_version = s.options.active_version;
+            if node.kernel.is_route() {
+                ctx.route_generation = node.kernel.route_generation();
+            }
+        }
+        if has_due_block_opts {
+            for (stage_idx, stage_opts) in s.block_stage_options.iter_mut().enumerate() {
+                stage_opts.note_claimed_ts(inv_ts);
+                if stage_opts.has_due_updates(inv_ts) {
+                    for upd in stage_opts.drain_due(inv_ts) {
+                        ctx.pending_block_option_updates.push((stage_idx, upd));
+                    }
+                }
+            }
+        } else if !s.block_stage_options.is_empty() {
+            for stage_opts in &mut s.block_stage_options {
+                stage_opts.note_claimed_ts(inv_ts);
+            }
+        }
         let stats = self.basic_stats().then_some(&node.stats);
         // 批处理:按就绪期算好的计划,给每个驱动口整批弹包。各口取数可以不同
         // (对齐语义,见 `batch_readiness`)。input_ts = 本批末尾的对齐时间戳,下游单调。
@@ -858,6 +922,7 @@ impl GraphInner {
         // Retire it through the normal ordered-completion path without entering
         // user code, so slots, input references, and in-flight counts are released.
         if self.shared.is_cancelled() || self.shared.has_error() {
+            self.release_unrun_options_hook(n, slot);
             self.complete_invocation(n, slot, seq, false, false);
             return;
         }
@@ -870,8 +935,14 @@ impl GraphInner {
             Ok(())
         };
         let (ok, continuing) = match input_check {
-            Err(e) => (self.on_node_error(n, slot, e), false),
+            Err(e) => {
+                self.release_unrun_options_hook(n, slot);
+                (self.on_node_error(n, slot, e), false)
+            }
             Ok(()) => {
+                if first_step {
+                    self.apply_pending_options_for_run_node(n, slot);
+                }
                 let rc = self.call_kernel(n, slot, KernelPhase::Process);
                 let ctx = unsafe { node.ctx_slot(slot) };
                 if node.is_source() {

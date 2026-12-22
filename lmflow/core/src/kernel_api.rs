@@ -76,6 +76,13 @@ pub trait Kernel: Default + 'static {
     fn begin_run(&mut self, _cc: &mut KernelCtx) -> Result<()> {
         Ok(())
     }
+    /// Called before the first Process activation affected by a live runtime options update.
+    ///
+    /// Returning `Err(...)` rejects the update and rolls options back to the previous valid
+    /// revision without dropping the frame or tearing down the graph.
+    fn on_options_updated(&mut self, _cc: &mut KernelCtx) -> Result<()> {
+        Ok(())
+    }
     /// Called on every activation: read the inputs, produce output. **Required.**
     fn process(&mut self, cc: &mut KernelCtx) -> Result<()>;
     /// Called once for each terminated run, after all Process callbacks for that run.
@@ -244,6 +251,14 @@ impl KernelCtx<'_> {
     }
     pub fn option_str<'s>(&'s self, key: &str, def: &'s str) -> &'s str {
         self.inner.options.str(key).unwrap_or(def)
+    }
+    /// Monotonic options revision visible on this invocation (starts at 0 for YAML options).
+    pub fn options_version(&self) -> u64 {
+        self.inner.options_version
+    }
+    /// Full options snapshot serialized as JSON.
+    pub fn options_json(&self) -> &str {
+        self.inner.options.json()
     }
     /// Whether a host-injected constant input exists.
     pub fn has_side_packet(&self, name: &str) -> bool {
@@ -423,6 +438,12 @@ unsafe extern "C" fn tramp_end_run<T: Kernel>(
 unsafe extern "C" fn tramp_shutdown<T: Kernel>(self_: *mut c_void, ctx: *mut c_void) -> i32 {
     run_phase::<T>(self_, ctx, T::shutdown)
 }
+unsafe extern "C" fn tramp_on_options_updated<T: Kernel>(
+    self_: *mut c_void,
+    ctx: *mut c_void,
+) -> i32 {
+    run_phase::<T>(self_, ctx, T::on_options_updated)
+}
 
 /// Register a Rust kernel under `name`.
 ///
@@ -460,7 +481,18 @@ pub fn register_kernel<T: Kernel + Send>(name: &str) -> Result<()> {
     // SAFETY: the trampolines are static C-ABI callbacks with panic guards, the factory is null,
     // and T is 'static + Send. Graph construction rejects max_in_flight > 1 for this adapter, so
     // its &mut self callbacks are serialized.
-    unsafe { crate::kernel::register_kernel(name, vt, std::ptr::null_mut(), KernelLanguage::Rust) }
+    let hooks = crate::kernel::KernelHooks {
+        on_options_updated: Some(tramp_on_options_updated::<T>),
+    };
+    unsafe {
+        crate::kernel::register_kernel_with_hooks(
+            name,
+            vt,
+            std::ptr::null_mut(),
+            KernelLanguage::Rust,
+            hooks,
+        )
+    }
 }
 
 #[cfg(test)]

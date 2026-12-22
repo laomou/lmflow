@@ -12,7 +12,9 @@
 #include <dlfcn.h>
 #endif
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <stdexcept>
@@ -89,13 +91,20 @@ struct StagedType {
   size_t align;
 };
 
+struct StagedHooks {
+  std::string name;
+  LMFlowKernelHooks hooks;
+};
+
 thread_local std::vector<StagedKernel>* tls_staged_kernels = nullptr;
 thread_local std::vector<StagedType>* tls_staged_types = nullptr;
+thread_local std::vector<StagedHooks>* tls_staged_hooks = nullptr;
 
 struct StagingScope {
   ~StagingScope() {
     tls_staged_kernels = nullptr;
     tls_staged_types = nullptr;
+    tls_staged_hooks = nullptr;
   }
 };
 
@@ -134,6 +143,34 @@ LMFlowStatus RegisterTypeCallback(uint64_t type_id, const char* name,
     return LMFLOW_ERR_INVALID_ARG;
   } catch (...) {
     SetErrorCallback("failed to stage type registration");
+    return LMFLOW_ERR_INVALID_ARG;
+  }
+}
+
+LMFlowStatus RegisterKernelHooksCallback(const char* name,
+                                         const LMFlowKernelHooks* hooks) {
+  if (name == nullptr || hooks == nullptr || tls_staged_hooks == nullptr) {
+    SetErrorCallback(
+        "kernel hooks registration called outside an active plugin load or received null");
+    return LMFLOW_ERR_INVALID_ARG;
+  }
+  constexpr size_t kMinSize =
+      offsetof(LMFlowKernelHooks, on_options_updated) +
+      sizeof(LMFlowKernelHooks::on_options_updated);
+  if (hooks->struct_size < kMinSize) {
+    SetErrorCallback("LMFlowKernelHooks.struct_size is too small");
+    return LMFLOW_ERR_ABI;
+  }
+  LMFlowKernelHooks copied{};
+  std::memcpy(&copied, hooks, std::min<size_t>(hooks->struct_size, sizeof(copied)));
+  try {
+    tls_staged_hooks->push_back(StagedHooks{name, copied});
+    return LMFLOW_OK;
+  } catch (const std::exception& error) {
+    SetErrorCallback(error.what());
+    return LMFLOW_ERR_INVALID_ARG;
+  } catch (...) {
+    SetErrorCallback("failed to stage kernel hooks registration");
     return LMFLOW_ERR_INVALID_ARG;
   }
 }
@@ -328,6 +365,7 @@ LMFlowKernelPluginApi MakePluginApi() {
   api.register_type = &RegisterTypeCallback;
   api.set_error = &SetErrorCallback;
   api.core_abi_version = &lmflow_kernel_abi_version;
+  api.register_kernel_hooks = &RegisterKernelHooksCallback;
   return api;
 }
 
@@ -372,8 +410,10 @@ bool LoadAndRegisterPluginUnlocked(const std::string& path,
 
   std::vector<StagedKernel> staged_kernels;
   std::vector<StagedType> staged_types;
+  std::vector<StagedHooks> staged_hooks;
   tls_staged_kernels = &staged_kernels;
   tls_staged_types = &staged_types;
+  tls_staged_hooks = &staged_hooks;
   tls_plugin_error.clear();
   LMFlowStatus register_status = LMFLOW_OK;
   {
@@ -411,9 +451,16 @@ bool LoadAndRegisterPluginUnlocked(const std::string& path,
   // Clear any plugin error text recorded during registration before committing the batch
   // so a batch failure reports lmflow_last_error() instead of a stale plugin message.
   tls_plugin_error.clear();
+  std::vector<LMFlowKernelHooksRegistration> hook_entries;
+  hook_entries.reserve(staged_hooks.size());
+  for (const auto& entry : staged_hooks) {
+    hook_entries.push_back(LMFlowKernelHooksRegistration{entry.name.c_str(), &entry.hooks});
+  }
+
   // The process-wide PluginManager already owns this DSO before publication exposes callbacks.
-  const LMFlowStatus batch_status = lmflow_register_plugin_batch(
-      kernel_entries.data(), kernel_entries.size(), type_entries.data(), type_entries.size());
+  const LMFlowStatus batch_status = lmflow_register_plugin_batch_with_hooks(
+      kernel_entries.data(), kernel_entries.size(), type_entries.data(), type_entries.size(),
+      hook_entries.data(), hook_entries.size());
   if (batch_status != LMFLOW_OK) {
     *plugin_error = RegistrationError(path, batch_status);
     return false;

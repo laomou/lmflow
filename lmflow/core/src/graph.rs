@@ -35,6 +35,7 @@ mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
 mod node;
+mod options;
 mod poller;
 mod scheduler;
 mod subscription;
@@ -278,6 +279,7 @@ pub(crate) struct GraphInner {
     input_by_name: BTreeMap<String, EdgeId>,
     output_by_name: BTreeMap<String, EdgeId>,
     edge_by_name: BTreeMap<String, EdgeId>,
+    node_by_name: BTreeMap<String, options::OptionTarget>,
     state: Mutex<State>,
     /// `start` / `reset` 全程独占；注册类 API 取共享读锁，避免 check-then-act 竞争。
     lifecycle: RwLock<()>,
@@ -661,6 +663,35 @@ impl Graph {
             .expect("side packet lock poisoned")
             .insert(name.to_string(), pkt);
         (Ok(()), replaced)
+    }
+
+    /// Apply a live RFC 7396 JSON merge patch to `node`'s options without tearing down
+    /// or pausing the graph. Takes effect before the next invocation.
+    pub fn update_node_options(&self, node: &str, options_json: &str) -> Result<u64> {
+        self.inner.update_node_options(
+            node,
+            options_json,
+            crate::options_control::OptionsUpdateMode::MergePatch,
+            None,
+        )
+    }
+
+    /// Apply a live options update to `node` with explicit merge/replace mode and optional
+    /// deterministic `effective_ts` activation boundary.
+    pub fn update_node_options_ex(
+        &self,
+        node: &str,
+        options_json: &str,
+        mode: crate::options_control::OptionsUpdateMode,
+        effective_ts: Option<Timestamp>,
+    ) -> Result<u64> {
+        self.inner
+            .update_node_options(node, options_json, mode, effective_ts)
+    }
+
+    /// Read back a node's currently active options JSON and committed revision.
+    pub fn node_options_json(&self, node: &str) -> Result<(String, u64)> {
+        self.inner.node_options_json(node)
     }
 
     pub fn input(&self, port: &str) -> Result<Input> {

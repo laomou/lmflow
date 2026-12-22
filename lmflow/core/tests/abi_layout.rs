@@ -214,3 +214,32 @@ fn max_dims_matches_header() {
     // include/flow.h: #define LMFLOW_MAX_DIMS 8 —— 改它会改变 LMFlowBuffer 布局
     assert_eq!(lmflow::packet::MAX_DIMS, 8);
 }
+
+#[test]
+fn kernel_hooks_layout_matches_c_header() {
+    use lmflow::ffi::{
+        LMFlowKernelHooks, LMFlowKernelHooksRegistration, LMFlowKernelVTable,
+        LMFLOW_OPTIONS_MERGE_PATCH, LMFLOW_OPTIONS_REPLACE,
+    };
+    assert_eq!(
+        size_of::<LMFlowKernelVTable>(),
+        8 * size_of::<Option<extern "C" fn()>>()
+    );
+    assert_eq!(offset_of!(LMFlowKernelHooks, struct_size), 0);
+    assert_eq!(
+        offset_of!(LMFlowKernelHooks, on_options_updated),
+        size_of::<usize>()
+    );
+    assert_eq!(size_of::<LMFlowKernelHooks>(), 2 * size_of::<usize>());
+    assert_eq!(offset_of!(LMFlowKernelHooksRegistration, name), 0);
+    assert_eq!(
+        offset_of!(LMFlowKernelHooksRegistration, hooks),
+        size_of::<usize>()
+    );
+    assert_eq!(
+        size_of::<LMFlowKernelHooksRegistration>(),
+        2 * size_of::<usize>()
+    );
+    assert_eq!(LMFLOW_OPTIONS_MERGE_PATCH, 0);
+    assert_eq!(LMFLOW_OPTIONS_REPLACE, 1);
+}

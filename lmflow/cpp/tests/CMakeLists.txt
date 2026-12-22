@@ -134,6 +134,24 @@ lmflow_add_plugin_tx_fixture(lmflow_plugin_partial_fail
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_partial_fail.cc")
 lmflow_add_plugin_tx_fixture(lmflow_plugin_core_mismatch
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_core_mismatch.cc")
+add_executable(live_options_test live_options_test.cc)
+target_include_directories(live_options_test PRIVATE "${LMFLOW_SRC}/include")
+target_link_libraries(live_options_test PRIVATE lmflow::kernels ${CMAKE_DL_LIBS})
+add_dependencies(live_options_test flow_engine)
+if(NOT WIN32)
+  lmflow_add_plugin_tx_fixture(lmflow_plugin_live_options
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_live_options.cc")
+  set_target_properties(live_options_test PROPERTIES ENABLE_EXPORTS TRUE)
+  add_dependencies(live_options_test lmflow_plugin_live_options)
+  if(APPLE)
+    target_link_options(lmflow_plugin_live_options PRIVATE "-Wl,-undefined,dynamic_lookup")
+  endif()
+  add_test(NAME live_options_test
+    COMMAND live_options_test "$<TARGET_FILE:lmflow_plugin_live_options>")
+  set_tests_properties(live_options_test PROPERTIES LABELS "plugins")
+else()
+  add_test(NAME live_options_test COMMAND live_options_test)
+endif()
 
 add_executable(plugin_batch_test plugin_batch_test.cc)
 target_include_directories(plugin_batch_test PRIVATE "${LMFLOW_SRC}/include")

@@ -88,6 +88,14 @@ with existing kernels via the CLI, use the `lmflow` skill instead.
   from `0`). Ensure emitted timestamps remain strictly monotonic across steps
   (e.g. `max(prompt_ts, last_emitted_ts + 1)`). Test with `KernelRunner`'s
   `wants_continue()` + `continue_process()` loop.
+- **Zero-downtime live options (`on_options_updated` / `OnOptionsUpdated`):**
+  kernels that cache options in member fields can implement `on_options_updated`
+  (Rust/Python) or `OnOptionsUpdated(Context&)` (C++ — auto-detected and
+  registered via `LMFlowKernelHooks` / Plugin ABI v3 `register_kernel_hooks`).
+  Validate new options before mutating state; returning an error/raising rolls
+  back options and `options_version()` atomically with zero dropped frames. Never
+  call `emit` or `set_next_bound` inside the hook. Test with `KernelRunner`'s
+  `update_options` / `update_options_json` + `options_version`.
 - **Stateless C ABI kernels:** in raw C `LMFlowKernelVTable`, set `create` to
   `NULL` for stateless kernels; a non-NULL `create` returning `NULL` is treated
   as construction failure (Core ABI v6 rule).

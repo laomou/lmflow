@@ -270,6 +270,94 @@ int RunEngineLifecycleAndBackpressureTests(const std::string& graph_yaml) {
   return 0;
 }
 
+int RunLiveControlPlaneZeroDropTests(const std::string& graph_yaml) {
+  std::string err;
+  auto engine = lmflow_camerax::VisionEngine::Create(graph_yaml, &err);
+  CHECK(engine != nullptr, err.c_str());
+
+  std::atomic<uint64_t> released{0};
+  uint64_t adopted = 0;
+  uint64_t seen_thr_96 = 0;
+  uint64_t seen_resized_160x120 = 0;
+  uint64_t seen_overlay_disabled = 0;
+  constexpr int kTotalFrames = 36;
+
+  for (int f = 1; f <= kTotalFrames; ++f) {
+    if (f == 10) {
+      uint64_t ver = 0;
+      CHECK(engine->UpdateNodeOptions("analyze", R"JSON({"edge_threshold":96,"overlay_alpha":220})JSON",
+                                      LMFLOW_OPTIONS_MERGE_PATCH, LMFLOW_TS_UNSET, &ver, &err),
+            err.c_str());
+      CHECK(ver == 1, "expected analyze options version 1");
+    } else if (f == 18) {
+      // Invalid threshold triggers atomic rollback inside OnOptionsUpdated; must drop 0 frames!
+      CHECK(engine->UpdateNodeOptions("analyze", R"JSON({"edge_threshold":999})JSON",
+                                      LMFLOW_OPTIONS_MERGE_PATCH, LMFLOW_TS_UNSET, nullptr, &err),
+            err.c_str());
+    } else if (f == 24) {
+      CHECK(engine->UpdateNodeOptions("preprocess", R"JSON({"width":160,"height":120})JSON",
+                                      LMFLOW_OPTIONS_MERGE_PATCH, LMFLOW_TS_UNSET, nullptr, &err),
+            err.c_str());
+      CHECK(engine->UpdateNodeOptions("analyze", R"JSON({"enable_overlay":false})JSON",
+                                      LMFLOW_OPTIONS_MERGE_PATCH, LMFLOW_TS_UNSET, nullptr, &err),
+            err.c_str());
+    }
+
+    auto* frame = new SyntheticFrame();
+    frame->active_leases = engine->active_leases();
+    frame->total_released = &released;
+    PaintMovingScene(*frame, f);
+    LMFlowBuffer buf = BufferForFrame(*frame);
+    frame->active_leases->fetch_add(1, std::memory_order_acq_rel);
+    const auto st = engine->SubmitZeroCopyFrame(
+        buf, static_cast<int64_t>(f) * 33333, ReleaseSyntheticFrame, frame);
+    CHECK(st == lmflow_camerax::SubmitStatus::kAccepted,
+          "live control-plane paced frame must be accepted with zero drops");
+    ++adopted;
+
+    // Wait for this frame's metrics & overlay to complete so poller never drops either.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    bool got_frame = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+      auto polled = engine->PollLatest();
+      if (polled.has_metrics) {
+        if (polled.metrics_json.find("\"edge_threshold\":96") != std::string::npos) {
+          ++seen_thr_96;
+        }
+        if (polled.metrics_json.find("\"width\":160,\"height\":120") != std::string::npos) {
+          ++seen_resized_160x120;
+        }
+        if (polled.metrics_json.find("\"enable_overlay\":false") != std::string::npos) {
+          ++seen_overlay_disabled;
+        }
+        got_frame = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(got_frame, "timed out waiting for frame metrics during live option switch");
+  }
+
+  const auto stats = engine->SnapshotStats();
+  CHECK(engine->Pause(2000), "Pause after live control plane test failed");
+  CHECK(engine->active_leases()->load(std::memory_order_acquire) == 0, "Lease leaked");
+  CHECK(released.load(std::memory_order_acquire) == adopted, "Released count mismatch");
+  CHECK(stats.ingress_drops == 0, "Zero dropped frames violated at ingress");
+  CHECK(stats.analyze_processed == kTotalFrames, "Every submitted frame must be processed");
+  CHECK(seen_thr_96 > 0 && seen_resized_160x120 > 0 && seen_overlay_disabled > 0,
+        "Expected live threshold, resize dimensions, and overlay toggle to take effect");
+
+  std::string committed_json;
+  uint64_t committed_ver = 0;
+  CHECK(engine->NodeOptionsJson("analyze", &committed_json, &committed_ver, &err), err.c_str());
+  CHECK(committed_json.find("\"edge_threshold\":96") != std::string::npos,
+        "Invalid edge_threshold=999 must have rolled back to 96");
+
+  std::printf("[PASS] Android CameraX live zero-downtime control plane (%d/%d frames processed, 0 drops, active_leases=0, v%llu)\n",
+              kTotalFrames, kTotalFrames, static_cast<unsigned long long>(committed_ver));
+  return 0;
+}
+
 int RunBenchmark(const std::string& graph_yaml, int frames) {
   std::string err;
   auto engine = lmflow_camerax::VisionEngine::Create(graph_yaml, &err);
@@ -451,6 +539,7 @@ int main(int argc, char** argv) {
   if (run_test) {
     if (int rc = RunKernelRunnerUnitTest(); rc != 0) return rc;
     if (int rc = RunEngineLifecycleAndBackpressureTests(graph_yaml); rc != 0) return rc;
+    if (int rc = RunLiveControlPlaneZeroDropTests(graph_yaml); rc != 0) return rc;
   }
   if (run_bench) {
     if (int rc = RunBenchmark(graph_yaml, bench_frames); rc != 0) return rc;

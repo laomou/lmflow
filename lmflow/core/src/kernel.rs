@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::block::BlockRuntime;
 use crate::config::{parse_port_spec, RouteConfig, RouteMode};
@@ -32,11 +32,18 @@ pub struct KernelVTable {
     pub destroy: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
+/// Additive optional hooks attached to a registered kernel (Core ABI v6 extension).
+#[derive(Clone, Copy, Default)]
+pub struct KernelHooks {
+    pub on_options_updated: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+}
+
 #[derive(Clone, Copy)]
 pub struct KernelReg {
     pub vtable: KernelVTable,
     pub factory: *mut c_void,
     pub language: KernelLanguage,
+    pub hooks: KernelHooks,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +127,16 @@ pub unsafe fn register_kernel(
     factory: *mut c_void,
     language: KernelLanguage,
 ) -> Result<()> {
+    unsafe { register_kernel_with_hooks(name, vtable, factory, language, KernelHooks::default()) }
+}
+
+pub(crate) unsafe fn register_kernel_with_hooks(
+    name: &str,
+    vtable: KernelVTable,
+    factory: *mut c_void,
+    language: KernelLanguage,
+    hooks: KernelHooks,
+) -> Result<()> {
     if name.is_empty() {
         return Err(Error::InvalidArg("kernel name must not be empty".into()));
     }
@@ -141,8 +158,29 @@ pub unsafe fn register_kernel(
             vtable,
             factory,
             language,
+            hooks,
         },
     );
+    Ok(())
+}
+
+/// Attach optional additive Core ABI v6 hooks to an already-registered kernel.
+///
+/// # Safety
+/// Every non-null callback pointer in `hooks` must obey the same ABI, lifetime,
+/// and non-unwinding requirements as [`register_kernel`].
+pub unsafe fn register_kernel_hooks(name: &str, hooks: KernelHooks) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::InvalidArg("kernel name must not be empty".into()));
+    }
+    let _gate = registry_write_guard();
+    let mut registry = REGISTRY.lock().expect("registry lock poisoned");
+    let Some(entry) = registry.get_mut(name) else {
+        return Err(Error::NotFound(format!(
+            "kernel `{name}` is not registered"
+        )));
+    };
+    entry.hooks = hooks;
     Ok(())
 }
 
@@ -208,6 +246,19 @@ pub unsafe fn register_plugin_batch(
     kernels: Vec<(String, KernelVTable, *mut c_void, KernelLanguage)>,
     types: Vec<(u64, String, usize, usize)>,
 ) -> Result<()> {
+    unsafe { register_plugin_batch_with_hooks(kernels, types, Vec::new()) }
+}
+
+/// Atomically publish a plugin's kernels, custom types, and optional additive hooks.
+///
+/// # Safety
+/// Every kernel and hook entry must satisfy the callback-code, factory, lifetime,
+/// and non-unwinding requirements of [`register_kernel`].
+pub unsafe fn register_plugin_batch_with_hooks(
+    kernels: Vec<(String, KernelVTable, *mut c_void, KernelLanguage)>,
+    types: Vec<(u64, String, usize, usize)>,
+    hooks: Vec<(String, KernelHooks)>,
+) -> Result<()> {
     let descriptors: Vec<_> = types
         .into_iter()
         .map(|(id, name, size, align)| (id, crate::packet::TypeDescriptor { name, size, align }))
@@ -225,19 +276,35 @@ pub unsafe fn register_plugin_batch(
                     "kernel {name} vtable is missing process (the only required callback)"
                 )));
             }
-            if !staged_names.insert(name) || registry.contains_key(name) {
+            if !staged_names.insert(name.as_str()) || registry.contains_key(name) {
                 return Err(Error::InvalidArg(format!(
                     "kernel {name} already registered or duplicated in plugin batch"
                 )));
             }
         }
+        let mut hook_map = BTreeMap::new();
+        for (name, hook) in hooks {
+            if name.is_empty() {
+                return Err(Error::InvalidArg(
+                    "kernel hook name must not be empty".into(),
+                ));
+            }
+            if !staged_names.contains(name.as_str()) {
+                return Err(Error::InvalidArg(format!(
+                    "kernel hook target `{name}` is not registered in this plugin batch"
+                )));
+            }
+            hook_map.insert(name, hook);
+        }
         for (name, vtable, factory, language) in kernels {
+            let hooks = hook_map.remove(&name).unwrap_or_default();
             registry.insert(
                 name,
                 KernelReg {
                     vtable,
                     factory,
                     language,
+                    hooks,
                 },
             );
         }
@@ -279,6 +346,7 @@ fn not_registered(name: &str) -> Error {
 pub struct KernelInstance {
     self_ptr: *mut c_void,
     vtable: KernelVTable,
+    hooks: KernelHooks,
     kernel_name: String,
     language: KernelLanguage,
     graph_id: Option<runtime::GraphId>,
@@ -296,15 +364,59 @@ struct RouteRuleStats {
     emitted: AtomicU64,
 }
 
-struct RouteRuntime {
-    config: RouteConfig,
+/// Immutable per-update generation of a `type: route` node's rules and per-rule stats.
+///
+/// Pinned per invocation on `Context::route_generation` so concurrent `max_in_flight > 1`
+/// evaluations never race with live rule updates and always match their exact timestamp boundary.
+pub(crate) struct RouteGeneration {
+    pub(crate) config: RouteConfig,
     rules: Vec<RouteRuleStats>,
+}
+
+impl RouteGeneration {
+    fn new(config: RouteConfig) -> Self {
+        let rules = config
+            .routes
+            .iter()
+            .map(|_| RouteRuleStats {
+                evaluated: AtomicU64::new(0),
+                matched: AtomicU64::new(0),
+                emitted: AtomicU64::new(0),
+            })
+            .collect();
+        Self { config, rules }
+    }
+}
+
+struct RouteRuntime {
+    current: RwLock<Arc<RouteGeneration>>,
     default_emitted: AtomicU64,
     unmatched: AtomicU64,
     dropped: AtomicU64,
     errors: AtomicU64,
     missing_metadata: AtomicU64,
     evaluation_errors: AtomicU64,
+}
+
+impl RouteRuntime {
+    fn current(&self) -> Arc<RouteGeneration> {
+        Arc::clone(
+            &self
+                .current
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    fn swap(&self, config: RouteConfig) -> Arc<RouteGeneration> {
+        let next = Arc::new(RouteGeneration::new(config));
+        let mut guard = self
+            .current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Arc::clone(&next);
+        next
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -351,6 +463,7 @@ impl KernelInstance {
         Ok(Self {
             self_ptr,
             vtable: reg.vtable,
+            hooks: reg.hooks,
             kernel_name: kernel_name.to_string(),
             language: reg.language,
             graph_id,
@@ -359,24 +472,15 @@ impl KernelInstance {
     }
 
     pub fn create_route(config: RouteConfig) -> Self {
-        let rules = config
-            .routes
-            .iter()
-            .map(|_| RouteRuleStats {
-                evaluated: AtomicU64::new(0),
-                matched: AtomicU64::new(0),
-                emitted: AtomicU64::new(0),
-            })
-            .collect();
         Self {
             self_ptr: std::ptr::null_mut(),
             vtable: empty_table(),
+            hooks: KernelHooks::default(),
             kernel_name: "__lmflow.route".into(),
             language: KernelLanguage::Rust,
             graph_id: None,
             internal: Some(InternalRuntime::Route(RouteRuntime {
-                config,
-                rules,
+                current: RwLock::new(Arc::new(RouteGeneration::new(config))),
                 default_emitted: AtomicU64::new(0),
                 unmatched: AtomicU64::new(0),
                 dropped: AtomicU64::new(0),
@@ -391,6 +495,7 @@ impl KernelInstance {
         Self {
             self_ptr: std::ptr::null_mut(),
             vtable: empty_table(),
+            hooks: KernelHooks::default(),
             kernel_name: "__lmflow.block".into(),
             language: KernelLanguage::Rust,
             graph_id: None,
@@ -398,13 +503,59 @@ impl KernelInstance {
         }
     }
 
+    pub(crate) fn is_route(&self) -> bool {
+        matches!(self.internal, Some(InternalRuntime::Route(_)))
+    }
+
+    pub(crate) fn route_generation(&self) -> Option<Arc<RouteGeneration>> {
+        let InternalRuntime::Route(route) = self.internal.as_ref()? else {
+            return None;
+        };
+        Some(route.current())
+    }
+
+    pub(crate) fn swap_route_config(&self, config: RouteConfig) -> Option<Arc<RouteGeneration>> {
+        let InternalRuntime::Route(route) = self.internal.as_ref()? else {
+            return None;
+        };
+        Some(route.swap(config))
+    }
+
+    pub(crate) fn block_runtime(&self) -> Option<&BlockRuntime> {
+        let InternalRuntime::Block(block) = self.internal.as_ref()? else {
+            return None;
+        };
+        Some(block)
+    }
+
+    pub(crate) fn has_options_hook(&self) -> bool {
+        self.internal.is_none() && self.hooks.on_options_updated.is_some()
+    }
+
+    /// Invoke the kernel's optional additive `on_options_updated` hook without holding locks.
+    ///
+    /// # Safety
+    /// `ctx` must point to a live [`Context`] and the caller must hold exclusive access to
+    /// the kernel instance (no concurrent `process` or lifecycle callbacks).
+    pub unsafe fn on_options_updated(&self, ctx: *mut c_void) -> i32 {
+        if self.internal.is_some() {
+            return 0;
+        }
+        let status = match self.hooks.on_options_updated {
+            Some(f) => unsafe { f(self.self_ptr, ctx) },
+            None => 0,
+        };
+        unsafe { &mut *(ctx as *mut Context) }.callback_status(status)
+    }
+
     pub(crate) fn route_stats(&self) -> Option<RouteStatsSnapshot> {
         let InternalRuntime::Route(route) = self.internal.as_ref()? else {
             return None;
         };
+        let gen = route.current();
         Some(RouteStatsSnapshot {
-            config: route.config.clone(),
-            rules: route
+            config: gen.config.clone(),
+            rules: gen
                 .rules
                 .iter()
                 .map(|stats| {
@@ -428,7 +579,8 @@ impl KernelInstance {
         let Some(InternalRuntime::Route(route)) = &self.internal else {
             return;
         };
-        for stats in &route.rules {
+        let gen = route.current();
+        for stats in &gen.rules {
             stats.evaluated.store(0, Ordering::Relaxed);
             stats.matched.store(0, Ordering::Relaxed);
             stats.emitted.store(0, Ordering::Relaxed);
@@ -618,15 +770,19 @@ impl KernelInstance {
 }
 
 fn route_process(route: &RouteRuntime, context: &mut Context) -> Result<()> {
+    let gen = context
+        .route_generation
+        .clone()
+        .unwrap_or_else(|| route.current());
     let packet = context.input(0).cloned().unwrap_or_default();
     let mut matched = false;
     let mut default_output = None;
-    for (index, rule) in route.config.routes.iter().enumerate() {
+    for (index, rule) in gen.config.routes.iter().enumerate() {
         if rule.default {
             default_output = Some(rule.to.as_str());
             continue;
         }
-        route.rules[index].evaluated.fetch_add(1, Ordering::Relaxed);
+        gen.rules[index].evaluated.fetch_add(1, Ordering::Relaxed);
         let predicate = rule
             .when
             .as_ref()
@@ -643,13 +799,13 @@ fn route_process(route: &RouteRuntime, context: &mut Context) -> Result<()> {
             }
         };
         if hit {
-            route.rules[index].matched.fetch_add(1, Ordering::Relaxed);
+            gen.rules[index].matched.fetch_add(1, Ordering::Relaxed);
             let out = context
                 .out_ports
                 .index_by_name(&rule.to)
                 .ok_or_else(|| Error::InvalidArg(format!("unknown route output `{}`", rule.to)))?;
             context.emit(out, packet.clone())?;
-            route.rules[index].emitted.fetch_add(1, Ordering::Relaxed);
+            gen.rules[index].emitted.fetch_add(1, Ordering::Relaxed);
             context.shared.counter_add(
                 &format!("route.{}.matched.{}", context.node_name, rule.to),
                 1,
@@ -659,7 +815,7 @@ fn route_process(route: &RouteRuntime, context: &mut Context) -> Result<()> {
                 1,
             );
             matched = true;
-            if route.config.mode == RouteMode::First {
+            if gen.config.mode == RouteMode::First {
                 break;
             }
         }
@@ -675,7 +831,7 @@ fn route_process(route: &RouteRuntime, context: &mut Context) -> Result<()> {
             return Ok(());
         }
         route.unmatched.fetch_add(1, Ordering::Relaxed);
-        match route.config.unmatched.as_str() {
+        match gen.config.unmatched.as_str() {
             "drop" => {
                 route.dropped.fetch_add(1, Ordering::Relaxed);
                 context

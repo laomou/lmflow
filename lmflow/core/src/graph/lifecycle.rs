@@ -635,15 +635,39 @@ impl GraphInner {
         let mut pre_run_outputs: Vec<Option<PreRunOutput>> =
             (0..self.nodes.len()).map(|_| None).collect();
         for (i, node) in self.nodes.iter().enumerate() {
-            let initialized = node.sched.lock().expect("scheduler lock poisoned").opened;
+            let (initialized, active_opts, active_ver, stage_snapshots) = {
+                let sc = node.sched.lock().expect("scheduler lock poisoned");
+                let stages: Vec<(Arc<crate::context::Options>, u64)> = sc
+                    .block_stage_options
+                    .iter()
+                    .map(|st| (st.active.clone(), st.active_version))
+                    .collect();
+                (
+                    sc.opened,
+                    sc.options.active.clone(),
+                    sc.options.active_version,
+                    stages,
+                )
+            };
+            let route_gen = node.kernel.route_generation();
             for slot in 0..node.max_in_flight {
                 // 安全性:尚未开始调度,所有槽空闲,可独占写入。
                 let ctx = unsafe { node.ctx_slot(slot) };
                 ctx.side_packets = sp.clone();
+                ctx.options = active_opts.clone();
+                ctx.options_version = active_ver;
+                ctx.route_generation = route_gen.clone();
                 ctx.reset();
                 ctx.input_ts = Timestamp::min();
             }
-            if initialized {
+            if !initialized {
+                if let Some(block) = node.kernel.block_runtime() {
+                    for (idx, (opts, ver)) in stage_snapshots.into_iter().enumerate() {
+                        block.stage_set_options(idx, opts, ver);
+                    }
+                }
+            } else {
+                self.apply_pre_run_pending_options(i);
                 continue;
             }
             node.sched
@@ -923,7 +947,17 @@ impl GraphInner {
                 let mut sc = node.sched.lock().expect("scheduler lock poisoned");
                 let opened = sc.opened;
                 let initialize_attempted = sc.initialize_attempted;
-                *sc = NodeSched::new(node.max_in_flight);
+                let dummy_opts = crate::options_control::NodeOptionsState::new(
+                    serde_yaml::Value::Null,
+                    sc.options.active.clone(),
+                );
+                let mut options = std::mem::replace(&mut sc.options, dummy_opts);
+                options.reset_for_new_run();
+                let mut block_stage_options = std::mem::take(&mut sc.block_stage_options);
+                for st in &mut block_stage_options {
+                    st.reset_for_new_run();
+                }
+                *sc = NodeSched::new(node.max_in_flight, options, block_stage_options);
                 sc.opened = opened;
                 sc.initialize_attempted = initialize_attempted;
             }

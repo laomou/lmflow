@@ -3,7 +3,7 @@
 //! 原则:**用到本版本未实现的字段就报错,不静默忽略** —— 否则用户以为开了并行
 //! (或丢帧策略),实际没有,而且无从察觉。见 docs/design.md §0.2。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ fn default_max_queue_size() -> usize {
     100
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RouteMode {
     #[default]
@@ -32,23 +32,91 @@ impl RouteMode {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl RouteConfig {
     pub(crate) fn is_implicit_default(&self) -> bool {
         self.mode == RouteMode::First && self.unmatched == "drop" && self.routes.is_empty()
     }
+
+    pub(crate) fn to_yaml_value(&self) -> serde_yaml::Value {
+        serde_yaml::to_value(self)
+            .unwrap_or_else(|_| serde_yaml::Value::Mapping(Default::default()))
+    }
+
+    pub(crate) fn from_yaml_value(value: &serde_yaml::Value) -> Result<Self> {
+        serde_yaml::from_value(value.clone())
+            .map_err(|error| Error::InvalidArg(format!("invalid route options: {error}")))
+    }
+
+    pub(crate) fn validate_for_outputs(
+        &self,
+        origin: &str,
+        who: &str,
+        output_names: &BTreeSet<String>,
+    ) -> Result<()> {
+        let mut defaults = 0usize;
+        for (rule_index, rule) in self.routes.iter().enumerate() {
+            if !output_names.contains(&rule.to) {
+                return Err(Error::InvalidArg(format!(
+                    "{origin}.routes[{rule_index}].to (node `{who}`): unknown output port `{}`",
+                    rule.to
+                )));
+            }
+            if rule.default {
+                defaults += 1;
+                if rule.when.is_some() {
+                    return Err(Error::InvalidArg(format!(
+                        "{origin}.routes[{rule_index}] (node `{who}`): default route must not declare `when`"
+                    )));
+                }
+            } else {
+                let predicate = rule.when.as_ref().ok_or_else(|| {
+                    Error::InvalidArg(format!(
+                        "{origin}.routes[{rule_index}] (node `{who}`): non-default route requires `when`"
+                    ))
+                })?;
+                predicate.validate().map_err(|error| {
+                    error.context(format!("{origin}.routes[{rule_index}].when"))
+                })?;
+            }
+        }
+        if defaults > 1 {
+            return Err(Error::InvalidArg(format!(
+                "{origin}.routes (node `{who}`): at most one default route is allowed"
+            )));
+        }
+        match self.unmatched.as_str() {
+            "drop" | "error" => {}
+            target if output_names.contains(target) => {}
+            other => {
+                return Err(Error::InvalidArg(format!(
+                    "{origin}.unmatched (node `{who}`): expected `drop`, `error`, or an output port, got `{other}`"
+                )));
+            }
+        }
+        if self.routes.is_empty() && self.unmatched == "drop" {
+            return Err(Error::InvalidArg(format!(
+                "{origin}.routes (node `{who}`): at least one route rule is required"
+            )));
+        }
+        Ok(())
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteRule {
     pub to: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<MetadataPredicate>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub default: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteConfig {
     #[serde(default)]
@@ -561,51 +629,7 @@ impl GraphConfig {
                     .iter()
                     .map(|decl| parse_port_spec(decl).map(|spec| spec.name))
                     .collect::<Result<_>>()?;
-                let mut defaults = 0usize;
-                for (rule_index, rule) in route.routes.iter().enumerate() {
-                    if !output_names.contains(&rule.to) {
-                        return Err(Error::InvalidArg(format!(
-                            "{node_path}.routes[{rule_index}].to (node `{who}`): unknown output port `{}`",
-                            rule.to
-                        )));
-                    }
-                    if rule.default {
-                        defaults += 1;
-                        if rule.when.is_some() {
-                            return Err(Error::InvalidArg(format!(
-                                "{node_path}.routes[{rule_index}] (node `{who}`): default route must not declare `when`"
-                            )));
-                        }
-                    } else {
-                        let predicate = rule.when.as_ref().ok_or_else(|| {
-                            Error::InvalidArg(format!(
-                                "{node_path}.routes[{rule_index}] (node `{who}`): non-default route requires `when`"
-                            ))
-                        })?;
-                        predicate.validate().map_err(|error| {
-                            error.context(format!("{node_path}.routes[{rule_index}].when"))
-                        })?;
-                    }
-                }
-                if defaults > 1 {
-                    return Err(Error::InvalidArg(format!(
-                        "{node_path}.routes (node `{who}`): at most one default route is allowed"
-                    )));
-                }
-                match route.unmatched.as_str() {
-                    "drop" | "error" => {}
-                    target if output_names.contains(target) => {}
-                    other => {
-                        return Err(Error::InvalidArg(format!(
-                            "{node_path}.unmatched (node `{who}`): expected `drop`, `error`, or an output port, got `{other}`"
-                        )));
-                    }
-                }
-                if route.routes.is_empty() && route.unmatched == "drop" {
-                    return Err(Error::InvalidArg(format!(
-                        "{node_path}.routes (node `{who}`): at least one route rule is required"
-                    )));
-                }
+                route.validate_for_outputs(&node_path, &who, &output_names)?;
             } else if n
                 .route
                 .as_ref()

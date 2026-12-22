@@ -73,6 +73,23 @@ class VisionEngine {
   // Calls lmflow_graph_reset() + lmflow_graph_start() without rebuilding the graph.
   bool Resume(std::string* error_out = nullptr);
 
+  // Zero-downtime live option update (merge patch or full replace, immediate or at
+  // effective_ts) without pausing or rebuilding the graph.
+  bool UpdateNodeOptions(
+      const std::string& node_name,
+      const std::string& options_json,
+      uint32_t mode = LMFLOW_OPTIONS_MERGE_PATCH,
+      int64_t effective_ts = LMFLOW_TS_UNSET,
+      uint64_t* version_out = nullptr,
+      std::string* error_out = nullptr);
+
+  // Returns the active committed options JSON and version for a node.
+  bool NodeOptionsJson(
+      const std::string& node_name,
+      std::string* json_out,
+      uint64_t* version_out = nullptr,
+      std::string* error_out = nullptr) const;
+
   // Non-blocking poll for the newest metrics JSON, overlay buffer, and engine telemetry.
   PolledFrame PollLatest();
 

@@ -42,6 +42,8 @@ pub const LMFLOW_POLLER_BLOCK: i32 = 0;
 pub const LMFLOW_POLLER_DROP_OLDEST: i32 = 1;
 pub const LMFLOW_POLLER_DROP_NEWEST: i32 = 2;
 pub const LMFLOW_POLLER_LATEST: i32 = 3;
+pub const LMFLOW_OPTIONS_MERGE_PATCH: u32 = 0;
+pub const LMFLOW_OPTIONS_REPLACE: u32 = 1;
 
 // ---------------------------------------------------------------- 工具
 

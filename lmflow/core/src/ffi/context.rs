@@ -335,6 +335,11 @@ opt_scalar!(lmflow_ctx_option_f64, f64, f64);
 opt_scalar!(lmflow_ctx_option_bool, bool, bool);
 
 #[no_mangle]
+pub unsafe extern "C" fn lmflow_ctx_options_version(c: *const LMFlowContext) -> u64 {
+    guard_val(0, || ctx_ref(c).map_or(0, |x| x.options_version))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn lmflow_ctx_has_option(
     c: *const LMFlowContext,
     key: *const c_char,

@@ -44,6 +44,72 @@ pub unsafe extern "C" fn lmflow_register_kernel(
     register_kernel_impl(name, vt, factory, KernelLanguage::Unknown)
 }
 
+/// Optional live-option update callback for Core ABI v6 kernels.
+pub type LMFlowOnOptionsUpdatedFn = unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32;
+
+/// Optional additive hooks for Core ABI v6 kernels (sized via `struct_size` for
+/// forward/backward ABI compatibility).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LMFlowKernelHooks {
+    pub struct_size: u32,
+    pub on_options_updated: Option<LMFlowOnOptionsUpdatedFn>,
+}
+
+/// One kernel hook registration entry used by `lmflow_register_plugin_batch_with_hooks`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LMFlowKernelHooksRegistration {
+    pub name: *const c_char,
+    pub hooks: *const LMFlowKernelHooks,
+}
+
+const MIN_KERNEL_HOOKS_SIZE: usize = std::mem::size_of::<LMFlowKernelHooks>();
+
+unsafe fn convert_hooks(
+    hooks: *const LMFlowKernelHooks,
+) -> crate::status::Result<crate::kernel::KernelHooks> {
+    if hooks.is_null() {
+        return Err(Error::InvalidArg("kernel hooks pointer is null".into()));
+    }
+    // Read only struct_size first so a short/corrupt struct never reads out of bounds.
+    let struct_size = std::ptr::addr_of!((*hooks).struct_size).read() as usize;
+    if struct_size < MIN_KERNEL_HOOKS_SIZE {
+        return Err(Error::InvalidArg(format!(
+            "kernel hooks struct_size {struct_size} is smaller than minimum {MIN_KERNEL_HOOKS_SIZE}"
+        )));
+    }
+    let h = *hooks;
+    let on_options_updated = h.on_options_updated.map(|f| {
+        std::mem::transmute::<
+            unsafe extern "C" fn(*mut c_void, *mut LMFlowContext) -> i32,
+            unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+        >(f)
+    });
+    Ok(crate::kernel::KernelHooks { on_options_updated })
+}
+
+/// Attach optional additive Core ABI v6 hooks (e.g. `on_options_updated`) to an
+/// already-registered kernel without breaking `LMFlowKernelVTable` layout.
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_register_kernel_hooks(
+    name: *const c_char,
+    hooks: *const LMFlowKernelHooks,
+) -> i32 {
+    guard(|| {
+        let Some(name) = cstr(name).filter(|s| !s.is_empty()) else {
+            return fail(Error::InvalidArg(
+                "kernel name is empty or invalid UTF-8".into(),
+            ));
+        };
+        let converted = match convert_hooks(hooks) {
+            Ok(h) => h,
+            Err(e) => return fail(e),
+        };
+        to_status(crate::kernel::register_kernel_hooks(name, converted))
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lmflow_register_kernel_with_language(
     name: *const c_char,
@@ -182,6 +248,36 @@ pub unsafe fn register_plugin_batch(
     unsafe { crate::kernel::register_plugin_batch(converted, types) }
 }
 
+/// Atomically register a plugin's staged kernels, custom types, and optional hooks.
+pub unsafe fn register_plugin_batch_with_hooks(
+    kernels: Vec<(String, LMFlowKernelVTable, *mut c_void, u32)>,
+    types: Vec<(u64, String, usize, usize)>,
+    hooks: Vec<(String, LMFlowKernelHooks)>,
+) -> crate::status::Result<()> {
+    let mut converted = Vec::with_capacity(kernels.len());
+    for (name, vtable, factory, language) in kernels {
+        let language = match language {
+            0 => KernelLanguage::Unknown,
+            1 => KernelLanguage::Rust,
+            2 => KernelLanguage::Cpp,
+            3 => KernelLanguage::Python,
+            4 => KernelLanguage::C,
+            other => {
+                return Err(crate::status::Error::InvalidArg(format!(
+                    "unknown kernel implementation language id {other}"
+                )));
+            }
+        };
+        converted.push((name, convert(vtable), factory, language));
+    }
+    let mut converted_hooks = Vec::with_capacity(hooks.len());
+    for (name, hook) in hooks {
+        let h = unsafe { convert_hooks(&hook as *const LMFlowKernelHooks)? };
+        converted_hooks.push((name, h));
+    }
+    unsafe { crate::kernel::register_plugin_batch_with_hooks(converted, types, converted_hooks) }
+}
+
 /// One kernel registration entry used by the host-side plugin batch API.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -266,6 +362,103 @@ pub unsafe extern "C" fn lmflow_register_plugin_batch(
         // SAFETY: the C entry point borrows valid registration arrays for this call; callback
         // code and factory storage must remain valid for the registration lifetime.
         unsafe { to_status(register_plugin_batch(staged_kernels, staged_types)) }
+    })
+}
+
+/// Atomically register a plugin's staged kernels, custom types, and optional additive hooks.
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_register_plugin_batch_with_hooks(
+    kernels: *const LMFlowKernelRegistration,
+    kernel_count: usize,
+    types: *const LMFlowTypeRegistration,
+    type_count: usize,
+    hooks: *const LMFlowKernelHooksRegistration,
+    hook_count: usize,
+) -> i32 {
+    guard(|| {
+        if (kernel_count != 0 && kernels.is_null())
+            || (type_count != 0 && types.is_null())
+            || (hook_count != 0 && hooks.is_null())
+        {
+            return fail(crate::status::Error::InvalidArg(
+                "plugin registration batch received a null array".into(),
+            ));
+        }
+
+        let kernel_entries = if kernel_count == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(kernels, kernel_count)
+        };
+        let type_entries = if type_count == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(types, type_count)
+        };
+        let hook_entries = if hook_count == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(hooks, hook_count)
+        };
+
+        let mut staged_kernels = Vec::with_capacity(kernel_count);
+        for entry in kernel_entries {
+            let Some(name) = cstr(entry.name).filter(|name| !name.is_empty()) else {
+                return fail(crate::status::Error::InvalidArg(
+                    "plugin batch contains an empty or invalid kernel name".into(),
+                ));
+            };
+            if entry.vtable.is_null() {
+                return fail(crate::status::Error::InvalidArg(format!(
+                    "plugin batch kernel {name} has a null vtable"
+                )));
+            }
+            staged_kernels.push((
+                name.to_string(),
+                *entry.vtable,
+                entry.factory,
+                entry.language,
+            ));
+        }
+
+        let mut staged_types = Vec::with_capacity(type_count);
+        for entry in type_entries {
+            let Some(name) = cstr(entry.name).filter(|name| !name.is_empty()) else {
+                return fail(crate::status::Error::InvalidArg(
+                    "plugin batch contains an empty or invalid type name".into(),
+                ));
+            };
+            staged_types.push((entry.type_id, name.to_string(), entry.size, entry.align));
+        }
+
+        let mut staged_hooks = Vec::with_capacity(hook_count);
+        for entry in hook_entries {
+            let Some(name) = cstr(entry.name).filter(|name| !name.is_empty()) else {
+                return fail(crate::status::Error::InvalidArg(
+                    "plugin batch contains an empty or invalid hook kernel name".into(),
+                ));
+            };
+            if entry.hooks.is_null() {
+                return fail(crate::status::Error::InvalidArg(format!(
+                    "plugin batch kernel hook {name} has a null hooks pointer"
+                )));
+            }
+            let struct_size = std::ptr::addr_of!((*entry.hooks).struct_size).read() as usize;
+            if struct_size < MIN_KERNEL_HOOKS_SIZE {
+                return fail(crate::status::Error::InvalidArg(format!(
+                    "plugin batch kernel hook {name} struct_size {struct_size} < {MIN_KERNEL_HOOKS_SIZE}"
+                )));
+            }
+            staged_hooks.push((name.to_string(), *entry.hooks));
+        }
+
+        unsafe {
+            to_status(register_plugin_batch_with_hooks(
+                staged_kernels,
+                staged_types,
+                staged_hooks,
+            ))
+        }
     })
 }
 

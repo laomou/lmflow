@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use libloading::Library;
-use lmflow::ffi::LMFlowKernelVTable;
+use lmflow::ffi::{LMFlowKernelHooks, LMFlowKernelVTable};
 use lmflow::runtime::last_error;
 use lmflow::status::code;
 
@@ -30,6 +30,7 @@ thread_local! {
 struct StagingRegistry {
     kernels: Vec<(String, LMFlowKernelVTable, *mut c_void, u32)>,
     types: Vec<(u64, String, usize, usize)>,
+    hooks: Vec<(String, LMFlowKernelHooks)>,
 }
 
 struct StagingGuard;
@@ -68,6 +69,7 @@ struct KernelPluginApi {
     register_type: unsafe extern "C" fn(u64, *const c_char, usize, usize) -> i32,
     set_error: unsafe extern "C" fn(*const c_char),
     core_abi_version: unsafe extern "C" fn() -> u32,
+    register_kernel_hooks: unsafe extern "C" fn(*const c_char, *const LMFlowKernelHooks) -> i32,
 }
 
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
@@ -150,6 +152,51 @@ unsafe extern "C" fn register_kernel(
         Ok(status) => status,
         Err(_) => {
             set_plugin_error(c"panic while staging kernel registration".as_ptr());
+            code::PANIC
+        }
+    }
+}
+
+unsafe extern "C" fn register_kernel_hooks(
+    name: *const c_char,
+    hooks: *const LMFlowKernelHooks,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if name.is_null() || hooks.is_null() {
+            set_plugin_error(c"kernel hooks registration received a null name or hooks".as_ptr());
+            return code::INVALID_ARG;
+        }
+        let name = CStr::from_ptr(name).to_str();
+        let Ok(name) = name else {
+            set_plugin_error(c"kernel name for hooks is not valid UTF-8".as_ptr());
+            return code::INVALID_ARG;
+        };
+        let min_size = std::mem::offset_of!(LMFlowKernelHooks, on_options_updated)
+            + std::mem::size_of::<Option<lmflow::ffi::LMFlowOnOptionsUpdatedFn>>();
+        let declared = (*hooks).struct_size as usize;
+        if declared < min_size {
+            set_plugin_error(c"LMFlowKernelHooks.struct_size is too small".as_ptr());
+            return code::ABI;
+        }
+        let mut copied = LMFlowKernelHooks::default();
+        std::ptr::copy_nonoverlapping(
+            hooks as *const u8,
+            &mut copied as *mut LMFlowKernelHooks as *mut u8,
+            declared.min(std::mem::size_of::<LMFlowKernelHooks>()),
+        );
+        ACTIVE_STAGING.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(staging) = slot.as_mut() else {
+                set_plugin_error(c"kernel hooks registration called outside plugin load".as_ptr());
+                return code::INVALID_ARG;
+            };
+            staging.hooks.push((name.to_string(), copied));
+            code::OK
+        })
+    })) {
+        Ok(status) => status,
+        Err(_) => {
+            set_plugin_error(c"panic while staging kernel hooks registration".as_ptr());
             code::PANIC
         }
     }
@@ -432,6 +479,7 @@ fn load_one(path: &Path) -> Result<bool, String> {
             register_type,
             set_error: set_plugin_error,
             core_abi_version: lmflow::ffi::lmflow_kernel_abi_version,
+            register_kernel_hooks,
         };
         unsafe { register(&api) }
     }))
@@ -545,7 +593,9 @@ pub fn load_kernel_plugins() -> Result<PluginLibraries, String> {
     let staging = staging_guard.finish();
     // SAFETY: every staged vtable/factory came from a plugin DSO retained by PluginManager for
     // process lifetime, and the plugin ABI requires its callbacks and factory storage to stay valid.
-    let staged = unsafe { lmflow::ffi::register_plugin_batch(staging.kernels, staging.types) };
+    let staged = unsafe {
+        lmflow::ffi::register_plugin_batch_with_hooks(staging.kernels, staging.types, staging.hooks)
+    };
     staged.map_err(|error| format!("failed to publish plugin registration batch: {error}"))?;
     Ok(PluginLibraries)
 }

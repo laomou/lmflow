@@ -131,6 +131,34 @@ class LmFlowVisionEngine private constructor() : AutoCloseable {
         nativeResume(handle)
     }
 
+    /**
+     * Applies a zero-downtime live option patch to a running graph node (e.g., "preprocess"
+     * or "analyze") without pausing or rebuilding the graph. Returns the queued options
+     * version (> 0) on success, or 0 on validation/state failure.
+     */
+    fun updateNodeOptions(
+        nodeName: String,
+        optionsJson: String,
+        replace: Boolean = false,
+        effectiveTsUs: Long = Long.MIN_VALUE,
+    ): Long = handleLock.read {
+        val handle = nativeHandle
+        if (handle == 0L) return@read 0L
+        nativeUpdateNodeOptions(
+            handle = handle,
+            nodeName = nodeName,
+            optionsJson = optionsJson,
+            mode = if (replace) 1 else 0,
+            effectiveTs = effectiveTsUs,
+        )
+    }
+
+    fun nodeOptionsJson(nodeName: String): String? = handleLock.read {
+        val handle = nativeHandle
+        if (handle == 0L) return@read null
+        nativeNodeOptionsJson(handle, nodeName)
+    }
+
     override fun close() = handleLock.write {
         val handle = nativeHandle
         if (handle != 0L) {
@@ -190,5 +218,13 @@ class LmFlowVisionEngine private constructor() : AutoCloseable {
     private external fun nativePollFrame(handle: Long, overlayBitmap: Bitmap): String?
     private external fun nativePause(handle: Long): Boolean
     private external fun nativeResume(handle: Long): Boolean
+    private external fun nativeUpdateNodeOptions(
+        handle: Long,
+        nodeName: String,
+        optionsJson: String,
+        mode: Int,
+        effectiveTs: Long,
+    ): Long
+    private external fun nativeNodeOptionsJson(handle: Long, nodeName: String): String?
     private external fun nativeDestroy(handle: Long)
 }

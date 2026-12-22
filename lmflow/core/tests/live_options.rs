@@ -1,0 +1,688 @@
+use std::ffi::{c_void, CStr, CString};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use lmflow::ffi::{
+    lmflow_ctx_emit, lmflow_ctx_input, lmflow_ctx_input_timestamp, lmflow_ctx_option_f64,
+    lmflow_ctx_option_i64, lmflow_ctx_options_version, lmflow_graph_add_poller,
+    lmflow_graph_close_all_inputs, lmflow_graph_free, lmflow_graph_init_from_yaml,
+    lmflow_graph_input, lmflow_graph_new, lmflow_graph_node_options_json, lmflow_graph_start,
+    lmflow_graph_update_node_options, lmflow_graph_update_node_options_ex, lmflow_graph_wait_done,
+    lmflow_input_free, lmflow_input_send, lmflow_kernel_runner_free,
+    lmflow_kernel_runner_initialize, lmflow_kernel_runner_new,
+    lmflow_kernel_runner_options_version, lmflow_kernel_runner_update_options_json,
+    lmflow_packet_as_i64, lmflow_packet_drop, lmflow_packet_from_i64, lmflow_poller_free,
+    lmflow_poller_next_status, lmflow_register_kernel, lmflow_register_kernel_hooks, LMFlowContext,
+    LMFlowKernelHooks, LMFlowKernelVTable, LMFlowPacket, LMFLOW_OPTIONS_MERGE_PATCH,
+    LMFLOW_OPTIONS_REPLACE,
+};
+use lmflow::{
+    register_kernel, Error, Graph, Kernel, KernelCtx, KernelRunner, MetadataValue,
+    OptionsUpdateMode, Packet, Result, Timestamp,
+};
+
+#[derive(Default)]
+struct ThresholdFilter {
+    threshold: f64,
+    tag: String,
+    roi_w: i64,
+    hook_calls: usize,
+}
+
+impl ThresholdFilter {
+    fn apply(&mut self, cc: &KernelCtx) -> Result<()> {
+        let th = cc.option_f64("threshold", 0.5);
+        if !(0.0..=1.0).contains(&th) {
+            return Err(Error::InvalidArg(format!("threshold {th} out of [0, 1]")));
+        }
+        self.threshold = th;
+        self.tag = cc.option_str("tag", "default").to_string();
+        self.roi_w = cc.option_i64("roi.w", 100);
+        Ok(())
+    }
+}
+
+impl Kernel for ThresholdFilter {
+    fn initialize(&mut self, cc: &mut KernelCtx) -> Result<()> {
+        self.apply(cc)
+    }
+    fn on_options_updated(&mut self, cc: &mut KernelCtx) -> Result<()> {
+        if cc.option_bool("try_emit_in_hook", false) {
+            cc.emit(0, Packet::from_i64(999))?;
+        }
+        self.apply(cc)?;
+        self.hook_calls += 1;
+        Ok(())
+    }
+    fn process(&mut self, cc: &mut KernelCtx) -> Result<()> {
+        let score = cc.input(0).and_then(|p| p.as_f64()).unwrap_or(0.0);
+        let pass = i64::from(score >= self.threshold);
+        let out = format!(
+            "ts={};pass={};th={:.2};tag={};roi_w={};ver={};hooks={}",
+            cc.input_timestamp().0,
+            pass,
+            self.threshold,
+            self.tag,
+            self.roi_w,
+            cc.options_version(),
+            self.hook_calls
+        );
+        cc.emit(0, Packet::from_string(&out))
+    }
+}
+
+struct ConcurrentProbeState {
+    active_process: AtomicUsize,
+    active_hook: AtomicUsize,
+    overlap_detected: AtomicBool,
+    hook_invocations: AtomicUsize,
+}
+
+static CONCURRENT_PROBE: OnceLock<Arc<ConcurrentProbeState>> = OnceLock::new();
+
+fn probe_state() -> &'static Arc<ConcurrentProbeState> {
+    CONCURRENT_PROBE.get_or_init(|| {
+        Arc::new(ConcurrentProbeState {
+            active_process: AtomicUsize::new(0),
+            active_hook: AtomicUsize::new(0),
+            overlap_detected: AtomicBool::new(false),
+            hook_invocations: AtomicUsize::new(0),
+        })
+    })
+}
+
+unsafe extern "C" fn probe_create(_: *mut c_void) -> *mut c_void {
+    Box::into_raw(Box::new(std::sync::atomic::AtomicI64::new(1))) as *mut c_void
+}
+unsafe extern "C" fn probe_destroy(p: *mut c_void) {
+    if !p.is_null() {
+        drop(Box::from_raw(p as *mut std::sync::atomic::AtomicI64));
+    }
+}
+unsafe extern "C" fn probe_init(p: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
+    let scale = lmflow_ctx_option_i64(ctx, c"scale".as_ptr(), 1);
+    (*(p as *mut std::sync::atomic::AtomicI64)).store(scale, Ordering::Release);
+    0
+}
+unsafe extern "C" fn probe_on_options(p: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
+    let st = probe_state();
+    let hooks_now = st.active_hook.fetch_add(1, Ordering::SeqCst) + 1;
+    if hooks_now != 1 || st.active_process.load(Ordering::SeqCst) != 0 {
+        st.overlap_detected.store(true, Ordering::SeqCst);
+    }
+    std::thread::sleep(std::time::Duration::from_micros(250));
+    if st.active_process.load(Ordering::SeqCst) != 0 {
+        st.overlap_detected.store(true, Ordering::SeqCst);
+    }
+    let scale = lmflow_ctx_option_i64(ctx, c"scale".as_ptr(), 1);
+    (*(p as *mut std::sync::atomic::AtomicI64)).store(scale, Ordering::Release);
+    st.hook_invocations.fetch_add(1, Ordering::SeqCst);
+    st.active_hook.fetch_sub(1, Ordering::SeqCst);
+    0
+}
+unsafe extern "C" fn probe_process(p: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
+    let st = probe_state();
+    st.active_process.fetch_add(1, Ordering::SeqCst);
+    if st.active_hook.load(Ordering::SeqCst) != 0 {
+        st.overlap_detected.store(true, Ordering::SeqCst);
+    }
+    let scale = (*(p as *mut std::sync::atomic::AtomicI64)).load(Ordering::Acquire);
+    let inp = lmflow_ctx_input(ctx, 0);
+    let mut out_i = 0i64;
+    let _ = lmflow_packet_as_i64(&inp, &mut out_i);
+    std::thread::sleep(std::time::Duration::from_micros(50));
+    if st.active_hook.load(Ordering::SeqCst) != 0 {
+        st.overlap_detected.store(true, Ordering::SeqCst);
+    }
+    let ts = lmflow_ctx_input_timestamp(ctx);
+    let ver = lmflow_ctx_options_version(ctx) as i64;
+    let pkt = lmflow_packet_from_i64(out_i * scale + ver * 1_000_000, ts);
+    lmflow_ctx_emit(ctx, 0, pkt);
+    st.active_process.fetch_sub(1, Ordering::SeqCst);
+    0
+}
+
+// Legacy C kernel with NO hooks registered — reads options directly in process.
+unsafe extern "C" fn legacy_process(_: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
+    let mul = lmflow_ctx_option_f64(ctx, c"mul".as_ptr(), 1.0);
+    let ver = lmflow_ctx_options_version(ctx) as i64;
+    let ts = lmflow_ctx_input_timestamp(ctx);
+    let pkt = lmflow_packet_from_i64((mul.round() as i64) * 100 + ver, ts);
+    lmflow_ctx_emit(ctx, 0, pkt);
+    0
+}
+
+fn register_test_kernels() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        register_kernel::<ThresholdFilter>("TestThresholdFilter").unwrap();
+        let probe_vt = LMFlowKernelVTable {
+            create: Some(probe_create),
+            get_contract: None,
+            initialize: Some(probe_init),
+            begin_run: None,
+            process: Some(probe_process),
+            end_run: None,
+            shutdown: None,
+            destroy: Some(probe_destroy),
+        };
+        let probe_hooks = LMFlowKernelHooks {
+            struct_size: std::mem::size_of::<LMFlowKernelHooks>() as u32,
+            on_options_updated: Some(probe_on_options),
+        };
+        unsafe {
+            assert_eq!(
+                lmflow_register_kernel(
+                    c"TestConcurrentProbe".as_ptr(),
+                    &probe_vt,
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+            assert_eq!(
+                lmflow_register_kernel_hooks(c"TestConcurrentProbe".as_ptr(), &probe_hooks),
+                0
+            );
+        }
+        let legacy_vt = LMFlowKernelVTable {
+            create: None,
+            get_contract: None,
+            initialize: None,
+            begin_run: None,
+            process: Some(legacy_process),
+            end_run: None,
+            shutdown: None,
+            destroy: None,
+        };
+        unsafe {
+            assert_eq!(
+                lmflow_register_kernel(
+                    c"TestLegacyNoHook".as_ptr(),
+                    &legacy_vt,
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+        }
+    });
+}
+
+#[test]
+fn live_merge_patch_replace_scheduled_ts_and_rollback() {
+    register_test_kernels();
+    let graph = Graph::from_yaml(
+        r#"
+nodes:
+  - name: det
+    kernel: TestThresholdFilter
+    input_ports: [score]
+    output_ports: [out]
+    options:
+      threshold: 0.80
+      tag: initial
+      roi:
+        w: 320
+        h: 240
+input_ports: [score]
+output_ports: [out]
+"#,
+    )
+    .unwrap();
+    let poller = graph.add_poller("out").unwrap();
+    graph.start().unwrap();
+    let input = graph.input("score").unwrap();
+
+    // Schedule two future updates deterministically before frames arrive.
+    let v1 = graph
+        .update_node_options_ex(
+            "det",
+            r#"{"threshold": 0.40, "roi": {"w": 640}}"#,
+            OptionsUpdateMode::MergePatch,
+            Some(Timestamp(5)),
+        )
+        .unwrap();
+    assert_eq!(v1, 1);
+    let v2 = graph
+        .update_node_options_ex(
+            "det",
+            r#"{"threshold": 0.20, "tag": "replaced"}"#,
+            OptionsUpdateMode::Replace,
+            Some(Timestamp(10)),
+        )
+        .unwrap();
+    assert_eq!(v2, 2);
+    // Sentinel timestamp (Done) rejected synchronously as InvalidArg.
+    assert!(matches!(
+        graph.update_node_options_ex(
+            "det",
+            r#"{"threshold": 0.10}"#,
+            OptionsUpdateMode::MergePatch,
+            Some(Timestamp::done())
+        ),
+        Err(Error::InvalidArg(_))
+    ));
+
+    for ts in 0..15i64 {
+        input
+            .send(Packet::from_f64(0.50).at(Timestamp(ts)))
+            .unwrap();
+        let out = poller.next().unwrap();
+        let text = out.as_str().unwrap();
+        if ts < 5 {
+            assert_eq!(
+                text,
+                format!("ts={ts};pass=0;th=0.80;tag=initial;roi_w=320;ver=0;hooks=0")
+            );
+        } else if ts < 10 {
+            assert_eq!(
+                text,
+                format!("ts={ts};pass=1;th=0.40;tag=initial;roi_w=640;ver=1;hooks=1")
+            );
+        } else {
+            // Replace dropped roi.w -> falls back to kernel default 100.
+            assert_eq!(
+                text,
+                format!("ts={ts};pass=1;th=0.20;tag=replaced;roi_w=100;ver=2;hooks=2")
+            );
+        }
+    }
+
+    // Stale effective_ts <= last_claimed_ts (14) rejected synchronously with Error::State.
+    assert!(matches!(
+        graph.update_node_options_ex(
+            "det",
+            r#"{"threshold": 0.60}"#,
+            OptionsUpdateMode::MergePatch,
+            Some(Timestamp(14))
+        ),
+        Err(Error::State(_))
+    ));
+
+    // Invalid threshold rejected inside on_options_updated -> atomic rollback, zero dropped frame!
+    let v3 = graph
+        .update_node_options("det", r#"{"threshold": -0.5}"#)
+        .unwrap();
+    assert_eq!(v3, 3);
+    input
+        .send(Packet::from_f64(0.50).at(Timestamp(15)))
+        .unwrap();
+    let out15 = poller.next().unwrap();
+    assert_eq!(
+        out15.as_str().unwrap(),
+        "ts=15;pass=1;th=0.20;tag=replaced;roi_w=100;ver=2;hooks=2"
+    );
+    let (_, active_ver) = graph.node_options_json("det").unwrap();
+    assert_eq!(active_ver, 2);
+
+    // Attempting emit() inside on_options_updated also fails hook & rolls back cleanly.
+    let _ = graph
+        .update_node_options("det", r#"{"try_emit_in_hook": true, "threshold": 0.9}"#)
+        .unwrap();
+    input
+        .send(Packet::from_f64(0.50).at(Timestamp(16)))
+        .unwrap();
+    let out16 = poller.next().unwrap();
+    assert_eq!(
+        out16.as_str().unwrap(),
+        "ts=16;pass=1;th=0.20;tag=replaced;roi_w=100;ver=2;hooks=2"
+    );
+
+    // Subsequent valid merge patch removes tag via null and applies cleanly.
+    let v5 = graph
+        .update_node_options("det", r#"{"tag": null, "threshold": 0.90}"#)
+        .unwrap();
+    assert_eq!(v5, 5);
+    input
+        .send(Packet::from_f64(0.50).at(Timestamp(17)))
+        .unwrap();
+    let out17 = poller.next().unwrap();
+    assert_eq!(
+        out17.as_str().unwrap(),
+        "ts=17;pass=0;th=0.90;tag=default;roi_w=100;ver=5;hooks=3"
+    );
+    let (json, committed_ver) = graph.node_options_json("det").unwrap();
+    assert_eq!(committed_ver, 5);
+    assert!(json.contains("0.9"));
+    assert!(!json.contains("replaced"));
+
+    graph.close_all_inputs();
+    graph.wait_done().unwrap();
+    // Updates on a terminated graph must fail with Error::State.
+    assert!(matches!(
+        graph.update_node_options("det", r#"{"threshold": 0.5}"#),
+        Err(Error::State(_))
+    ));
+}
+
+#[test]
+fn max_in_flight_gt_1_hook_is_strictly_exclusive_with_zero_dropped_frames() {
+    register_test_kernels();
+    let st = probe_state();
+    st.active_process.store(0, Ordering::SeqCst);
+    st.active_hook.store(0, Ordering::SeqCst);
+    st.overlap_detected.store(false, Ordering::SeqCst);
+    st.hook_invocations.store(0, Ordering::SeqCst);
+
+    let graph = Arc::new(
+        Graph::from_yaml(
+            r#"
+executors:
+  - { name: workers, num_threads: 4 }
+nodes:
+  - name: p
+    kernel: TestConcurrentProbe
+    executor: workers
+    max_in_flight: 4
+    input_ports: [in]
+    output_ports: [out]
+    options: { scale: 1 }
+input_ports: [in]
+output_ports: [out]
+"#,
+        )
+        .unwrap(),
+    );
+    let poller = graph.add_poller("out").unwrap();
+    graph.start().unwrap();
+    let input = graph.input("in").unwrap();
+
+    let total_frames = 300i64;
+    let g_upd = Arc::clone(&graph);
+    let updater = std::thread::spawn(move || {
+        for i in 1..=30i64 {
+            let scale = (i % 5) + 1;
+            g_upd
+                .update_node_options("p", &format!(r#"{{"scale": {scale}}}"#))
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_micros(300));
+        }
+    });
+    let sender = std::thread::spawn(move || {
+        for ts in 0..total_frames {
+            input.send(Packet::from_i64(ts).at(Timestamp(ts))).unwrap();
+        }
+    });
+
+    let mut received = 0i64;
+    while received < total_frames {
+        let pkt = poller.next().expect("zero dropped frames expected");
+        assert_eq!(pkt.timestamp(), Timestamp(received));
+        received += 1;
+    }
+    sender.join().unwrap();
+    updater.join().unwrap();
+    graph.close_all_inputs();
+    graph.wait_done().unwrap();
+
+    assert_eq!(received, total_frames);
+    assert!(
+        !st.overlap_detected.load(Ordering::SeqCst),
+        "on_options_updated overlapped with concurrent process!"
+    );
+    assert!(st.hook_invocations.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn live_route_rule_switching_is_timestamp_deterministic_and_validated() {
+    let graph = Graph::from_yaml(
+        r#"
+executors:
+  - { name: workers, num_threads: 4 }
+nodes:
+  - name: router
+    type: route
+    executor: workers
+    max_in_flight: 4
+    input_ports: [in]
+    output_ports: [high, low]
+    mode: first
+    routes:
+      - to: high
+        when: { metadata: score, op: gte, value: 0.8 }
+      - to: low
+        default: true
+input_ports: [in]
+output_ports: [high, low]
+"#,
+    )
+    .unwrap();
+    let high = graph.add_poller("high").unwrap();
+    let low = graph.add_poller("low").unwrap();
+    graph.start().unwrap();
+    let input = graph.input("in").unwrap();
+
+    // Invalid route output port is rejected synchronously!
+    assert!(matches!(
+        graph.update_node_options(
+            "router",
+            r#"{"routes": [{"to": "nonexistent", "default": true}]}"#
+        ),
+        Err(Error::InvalidArg(_))
+    ));
+
+    // Schedule threshold change at ts=5: score >= 0.3 goes to high.
+    let v1 = graph
+        .update_node_options_ex(
+            "router",
+            r#"{"routes": [{"to": "high", "when": {"metadata": "score", "op": "gte", "value": 0.3}}, {"to": "low", "default": true}]}"#,
+            OptionsUpdateMode::MergePatch,
+            Some(Timestamp(5)),
+        )
+        .unwrap();
+    assert_eq!(v1, 1);
+
+    for ts in 0..10i64 {
+        let mut pkt = Packet::from_i64(ts).at(Timestamp(ts));
+        pkt.set_metadata("score", MetadataValue::F64(0.5));
+        input.send(pkt).unwrap();
+    }
+    graph.close_all_inputs();
+
+    let mut low_ts = Vec::new();
+    while let Some(p) = low.next() {
+        low_ts.push(p.timestamp().0);
+    }
+    let mut high_ts = Vec::new();
+    while let Some(p) = high.next() {
+        high_ts.push(p.timestamp().0);
+    }
+    graph.wait_done().unwrap();
+    assert_eq!(low_ts, vec![0, 1, 2, 3, 4]);
+    assert_eq!(high_ts, vec![5, 6, 7, 8, 9]);
+}
+
+#[test]
+fn live_block_stage_options_update_and_multi_run_reset() {
+    register_test_kernels();
+    let graph = Graph::from_yaml(
+        r#"
+nodes:
+  - name: pipe
+    input_ports: [score]
+    output_ports: [out]
+    block:
+      - name: gate
+        kernel: TestThresholdFilter
+        input_ports: [score]
+        output_ports: [out]
+        options: { threshold: 0.70, tag: run1 }
+input_ports: [score]
+output_ports: [out]
+"#,
+    )
+    .unwrap();
+    // Updating outer block node directly returns helpful InvalidArg.
+    assert!(matches!(
+        graph.update_node_options("pipe", r#"{"threshold": 0.1}"#),
+        Err(Error::InvalidArg(_))
+    ));
+    // Pre-start update on inner stage is visible to initialize().
+    graph
+        .update_node_options("pipe/gate", r#"{"threshold": 0.60}"#)
+        .unwrap();
+
+    let poller = graph.add_poller("out").unwrap();
+    graph.start().unwrap();
+    let input = graph.input("score").unwrap();
+    input.send(Packet::from_f64(0.65).at(Timestamp(1))).unwrap();
+    assert_eq!(
+        poller.next().unwrap().as_str().unwrap(),
+        "ts=1;pass=1;th=0.60;tag=run1;roi_w=100;ver=1;hooks=0"
+    );
+
+    // Live update while running.
+    graph
+        .update_node_options_ex(
+            "pipe/gate",
+            r#"{"threshold": 0.80, "tag": "live"}"#,
+            OptionsUpdateMode::MergePatch,
+            Some(Timestamp(3)),
+        )
+        .unwrap();
+    input.send(Packet::from_f64(0.65).at(Timestamp(2))).unwrap();
+    assert_eq!(
+        poller.next().unwrap().as_str().unwrap(),
+        "ts=2;pass=1;th=0.60;tag=run1;roi_w=100;ver=1;hooks=0"
+    );
+    input.send(Packet::from_f64(0.65).at(Timestamp(3))).unwrap();
+    assert_eq!(
+        poller.next().unwrap().as_str().unwrap(),
+        "ts=3;pass=0;th=0.80;tag=live;roi_w=100;ver=2;hooks=1"
+    );
+    graph.close_all_inputs();
+    graph.wait_done().unwrap();
+
+    // Reset preserves committed live options across runs and allows fresh timestamps.
+    graph.reset().unwrap();
+    let poller2 = graph.add_poller("out").unwrap();
+    graph.start().unwrap();
+    let input2 = graph.input("score").unwrap();
+    input2
+        .send(Packet::from_f64(0.65).at(Timestamp(0)))
+        .unwrap();
+    assert_eq!(
+        poller2.next().unwrap().as_str().unwrap(),
+        "ts=0;pass=0;th=0.80;tag=live;roi_w=100;ver=2;hooks=1"
+    );
+    graph.close_all_inputs();
+    graph.wait_done().unwrap();
+}
+
+#[test]
+fn kernel_runner_and_c_ffi_live_options() {
+    register_test_kernels();
+    // Rust KernelRunner update + rollback.
+    let mut runner = KernelRunner::new("TestThresholdFilter", 1, 1).unwrap();
+    runner
+        .set_options_json(r#"{"threshold": 0.5, "tag": "kr"}"#)
+        .unwrap();
+    runner.initialize().unwrap();
+    runner.begin_run().unwrap();
+    assert_eq!(runner.options_version(), 0);
+    assert_eq!(
+        runner
+            .update_options_json(r#"{"threshold": 0.25}"#, OptionsUpdateMode::MergePatch)
+            .unwrap(),
+        1
+    );
+    assert!(runner
+        .update_options_json(r#"{"threshold": 2.5}"#, OptionsUpdateMode::MergePatch)
+        .is_err());
+    assert_eq!(runner.options_version(), 1);
+    runner
+        .process(vec![Some(Packet::from_f64(0.30))], Timestamp(7))
+        .unwrap();
+    let out = runner.try_output(0).unwrap().unwrap();
+    assert_eq!(
+        out.as_str().unwrap(),
+        "ts=7;pass=1;th=0.25;tag=kr;roi_w=100;ver=1;hooks=1"
+    );
+    runner.shutdown().unwrap();
+
+    // C ABI graph + legacy hookless kernel + C KernelRunner.
+    unsafe {
+        let g = lmflow_graph_new();
+        let yaml = CString::new(
+            "nodes:\n  - { name: n, kernel: TestLegacyNoHook, input_ports: [in], output_ports: [out], options: { mul: 2.0 } }\ninput_ports: [in]\noutput_ports: [out]\n"
+        ).unwrap();
+        assert_eq!(lmflow_graph_init_from_yaml(g, yaml.as_ptr()), 0);
+        let poller = lmflow_graph_add_poller(g, c"out".as_ptr());
+        assert!(!poller.is_null());
+        assert_eq!(lmflow_graph_start(g), 0);
+        let input = lmflow_graph_input(g, c"in".as_ptr());
+        assert!(!input.is_null());
+
+        let mut ver = 0u64;
+        assert_eq!(
+            lmflow_graph_update_node_options_ex(
+                g,
+                c"n".as_ptr(),
+                c"{\"mul\": 7.0}".as_ptr(),
+                LMFLOW_OPTIONS_MERGE_PATCH,
+                2,
+                &mut ver,
+            ),
+            0
+        );
+        assert_eq!(ver, 1);
+
+        for ts in 0..4i64 {
+            let p = lmflow_packet_from_i64(ts, ts);
+            assert_eq!(lmflow_input_send(input, p), 0);
+            let mut out = LMFlowPacket::default();
+            assert_eq!(lmflow_poller_next_status(poller, &mut out), 0);
+            let mut val = 0i64;
+            assert!(lmflow_packet_as_i64(&out, &mut val));
+            lmflow_packet_drop(&mut out);
+            let expected = if ts < 2 { 200 } else { 701 };
+            assert_eq!(val, expected);
+        }
+
+        assert_eq!(
+            lmflow_graph_update_node_options(g, c"n".as_ptr(), c"{\"mul\": 9.0}".as_ptr()),
+            0
+        );
+        let p4 = lmflow_packet_from_i64(4, 4);
+        assert_eq!(lmflow_input_send(input, p4), 0);
+        let mut out4 = LMFlowPacket::default();
+        assert_eq!(lmflow_poller_next_status(poller, &mut out4), 0);
+        let mut val4 = 0i64;
+        assert!(lmflow_packet_as_i64(&out4, &mut val4));
+        lmflow_packet_drop(&mut out4);
+        assert_eq!(val4, 902);
+
+        let mut json_ptr: *const std::ffi::c_char = std::ptr::null();
+        let mut cur_ver = 0u64;
+        assert_eq!(
+            lmflow_graph_node_options_json(g, c"n".as_ptr(), &mut json_ptr, &mut cur_ver),
+            0
+        );
+        assert_eq!(cur_ver, 2);
+        let json_str = CStr::from_ptr(json_ptr).to_str().unwrap();
+        assert!(json_str.contains("9"));
+
+        lmflow_input_free(input);
+        lmflow_graph_close_all_inputs(g);
+        assert_eq!(lmflow_graph_wait_done(g), 0);
+        lmflow_poller_free(poller);
+        lmflow_graph_free(g);
+
+        // C ABI KernelRunner update.
+        let kr = lmflow_kernel_runner_new(c"TestThresholdFilter".as_ptr(), 1, 1);
+        assert!(!kr.is_null());
+        assert_eq!(lmflow_kernel_runner_initialize(kr), 0);
+        let mut kr_ver = 0u64;
+        assert_eq!(
+            lmflow_kernel_runner_update_options_json(
+                kr,
+                c"{\"threshold\": 0.33}".as_ptr(),
+                LMFLOW_OPTIONS_REPLACE,
+                &mut kr_ver,
+            ),
+            0
+        );
+        assert_eq!(kr_ver, 1);
+        assert_eq!(lmflow_kernel_runner_options_version(kr), 1);
+        lmflow_kernel_runner_free(kr);
+    }
+}

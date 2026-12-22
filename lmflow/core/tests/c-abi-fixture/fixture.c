@@ -2223,7 +2223,7 @@ uint32_t lmflow_kernel_plugin_abi_version(void) { return LMFLOW_KERNEL_PLUGIN_AB
 uint32_t lmflow_kernel_plugin_core_abi_version(void) { return LMFLOW_ABI_VERSION; }
 
 LMFlowStatus lmflow_kernel_plugin_register(const LMFlowKernelPluginApi *api) {
-  if (api == NULL || api->struct_size < sizeof(LMFlowKernelPluginApi) ||
+  if (api == NULL || api->struct_size < LMFLOW_KERNEL_PLUGIN_API_V3_BASE_SIZE ||
       api->abi_version != LMFLOW_KERNEL_PLUGIN_ABI_VERSION ||
       api->register_kernel == NULL || api->core_abi_version == NULL ||
       api->core_abi_version() != LMFLOW_ABI_VERSION) {

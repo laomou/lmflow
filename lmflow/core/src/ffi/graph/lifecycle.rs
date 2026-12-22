@@ -119,6 +119,97 @@ pub unsafe extern "C" fn lmflow_graph_start(g: *mut LMFlowGraph) -> i32 {
     guard(|| with_graph(g, |gr| to_status(gr.start())))
 }
 
+/// Apply a live RFC 7396 JSON merge-patch update to `node`'s options without
+/// tearing down or pausing the graph.
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_graph_update_node_options(
+    g: *mut LMFlowGraph,
+    node: *const c_char,
+    options_json: *const c_char,
+) -> i32 {
+    lmflow_graph_update_node_options_ex(
+        g,
+        node,
+        options_json,
+        super::LMFLOW_OPTIONS_MERGE_PATCH,
+        crate::timestamp::Timestamp::unset().0,
+        std::ptr::null_mut(),
+    )
+}
+
+/// Apply a live options update to `node` with explicit merge/replace mode and optional
+/// deterministic `effective_ts` activation boundary (`LMFLOW_TS_UNSET` = immediate).
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_graph_update_node_options_ex(
+    g: *mut LMFlowGraph,
+    node: *const c_char,
+    options_json: *const c_char,
+    mode: u32,
+    effective_ts: i64,
+    version_out: *mut u64,
+) -> i32 {
+    guard(|| {
+        let Some(node) = cstr(node).filter(|s| !s.is_empty()) else {
+            return fail(Error::InvalidArg("node name is null or empty".into()));
+        };
+        let Some(json) = cstr(options_json) else {
+            return fail(Error::InvalidArg(
+                "options JSON is null or invalid UTF-8".into(),
+            ));
+        };
+        let mode = match crate::options_control::OptionsUpdateMode::from_u32(mode) {
+            Ok(m) => m,
+            Err(e) => return fail(e),
+        };
+        let ts = if effective_ts == crate::timestamp::Timestamp::unset().0 {
+            None
+        } else {
+            Some(crate::timestamp::Timestamp(effective_ts))
+        };
+        with_graph(g, |gr| {
+            match gr.update_node_options_ex(node, json, mode, ts) {
+                Ok(ver) => {
+                    if !version_out.is_null() {
+                        *version_out = ver;
+                    }
+                    code::OK
+                }
+                Err(e) => fail(e),
+            }
+        })
+    })
+}
+
+/// Read back a node's currently active options JSON (valid until the next thread-local
+/// string query on this thread) and active revision.
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_graph_node_options_json(
+    g: *const LMFlowGraph,
+    node: *const c_char,
+    json_out: *mut *const c_char,
+    version_out: *mut u64,
+) -> i32 {
+    guard(|| {
+        let Some(node) = cstr(node).filter(|s| !s.is_empty()) else {
+            return fail(Error::InvalidArg("node name is null or empty".into()));
+        };
+        with_graph(g as *mut LMFlowGraph, |gr| {
+            match gr.node_options_json(node) {
+                Ok((json, ver)) => {
+                    if !json_out.is_null() {
+                        *json_out = store_thread_string(json);
+                    }
+                    if !version_out.is_null() {
+                        *version_out = ver;
+                    }
+                    code::OK
+                }
+                Err(e) => fail(e),
+            }
+        })
+    })
+}
+
 /// 复位已结束的图,使其可再次 `start`,保留已初始化的算子实例(见 flow.h)。
 /// 图须处于 Terminated 且静止,否则返回 LMFLOW_ERR_STATE。
 #[no_mangle]

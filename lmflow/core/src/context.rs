@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::ffi::c_char;
 use std::sync::Arc;
 
-use crate::kernel::PortTable;
+use crate::kernel::{PortTable, RouteGeneration};
+use crate::options_control::PendingOptionUpdate;
 use crate::packet::Packet;
 use crate::runtime::{CStrArena, GraphShared};
 use crate::status::{Error, Result};
@@ -19,6 +20,12 @@ pub struct Options {
     root: serde_yaml::Value,
     strings: CStrArena,
     json: String,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options").field("json", &self.json).finish()
+    }
 }
 
 impl Options {
@@ -125,6 +132,10 @@ impl Options {
     pub fn json_cstr(&self) -> *const c_char {
         self.strings.intern(&self.json)
     }
+
+    pub fn root(&self) -> &serde_yaml::Value {
+        &self.root
+    }
 }
 
 /// 一次算子调用的上下文。
@@ -144,6 +155,18 @@ pub struct Context {
     pub in_ports: Arc<PortTable>,
     pub out_ports: Arc<PortTable>,
     pub options: Arc<Options>,
+    /// Monotonic options revision visible during this invocation (0 = initial YAML options).
+    pub options_version: u64,
+    /// True while `on_options_updated` is executing on this Context (forbids emit/bounds).
+    pub(crate) in_options_hook: bool,
+    /// Pending updates handed from `try_claim` to `run_node` for hook execution outside locks.
+    pub(crate) pending_option_updates: Vec<PendingOptionUpdate>,
+    /// True when this slot acquired the node's exclusive `hook_active` gate.
+    pub(crate) options_hook_claimed: bool,
+    /// Pending block-stage updates handed from `try_claim` to `run_node`.
+    pub(crate) pending_block_option_updates: Vec<(usize, PendingOptionUpdate)>,
+    /// Timestamp-pinned route configuration snapshot for `type: route` nodes.
+    pub(crate) route_generation: Option<Arc<RouteGeneration>>,
     pub side_packets: Arc<BTreeMap<String, Packet>>,
     pub shared: Arc<GraphShared>,
     /// 输入口是否已终结(上游关闭且排空)。
@@ -190,6 +213,12 @@ impl Context {
             in_ports,
             out_ports,
             options,
+            options_version: 0,
+            in_options_hook: false,
+            pending_option_updates: Vec::new(),
+            options_hook_claimed: false,
+            pending_block_option_updates: Vec::new(),
+            route_generation: None,
             side_packets,
             shared,
             inputs_done: vec![false; ni],
@@ -230,6 +259,15 @@ impl Context {
         // (图 reset 重跑),所以这里一并归位,不留任何上一轮残留。
         self.inputs_done.fill(false);
         self.termination_kind = crate::runtime::TERMINATION_NORMAL;
+        self.in_options_hook = false;
+        self.pending_option_updates.clear();
+        self.options_hook_claimed = false;
+        self.pending_block_option_updates.clear();
+        self.route_generation = None;
+    }
+
+    pub fn options_version(&self) -> u64 {
+        self.options_version
     }
 
     /// 准备同一输入上的下一次流式续跑:保留 `inputs` / `input_batches` / `input_ts` / `stream_ingress_us`，
@@ -347,6 +385,15 @@ impl Context {
         out_idx: usize,
         mut pkt: Packet,
     ) -> std::result::Result<(), (Error, Packet)> {
+        if self.in_options_hook {
+            return Err((
+                Error::State(format!(
+                    "node `{}`: cannot emit packets inside on_options_updated",
+                    self.node_name
+                )),
+                pkt,
+            ));
+        }
         if out_idx >= self.staging.len() {
             let error = Error::InvalidArg(format!(
                 "node `{}`: emit output port index {out_idx} out of range (of {} total)",
@@ -408,6 +455,12 @@ impl Context {
     /// Lower or duplicate bounds that do not contradict staged data are accepted;
     /// the engine preserves its existing non-advancing-bound ignore behavior.
     pub fn set_next_bound(&mut self, out_idx: usize, bound: Timestamp) -> Result<()> {
+        if self.in_options_hook {
+            return Err(Error::State(format!(
+                "node `{}`: cannot set timestamp bounds inside on_options_updated",
+                self.node_name
+            )));
+        }
         let output_count = self.next_bounds.len();
         if out_idx >= output_count {
             return Err(Error::InvalidArg(format!(

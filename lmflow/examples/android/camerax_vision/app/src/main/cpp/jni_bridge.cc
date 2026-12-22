@@ -302,6 +302,58 @@ Java_dev_lmflow_camerax_LmFlowVisionEngine_nativeResume(
   return JNI_TRUE;
 }
 
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_lmflow_camerax_LmFlowVisionEngine_nativeUpdateNodeOptions(
+    JNIEnv* env, jobject, jlong handle,
+    jstring node_name_str, jstring options_json_str,
+    jint mode, jlong effective_ts) {
+  auto* engine = FromHandle(handle);
+  if (!engine || !node_name_str || !options_json_str) return 0;
+
+  const char* node_utf = env->GetStringUTFChars(node_name_str, nullptr);
+  if (!node_utf) return 0;
+  std::string node_name(node_utf);
+  env->ReleaseStringUTFChars(node_name_str, node_utf);
+
+  const char* json_utf = env->GetStringUTFChars(options_json_str, nullptr);
+  if (!json_utf) return 0;
+  std::string options_json(json_utf);
+  env->ReleaseStringUTFChars(options_json_str, json_utf);
+
+  uint64_t version = 0;
+  std::string err;
+  if (!engine->UpdateNodeOptions(
+          node_name, options_json,
+          static_cast<uint32_t>(mode),
+          static_cast<int64_t>(effective_ts),
+          &version, &err)) {
+    __android_log_print(
+        ANDROID_LOG_WARN, kLogTag,
+        "VisionEngine::UpdateNodeOptions(%s) failed: %s",
+        node_name.c_str(), err.c_str());
+    return 0;
+  }
+  return static_cast<jlong>(version);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_lmflow_camerax_LmFlowVisionEngine_nativeNodeOptionsJson(
+    JNIEnv* env, jobject, jlong handle, jstring node_name_str) {
+  auto* engine = FromHandle(handle);
+  if (!engine || !node_name_str) return nullptr;
+
+  const char* node_utf = env->GetStringUTFChars(node_name_str, nullptr);
+  if (!node_utf) return nullptr;
+  std::string node_name(node_utf);
+  env->ReleaseStringUTFChars(node_name_str, node_utf);
+
+  std::string json;
+  if (!engine->NodeOptionsJson(node_name, &json)) {
+    return nullptr;
+  }
+  return env->NewStringUTF(json.c_str());
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_dev_lmflow_camerax_LmFlowVisionEngine_nativeDestroy(
     JNIEnv*, jobject, jlong handle) {

@@ -16,6 +16,7 @@ use crate::lifecycle::{CleanupPhase, RunTermination};
 use crate::packet::Packet;
 use crate::runtime::GraphShared;
 use crate::status::{Error, Result};
+use crate::timestamp::Timestamp;
 
 pub(crate) struct BlockRuntime {
     state: UnsafeCell<BlockState>,
@@ -143,6 +144,90 @@ impl BlockRuntime {
             },
             outer_contract,
         ))
+    }
+
+    pub(crate) fn stage_descriptors(&self) -> Vec<(String, serde_yaml::Value, Arc<Options>)> {
+        self.with_state(|state| {
+            state
+                .stages
+                .iter()
+                .map(|stage| {
+                    (
+                        stage.context.node_name.clone(),
+                        stage.context.options.root().clone(),
+                        stage.context.options.clone(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn stage_has_options_hook(&self, index: usize) -> bool {
+        self.with_state(|state| {
+            state
+                .stages
+                .get(index)
+                .is_some_and(|stage| stage.kernel.has_options_hook())
+        })
+    }
+
+    pub(crate) fn stage_set_options(&self, index: usize, options: Arc<Options>, version: u64) {
+        self.with_state(|state| {
+            if let Some(stage) = state.stages.get_mut(index) {
+                stage.context.options = options;
+                stage.context.options_version = version;
+            }
+        });
+    }
+
+    /// Apply a candidate options snapshot to one block stage and invoke its
+    /// `on_options_updated` hook (if registered). On error, atomically restores the
+    /// stage's previous options and revision.
+    pub(crate) fn stage_apply_options_hook(
+        &self,
+        index: usize,
+        candidate: Arc<Options>,
+        target_version: u64,
+        input_ts: Timestamp,
+        outer: &Context,
+    ) -> Result<()> {
+        self.with_state(|state| {
+            let Some(stage) = state.stages.get_mut(index) else {
+                return Err(Error::NotFound(format!("block stage {index} out of range")));
+            };
+            let prev_opts = stage.context.options.clone();
+            let prev_ver = stage.context.options_version;
+            prepare(stage, outer);
+            stage.context.input_ts = input_ts;
+            stage.context.options = candidate;
+            stage.context.options_version = target_version;
+            if !stage.kernel.has_options_hook() {
+                return Ok(());
+            }
+            stage.context.in_options_hook = true;
+            let status = unsafe {
+                stage
+                    .kernel
+                    .on_options_updated(&mut stage.context as *mut Context as *mut c_void)
+            };
+            stage.context.in_options_hook = false;
+            stage.context.source_done = false;
+            stage.context.source_yield = None;
+            stage.context.continue_streaming = false;
+            stage.context.discard_staging();
+            if status == 0 {
+                stage.context.error_msg = None;
+                Ok(())
+            } else {
+                let err = stage.context.take_error(status);
+                stage.context.options = prev_opts;
+                stage.context.options_version = prev_ver;
+                Err(Error::Kernel(format!(
+                    "block stage `{}`: on_options_updated failed: {err}",
+                    stage.context.node_name
+                )))
+            }
+        })
     }
 
     pub(crate) fn initialize(&self, outer: &mut Context) -> Result<()> {

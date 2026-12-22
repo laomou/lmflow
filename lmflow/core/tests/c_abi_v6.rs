@@ -36,7 +36,8 @@ fn native_c_layout_matches_rust_v6_abi() {
             language: lmflow::kernel::KernelLanguage::C as u32,
         }),
     );
-    assert_eq!(unsafe { fixture::api_size() } as usize, 40);
+    // Plugin ABI v3 base (40 bytes) + additive register_kernel_hooks (8 bytes) = 48 bytes.
+    assert_eq!(unsafe { fixture::api_size() } as usize, 48);
     assert_eq!(std::mem::size_of::<lmflow::ffi::LMFlowKernelVTable>(), 64);
 }
 

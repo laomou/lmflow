@@ -116,6 +116,68 @@ class RtspSourceKernel : public lmflow::Kernel {
     return lmflow::Status::Ok();
   }
 
+  lmflow::Status OnOptionsUpdated(lmflow::Context& cc) override {
+    // Reject structural transport/endpoint edits that would require tearing down the
+    // active RTSP socket so the engine rolls back atomically with zero dropped frames.
+    const char* raw_url = nullptr;
+    if (cc.RequireOption("url", &raw_url) != LMFLOW_OK || !raw_url || !*raw_url) {
+      return cc.Fail("RtspSource requires a non-empty string option 'url'");
+    }
+    RtspUrl next_url;
+    std::string parse_err;
+    if (!ParseRtspUrl(raw_url, &next_url, &parse_err)) {
+      return cc.Fail(("RtspSource: " + parse_err).c_str());
+    }
+    if (next_url.RequestUri() != sanitized_url_) {
+      return cc.Fail("RtspSource live update cannot change 'url' without reconnect");
+    }
+    const std::string next_transport = ToLowerAscii(cc.OptionStr("transport", "tcp"));
+    if (next_transport != transport_) {
+      return cc.Fail("RtspSource live update cannot change 'transport' without reconnect");
+    }
+    const std::string next_media = ToLowerAscii(cc.OptionStr("media_type", "video"));
+    if (next_media != media_type_) {
+      return cc.Fail("RtspSource live update cannot change 'media_type' without reconnect");
+    }
+
+    const int64_t next_reconnect_delay_ms = cc.OptionI64("reconnect_delay_ms", 1000);
+    if (next_reconnect_delay_ms < 0 || next_reconnect_delay_ms > 300000) {
+      return cc.Fail("RtspSource option 'reconnect_delay_ms' must be in 0..300000");
+    }
+    const int64_t next_max_retries = cc.OptionI64("max_retries", 3);
+    if (next_max_retries < -1) {
+      return cc.Fail("RtspSource option 'max_retries' must be >= -1");
+    }
+    const int64_t next_io_timeout_ms = cc.OptionI64("io_timeout_ms", 5000);
+    if (next_io_timeout_ms < 10 || next_io_timeout_ms > 600000) {
+      return cc.Fail("RtspSource option 'io_timeout_ms' must be in 10..600000");
+    }
+    int64_t next_poll_interval_ms = cc.OptionI64("poll_interval_ms", 25);
+    if (next_poll_interval_ms < 1 || next_poll_interval_ms > 1000) {
+      return cc.Fail("RtspSource option 'poll_interval_ms' must be in 1..1000");
+    }
+    if (next_poll_interval_ms > next_io_timeout_ms) {
+      next_poll_interval_ms = next_io_timeout_ms;
+    }
+    const int64_t next_max_frames = cc.OptionI64("max_frames", 0);
+    if (next_max_frames < 0) {
+      return cc.Fail("RtspSource option 'max_frames' must be >= 0");
+    }
+    const bool next_depacketize = cc.OptionBool("depacketize", true);
+
+    reconnect_delay_ms_ = next_reconnect_delay_ms;
+    max_retries_ = next_max_retries;
+    io_timeout_ms_ = next_io_timeout_ms;
+    poll_interval_ms_ = next_poll_interval_ms;
+    max_frames_ = next_max_frames;
+    if (next_depacketize != depacketize_) {
+      depacketize_ = next_depacketize;
+      assembler_.Configure(track_.codec, depacketize_, track_.h264_sprop_annexb);
+    }
+    deadline_us_ = SteadyNowUs() + io_timeout_ms_ * 1000LL;
+    return lmflow::Status::Ok();
+  }
+
   lmflow::Status Process(lmflow::Context& cc) override {
     if (state_ == State::kDone) {
       cc.SourceDone();

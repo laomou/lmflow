@@ -10,7 +10,9 @@
 
 #include "plugin.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstring>
 
 #ifndef LMFLOW_KERNEL_PLUGIN
 #define LMFLOW_KERNEL_PLUGIN 1
@@ -21,55 +23,62 @@ namespace lmflow {
 
 inline LMFlowStatus RegisterKernelPlugin(const LMFlowKernelPluginApi* api) {
   if (!api) return LMFLOW_ERR_INVALID_ARG;
-  if (api->struct_size < sizeof(LMFlowKernelPluginApi)) {
+  constexpr size_t kBaseSize = LMFLOW_KERNEL_PLUGIN_API_V3_BASE_SIZE;
+  if (api->struct_size < kBaseSize) {
     constexpr size_t set_error_end =
         offsetof(LMFlowKernelPluginApi, set_error) + sizeof(LMFlowKernelPluginApi::set_error);
     if (api->struct_size >= set_error_end && api->set_error)
       api->set_error("LMFlow kernel plugin API struct is too small");
     return LMFLOW_ERR_ABI;
   }
-  if (api->abi_version != LMFLOW_KERNEL_PLUGIN_ABI_VERSION) {
-    if (api->set_error) api->set_error("LMFlow kernel plugin ABI version mismatch");
+  LMFlowKernelPluginApi copied{};
+  std::memcpy(&copied, api, std::min<size_t>(api->struct_size, sizeof(copied)));
+  if (copied.abi_version != LMFLOW_KERNEL_PLUGIN_ABI_VERSION) {
+    if (copied.set_error) copied.set_error("LMFlow kernel plugin ABI version mismatch");
     return LMFLOW_ERR_ABI;
   }
-  if (!api->register_kernel || !api->register_type) {
-    if (api->set_error) api->set_error("LMFlow kernel plugin API callbacks are missing");
+  if (!copied.register_kernel || !copied.register_type) {
+    if (copied.set_error) copied.set_error("LMFlow kernel plugin API callbacks are missing");
     return LMFLOW_ERR_INVALID_ARG;
   }
   if (plugin_detail::ActiveApi() ||
       plugin_detail::RegistrationFinished().load(std::memory_order_acquire)) {
-    if (api->set_error) api->set_error("LMFlow kernel plugin registered more than once");
+    if (copied.set_error) copied.set_error("LMFlow kernel plugin registered more than once");
     return LMFLOW_ERR_STATE;
   }
-  if (!api->core_abi_version || api->core_abi_version() != LMFLOW_ABI_VERSION ||
+  if (!copied.core_abi_version || copied.core_abi_version() != LMFLOW_ABI_VERSION ||
       lmflow_abi_version() != LMFLOW_ABI_VERSION) {
-    if (api->set_error) api->set_error("LMFlow engine ABI version mismatch");
+    if (copied.set_error) copied.set_error("LMFlow engine ABI version mismatch");
     return LMFLOW_ERR_ABI;
   }
   if (!plugin_detail::PendingError().empty()) {
-    if (api->set_error) api->set_error(plugin_detail::PendingError().c_str());
+    if (copied.set_error) copied.set_error(plugin_detail::PendingError().c_str());
     return LMFLOW_ERR_PANIC;
   }
 
-  plugin_detail::ActiveApi() = *api;
+  plugin_detail::ActiveApi() = copied;
   struct ActiveApiReset {
     ~ActiveApiReset() { plugin_detail::ActiveApi().reset(); }
   };
   [[maybe_unused]] ActiveApiReset active_api_reset;
 
   for (const auto& type : plugin_detail::PendingTypes()) {
-    const LMFlowStatus status = api->register_type(type.id, type.name, type.size, type.align);
+    const LMFlowStatus status = copied.register_type(type.id, type.name, type.size, type.align);
     if (status != LMFLOW_OK) {
-      if (api->set_error && !plugin_detail::PendingError().empty()) {
-        api->set_error(plugin_detail::PendingError().c_str());
+      if (copied.set_error && !plugin_detail::PendingError().empty()) {
+        copied.set_error(plugin_detail::PendingError().c_str());
       }
       return status;
     }
   }
   for (const auto& kernel : plugin_detail::PendingKernels()) {
-    const LMFlowStatus status = api->register_kernel(
+    const LMFlowStatus status = copied.register_kernel(
         kernel.name, kernel.vtable, nullptr, LMFLOW_KERNEL_LANGUAGE_CPP);
     if (status != LMFLOW_OK) return status;
+    if (kernel.hooks && copied.register_kernel_hooks) {
+      const LMFlowStatus hook_status = copied.register_kernel_hooks(kernel.name, kernel.hooks);
+      if (hook_status != LMFLOW_OK) return hook_status;
+    }
   }
   plugin_detail::PendingTypes().clear();
   plugin_detail::PendingKernels().clear();
