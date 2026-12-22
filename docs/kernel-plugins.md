@@ -6,8 +6,17 @@ packet types as statically linked kernels.
 
 ## Using plugins
 
-Put a plugin in the **`kernels/` directory next to the `lmflow` executable**, or add directories to
-`LMFLOW_KERNEL_PATH` (the platform path-list separator is `:` on Unix and `;` on Windows):
+Install prebuilt plugins with `lmflow plugin install`, put a plugin in the **`kernels/` directory
+next to the `lmflow` executable**, or add directories to `LMFLOW_KERNEL_PATH` (the platform
+path-list separator is `:` on Unix and `;` on Windows):
+
+```bash
+lmflow plugin search
+lmflow plugin install lmflow-onnx
+lmflow plugin install github:lmflow-ai/lmflow-whisper@v0.7.0
+lmflow plugin list
+lmflow plugin verify
+```
 
 ```text
 lmflow-install/
@@ -30,9 +39,12 @@ registered kernel's declared input/output port indices or tags, payload types (c
 registered custom types, or `any`), dynamic/variadic port patterns, and `required_side_packets`
 without instantiating any kernel.
 
-`check-config`, `run`, and `kernels` load plugins. `--help` and `--version` do not. Discovery is
-non-recursive, scans the executable-adjacent directory before `LMFLOW_KERNEL_PATH`, sorts paths
-for deterministic order, and canonicalizes paths so the same file is not loaded twice. The current
+`check-config`, `run`, and `kernels` load plugins. `--help`, `--version`, and `plugin` do not.
+Discovery is non-recursive, scans `<exe-dir>/kernels/` first, then `LMFLOW_KERNEL_PATH`, then
+host-compatible shared plugins installed in `$LMFLOW_PLUGIN_HOME` (default
+`$XDG_DATA_HOME/lmflow/plugins` or `~/.local/share/lmflow/plugins` on Unix,
+`%LOCALAPPDATA%\lmflow\plugins` on Windows). Discovery never performs network I/O, sorts paths for
+deterministic order, and canonicalizes paths so the same file is not loaded twice. The current
 working directory is **never** searched. A missing plugin directory is ignored; an unreadable
 directory, missing entry point, ABI mismatch, or registration error fails the command with exit code
 1 before graph execution. On Windows, a DLL that does not export

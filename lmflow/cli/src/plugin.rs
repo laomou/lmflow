@@ -1,8 +1,11 @@
 //! Runtime discovery and loading for out-of-tree LMFlow kernel plugins.
 //!
-//! Plugins are loaded only from the executable-adjacent kernels/ directory
-//! and directories listed in LMFLOW_KERNEL_PATH. The current working
-//! directory is deliberately never searched.
+//! Plugins are loaded in deterministic order from:
+//! 1. the executable-adjacent `kernels/` directory,
+//! 2. directories listed in `LMFLOW_KERNEL_PATH`, and
+//! 3. host-compatible plugins installed in `$LMFLOW_PLUGIN_HOME`.
+//!
+//! The current working directory is deliberately never searched.
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr};
@@ -16,7 +19,7 @@ use lmflow::ffi::LMFlowKernelVTable;
 use lmflow::runtime::last_error;
 use lmflow::status::code;
 
-const PLUGIN_ABI_VERSION: u32 = 3;
+pub const PLUGIN_ABI_VERSION: u32 = 3;
 
 thread_local! {
     static PLUGIN_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -222,6 +225,7 @@ fn discover_plugin_paths() -> Result<Vec<PathBuf>, String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut plugins = Vec::new();
 
+    // 1 & 2: executable-adjacent kernels/ and LMFLOW_KERNEL_PATH (sorted per directory).
     for directory in plugin_directories() {
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -233,6 +237,7 @@ fn discover_plugin_paths() -> Result<Vec<PathBuf>, String> {
                 ))
             }
         };
+        let mut dir_plugins = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|error| {
                 format!("cannot read entry in {}: {error}", directory.display())
@@ -244,12 +249,25 @@ fn discover_plugin_paths() -> Result<Vec<PathBuf>, String> {
             let canonical = fs::canonicalize(&path)
                 .map_err(|error| format!("cannot resolve {}: {error}", path.display()))?;
             if seen.insert(canonical.clone()) {
-                plugins.push(canonical);
+                dir_plugins.push(canonical);
             }
         }
+        dir_plugins.sort();
+        plugins.extend(dir_plugins);
     }
 
-    plugins.sort();
+    // 3: locally installed plugins in $LMFLOW_PLUGIN_HOME/installed.json (never downloads).
+    let mut store_plugins = Vec::new();
+    for path in crate::plugin_store::installed_shared_plugin_paths()? {
+        let canonical = fs::canonicalize(&path)
+            .map_err(|error| format!("cannot resolve {}: {error}", path.display()))?;
+        if seen.insert(canonical.clone()) {
+            store_plugins.push(canonical);
+        }
+    }
+    store_plugins.sort();
+    plugins.extend(store_plugins);
+
     Ok(plugins)
 }
 
@@ -437,6 +455,78 @@ fn load_one(path: &Path) -> Result<bool, String> {
     }
 
     Ok(true)
+}
+
+/// Probe a plugin shared library for dynamic-link readiness and Plugin ABI v3 / Core ABI v6
+/// compatibility without invoking `lmflow_kernel_plugin_register`.
+pub fn verify_plugin_binary(path: &Path) -> Result<(u32, u32), String> {
+    let library = Arc::new(open_plugin_library(path)?);
+    retain_plugin_library(Arc::clone(&library));
+
+    let abi_version = unsafe {
+        *library
+            .get::<AbiVersionFn>(b"lmflow_kernel_plugin_abi_version\0")
+            .map_err(|error| {
+                format!(
+                    "kernel plugin {} does not export lmflow_kernel_plugin_abi_version: {error}",
+                    path.display()
+                )
+            })?
+    };
+    let plugin_abi =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { abi_version() }))
+            .map_err(|_| {
+                format!(
+                    "kernel plugin {} panicked while reporting its ABI version",
+                    path.display()
+                )
+            })?;
+    if plugin_abi != PLUGIN_ABI_VERSION {
+        return Err(format!(
+            "kernel plugin {} has ABI version {plugin_abi}, incompatible with required version {PLUGIN_ABI_VERSION}",
+            path.display()
+        ));
+    }
+
+    let core_abi_version = unsafe {
+        *library
+            .get::<AbiVersionFn>(b"lmflow_kernel_plugin_core_abi_version\0")
+            .map_err(|error| {
+                format!(
+                    "kernel plugin {} does not export lmflow_kernel_plugin_core_abi_version: {error}",
+                    path.display()
+                )
+            })?
+    };
+    let core_abi = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        core_abi_version()
+    }))
+    .map_err(|_| {
+        format!(
+            "kernel plugin {} panicked while reporting its core ABI version",
+            path.display()
+        )
+    })?;
+    if core_abi != lmflow::ffi::ABI_VERSION {
+        return Err(format!(
+            "kernel plugin {} requires core ABI version {core_abi}, incompatible with host core ABI version {}",
+            path.display(),
+            lmflow::ffi::ABI_VERSION
+        ));
+    }
+
+    unsafe {
+        library
+            .get::<RegisterFn>(b"lmflow_kernel_plugin_register\0")
+            .map_err(|error| {
+                format!(
+                    "kernel plugin {} does not export lmflow_kernel_plugin_register: {error}",
+                    path.display()
+                )
+            })?;
+    }
+
+    Ok((plugin_abi, core_abi))
 }
 
 /// Version negotiation completes before the plugin registration callback or any kernel

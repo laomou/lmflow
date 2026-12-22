@@ -6,6 +6,7 @@
 lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]
 lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]
 lmflow kernels [--json] [--contracts]
+lmflow plugin <search|install|list|remove|verify> [options]
 lmflow --help | --version
 ```
 
@@ -34,13 +35,33 @@ write failure, `2` usage error, `130` interrupted.
 `check-config`, `run`, and `kernels` load plugins before executing the
 subcommand (`--help` and `--version` skip plugin loading):
 
-- Discovery scans `kernels/` beside the `lmflow` executable first, then each
-  directory in `LMFLOW_KERNEL_PATH` (separated by `:` on Unix, `;` on Windows).
+- Discovery scans in deterministic order:
+  1. `kernels/` beside the `lmflow` executable,
+  2. each directory in `LMFLOW_KERNEL_PATH` (separated by `:` on Unix, `;` on Windows),
+  3. host-compatible plugins installed in `$LMFLOW_PLUGIN_HOME` (default `$XDG_DATA_HOME/lmflow/plugins` or `~/.local/share/lmflow/plugins` on Unix, `%LOCALAPPDATA%\lmflow\plugins` on Windows).
 - Scanning is non-recursive, deterministic (sorted canonical paths, deduplicated),
-  and **never** searches the current working directory.
+  performs **no network I/O**, and **never** searches the current working directory.
 - A missing plugin directory is ignored; an unreadable directory, missing
   entrypoint, ABI mismatch (requires plugin ABI 3 and core ABI 6), or duplicate
   kernel registration fails the command with exit code `1`.
+
+## Plugin manager (`lmflow plugin`)
+
+```bash
+lmflow plugin search [query] [--json] [--registry <url-or-path>]
+lmflow plugin install <name[@tag]|github:owner/repo@tag|archive> [--sha256 <hex>] [--force] [--json]
+lmflow plugin list [--json]
+lmflow plugin verify [name] [--json]
+lmflow plugin remove <name> [--json]
+```
+
+- `lmflow plugin` runs **before** dynamic plugin loading so broken or conflicting
+  plugins can always be verified or removed.
+- Every download verifies SHA-256 against `plugins.json` (default
+  `https://lmflow-ai.github.io/lmflow/plugins.json`, override via
+  `--registry` or `LMFLOW_PLUGIN_REGISTRY`) or the release's `SHA256SUMS.txt`
+  for `github:owner/repo@tag`, then probes Plugin ABI v3 / Core ABI v6 in an
+  isolated child process before committing to `$LMFLOW_PLUGIN_HOME`.
 
 ## Validation workflow (`check-config`)
 

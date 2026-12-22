@@ -30,6 +30,7 @@ const INTERNAL_KERNEL_PREFIX: &str = "__lmflow.";
 const DEFAULT_CLI_TRACE_CAPACITY: usize = 65_536;
 
 mod plugin;
+mod plugin_store;
 
 fn is_user_visible_kernel(name: &str) -> bool {
     // Core execution primitives such as __lmflow.route and __lmflow.block use
@@ -38,7 +39,7 @@ fn is_user_visible_kernel(name: &str) -> bool {
 }
 
 fn usage() -> &'static str {
-    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]\n       lmflow kernels [--json] [--contracts]\n       lmflow --help | --version"
+    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]\n       lmflow kernels [--json] [--contracts]\n       lmflow plugin <search|install|list|remove|verify> ...\n       lmflow --help | --version"
 }
 
 fn help() -> &'static str {
@@ -51,7 +52,9 @@ fn help() -> &'static str {
        kernels [--json] [--contracts]\n      \
            List registered kernels and their implementation language.\n      \
            Pass --contracts to statically probe declared ports and required side packets.\n      \
-           Loads plugins from kernels/ next to the executable and LMFLOW_KERNEL_PATH.\n\n\
+           Loads plugins from kernels/ next to the executable, LMFLOW_KERNEL_PATH, and $LMFLOW_PLUGIN_HOME.\n  \
+       plugin <search|install|list|remove|verify> ...\n      \
+           Discover, install (SHA-256 + ABI verified), list, remove, or verify out-of-tree plugins.\n\n\
      Options:\n  \
        -h, --help         Show this help\n  \
        -V, --version      Show the version\n  \
@@ -77,6 +80,9 @@ fn main() -> ExitCode {
     if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V") {
         println!("lmflow {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    if args[0] == "plugin" {
+        return plugin_store::run_plugin_command(&args[1..]);
     }
     let option_args = &args[..args
         .iter()
