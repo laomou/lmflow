@@ -120,6 +120,16 @@ Nodes hold **kernels**; edges carry queues of immutable, reference-counted, **ti
     <strong>lmflow-onnx Pipeline</strong>
     <span>Real-time ONNX Runtime vision graph with <code>type: route</code> branching, Python prototype &rarr; native CLI deployment, and 4-arm benchmarks.</span>
   </a>
+  <a href="https://github.com/lmflow-ai/lmflow-whisper">
+    <span class="card-badge">Audio AI</span>
+    <strong>lmflow-whisper Plugin</strong>
+    <span>Streaming Silero VAD + <code>whisper.cpp</code> transcription with <code>type: route</code>, <code>on_error: skip</code>, and <code>--trace</code> RTF/RSS benchmarks.</span>
+  </a>
+  <a href="https://github.com/lmflow-ai/lmflow-ncnn">
+    <span class="card-badge">Edge / Mobile</span>
+    <strong>lmflow-ncnn Plugin</strong>
+    <span>Tencent NCNN inference as a dynamic desktop plugin and Android <code>arm64-v8a</code> static archive with same-YAML Python &rarr; CLI parity.</span>
+  </a>
   <a href="https://github.com/lmflow-ai/lmflow-plugin-template">
     <span class="card-badge">Template Repo</span>
     <strong>5-Minute Plugin Template</strong>
