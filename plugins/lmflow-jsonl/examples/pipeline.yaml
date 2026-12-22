@@ -1,0 +1,15 @@
+stats: full
+
+nodes:
+  - name: source
+    kernel: JsonlSource
+    output_ports: [line]
+    options:
+      path: "${input_path}"
+
+  - name: sink
+    kernel: JsonlSink
+    input_ports: [line]
+    options:
+      path: "${output_path}"
+      flush_each: true
