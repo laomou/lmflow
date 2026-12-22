@@ -57,7 +57,11 @@
 #include <utility>
 #include <vector>
 
+#ifdef LMFLOW_KERNEL_PLUGIN
+#include <lmflow/plugin.h>
+#endif
 #include <lmflow/flow.hpp>
+#include <lmflow/gpu_buffer.hpp>
 
 namespace lmflow {
 namespace ocl {
@@ -904,6 +908,219 @@ template <typename SetArgs>
 inline Image EnqueueUnary(const Image& input, const std::string& source, const std::string& entry,
                           SetArgs&& set_args) {
   return Enqueue(input, DispatchSpec{}, source, entry, std::forward<SetArgs>(set_args));
+}
+
+namespace detail {
+
+struct OclGpuBufferOwner {
+  Packet image_packet;
+  std::shared_ptr<Context> context;
+  cl_mem mem = nullptr;
+  cl_event ready = nullptr;
+  size_t byte_size = 0;
+  bool host_mapped = false;
+  std::mutex map_mutex;
+  std::vector<uint8_t> staging;
+};
+
+inline int OclGpuWaitEvent(void* sync_ctx, uint64_t /*timeout_ns*/) {
+  auto* owner = static_cast<OclGpuBufferOwner*>(sync_ctx);
+  if (!owner) return LMFLOW_ERR_INVALID_ARG;
+  if (!owner->ready) return LMFLOW_OK;
+  const cl_int st = clWaitForEvents(1, &owner->ready);
+  return (st == CL_SUCCESS) ? LMFLOW_OK : LMFLOW_ERR_KERNEL;
+}
+
+inline int OclGpuHostMap(void* owner_ctx, void** out_ptr, size_t* out_bytes) {
+  auto* owner = static_cast<OclGpuBufferOwner*>(owner_ctx);
+  if (!owner || !owner->context || !out_ptr || !out_bytes) return LMFLOW_ERR_INVALID_ARG;
+  if (owner->host_mapped) {
+    cl_int status = CL_SUCCESS;
+    cl_event wait = owner->ready;
+    void* ptr = clEnqueueMapBuffer(owner->context->queue(), owner->mem, CL_TRUE, CL_MAP_READ, 0,
+                                   owner->byte_size, wait ? 1 : 0, wait ? &wait : nullptr,
+                                   nullptr, &status);
+    if (status != CL_SUCCESS || !ptr) return LMFLOW_ERR_KERNEL;
+    *out_ptr = ptr;
+    *out_bytes = owner->byte_size;
+    return LMFLOW_OK;
+  }
+  std::lock_guard<std::mutex> guard(owner->map_mutex);
+  if (owner->staging.empty() && owner->byte_size > 0) {
+    owner->staging.resize(owner->byte_size);
+    cl_event wait = owner->ready;
+    const cl_int st = clEnqueueReadBuffer(owner->context->queue(), owner->mem, CL_TRUE, 0,
+                                          owner->byte_size, owner->staging.data(),
+                                          wait ? 1 : 0, wait ? &wait : nullptr, nullptr);
+    if (st != CL_SUCCESS) {
+      owner->staging.clear();
+      return LMFLOW_ERR_KERNEL;
+    }
+  }
+  *out_ptr = owner->staging.data();
+  *out_bytes = owner->byte_size;
+  return LMFLOW_OK;
+}
+
+inline void OclGpuHostUnmap(void* owner_ctx, void* mapped_ptr) {
+  auto* owner = static_cast<OclGpuBufferOwner*>(owner_ctx);
+  if (!owner || !owner->context || !mapped_ptr) return;
+  if (owner->host_mapped) {
+    cl_int st = clEnqueueUnmapMemObject(owner->context->queue(), owner->mem, mapped_ptr,
+                                        0, nullptr, nullptr);
+    if (st != CL_SUCCESS) {
+      if (const Image* img = owner->image_packet.TryGet<Image>()) {
+        img->DisableRecycling();
+      }
+    }
+  }
+}
+
+}  // namespace detail
+
+/// Zero-copy wrap of an ocl::Image packet as a cross-plugin LMFlowGpuBuffer packet.
+inline Packet ExportGpuBuffer(Packet image_packet,
+                              LMFlowGpuFormat format = LMFLOW_GPU_FORMAT_UNKNOWN,
+                              LMFlowGpuLayout layout = LMFLOW_GPU_LAYOUT_UNKNOWN) {
+  const Image* image = image_packet.TryGet<Image>();
+  if (!image || !image->valid() || !image->context()) {
+    throw std::invalid_argument("flow/ocl: ExportGpuBuffer needs a valid ocl::Image packet");
+  }
+  const std::shared_ptr<Context>& ctx = image->context();
+  LMFlowGpuBuffer desc = lmflow::gpu::MakeDescriptor();
+  desc.handle_kind = LMFLOW_GPU_HANDLE_OPENCL_MEM;
+  desc.memory_space = image->host_mapped() ? LMFLOW_GPU_MEMORY_UNIFIED
+                                           : LMFLOW_GPU_MEMORY_DEVICE_LOCAL;
+  desc.flags = LMFLOW_GPU_FLAG_READONLY;
+  if (image->host_mapped()) {
+    desc.flags |= LMFLOW_GPU_FLAG_HOST_VISIBLE | LMFLOW_GPU_FLAG_HOST_COHERENT;
+  }
+
+  int64_t shape[kMaxNdim] = {0, 0, 0, 0};
+  for (int i = 0; i < image->ndim(); ++i) shape[i] = image->shape(i);
+  const LMFlowGpuLayout resolved_layout =
+      (layout != LMFLOW_GPU_LAYOUT_UNKNOWN)
+          ? layout
+          : (image->ndim() == 3 ? LMFLOW_GPU_LAYOUT_NHWC : LMFLOW_GPU_LAYOUT_NCHW);
+  lmflow::gpu::SetTensorShape(desc, image->ndim(), shape, image->dtype(), resolved_layout);
+  if (format != LMFLOW_GPU_FORMAT_UNKNOWN) desc.format = static_cast<uint32_t>(format);
+  if (image->ndim() == 3) {
+    if (resolved_layout == LMFLOW_GPU_LAYOUT_NHWC) {
+      desc.height = static_cast<uint32_t>(shape[0]);
+      desc.width = static_cast<uint32_t>(shape[1]);
+      desc.channels = static_cast<uint32_t>(shape[2]);
+    } else if (resolved_layout == LMFLOW_GPU_LAYOUT_NCHW) {
+      desc.channels = static_cast<uint32_t>(shape[0]);
+      desc.height = static_cast<uint32_t>(shape[1]);
+      desc.width = static_cast<uint32_t>(shape[2]);
+    }
+  } else if (image->ndim() == 4 && resolved_layout == LMFLOW_GPU_LAYOUT_NCHW) {
+    desc.channels = static_cast<uint32_t>(shape[1]);
+    desc.height = static_cast<uint32_t>(shape[2]);
+    desc.width = static_cast<uint32_t>(shape[3]);
+  }
+  desc.plane_count = 1;
+  desc.planes[0].offset = 0;
+  desc.planes[0].height = desc.height;
+  desc.planes[0].stride =
+      (desc.width > 0 && desc.channels > 0)
+          ? static_cast<uint32_t>(desc.width * desc.channels * DtypeSize(image->dtype()))
+          : 0;
+
+  desc.handle.opencl_mem.context = static_cast<void*>(ctx->context());
+  desc.handle.opencl_mem.command_queue = static_cast<void*>(ctx->queue());
+  desc.handle.opencl_mem.mem = static_cast<void*>(image->mem());
+  desc.handle.opencl_mem.offset = 0;
+  desc.handle.opencl_mem.size = image->byte_size();
+
+  if (image->ready() != nullptr) {
+    desc.sync.kind = LMFLOW_GPU_SYNC_OPENCL_EVENT;
+    desc.sync.native.opencl_event.event = static_cast<void*>(image->ready());
+    desc.sync.wait_fn = &detail::OclGpuWaitEvent;
+  }
+
+  auto owner = std::make_shared<detail::OclGpuBufferOwner>();
+  owner->context = ctx;
+  owner->mem = image->mem();
+  owner->ready = image->ready();
+  owner->byte_size = image->byte_size();
+  owner->host_mapped = image->host_mapped();
+  owner->image_packet = std::move(image_packet);
+
+  return lmflow::gpu::MakePacket(
+      desc, std::move(owner),
+      [](LMFlowGpuBuffer& d, std::shared_ptr<detail::OclGpuBufferOwner>& o) {
+        d.owner_ctx = o.get();
+        if (d.sync.wait_fn) d.sync.sync_ctx = o.get();
+        d.host_map = &detail::OclGpuHostMap;
+        d.host_unmap = &detail::OclGpuHostUnmap;
+      });
+}
+
+/// Import a cross-plugin LMFlowGpuBuffer packet into an ocl::Image.
+/// - Same cl_context: GPU-side clEnqueueCopyBuffer waiting on producer cl_event (zero CPU copy).
+/// - Cross-backend fallback: waits for producer sync, maps host pointer, uploads to OpenCL.
+inline Image ImportGpuBuffer(const Packet& gpu_pkt,
+                             const std::shared_ptr<Context>& context = Context::Shared()) {
+  if (!context) throw std::invalid_argument("flow/ocl: ImportGpuBuffer needs a Context");
+  const LMFlowGpuBuffer* buf = lmflow::gpu::TryGet(gpu_pkt);
+  if (!buf) {
+    throw std::invalid_argument("flow/ocl: ImportGpuBuffer expects an LMFlowGpuBuffer packet");
+  }
+  int ndim = static_cast<int>(buf->ndim);
+  int64_t shape[kMaxNdim] = {0, 0, 0, 0};
+  int32_t dtype = buf->dtype;
+  if (ndim > 0) {
+    for (int i = 0; i < ndim; ++i) shape[i] = buf->tensor_shape[i];
+  } else if (buf->width > 0 && buf->height > 0 && buf->channels > 0) {
+    ndim = 3;
+    shape[0] = static_cast<int64_t>(buf->height);
+    shape[1] = static_cast<int64_t>(buf->width);
+    shape[2] = static_cast<int64_t>(buf->channels);
+    if (dtype == 0) dtype = LMFLOW_DTYPE_U8;
+  } else {
+    throw std::invalid_argument("flow/ocl: ImportGpuBuffer requires tensor_shape or image W/H/C");
+  }
+
+  // Fast path: same OpenCL context -> GPU-side buffer copy with event dependency.
+  if (buf->handle_kind == LMFLOW_GPU_HANDLE_OPENCL_MEM &&
+      buf->handle.opencl_mem.context == static_cast<void*>(context->context()) &&
+      buf->handle.opencl_mem.mem != nullptr) {
+    cl_event wait_ev = nullptr;
+    if (buf->sync.kind == LMFLOW_GPU_SYNC_OPENCL_EVENT &&
+        buf->sync.native.opencl_event.event != nullptr) {
+      wait_ev = static_cast<cl_event>(buf->sync.native.opencl_event.event);
+    } else {
+      const int wst = lmflow::gpu::WaitReady(*buf);
+      if (wst != LMFLOW_OK) {
+        throw std::runtime_error("flow/ocl: ImportGpuBuffer sync wait failed");
+      }
+    }
+    Image output = Image::Allocate(context, dtype, ndim, shape);
+    cl_event done = nullptr;
+    Check(clEnqueueCopyBuffer(context->queue(),
+                              static_cast<cl_mem>(buf->handle.opencl_mem.mem),
+                              output.mem(), static_cast<size_t>(buf->handle.opencl_mem.offset), 0,
+                              output.byte_size(), wait_ev ? 1 : 0, wait_ev ? &wait_ev : nullptr,
+                              &done),
+          "clEnqueueCopyBuffer");
+    output.SetReady(done);
+    return output;
+  }
+
+  lmflow::gpu::HostMapGuard mapped(*buf);
+  LMFlowBuffer view{};
+  view.data = const_cast<void*>(mapped.data());
+  view.dtype = dtype;
+  view.ndim = ndim;
+  view.device = LMFLOW_DEVICE_CPU;
+  int64_t stride = static_cast<int64_t>(DtypeSize(dtype));
+  for (int i = ndim - 1; i >= 0; --i) {
+    view.shape[i] = shape[i];
+    view.strides[i] = stride;
+    stride *= shape[i];
+  }
+  return Upload(context, view);
 }
 
 /// LMFlowBuffer -> Image。

@@ -359,6 +359,16 @@ The out-of-tree [`lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-p
 The current template manifest does **not** establish publisher identity or artifact integrity, and the LMFlow loaders do not parse it or verify signatures/checksums. Keep provenance and integrity evidence in the release channel for now: publish from a controlled source repository, use immutable version tags/releases, provide checksums for downloadable artifacts, and publish signatures or build attestations when available. Operators should record the source commit and verify evidence independently. Any future addition of publisher/source/integrity fields to `plugin.yaml`, or any host-side verification, must be coordinated with issue #528 and separately reviewed; it must not be described as enforced until the loader actually implements and tests it.
 
 
+## Cross-plugin GPU buffers (`LMFlowGpuBuffer`)
+
+To pass GPU tensors, Vulkan buffers, OpenCL buffers, Linux DMA-BUFs, or Android
+`AHardwareBuffer`s across independently compiled plugins without CPU round-trips,
+use the additive ABI v1 contract in `lmflow/gpu_buffer.h` / `lmflow/gpu_buffer.hpp`.
+See [docs/gpu-buffer-contract.md](gpu-buffer-contract.md) for the descriptor layout,
+external-memory export (`export_memory_fd`), synchronization semantics, and adapter
+bridge kernels (`VkExportGpuBuffer`, `VkImportGpuBuffer`, `OclExportGpuBuffer`,
+`OclImportGpuBuffer`, `VideoDecodeHw`, `GpuBufferFromHost`, `GpuBufferToHost`).
+
 ## Tests
 
 Configure with `-DLMFLOW_BUILD_CLI=ON -DLMFLOW_BUILD_TESTS=ON` and run:

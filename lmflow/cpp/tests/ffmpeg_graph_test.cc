@@ -16,6 +16,7 @@
 #include "ffmpeg/audio_ffmpeg.hpp"
 #include "ffmpeg/video_ffmpeg.hpp"
 #include "lmflow/flow.hpp"
+#include "lmflow/gpu_buffer.hpp"
 
 namespace {
 namespace fs = std::filesystem;
@@ -1723,6 +1724,66 @@ int main(int argc, char** argv) {
     TestMediaMuxGraphResetReuse(dir);
     TestCaptureGraphResetReuse();
     TestDecoderReopenMemoryIsSafe(dir);
+    {
+      if (HasEncoder("libx264")) {
+        const std::vector<lmflow::ffmpeg::VideoFrame> frames = MakeVideoFrames();
+        std::vector<uint8_t> h264;
+        std::string err;
+        lmflow::ffmpeg::VideoEncoder encoder(AV_CODEC_ID_H264, "mp4");
+        for (const auto& frame : frames) {
+          Require(encoder.AddFrame(frame, &err),
+                  "failed to encode VideoDecodeHw fixture: " + err);
+        }
+        Require(encoder.Finish(&h264, &err),
+                "failed to finish VideoDecodeHw fixture: " + err);
+        const fs::path mp4_path = dir.path() / "hw-decode-fixture.mp4";
+        WriteFile(mp4_path, h264);
+
+        const std::string yaml = std::string(R"(
+          output_ports: [rgb]
+          nodes:
+            - name: decode_hw
+              kernel: VideoDecodeHw
+              output_ports: [gpu_frame]
+              options:
+                path: )") + YamlQuote(mp4_path.string()) + R"(
+                hwaccel: auto
+                fallback_to_software: true
+            - name: to_host
+              kernel: GpuBufferToHost
+              input_ports: [gpu_frame]
+              output_ports: [rgb]
+        )";
+        lmflow::Graph graph = lmflow::Graph::from_yaml(yaml.c_str());
+        lmflow::Poller poller = graph.add_poller("rgb");
+        for (int run = 0; run < 2; ++run) {
+          Require(graph.start().ok(),
+                  std::string("VideoDecodeHw run start failed: ") + graph.last_error());
+          int count = 0;
+          int64_t prev_ts = -1;
+          while (auto pkt = poller.next_timeout(5000)) {
+            LMFlowBuffer buf{};
+            Require(pkt->AsBuffer(&buf) && buf.ndim == 3 &&
+                        buf.shape[0] == 24 && buf.shape[1] == 32 &&
+                        buf.shape[2] == 3 && buf.dtype == LMFLOW_DTYPE_U8,
+                    "VideoDecodeHw frame has unexpected buffer shape/dtype");
+            Require(pkt->Timestamp() > prev_ts,
+                    "VideoDecodeHw timestamps must be strictly increasing");
+            prev_ts = pkt->Timestamp();
+            ++count;
+          }
+          Require(graph.finish().ok(),
+                  std::string("VideoDecodeHw run finish failed: ") + graph.last_error());
+          Require(count == static_cast<int>(frames.size()),
+                  "VideoDecodeHw frame count mismatch: got " +
+                      std::to_string(count));
+          if (run == 0) {
+            Require(graph.reset().ok(), "VideoDecodeHw graph reset failed");
+          }
+        }
+        std::printf("ffmpeg_graph_test: VideoDecodeHw + GpuBufferToHost + reset reuse passed\n");
+      }
+    }
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "ffmpeg_graph_test: %s\n", error.what());

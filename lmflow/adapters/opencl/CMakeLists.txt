@@ -35,6 +35,13 @@ if(LMFLOW_BUILD_OPENCL_ADAPTER)
   target_link_libraries(lmflow_opencl_kernels INTERFACE lmflow_opencl)
   add_library(lmflow::opencl_kernels ALIAS lmflow_opencl_kernels)
   set_target_properties(lmflow_opencl_kernels PROPERTIES EXPORT_NAME opencl_kernels)
+
+  if(COMMAND lmflow_add_plugin AND (NOT WIN32 OR LMFLOW_BUILD_CLI OR LMFLOW_BUILD_SHARED_LIBS))
+    lmflow_add_plugin(lmflow_opencl_plugin
+      "${CMAKE_CURRENT_SOURCE_DIR}/plugin.cc"
+      ${_lmflow_opencl_kernel_sources})
+    target_link_libraries(lmflow_opencl_plugin PRIVATE lmflow_opencl_support)
+  endif()
 endif()
 
 if(LMFLOW_BUILD_OPENCL_ADAPTER AND LMFLOW_BUILD_TESTS
@@ -72,6 +79,11 @@ if(LMFLOW_BUILD_OPENCL_ADAPTER AND LMFLOW_BUILD_TESTS
   target_link_libraries(lmflow_opencl_kernels_test PRIVATE lmflow::opencl_kernels)
   add_dependencies(lmflow_opencl_kernels_test flow_engine)
   add_test(NAME lmflow_opencl_kernels_test COMMAND lmflow_opencl_kernels_test)
+
+  add_executable(lmflow_opencl_gpu_buffer_test tests/gpu_buffer_ocl_test.cc)
+  target_link_libraries(lmflow_opencl_gpu_buffer_test PRIVATE lmflow::opencl_kernels lmflow::kernels)
+  add_dependencies(lmflow_opencl_gpu_buffer_test flow_engine)
+  add_test(NAME lmflow_opencl_gpu_buffer_test COMMAND lmflow_opencl_gpu_buffer_test)
 
   # Deterministic driver/allocation failure injection. This uses a fake OpenCL ABI,
   # so it runs even when no GPU or ICD is installed.
@@ -114,6 +126,7 @@ if(LMFLOW_BUILD_OPENCL_ADAPTER AND LMFLOW_BUILD_TESTS
     lmflow_opencl_resize_test
     lmflow_opencl_chain_test
     lmflow_opencl_kernels_test
+    lmflow_opencl_gpu_buffer_test
     PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 

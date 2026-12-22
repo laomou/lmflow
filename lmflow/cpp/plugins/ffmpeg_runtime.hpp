@@ -12,6 +12,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/mem.h>
 #include <libavutil/opt.h>
@@ -28,10 +29,17 @@ LMFLOW_FFMPEG_RUNTIME_DECLARE(av_channel_layout_compare)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(av_channel_layout_default)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(av_channel_layout_uninit)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(av_dict_free)
+LMFLOW_FFMPEG_RUNTIME_DECLARE(av_buffer_ref)
+LMFLOW_FFMPEG_RUNTIME_DECLARE(av_buffer_unref)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(av_frame_alloc)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(av_frame_free)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(av_frame_get_buffer)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(av_frame_make_writable)
+LMFLOW_FFMPEG_RUNTIME_DECLARE(av_frame_ref)
+LMFLOW_FFMPEG_RUNTIME_DECLARE(av_hwdevice_ctx_create)
+LMFLOW_FFMPEG_RUNTIME_DECLARE(av_hwdevice_find_type_by_name)
+LMFLOW_FFMPEG_RUNTIME_DECLARE(av_hwframe_map)
+LMFLOW_FFMPEG_RUNTIME_DECLARE(av_hwframe_transfer_data)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(av_free)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(av_freep)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(av_get_bytes_per_sample)
@@ -57,6 +65,7 @@ LMFLOW_FFMPEG_RUNTIME_DECLARE(avcodec_find_decoder)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(avcodec_find_encoder)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(avcodec_find_encoder_by_name)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(avcodec_free_context)
+LMFLOW_FFMPEG_RUNTIME_DECLARE(avcodec_get_hw_config)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(avcodec_open2)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(avcodec_parameters_copy)
 LMFLOW_FFMPEG_RUNTIME_DECLARE(avcodec_parameters_from_context)
@@ -114,10 +123,17 @@ const char* LastError();
 #define av_channel_layout_default lmflow::ffmpeg_runtime::av_channel_layout_default
 #define av_channel_layout_uninit lmflow::ffmpeg_runtime::av_channel_layout_uninit
 #define av_dict_free lmflow::ffmpeg_runtime::av_dict_free
+#define av_buffer_ref lmflow::ffmpeg_runtime::av_buffer_ref
+#define av_buffer_unref lmflow::ffmpeg_runtime::av_buffer_unref
 #define av_frame_alloc lmflow::ffmpeg_runtime::av_frame_alloc
 #define av_frame_free lmflow::ffmpeg_runtime::av_frame_free
 #define av_frame_get_buffer lmflow::ffmpeg_runtime::av_frame_get_buffer
 #define av_frame_make_writable lmflow::ffmpeg_runtime::av_frame_make_writable
+#define av_frame_ref lmflow::ffmpeg_runtime::av_frame_ref
+#define av_hwdevice_ctx_create lmflow::ffmpeg_runtime::av_hwdevice_ctx_create
+#define av_hwdevice_find_type_by_name lmflow::ffmpeg_runtime::av_hwdevice_find_type_by_name
+#define av_hwframe_map lmflow::ffmpeg_runtime::av_hwframe_map
+#define av_hwframe_transfer_data lmflow::ffmpeg_runtime::av_hwframe_transfer_data
 #define av_free lmflow::ffmpeg_runtime::av_free
 #define av_freep lmflow::ffmpeg_runtime::av_freep
 #define av_get_bytes_per_sample lmflow::ffmpeg_runtime::av_get_bytes_per_sample
@@ -143,6 +159,7 @@ const char* LastError();
 #define avcodec_find_encoder lmflow::ffmpeg_runtime::avcodec_find_encoder
 #define avcodec_find_encoder_by_name lmflow::ffmpeg_runtime::avcodec_find_encoder_by_name
 #define avcodec_free_context lmflow::ffmpeg_runtime::avcodec_free_context
+#define avcodec_get_hw_config lmflow::ffmpeg_runtime::avcodec_get_hw_config
 #define avcodec_open2 lmflow::ffmpeg_runtime::avcodec_open2
 #define avcodec_parameters_copy lmflow::ffmpeg_runtime::avcodec_parameters_copy
 #define avcodec_parameters_from_context lmflow::ffmpeg_runtime::avcodec_parameters_from_context

@@ -93,6 +93,12 @@ target_link_libraries(mat_test PRIVATE lmflow::kernels)
 add_dependencies(mat_test flow_engine)
 add_test(NAME mat_test COMMAND mat_test)
 
+add_executable(gpu_buffer_test gpu_buffer_test.cc)
+target_include_directories(gpu_buffer_test PRIVATE "${LMFLOW_SRC}/include")
+target_link_libraries(gpu_buffer_test PRIVATE lmflow::kernels)
+add_dependencies(gpu_buffer_test flow_engine)
+add_test(NAME gpu_buffer_test COMMAND gpu_buffer_test)
+
 # ---- Real-DSO plugin staging/rollback tests ----
 # These fixtures exercise the production ABI v3 plugin / v6 core staging contract and the process-lifetime
 # library policy without depending on CLI discovery.
@@ -361,7 +367,9 @@ if(_lmflow_build_cli_ffmpeg_plugins)
        "${LMFLOW_SRC}/cpp/kernels/audio/*.cc"
        "${LMFLOW_SRC}/cpp/kernels/video/*.cc")
   target_sources(ffmpeg_graph_test PRIVATE
-    ${_ffmpeg_test_sources} "${LMFLOW_SRC}/cpp/abi_assert.cc")
+    ${_ffmpeg_test_sources}
+    "${LMFLOW_SRC}/cpp/kernels/gpu_buffer_host.cc"
+    "${LMFLOW_SRC}/cpp/abi_assert.cc")
   target_link_libraries(ffmpeg_graph_test PRIVATE lmflow::core lmflow_ffmpeg_libs)
   add_dependencies(ffmpeg_graph_test flow_engine)
   add_test(NAME ffmpeg_graph_test COMMAND ffmpeg_graph_test)
