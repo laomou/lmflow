@@ -40,40 +40,40 @@ To maintain high reliability with a lean core team and give contributors clear o
 
 ## Milestones
 
-Live progress is tracked in [GitHub Milestones](https://github.com/laomou/lmflow/milestones).
+Live progress is tracked in [GitHub Milestones](https://github.com/lmflow-ai/lmflow/milestones).
 
-### Milestone 1: [v0.5.0 — Stable Core & ABI v6 Baseline](https://github.com/laomou/lmflow/milestone/1)
+### Milestone 1: [v0.5.0 — Stable Core & ABI v6 Baseline](https://github.com/lmflow-ai/lmflow/milestone/1)
 
 Lock down the V6 lifecycle ABI and repository-wide concurrency/memory-safety hardening as a trustworthy baseline before expanding the plugin ecosystem.
 
-- Merge the updated CLI/config agent skill ([PR #522](https://github.com/laomou/lmflow/pull/522)).
-- Add open-source contributor foundations: `CONTRIBUTING.md`, GitHub issue/PR templates, and the Tier 1 / Tier 2 support matrix ([#523](https://github.com/laomou/lmflow/issues/523)).
-- Disposition remaining audit trackers ([#237](https://github.com/laomou/lmflow/issues/237), [#238](https://github.com/laomou/lmflow/issues/238), [#276](https://github.com/laomou/lmflow/issues/276)), finalize the `0.5.x` ABI v6 stability commitment in `CHANGELOG.md`, and publish `v0.5.0` across crates.io, PyPI, and native SDK release archives ([#524](https://github.com/laomou/lmflow/issues/524)).
+- Merge the updated CLI/config agent skill ([PR #522](https://github.com/lmflow-ai/lmflow/pull/522)).
+- Add open-source contributor foundations: `CONTRIBUTING.md`, GitHub issue/PR templates, and the Tier 1 / Tier 2 support matrix ([#523](https://github.com/lmflow-ai/lmflow/issues/523)).
+- Disposition remaining audit trackers ([#237](https://github.com/lmflow-ai/lmflow/issues/237), [#238](https://github.com/lmflow-ai/lmflow/issues/238), [#276](https://github.com/lmflow-ai/lmflow/issues/276)), finalize the `0.5.x` ABI v6 stability commitment in `CHANGELOG.md`, and publish `v0.5.0` across crates.io, PyPI, and native SDK release archives ([#524](https://github.com/lmflow-ai/lmflow/issues/524)).
 
 **Exit criteria:** Clean `v0.5.0` release across all three distribution channels with a documented ABI v6 freeze for `0.5.x`.
 
-### Milestone 2: [v0.5.1 — Agent & CLI Introspection Loop](https://github.com/laomou/lmflow/milestone/2)
+### Milestone 2: [v0.5.1 — Agent & CLI Introspection Loop](https://github.com/lmflow-ai/lmflow/milestone/2)
 
 Close the **discover -> author -> validate -> run -> profile -> tune** loop with zero ABI v6 breakage.
 
-- **CLI profiling exports** ([#525](https://github.com/laomou/lmflow/issues/525)): add `--trace <path>` (Chrome Trace JSON) and `--diag-dot <path>` (diagnostic DOT) to `lmflow run`, plus structured summary fields in `--json`.
-- **Static contract introspection** ([#526](https://github.com/laomou/lmflow/issues/526)): add a read-only probing mode over existing `GetContract` callbacks and expose `lmflow kernels --json --contracts` so any loaded plugin's port signatures, tags, payload types, and `required_side_packets` are machine-readable.
-- **Dual agent skills** ([#527](https://github.com/laomou/lmflow/issues/527)): upgrade `.agents/skills/lmflow/` to leverage `--contracts` and `--trace / --diag-dot`, and add `.agents/skills/lmflow-dev/` for Rust/C++/Python kernel & plugin authoring.
+- **CLI profiling exports** ([#525](https://github.com/lmflow-ai/lmflow/issues/525)): add `--trace <path>` (Chrome Trace JSON) and `--diag-dot <path>` (diagnostic DOT) to `lmflow run`, plus structured summary fields in `--json`.
+- **Static contract introspection** ([#526](https://github.com/lmflow-ai/lmflow/issues/526)): add a read-only probing mode over existing `GetContract` callbacks and expose `lmflow kernels --json --contracts` so any loaded plugin's port signatures, tags, payload types, and `required_side_packets` are machine-readable.
+- **Dual agent skills** ([#527](https://github.com/lmflow-ai/lmflow/issues/527)): upgrade `.agents/skills/lmflow/` to leverage `--contracts` and `--trace / --diag-dot`, and add `.agents/skills/lmflow-dev/` for Rust/C++/Python kernel & plugin authoring.
 
 **Exit criteria:** Any third-party plugin placed in `LMFLOW_KERNEL_PATH` can be discovered, wired, validated, executed, and profiled end-to-end via the CLI without reading C++ source code.
 
-### Milestone 3: [v0.6.0 — Out-of-Tree Plugin Ecosystem & ONNX Vision Benchmark](https://github.com/laomou/lmflow/milestone/3)
+### Milestone 3: [v0.6.0 — Out-of-Tree Plugin Ecosystem & ONNX Vision Benchmark](https://github.com/lmflow-ai/lmflow/milestone/3)
 
 Deliver the concrete developer proof point: 5-minute out-of-tree plugin creation and a flagship real-time vision inference demo.
 
-- **5-minute plugin template ([`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template))** ([#528](https://github.com/laomou/lmflow/issues/528)): standalone GitHub Template repository built against the prebuilt `v0.5.1+` SDK tarball (`lmflow::plugin`, `lmflow_add_plugin()`, `lmflow::cli`, no monorepo build), including a C++17 kernel, `KernelRunner` test, sample YAML, options doc convention, and CI smoke test.
-- **Flagship [`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx) real-time vision pipeline** ([#529](https://github.com/laomou/lmflow/issues/529)): out-of-tree ONNX Runtime plugin (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`) + end-to-end real-time vision graph (frames -> preprocessing -> ONNX detection -> `type: route` confidence branching -> output), demonstrating Python prototyping (`@lmflow.kernel` + `lmflow.load_plugin()`) and zero-Python native/CLI deployment on the exact same YAML with reproducible 4-arm latency, throughput, RSS, and `--trace` / `--diag-dot` measurements.
+- **5-minute plugin template ([`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template))** ([#528](https://github.com/lmflow-ai/lmflow/issues/528)): standalone GitHub Template repository built against the prebuilt `v0.5.1+` SDK tarball (`lmflow::plugin`, `lmflow_add_plugin()`, `lmflow::cli`, no monorepo build), including a C++17 kernel, `KernelRunner` test, sample YAML, options doc convention, and CI smoke test.
+- **Flagship [`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) real-time vision pipeline** ([#529](https://github.com/lmflow-ai/lmflow/issues/529)): out-of-tree ONNX Runtime plugin (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`) + end-to-end real-time vision graph (frames -> preprocessing -> ONNX detection -> `type: route` confidence branching -> output), demonstrating Python prototyping (`@lmflow.kernel` + `lmflow.load_plugin()`) and zero-Python native/CLI deployment on the exact same YAML with reproducible 4-arm latency, throughput, RSS, and `--trace` / `--diag-dot` measurements.
 
 **Exit criteria:** Clean-machine walkthrough builds an out-of-tree plugin against released `v0.5.x` SDK artifacts and runs the ONNX real-time vision demo in both Python and native CLI modes.
 
-### Milestone 4: [v0.6.x — Community Launch & Ecosystem Onboarding](https://github.com/laomou/lmflow/milestone/4)
+### Milestone 4: [v0.6.x — Community Launch & Ecosystem Onboarding](https://github.com/lmflow-ai/lmflow/milestone/4)
 
-Open the project to broader community adoption once the flagship demo and contributor runway are verified end-to-end ([#530](https://github.com/laomou/lmflow/issues/530)).
+Open the project to broader community adoption once the flagship demo and contributor runway are verified end-to-end ([#530](https://github.com/lmflow-ai/lmflow/issues/530)).
 
 - **Front-door overhaul:** update `README.md`, `README.zh-CN.md`, and `docs/web/index.md` with the real-time ONNX demo visual, an honest comparison table (LMFlow vs. MediaPipe / GStreamer / pure Python), and reproducible overhead/zero-copy/footprint benchmarks.
 - **Curated contribution pool:** publish 8–10 self-contained plugin and Tier 2 `good first issue` / `help wanted` items (e.g., Whisper/VAD audio plugin, NCNN/MNN inference plugin, JSONL/NDJSON Source/Sink, RTSP input plugin, Windows FFmpeg packaging, OpenCL ops, Android real-time camera demo), each linked to `lmflow-plugin-template` and `lmflow-dev`.

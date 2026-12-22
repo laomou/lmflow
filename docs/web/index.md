@@ -8,9 +8,9 @@
   </p>
   <div class="hero-actions">
     <a class="btn btn-primary" href="#quick-start">Quick Start</a>
-    <a class="btn btn-secondary" href="https://github.com/laomou/lmflow-onnx">ONNX Vision Demo</a>
+    <a class="btn btn-secondary" href="https://github.com/lmflow-ai/lmflow-onnx">ONNX Vision Demo</a>
     <a class="btn btn-secondary" href="deep-dive/">Engineering Deep Dive</a>
-    <a class="btn btn-secondary" href="https://github.com/laomou/lmflow-plugin-template">5-Min Plugin Template</a>
+    <a class="btn btn-secondary" href="https://github.com/lmflow-ai/lmflow-plugin-template">5-Min Plugin Template</a>
   </div>
 </section>
 
@@ -115,12 +115,12 @@ Nodes hold **kernels**; edges carry queues of immutable, reference-counted, **ti
     <strong>Engineering Deep Dive</strong>
     <span>Why Rust + C ABI v6 without Bazel, concurrency hardening under TSan/Miri, and full benchmark methodology.</span>
   </a>
-  <a href="https://github.com/laomou/lmflow-onnx">
+  <a href="https://github.com/lmflow-ai/lmflow-onnx">
     <span class="card-badge">Flagship Demo</span>
     <strong>lmflow-onnx Pipeline</strong>
     <span>Real-time ONNX Runtime vision graph with <code>type: route</code> branching, Python prototype &rarr; native CLI deployment, and 4-arm benchmarks.</span>
   </a>
-  <a href="https://github.com/laomou/lmflow-plugin-template">
+  <a href="https://github.com/lmflow-ai/lmflow-plugin-template">
     <span class="card-badge">Template Repo</span>
     <strong>5-Minute Plugin Template</strong>
     <span>Build an out-of-tree C++17 Plugin ABI v3 library against a prebuilt SDK tarball with <code>KernelRunner</code> tests and CI.</span>
@@ -233,7 +233,7 @@ class ScaleKernel : public lmflow::Kernel {
 
 ## Flagship Demo: Same-YAML ONNX Vision Pipeline
 
-[`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx) demonstrates the full **Python prototype &rarr; zero-Python native CLI** loop using an out-of-tree ONNX Runtime plugin and declarative `type: route` confidence branching:
+[`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) demonstrates the full **Python prototype &rarr; zero-Python native CLI** loop using an out-of-tree ONNX Runtime plugin and declarative `type: route` confidence branching:
 
 <div class="diagram-frame">
   <svg viewBox="0 0 820 132" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ONNX vision pipeline: ImageSequenceRead feeds OnnxDetect into a confidence route node that branches to OnnxDrawBoxes + ImageSequenceWrite and OnnxJsonSink.">
@@ -317,4 +317,4 @@ class ScaleKernel : public lmflow::Kernel {
 - [Rust API Reference](rust/) &middot; [docs.rs/lmflow](https://docs.rs/lmflow) (published crate)
 - [C / C++ &amp; Plugin Guide](cpp/) &middot; [Python API Reference](python/)
 - [Engineering Deep Dive](deep-dive/) &middot; [Authoritative Design Document (中文)](design/)
-- [Source on GitHub](https://github.com/laomou/lmflow) &middot; [Roadmap](https://github.com/laomou/lmflow/blob/main/ROADMAP.md) &middot; [Platform Support Tiers](https://github.com/laomou/lmflow/blob/main/docs/support-tiers.md)
+- [Source on GitHub](https://github.com/lmflow-ai/lmflow) &middot; [Roadmap](https://github.com/lmflow-ai/lmflow/blob/main/ROADMAP.md) &middot; [Platform Support Tiers](https://github.com/lmflow-ai/lmflow/blob/main/docs/support-tiers.md)

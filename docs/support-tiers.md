@@ -32,7 +32,7 @@ LMFlow uses an explicit **Tier 1 / Tier 2** support model so users know what is 
 | **OpenCV Adapter** | **Tier 1** | `-DLMFLOW_BUILD_OPENCV_ADAPTER=ON` | C++ adapter tests, installed `find_package` consumer, Python NumPy -> C++ OpenCV zero-copy proof | First-class vision bridge |
 | **Vulkan Adapter** | **Tier 1 (Linux/desktop)** · **Tier 2 (Android/mobile runtime)** | `-DLMFLOW_BUILD_VULKAN_ADAPTER=ON` | Linux Vulkan adapter + shader/cache/failure tests, installed consumer, Android API 31 cross-link check | CI runners lack physical GPUs; software Vulkan is not physical GPU driver qualification |
 | **OpenCL Adapter** | **Tier 2** | `-DLMFLOW_BUILD_OPENCL_ADAPTER=ON` | Linux POCL CPU ICD full adapter suite (`^lmflow_opencl_`: bridge, pool, resize, affine, color convert, Gaussian blur, tensor, chain, failure) + no-device check + installed consumer | POCL CPU ICD is not physical GPU qualification; real-device GPU benchmarks remain `help wanted` (#534) |
-| **In-Repo Domain Plugins (`plugins/`)** | **Tier 1 (Linux/macOS)** · **Tier 2 (Windows)** | Standalone CMake projects (`plugins/lmflow-jsonl`, `plugins/lmflow-image`, `plugins/lmflow-rtsp`) built against installed SDK | Linux & macOS CI build and run every `plugins/*/` CTest suite against the installed SDK | Built from source against installed SDK; out-of-tree plugin template lives in `laomou/lmflow-plugin-template` |
+| **In-Repo Domain Plugins (`plugins/`)** | **Tier 1 (Linux/macOS)** · **Tier 2 (Windows)** | Standalone CMake projects (`plugins/lmflow-jsonl`, `plugins/lmflow-image`, `plugins/lmflow-rtsp`) built against installed SDK | Linux & macOS CI build and run every `plugins/*/` CTest suite against the installed SDK | Built from source against installed SDK; out-of-tree plugin template lives in `lmflow-ai/lmflow-plugin-template` |
 
 ---
 
@@ -50,5 +50,5 @@ LMFlow separates what CI proves from what requires real hardware:
 
 Want to help expand Windows FFmpeg packaging, OpenCL ops/hardware verification, or Android/iOS/HarmonyOS real-camera demos?
 
-1. Open a [Tier 2 Platform / Backend Contribution](https://github.com/laomou/lmflow/issues/new?template=tier2_contribution.yml) issue to align on scope and verification hardware.
+1. Open a [Tier 2 Platform / Backend Contribution](https://github.com/lmflow-ai/lmflow/issues/new?template=tier2_contribution.yml) issue to align on scope and verification hardware.
 2. Follow [`CONTRIBUTING.md`](../CONTRIBUTING.md) for local build and PR requirements.

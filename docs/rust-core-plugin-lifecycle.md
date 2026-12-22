@@ -3,7 +3,7 @@
 Status: implemented with the core ABI v6 lifecycle; historical v5 validation evidence is recorded in #417.
 Scope: Rust core in `lmflow/core`, the Rust native-plugin loader in `lmflow/cli/src/plugin.rs`, and the C++/Python lifecycle surfaces required by the lifecycle follow-up.
 
-This document is the design contract for the lifecycle findings tracked by [#396](https://github.com/laomou/lmflow/issues/396), [#391](https://github.com/laomou/lmflow/issues/391), [#411](https://github.com/laomou/lmflow/issues/411), [#415](https://github.com/laomou/lmflow/issues/415), and [#361](https://github.com/laomou/lmflow/issues/361). **[Issue #417](https://github.com/laomou/lmflow/issues/417) is the implementation tracking issue and the single handoff entry point for execution.** This document defines the intended invariants; #417 defines the phased implementation checklist and evidence required to close the work. The original workstream was Rust-owned; the lifecycle follow-up also migrated the C++ and Python lifecycle surfaces required to remove every compatibility adapter. The subsequent create-contract clarification intentionally advances the core ABI to v6.
+This document is the design contract for the lifecycle findings tracked by [#396](https://github.com/lmflow-ai/lmflow/issues/396), [#391](https://github.com/lmflow-ai/lmflow/issues/391), [#411](https://github.com/lmflow-ai/lmflow/issues/411), [#415](https://github.com/lmflow-ai/lmflow/issues/415), and [#361](https://github.com/lmflow-ai/lmflow/issues/361). **[Issue #417](https://github.com/lmflow-ai/lmflow/issues/417) is the implementation tracking issue and the single handoff entry point for execution.** This document defines the intended invariants; #417 defines the phased implementation checklist and evidence required to close the work. The original workstream was Rust-owned; the lifecycle follow-up also migrated the C++ and Python lifecycle surfaces required to remove every compatibility adapter. The subsequent create-contract clarification intentionally advances the core ABI to v6.
 
 ## 1. Scope and exclusions
 
@@ -295,7 +295,7 @@ The implementation updates the Rust API, C header, ABI metadata, and FFI tests t
 
 ## 11. Implementation tracking and change control
 
-[Issue #417](https://github.com/laomou/lmflow/issues/417) is the single implementation tracking issue and handoff entry point for this design. This document is the normative design contract; #417 owns the executable phase checklist, task status, and implementation evidence.
+[Issue #417](https://github.com/lmflow-ai/lmflow/issues/417) is the single implementation tracking issue and handoff entry point for this design. This document is the normative design contract; #417 owns the executable phase checklist, task status, and implementation evidence.
 
 - Execute the work in the order defined by #417 (baseline/inventory, regression tests, Run Admission, Kernel lifecycle, C ABI, plugin lifetime, final validation). Do not skip baseline capture or implement later phases on top of unverified assumptions.
 - Keep this design and #417 synchronized. If source inspection or a regression test disproves an assumption here, update the relevant design text and checklist before treating the implementation as complete.

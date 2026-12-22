@@ -4,13 +4,13 @@
 
 [![crates.io](https://img.shields.io/crates/v/lmflow.svg?logo=rust)](https://crates.io/crates/lmflow)
 [![PyPI](https://img.shields.io/pypi/v/pylmflow.svg?logo=pypi&logoColor=white)](https://pypi.org/project/pylmflow/)
-[![docs](https://img.shields.io/badge/docs-lmflow-blue)](https://laomou.github.io/lmflow/)
-[![ci](https://github.com/laomou/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/laomou/lmflow/actions/workflows/ci.yml)
+[![docs](https://img.shields.io/badge/docs-lmflow-blue)](https://lmflow-ai.github.io/lmflow/)
+[![ci](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 A **Bazel-free real-time multimodal and AI dataflow-graph engine** written in Rust behind a frozen **C ABI (Core ABI v6)** and versioned **Plugin ABI (v3)**. Prototype pipelines in Python, load out-of-tree C++/ONNX/FFmpeg plugins at runtime, and deploy the **exact same YAML graph** natively via the standalone CLI, C++, or Rust — with **zero Python runtime on the target device**.
 
-📖 **Documentation**: <https://laomou.github.io/lmflow/> — [Rust](https://laomou.github.io/lmflow/rust/) · [C / C++](https://laomou.github.io/lmflow/cpp/) · [Python](https://laomou.github.io/lmflow/python/) · [Deep Dive](docs/launch-deep-dive.md) ([中文](docs/launch-deep-dive.zh-CN.md)) · [Design (中文)](https://laomou.github.io/lmflow/design/)
+📖 **Documentation**: <https://lmflow-ai.github.io/lmflow/> — [Rust](https://lmflow-ai.github.io/lmflow/rust/) · [C / C++](https://lmflow-ai.github.io/lmflow/cpp/) · [Python](https://lmflow-ai.github.io/lmflow/python/) · [Deep Dive](docs/launch-deep-dive.md) ([中文](docs/launch-deep-dive.zh-CN.md)) · [Design (中文)](https://lmflow-ai.github.io/lmflow/design/)
 
 ```mermaid
 flowchart TB
@@ -28,7 +28,7 @@ flowchart TB
 
 ## Flagship Demo: Same-YAML Real-Time ONNX Vision Pipeline
 
-[`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx) wraps ONNX Runtime as an out-of-tree **Plugin ABI v3** shared library (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`) built against the prebuilt `v0.5.1` SDK tarball — no monorepo checkout required. Prototype custom nodes in Python via `lmflow.load_plugin()`, then run the **exact same YAML** natively in the CLI with zero Python overhead and built-in `--trace` / `--diag-dot` profiling:
+[`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) wraps ONNX Runtime as an out-of-tree **Plugin ABI v3** shared library (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`) built against the prebuilt `v0.5.1` SDK tarball — no monorepo checkout required. Prototype custom nodes in Python via `lmflow.load_plugin()`, then run the **exact same YAML** natively in the CLI with zero Python overhead and built-in `--trace` / `--diag-dot` profiling:
 
 ```mermaid
 flowchart LR
@@ -49,7 +49,7 @@ flowchart LR
 | **macOS arm64** (`macos-15`) | `python_threaded` | 642.9 | 1.80 / 14.74 | 48.4 | 1.00× |
 | **macOS arm64** (`macos-15`) | `lmflow_tuned` (CLI, 0 Python) | **1,181.4** | **0.21 / 0.48** | **21.2** | **1.84× FPS · 30.7× lower p95 · 56% less RSS** |
 
-Want to build your own out-of-tree plugin in 5 minutes? Start from the standalone template repository: [`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template).
+Want to build your own out-of-tree plugin in 5 minutes? Start from the standalone template repository: [`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template).
 
 ---
 
@@ -86,7 +86,7 @@ All native numbers below are reproducible directly from this repository using [`
 
 ### 1. CLI & Introspection Loop (Zero-Source Discovery + Profiling)
 
-Download a prebuilt desktop archive from [GitHub Releases](https://github.com/laomou/lmflow/releases) (or build locally with `-DLMFLOW_BUILD_CLI=ON`):
+Download a prebuilt desktop archive from [GitHub Releases](https://github.com/lmflow-ai/lmflow/releases) (or build locally with `-DLMFLOW_BUILD_CLI=ON`):
 
 ```bash
 # 1. Inspect every installed kernel and its machine-readable port contracts
@@ -182,7 +182,7 @@ The server binds to loopback by default. A non-loopback bind exposes graph, node
 - **Type stubs & event-loop hosts:** full pybind11 declarations live in `lmflow/python/lmflow/__init__.pyi`; `DelegatingExecutor` hosts can bound work per tick via `Graph.pump_steps(max_steps)`.
 - **Building wheels from source** (only prebuilt wheels are published to PyPI):
   ```bash
-  git clone --recursive https://github.com/laomou/lmflow
+  git clone --recursive https://github.com/lmflow-ai/lmflow
   pip install ./lmflow          # scikit-build-core drives root CMake → cargo + pybind11
   ```
 
@@ -279,7 +279,7 @@ lmflow --help | --version
 
 ## Native SDK, CMake Switches & Mobile
 
-Each tagged [GitHub Release](https://github.com/laomou/lmflow/releases) ships per-platform archives (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `ios-arm64`, `android-arm64`, plus `linux-x86_64-ffmpeg` and `macos-arm64-ffmpeg` desktop variants):
+Each tagged [GitHub Release](https://github.com/lmflow-ai/lmflow/releases) ships per-platform archives (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `ios-arm64`, `android-arm64`, plus `linux-x86_64-ffmpeg` and `macos-arm64-ffmpeg` desktop variants):
 
 ```text
 lmflow-v0.7.0-linux-x86_64/
@@ -353,7 +353,7 @@ cargo bench --bench packet      # Packet clone and copy-on-write
 
 ## Documentation & Agent Skills
 
-- **Portal:** <https://laomou.github.io/lmflow/> — [Rust API](https://laomou.github.io/lmflow/rust/) ([docs.rs](https://docs.rs/lmflow)) · [C / C++ & Plugin Guide](https://laomou.github.io/lmflow/cpp/) · [Python API](https://laomou.github.io/lmflow/python/) · [Deep Dive](https://laomou.github.io/lmflow/deep-dive/) · [Design (中文)](https://laomou.github.io/lmflow/design/)
+- **Portal:** <https://lmflow-ai.github.io/lmflow/> — [Rust API](https://lmflow-ai.github.io/lmflow/rust/) ([docs.rs](https://docs.rs/lmflow)) · [C / C++ & Plugin Guide](https://lmflow-ai.github.io/lmflow/cpp/) · [Python API](https://lmflow-ai.github.io/lmflow/python/) · [Deep Dive](https://lmflow-ai.github.io/lmflow/deep-dive/) · [Design (中文)](https://lmflow-ai.github.io/lmflow/design/)
 - **Key Docs:** [`docs/launch-deep-dive.md`](docs/launch-deep-dive.md) ([中文](docs/launch-deep-dive.zh-CN.md)) · [`docs/kernel-plugins.md`](docs/kernel-plugins.md) · [`docs/support-tiers.md`](docs/support-tiers.md) · [`ROADMAP.md`](ROADMAP.md) · [`CHANGELOG.md`](CHANGELOG.md)
 - **Built-in Agent Skills:** [`lmflow`](.agents/skills/lmflow/SKILL.md) (YAML authoring, contract discovery & `--trace`/`--diag-dot` profiling) and [`lmflow-dev`](.agents/skills/lmflow-dev/SKILL.md) (Rust/C++/Python kernel & Plugin ABI v3 authoring).
 
@@ -370,7 +370,7 @@ python -m http.server -d site 8000
 
 ## Contributing
 
-Contributions are welcome — especially **out-of-tree Plugin ABI v3 plugins** (start from [`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template)) and **Tier 2 platform/backend improvements** (Windows FFmpeg packaging, OpenCL ops, Android/iOS/HarmonyOS real-device demos).
+Contributions are welcome — especially **out-of-tree Plugin ABI v3 plugins** (start from [`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)) and **Tier 2 platform/backend improvements** (Windows FFmpeg packaging, OpenCL ops, Android/iOS/HarmonyOS real-device demos).
 
-- Browse open starter tasks: [`good first issue`](https://github.com/laomou/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) · [`help wanted`](https://github.com/laomou/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
+- Browse open starter tasks: [`good first issue`](https://github.com/lmflow-ai/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) · [`help wanted`](https://github.com/lmflow-ai/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
 - Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for local build/test commands & ABI guardrails, and [`docs/support-tiers.md`](docs/support-tiers.md) for Tier 1 / Tier 2 boundaries.

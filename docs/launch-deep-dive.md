@@ -36,7 +36,7 @@ A kernel never knows what language its upstream producer or downstream consumer 
 We deliberately keep heavy ML and media runtimes **out of the core crate and out of the main repository**.
 - The published `lmflow` Rust crate compiles with `cargo build` and **zero C++ toolchain**.
 - On Linux x86_64 (Release, stripped), `liblmflow_core.so` is **3.7 MB** and the standalone `lmflow` CLI binary is **2.6 MB**.
-- Bundled base/image C++ kernels and optional FFmpeg media kernels ship as runtime plugins next to the executable; heavy inference engines like ONNX Runtime live in standalone repositories (e.g. [`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx)) built against the prebuilt SDK tarball via CMake's `find_package(lmflow REQUIRED)` and `lmflow_add_plugin()`.
+- Bundled base/image C++ kernels and optional FFmpeg media kernels ship as runtime plugins next to the executable; heavy inference engines like ONNX Runtime live in standalone repositories (e.g. [`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx)) built against the prebuilt SDK tarball via CMake's `find_package(lmflow REQUIRED)` and `lmflow_add_plugin()`.
 
 ### C. Reject Unsupported Configuration Loudly
 Silent fallback is the hardest failure mode to debug in streaming systems. LMFlow checks port contracts statically at graph-build time (connecting an `I64` output to an `F64` input fails before any thread spawns) and returns `LMFLOW_ERR_UNSUPPORTED` whenever a config requests an unimplemented feature. Every kernel's emitted packets are also checked against its declared output contract at runtime.
@@ -81,7 +81,7 @@ Two takeaways stand out:
 
 ## 4. Same-YAML Deployment: Python Prototype to Zero-Python ONNX Pipeline
 
-Microbenchmarks only measure the engine floor. To prove the full developer workflow end-to-end, we built [`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx) — a standalone out-of-tree ONNX Runtime plugin (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`) running a real-time vision graph with **confidence-based conditional routing (`type: route`)**:
+Microbenchmarks only measure the engine floor. To prove the full developer workflow end-to-end, we built [`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) — a standalone out-of-tree ONNX Runtime plugin (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`) running a real-time vision graph with **confidence-based conditional routing (`type: route`)**:
 
 ```text
 ImageSequenceRead ──► OnnxDetect ──► route (confidence >= threshold)
@@ -106,7 +106,7 @@ LMFLOW_KERNEL_PATH=./build \
     frames_dir=./frames model=./model.onnx threads=2 max_in_flight=2 queue_size=16
 ```
 
-### Reproducible 4-Arm Benchmark (`laomou/lmflow-onnx` CI)
+### Reproducible 4-Arm Benchmark (`lmflow-ai/lmflow-onnx` CI)
 
 Running the exact same `tiny_vision_detector.onnx` workload (30 frames @ 160×160, including 2 corrupted/skipped frames handled via `on_error: skip`) across four configurations on GitHub Actions runners:
 
@@ -156,7 +156,7 @@ LMFlow intentionally stays focused:
 
 Want to wrap your own inference runtime, sensor driver, or media filter? Start from the standalone template repository — no monorepo clone required:
 
-- **5-minute plugin template:** [`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template)
-- **Flagship ONNX vision pipeline & benchmark:** [`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx)
-- **Documentation & API reference:** <https://laomou.github.io/lmflow/>
-- **Roadmap & open contribution issues:** [`ROADMAP.md`](../ROADMAP.md) · [Good First Issues](https://github.com/laomou/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+- **5-minute plugin template:** [`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)
+- **Flagship ONNX vision pipeline & benchmark:** [`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx)
+- **Documentation & API reference:** <https://lmflow-ai.github.io/lmflow/>
+- **Roadmap & open contribution issues:** [`ROADMAP.md`](../ROADMAP.md) · [Good First Issues](https://github.com/lmflow-ai/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)

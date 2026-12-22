@@ -2,8 +2,8 @@
 
 [![crates.io](https://img.shields.io/crates/v/lmflow.svg?logo=rust)](https://crates.io/crates/lmflow)
 [![docs.rs](https://docs.rs/lmflow/badge.svg)](https://docs.rs/lmflow)
-[![ci](https://github.com/laomou/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/laomou/lmflow/actions/workflows/ci.yml)
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/laomou/lmflow/blob/main/LICENSE)
+[![ci](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/lmflow-ai/lmflow/blob/main/LICENSE)
 
 A dataflow-graph compute engine: a **pure-Rust** scheduler behind a stable C ABI. Computation is
 described as a directed graph — nodes are **kernels**, and **timestamped packets** flow along the
@@ -37,7 +37,7 @@ cargo add lmflow
 cares what language a kernel is written in.
 
 Full documentation: <https://docs.rs/lmflow> (this crate) ·
-<https://laomou.github.io/lmflow/> (the whole project: Rust / C++ / Python).
+<https://lmflow-ai.github.io/lmflow/> (the whole project: Rust / C++ / Python).
 
 ### Built-in Rust kernels
 
@@ -79,7 +79,7 @@ cannot be debugged from the outside.
 
 The same engine is also consumed from C/C++ (`#include "lmflow/flow.h"`, link `liblmflow.a`),
 Python (`pip install pylmflow`), and mobile (Android / iOS / HarmonyOS bridges). See the
-[repository](https://github.com/laomou/lmflow) for the native SDK and the 26 bundled C++ kernels —
+[repository](https://github.com/lmflow-ai/lmflow) for the native SDK and the 26 bundled C++ kernels —
 those live outside this crate and are not distributed with it.
 
 License: Apache-2.0.

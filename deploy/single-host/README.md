@@ -12,7 +12,7 @@ This directory contains reference packaging for running an LMFlow CLI graph on o
 
 ## 1. Prepare a released CLI distribution
 
-Download the Linux release archive from [LMFlow Releases](https://github.com/laomou/lmflow/releases). Extract it and copy the executable and its adjacent kernel directory into `dist/`:
+Download the Linux release archive from [LMFlow Releases](https://github.com/lmflow-ai/lmflow/releases). Extract it and copy the executable and its adjacent kernel directory into `dist/`:
 
 ```sh
 mkdir -p dist/kernels
@@ -147,7 +147,7 @@ For a canary or diagnostic run, add `--trace /var/lib/lmflow/trace.json --diag-d
 
 **Liveness is not readiness.** A running systemd unit or container process indicates only that the process exists. `lmflow check-config graph.yaml --json` is a static preflight: it checks graph configuration but does not prove that a live source, external service, device, or graph is ready. The current CLI does not expose a live HTTP health/readiness endpoint. Do not configure `lmflow run` as a health check: it starts another graph execution rather than probing the existing one.
 
-For an embedding host, expose health/readiness at the host layer using its own lifecycle and diagnostics. Keep that contract aligned with [issue #559](https://github.com/laomou/lmflow/issues/559); metrics export remains tracked separately by [issue #553](https://github.com/laomou/lmflow/issues/553).
+For an embedding host, expose health/readiness at the host layer using its own lifecycle and diagnostics. Keep that contract aligned with [issue #559](https://github.com/lmflow-ai/lmflow/issues/559); metrics export remains tracked separately by [issue #553](https://github.com/lmflow-ai/lmflow/issues/553).
 
 ## 6. Operational checklist
 

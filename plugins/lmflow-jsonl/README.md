@@ -32,7 +32,7 @@ Consumes single-line `Str` packets and writes one NDJSON line per packet.
 
 ## Build and test
 
-Install an SDK from this repository (`cmake --install <build-dir> --prefix <sdk-dir>`) or unpack a release archive from [LMFlow Releases](https://github.com/laomou/lmflow/releases):
+Install an SDK from this repository (`cmake --install <build-dir> --prefix <sdk-dir>`) or unpack a release archive from [LMFlow Releases](https://github.com/lmflow-ai/lmflow/releases):
 
 ```bash
 cmake -S plugins/lmflow-jsonl -B build-jsonl \

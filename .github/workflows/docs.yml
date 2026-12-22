@@ -1,7 +1,7 @@
 # 生成三端 API 文档并发到 GitHub Pages。
 # 前提(仓库管理员一次性):Settings → Pages → Source 选 "GitHub Actions"。
 #
-# 文档站 https://laomou.github.io/lmflow/ 的构成:
+# 文档站 https://lmflow-ai.github.io/lmflow/ 的构成:
 #   /            手写英文门户首页          docs/web/index.md         → build.py
 #   /rust/       Rust API(跟 main)       cargo doc --no-deps
 #   /cpp/        手写英文 C/C++ 与插件指南  docs/web/cpp.md           → build.py
