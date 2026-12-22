@@ -9,23 +9,24 @@ abi:
 library_target: lmflow_jsonl_plugin
 kernels:
   - name: JsonlSource
-    summary: Read one JSON object per line and emit Str packets.
+    summary: Read one UTF-8 JSON object per line and emit Str packets.
     inputs: []
     outputs:
       - { index: 0, type: Str, optional: false }
     options:
       - { name: path, type: string, description: "Input JSONL/NDJSON file path." }
-      - { name: timestamp_field, type: string, default: "", description: "Top-level non-negative integer microsecond timestamp field; empty uses sequential indices." }
-      - { name: on_error, type: string, default: "fail", description: "Malformed-line policy: fail or skip." }
+      - { name: timestamp_field, type: string, default: "", description: "Top-level non-negative integer microsecond timestamp field (strictly increasing); empty uses sequential indices." }
+      - { name: on_error, type: string, default: "fail", description: "Invalid-record policy: fail or skip (applies to malformed JSON/UTF-8, missing/out-of-range timestamps, and non-increasing timestamps)." }
     metadata_emitted: []
     counters: [lines_read, lines_emitted, lines_skipped]
   - name: JsonlSink
-    summary: Consume Str packets and write NDJSON lines.
+    summary: Consume single-line Str packets and write NDJSON lines.
     inputs:
       - { index: 0, type: Str, optional: false }
     outputs: []
     options:
       - { name: path, type: string, description: "Output JSONL/NDJSON file path." }
       - { name: flush_each, type: bool, default: false, description: "Flush after every line." }
+      - { name: validate_json, type: bool, default: false, description: "Validate that each input Str is a valid single-line UTF-8 JSON object before writing." }
     metadata_emitted: []
     counters: [lines_written]

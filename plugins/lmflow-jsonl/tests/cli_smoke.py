@@ -34,11 +34,11 @@ def main():
         input_path = root / "input.jsonl"
         output_path = root / "output.jsonl"
         rows = [
-            {"id": 1, "timestamp_us": 1000000},
-            {"id": 2, "timestamp_us": 1000001},
+            {"id": 1, "timestamp_us": 1000000, "label": "caf\u00e9"},
+            {"id": 2, "timestamp_us": 1000001, "label": "ok"},
         ]
         input_path.write_text(
-            "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows),
+            "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows),
             encoding="utf-8",
         )
         params = [f"input_path={input_path}", f"output_path={output_path}"]
@@ -60,8 +60,13 @@ def main():
         )
         assert result["ok"] is True, result
         assert output_path.read_text(encoding="utf-8").splitlines() == [
-            json.dumps(row, separators=(",", ":")) for row in rows
+            json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in rows
         ]
+        counters = result["counters"]
+        assert counters["lines_read"] == 2, counters
+        assert counters["lines_emitted"] == 2, counters
+        assert counters.get("lines_skipped", 0) == 0, counters
+        assert counters["lines_written"] == 2, counters
         assert (root / "trace.json").stat().st_size > 0
         assert (root / "diag.dot").stat().st_size > 0
 

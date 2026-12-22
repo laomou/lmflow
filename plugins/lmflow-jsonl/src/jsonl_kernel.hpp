@@ -17,8 +17,15 @@ class JsonLineParser {
  public:
   explicit JsonLineParser(std::string_view text) : text_(text) {}
 
+  bool ValidateObject() {
+    bool ignored_found = false;
+    int64_t ignored_ts = 0;
+    return ParseObject({}, &ignored_found, &ignored_ts);
+  }
+
   bool ParseObject(std::string_view timestamp_field, bool* timestamp_found,
                    int64_t* timestamp_value) {
+    position_ = 0;
     timestamp_field_ = timestamp_field;
     timestamp_found_ = false;
     timestamp_value_ = 0;
@@ -64,9 +71,9 @@ class JsonLineParser {
   }
 
  private:
-  static bool IsWhitespace(char c) {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
-  }
+  // NDJSON records are single lines; trailing CR from CRLF is stripped before parsing,
+  // so bare CR/LF inside a line is rejected rather than treated as whitespace.
+  static bool IsWhitespace(char c) { return c == ' ' || c == '\t'; }
 
   void SkipWhitespace() {
     while (position_ < text_.size() && IsWhitespace(text_[position_])) ++position_;
@@ -153,6 +160,59 @@ class JsonLineParser {
     }
   }
 
+  // Validates a non-ASCII UTF-8 sequence per RFC 3629 so raw invalid bytes cannot
+  // silently become empty strings when converted to an LMFlow Str packet.
+  bool ConsumeUtf8(unsigned char lead, std::string* output) {
+    auto push = [&](unsigned char b) {
+      if (output) output->push_back(static_cast<char>(b));
+    };
+    auto next_cont = [&](unsigned char min_b, unsigned char max_b,
+                         unsigned char* out) -> bool {
+      if (position_ >= text_.size()) return false;
+      const unsigned char b = static_cast<unsigned char>(text_[position_]);
+      if (b < min_b || b > max_b) return false;
+      ++position_;
+      *out = b;
+      return true;
+    };
+
+    if (lead >= 0xc2 && lead <= 0xdf) {
+      unsigned char b1 = 0;
+      if (!next_cont(0x80, 0xbf, &b1)) return false;
+      push(lead);
+      push(b1);
+      return true;
+    }
+    if (lead >= 0xe0 && lead <= 0xef) {
+      const unsigned char min1 = (lead == 0xe0) ? 0xa0 : 0x80;
+      const unsigned char max1 = (lead == 0xed) ? 0x9f : 0xbf;
+      unsigned char b1 = 0;
+      unsigned char b2 = 0;
+      if (!next_cont(min1, max1, &b1) || !next_cont(0x80, 0xbf, &b2)) return false;
+      push(lead);
+      push(b1);
+      push(b2);
+      return true;
+    }
+    if (lead >= 0xf0 && lead <= 0xf4) {
+      const unsigned char min1 = (lead == 0xf0) ? 0x90 : 0x80;
+      const unsigned char max1 = (lead == 0xf4) ? 0x8f : 0xbf;
+      unsigned char b1 = 0;
+      unsigned char b2 = 0;
+      unsigned char b3 = 0;
+      if (!next_cont(min1, max1, &b1) || !next_cont(0x80, 0xbf, &b2) ||
+          !next_cont(0x80, 0xbf, &b3)) {
+        return false;
+      }
+      push(lead);
+      push(b1);
+      push(b2);
+      push(b3);
+      return true;
+    }
+    return false;
+  }
+
   bool ParseHex4(uint32_t* value) {
     if (position_ + 4 > text_.size()) return false;
     *value = 0;
@@ -179,6 +239,10 @@ class JsonLineParser {
       const unsigned char c = static_cast<unsigned char>(text_[position_++]);
       if (c == '"') return true;
       if (c < 0x20) return false;
+      if (c >= 0x80) {
+        if (!ConsumeUtf8(c, output)) return false;
+        continue;
+      }
       if (c != '\\') {
         if (output) output->push_back(static_cast<char>(c));
         continue;
@@ -351,33 +415,49 @@ class JsonlSourceKernel : public lmflow::Kernel {
       JsonLineParser parser(line);
       const bool valid_json = parser.ParseObject(timestamp_field_, &timestamp_found,
                                                  &timestamp_value);
-      const bool valid_timestamp =
-          timestamp_field_.empty() || (valid_json && timestamp_found);
-      if (!valid_json || !valid_timestamp) {
-        ++lines_skipped_;
-        context.CounterAdd("lines_skipped");
-        if (on_error_ == "fail") {
-          return context.Fail("JsonlSourceKernel: malformed JSON or missing integer timestamp");
-        }
-        context.LogWarn("JsonlSourceKernel: skipped malformed JSON line");
+      if (!valid_json) {
+        lmflow::Status status =
+            HandleRecordError(context, "JsonlSourceKernel: malformed JSON or invalid UTF-8 line");
+        if (!status.ok()) return status;
         continue;
       }
 
-      const int64_t timestamp = timestamp_field_.empty() ? next_index_ : timestamp_value;
-      if (timestamp < 0 || timestamp > LMFLOW_TS_MAX) {
-        return context.Fail("JsonlSourceKernel: timestamp is outside the supported range");
-      }
+      int64_t timestamp = 0;
       if (timestamp_field_.empty()) {
-        if (next_index_ == std::numeric_limits<int64_t>::max()) {
+        if (next_index_ > LMFLOW_TS_MAX) {
           return context.Fail("JsonlSourceKernel: sequential timestamp overflow");
         }
+        timestamp = next_index_;
         ++next_index_;
-      } else if (timestamp < last_timestamp_) {
-        return context.Fail("JsonlSourceKernel: timestamps must be monotonic non-decreasing");
+      } else {
+        if (!timestamp_found) {
+          lmflow::Status status = HandleRecordError(
+              context, "JsonlSourceKernel: missing or non-integer timestamp field");
+          if (!status.ok()) return status;
+          continue;
+        }
+        if (timestamp_value < 0 || timestamp_value > LMFLOW_TS_MAX) {
+          lmflow::Status status = HandleRecordError(
+              context, "JsonlSourceKernel: timestamp is outside the supported range");
+          if (!status.ok()) return status;
+          continue;
+        }
+        // LMFlow stream edges advance their published bound to ts + 1 after each emit,
+        // so consecutive records emitted by a source must have strictly increasing timestamps.
+        if (timestamp_value <= last_timestamp_) {
+          lmflow::Status status = HandleRecordError(
+              context, "JsonlSourceKernel: timestamps must be strictly increasing");
+          if (!status.ok()) return status;
+          continue;
+        }
+        timestamp = timestamp_value;
       }
-      last_timestamp_ = timestamp;
 
       lmflow::Packet packet = lmflow::Packet::FromStr(line.c_str()).At(timestamp);
+      if (packet.IsEmpty()) {
+        return context.Fail("JsonlSourceKernel: failed to construct Str packet");
+      }
+      last_timestamp_ = timestamp;
       ++lines_emitted_;
       context.CounterAdd("lines_emitted");
       context.Emit(0, std::move(packet));
@@ -401,6 +481,16 @@ class JsonlSourceKernel : public lmflow::Kernel {
   }
 
  private:
+  lmflow::Status HandleRecordError(lmflow::Context& context, const char* message) {
+    ++lines_skipped_;
+    context.CounterAdd("lines_skipped");
+    if (on_error_ == "fail") {
+      return context.Fail(message);
+    }
+    context.LogWarn(message);
+    return lmflow::Status::Ok();
+  }
+
   void Close() {
     if (input_.is_open()) input_.close();
     input_.clear();
@@ -430,6 +520,7 @@ class JsonlSinkKernel : public lmflow::Kernel {
     }
     path_ = path;
     flush_each_ = false;
+    validate_json_ = false;
 
     if (context.HasOption("flush_each")) {
       bool flush_each = false;
@@ -437,6 +528,13 @@ class JsonlSinkKernel : public lmflow::Kernel {
         return context.Fail("JsonlSinkKernel: options.flush_each must be a bool");
       }
       flush_each_ = flush_each;
+    }
+    if (context.HasOption("validate_json")) {
+      bool validate_json = false;
+      if (context.RequireOption("validate_json", &validate_json) != LMFLOW_OK) {
+        return context.Fail("JsonlSinkKernel: options.validate_json must be a bool");
+      }
+      validate_json_ = validate_json;
     }
     return lmflow::Status::Ok();
   }
@@ -460,7 +558,17 @@ class JsonlSinkKernel : public lmflow::Kernel {
     if (!input.AsStr(&line) || !line) {
       return context.Fail("JsonlSinkKernel: input 0 must be Str");
     }
-    output_.write(line, static_cast<std::streamsize>(std::char_traits<char>::length(line)));
+    const std::string_view text(line);
+    if (text.find_first_of("\r\n") != std::string_view::npos) {
+      return context.Fail("JsonlSinkKernel: input Str must not contain embedded CR or LF");
+    }
+    if (validate_json_) {
+      JsonLineParser parser(text);
+      if (!parser.ValidateObject()) {
+        return context.Fail("JsonlSinkKernel: input Str is not a valid JSON object");
+      }
+    }
+    output_.write(text.data(), static_cast<std::streamsize>(text.size()));
     output_.put('\n');
     if (!output_) {
       return context.Fail("JsonlSinkKernel: failed while writing options.path");
@@ -507,6 +615,7 @@ class JsonlSinkKernel : public lmflow::Kernel {
 
   std::string path_;
   bool flush_each_ = false;
+  bool validate_json_ = false;
   std::ofstream output_;
   int64_t lines_written_ = 0;
 };
