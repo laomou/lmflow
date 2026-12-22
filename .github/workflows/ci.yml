@@ -741,16 +741,21 @@ jobs:
             -DLMFLOW_BUILD_TESTS=ON -DLMFLOW_BUILD_BENCHMARKS=ON \
             -DLMFLOW_BUILD_OPENCL_ADAPTER=ON
           cmake --build build-opencl --parallel
-          ctest --test-dir build-opencl -R lmflow_opencl_test --output-on-failure
+          ctest --test-dir build-opencl -R "^lmflow_opencl_" --output-on-failure \
+            | tee /tmp/lmflow-opencl-pocl.log
+          if grep -q "\*\*\*Skipped" /tmp/lmflow-opencl-pocl.log; then
+            echo "ERROR: OpenCL tests were unexpectedly skipped under PoCL" >&2
+            exit 1
+          fi
           cmake --install build-opencl --prefix /tmp/lmflow-opencl-sdk
       - name: 无 OpenCL 设备时测试应报告 skipped
         run: |
-          # Force the loader to see no ICDs; every adapter test must be skipped.
+          # Force the loader to see no ICDs; every device-requiring adapter test must be skipped.
           env OCL_ICD_VENDORS=/tmp/lmflow-no-opencl.icd \
             ctest --test-dir build-opencl -R "^lmflow_opencl_" --output-on-failure \
             > /tmp/lmflow-opencl-no-device.log 2>&1
           cat /tmp/lmflow-opencl-no-device.log
-          test "$(grep -c "\*\*\*Skipped" /tmp/lmflow-opencl-no-device.log)" -eq 4
+          test "$(grep -c "\*\*\*Skipped" /tmp/lmflow-opencl-no-device.log)" -eq 5
       - name: 已安装 OpenCL component 可消费
         run: |
           cmake -S lmflow/adapters/opencl/tests/consumer -B /tmp/lmflow-opencl-consumer-build \

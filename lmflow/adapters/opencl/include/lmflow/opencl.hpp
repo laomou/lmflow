@@ -334,8 +334,13 @@ class Context {
   Context() {
     auto cleanup = detail::MakeScopeGuard([this]() { Destroy(); });
     cl_uint platform_count = 0;
-    Check(clGetPlatformIDs(0, nullptr, &platform_count), "clGetPlatformIDs");
-    if (platform_count == 0) throw std::runtime_error("flow/ocl: no OpenCL platform");
+    const cl_int platform_status = clGetPlatformIDs(0, nullptr, &platform_count);
+    if (platform_status == -1001 || (platform_status == CL_SUCCESS && platform_count == 0)) {
+      throw std::runtime_error(
+          "flow/ocl: no OpenCL platform available (clGetPlatformIDs failed with " +
+          std::to_string(platform_status) + ")");
+    }
+    Check(platform_status, "clGetPlatformIDs");
     std::vector<cl_platform_id> platforms(platform_count);
     Check(clGetPlatformIDs(platform_count, platforms.data(), nullptr), "clGetPlatformIDs");
 
@@ -817,7 +822,7 @@ inline Packet DownloadMapped(Packet image_packet) {
 ///
 /// 全部留空即"输出与输入同形同类型、按输出元素数铺 1 维",也就是 `EnqueueUnary` 的行为。
 struct DispatchSpec {
-  int32_t dtype = 0;                   ///< 0 = 沿用输入的 dtype(cast 类算子改这里)
+  int32_t dtype = -1;                  ///< -1 = 沿用输入的 dtype(cast 类算子改这里;注意 LMFLOW_DTYPE_U8 == 0)
   int ndim = 0;                        ///< 0 = 沿用输入的 ndim/shape
   const int64_t* shape = nullptr;      ///< ndim 非 0 时必填(resize 类算子改这里)
   int work_dim = 0;                    ///< 0 = 1 维;可为 1/2/3
@@ -836,6 +841,9 @@ inline Image Enqueue(const Image& input, const DispatchSpec& spec, const std::st
                      const std::string& entry, SetArgs&& set_args) {
   if (!input.valid() || !input.context()) {
     throw std::invalid_argument("flow/ocl: Enqueue needs a valid ocl::Image input");
+  }
+  if (spec.dtype < -1) {
+    throw std::invalid_argument("flow/ocl: DispatchSpec.dtype must be -1 or a valid LMFLOW_DTYPE_*");
   }
   if (spec.work_dim < 0 || spec.work_dim > 3) {
     throw std::invalid_argument("flow/ocl: DispatchSpec.work_dim must be within [0, 3]");
@@ -861,7 +869,7 @@ inline Image Enqueue(const Image& input, const DispatchSpec& spec, const std::st
   } else {
     for (int i = 0; i < input.ndim(); ++i) shape[i] = input.shape(i);
   }
-  Image output = Image::Allocate(context, spec.dtype != 0 ? spec.dtype : input.dtype(), out_ndim,
+  Image output = Image::Allocate(context, spec.dtype >= 0 ? spec.dtype : input.dtype(), out_ndim,
                                  shape);
 
   // 默认按**输出**的元素数铺 —— 写的是输出,输入可能更大或更小(resize 两种都会遇到)。

@@ -197,6 +197,15 @@ void TestDispatchValidationHappensBeforeAllocation() {
   CHECK(g.enqueues == enqueues_before);
 
   spec = lmflow::ocl::DispatchSpec{};
+  spec.dtype = -2;
+  ExpectThrow(
+      [&] {
+        static_cast<void>(lmflow::ocl::Enqueue(input, spec, "source", "entry",
+                                               [](cl_kernel) {}));
+      },
+      "DispatchSpec.dtype must be -1 or a valid LMFLOW_DTYPE_*");
+
+  spec = lmflow::ocl::DispatchSpec{};
   spec.work_dim = 3;
   spec.global[0] = 2;
   spec.global[1] = 3;
@@ -209,6 +218,16 @@ void TestDispatchValidationHappensBeforeAllocation() {
   CHECK(g.programs_created == programs_before + 1);
   CHECK(g.kernels_created == kernels_before + 1);
   CHECK(g.enqueues == enqueues_before + 1);
+
+  // LMFLOW_DTYPE_U8 == 0 must override an F32 input dtype instead of falling back to input.dtype().
+  auto f32_input = lmflow::ocl::Image::Allocate(context, LMFLOW_DTYPE_F32, 1, shape);
+  lmflow::ocl::DispatchSpec cast_spec;
+  cast_spec.dtype = LMFLOW_DTYPE_U8;
+  auto u8_output =
+      lmflow::ocl::Enqueue(f32_input, cast_spec, "source", "entry", [](cl_kernel) {});
+  CHECK(u8_output.valid());
+  CHECK(u8_output.dtype() == LMFLOW_DTYPE_U8);
+  CHECK(u8_output.byte_size() == static_cast<size_t>(shape[0]));
 }
 
 void TestMappedHandoffAllocationFailureUnmaps() {
