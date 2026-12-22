@@ -389,7 +389,7 @@ class MockRtspServer {
 
         // Otherwise wait briefly for graceful TEARDOWN from client.
         std::string tail_req;
-        if (ReadRtspRequest(client.Fd(), &tail_req, stop_, 500) &&
+        if (ReadRtspRequest(client.Fd(), &tail_req, stop_, 2000) &&
             tail_req.rfind("TEARDOWN ", 0) == 0) {
           teardowns_.fetch_add(1);
         }

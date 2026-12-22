@@ -26,6 +26,17 @@ void Check(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) Check((expr), #expr, __LINE__)
 
+template <typename Pred>
+bool WaitForCondition(Pred pred, int timeout_ms = 1000) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (!pred()) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return true;
+}
+
 using lmflow_rtsp::AssembledFrame;
 using lmflow_rtsp::Base64Encode;
 using lmflow_rtsp::Md5Hex;
@@ -330,7 +341,9 @@ void TestTcpReconnectAndDigestAuth() {
   CHECK(pkts.size() == 5u);
   CHECK(server.ConnectionCount() >= 2);
   CHECK(server.AuthChallenges() >= 2);
-  CHECK(server.TeardownCount() >= 1);
+  // EndRun()/CloseTransport() sends TEARDOWN without blocking on a 200 OK reply,
+  // so synchronize with the mock server thread before checking TeardownCount().
+  CHECK(WaitForCondition([&] { return server.TeardownCount() >= 1; }));
 
   if (pkts.size() == 5u) {
     // Strictly monotonic timestamps across wraparound, reconnect, and backward PTS jump.
@@ -476,10 +489,7 @@ void TestResponsiveCancelOnStalledStream() {
   CHECK(g.start().ok());
 
   // Wait until the client has connected and entered streaming.
-  for (int i = 0; i < 100 && server.ConnectionCount() == 0; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  CHECK(server.ConnectionCount() == 1);
+  CHECK(WaitForCondition([&] { return server.ConnectionCount() == 1; }));
   std::this_thread::sleep_for(std::chrono::milliseconds(40));
 
   const auto t0 = std::chrono::steady_clock::now();
