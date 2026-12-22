@@ -2,6 +2,23 @@ import Foundation
 import XCTest
 @testable import LmFlow
 
+private final class LockedValues<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [T] = []
+
+    func append(_ value: T) {
+        lock.lock()
+        storage.append(value)
+        lock.unlock()
+    }
+
+    func snapshot() -> [T] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+}
+
 final class LmFlowTests: XCTestCase {
     func testAbiAndBuiltinKernels() {
         XCTAssertEqual(LmFlow.abiVersion, 6)
@@ -11,6 +28,7 @@ final class LmFlowTests: XCTestCase {
         XCTAssertTrue(LmFlow.isKernelRegistered("GpuBufferFromHost"))
         XCTAssertTrue(LmFlow.isKernelRegistered("GpuBufferToHost"))
         XCTAssertFalse(LmFlow.isKernelRegistered("__NoSuchKernel__"))
+        XCTAssertFalse(LmFlow.isKernelRegistered(""))
 
         let gpuTypeId = LmFlow.typeId(forName: "lmflow.gpu.Buffer")
         XCTAssertNotEqual(gpuTypeId, 0)
@@ -78,13 +96,10 @@ final class LmFlowTests: XCTestCase {
         let poller = try graph.addPoller("y")
         defer { poller.close() }
 
-        let observedLock = NSLock()
-        var observed: [Int64] = []
+        let observed = LockedValues<Int64>()
         try graph.observe("y") { pkt in
             if let v = try? pkt.int64Value() {
-                observedLock.lock()
                 observed.append(v)
-                observedLock.unlock()
             }
         }
 
@@ -103,10 +118,7 @@ final class LmFlowTests: XCTestCase {
         try graph.waitDone()
 
         XCTAssertEqual(polled, [3, 6, 9, 12])
-        observedLock.lock()
-        let observedRun1 = observed
-        observedLock.unlock()
-        XCTAssertEqual(observedRun1, [3, 6, 9, 12])
+        XCTAssertEqual(observed.snapshot(), [3, 6, 9, 12])
 
         let dot = try graph.toDot(view: .diagnostics)
         XCTAssertTrue(dot.contains("scale"))

@@ -34,12 +34,12 @@ public enum LmFlow {
 
     /// Returns true if a kernel with name is registered in this process.
     public static func isKernelRegistered(_ name: String) -> Bool {
-        let runner = name.withCString { lmflow_kernel_runner_new($0, 0, 0) }
-        if let runner {
+        guard !name.isEmpty, !name.contains("\0") else { return false }
+        if let runner = name.withCString({ lmflow_kernel_runner_new($0, 0, 0) }) {
             lmflow_kernel_runner_free(runner)
             return true
         }
-        return false
+        return !lastError.hasPrefix("not found: kernel `\(name)` not registered")
     }
 
     /// Thread-local diagnostic message for the last failed C API call.

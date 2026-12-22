@@ -425,14 +425,27 @@ if [[ "$INSTALL_PACKAGE_XCFW" -eq 1 ]]; then
   if [[ "$SKIP_SWIFT_TEST" -eq 0 ]]; then
     echo "==> Running swift test --package-path lmflow/apple..."
     swift test --package-path "${ROOT_DIR}/lmflow/apple"
-    if [[ -d "${ROOT_DIR}/lmflow/apple/CLmFlow.xcframework/ios-arm64-simulator" ]]; then
-      echo "==> Verifying Swift module compilation against ios-arm64-simulator slice..."
+    SIM_SLICE="$(find "${ROOT_DIR}/lmflow/apple/CLmFlow.xcframework" -maxdepth 1 -type d -name 'ios-*simulator' | head -n1)"
+    if [[ -n "$SIM_SLICE" ]]; then
+      echo "==> Verifying Swift module compilation against $(basename "$SIM_SLICE") slice..."
       xcrun --sdk iphonesimulator swiftc \
+        -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
         -target arm64-apple-ios15.0-simulator \
-        -F "${ROOT_DIR}/lmflow/apple/CLmFlow.xcframework/ios-arm64-simulator" \
+        -F "$SIM_SLICE" \
         -parse-as-library -emit-module -module-name LmFlow \
         "${ROOT_DIR}/lmflow/apple/Sources/LmFlow/"*.swift \
         -o "${BUILD_DIR}/LmFlow-iossim.swiftmodule"
+    fi
+    IOS_SLICE="${ROOT_DIR}/lmflow/apple/CLmFlow.xcframework/ios-arm64"
+    if [[ -d "$IOS_SLICE" ]]; then
+      echo "==> Verifying Swift module compilation against ios-arm64 slice..."
+      xcrun --sdk iphoneos swiftc \
+        -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+        -target arm64-apple-ios15.0 \
+        -F "$IOS_SLICE" \
+        -parse-as-library -emit-module -module-name LmFlow \
+        "${ROOT_DIR}/lmflow/apple/Sources/LmFlow/"*.swift \
+        -o "${BUILD_DIR}/LmFlow-ios.swiftmodule"
     fi
   fi
 fi
