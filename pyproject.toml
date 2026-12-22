@@ -74,7 +74,7 @@ cmake.define.LMFLOW_BUILD_TESTS = "OFF"
 cmake.define.LMFLOW_BUILD_FFMPEG_PLUGINS = "ON"
 
 [[tool.scikit-build.overrides]]
-if.platform-system = "^windows$"
+if.platform-system = "^(win32|Windows|windows)$"
 cmake.define.LMFLOW_BUILD_PYTHON = "ON"
 cmake.define.LMFLOW_BUILD_TESTS = "OFF"
 cmake.define.LMFLOW_BUILD_FFMPEG_PLUGINS = "ON"

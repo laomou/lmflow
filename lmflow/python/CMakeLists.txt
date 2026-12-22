@@ -72,8 +72,10 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
     add_library(lmflow_ffmpeg_runtime_consumer MODULE
       tests/fixtures/ffmpeg_runtime_consumer.cc)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-      string(REGEX MATCH "^[0-9]+" _lmflow_avutil_major
-        "${FFMPEG_libavutil_VERSION}")
+      set(_lmflow_avutil_major "${LMFLOW_FFMPEG_AVUTIL_MAJOR}")
+      if(NOT _lmflow_avutil_major)
+        message(FATAL_ERROR "LMFLOW_FFMPEG_AVUTIL_MAJOR is empty; cannot generate libavutil conflict version script")
+      endif()
       set(_lmflow_avutil_conflict_map
         "${CMAKE_CURRENT_BINARY_DIR}/ffmpeg_runtime_avutil_conflict.map")
       file(WRITE "${_lmflow_avutil_conflict_map}"
