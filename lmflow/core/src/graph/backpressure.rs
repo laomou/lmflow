@@ -69,7 +69,11 @@ impl BackpressureStats {
 #[derive(Debug, Clone, Copy)]
 pub(super) enum BlockedFlush {
     Initialize,
-    Invocation { slot: usize, ok: bool },
+    Invocation {
+        slot: usize,
+        ok: bool,
+        continuing: bool,
+    },
     EndRun,
 }
 
@@ -258,16 +262,24 @@ impl GraphInner {
         }
     }
 
-    pub(super) fn drive_invocation_flushes(&self, n: NodeId, mut first: Option<(usize, bool)>) {
+    pub(super) fn drive_invocation_flushes(
+        &self,
+        n: NodeId,
+        mut first: Option<(usize, bool, bool)>,
+    ) {
         let node = &self.nodes[n];
         loop {
             let item = match first.take() {
                 Some(value) => Some(value),
                 None => {
                     let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-                    if let Some(BlockedFlush::Invocation { slot, ok }) = sched.blocked_flush.take()
+                    if let Some(BlockedFlush::Invocation {
+                        slot,
+                        ok,
+                        continuing,
+                    }) = sched.blocked_flush.take()
                     {
-                        Some((slot, ok))
+                        Some((slot, ok, continuing))
                     } else {
                         let next = sched.next_flush_seq;
                         match sched.pending_flush.remove(&next) {
@@ -281,21 +293,26 @@ impl GraphInner {
                     }
                 }
             };
-            let Some((slot, ok)) = item else {
+            let Some((slot, ok, continuing)) = item else {
                 return;
             };
 
-            if ok && !self.shared.is_cancelled() && !self.shared.has_error() {
+            let mut flush_succeeded = ok && !self.shared.is_cancelled() && !self.shared.has_error();
+            if flush_succeeded {
                 loop {
                     let generation = self.blocked_flush_generation.load(Ordering::Acquire);
-                    match self.flush_staging(n, slot) {
+                    match self.flush_staging_inner(n, slot, continuing) {
                         Ok(true) => break,
                         Ok(false) => {
                             let mut sched = node.sched.lock().expect("scheduler lock poisoned");
                             if !self.park_blocked_flush(
                                 n,
                                 &mut sched,
-                                BlockedFlush::Invocation { slot, ok },
+                                BlockedFlush::Invocation {
+                                    slot,
+                                    ok,
+                                    continuing,
+                                },
                                 generation,
                             ) {
                                 return;
@@ -304,6 +321,7 @@ impl GraphInner {
                         Err(error) => {
                             unsafe { node.ctx_slot(slot) }.discard_staging();
                             self.shared.record_error(error);
+                            flush_succeeded = false;
                             break;
                         }
                     }
@@ -311,8 +329,17 @@ impl GraphInner {
             } else {
                 unsafe { node.ctx_slot(slot) }.discard_staging();
             }
-            unsafe { node.ctx_slot(slot) }.clear_inputs();
-            {
+            let keep_continuing = continuing
+                && flush_succeeded
+                && !self.shared.is_cancelled()
+                && !self.shared.has_error();
+            if keep_continuing {
+                unsafe { node.ctx_slot(slot) }.prepare_continuation();
+                let mut sched = node.sched.lock().expect("scheduler lock poisoned");
+                sched.next_flush_seq += 1;
+                sched.continuing = Some(slot);
+            } else {
+                unsafe { node.ctx_slot(slot) }.clear_inputs();
                 let mut sched = node.sched.lock().expect("scheduler lock poisoned");
                 sched.next_flush_seq += 1;
                 sched.in_flight -= 1;
@@ -469,6 +496,15 @@ impl GraphInner {
 
     /// 把某个槽暂存区的输出分发到下游(此时不持有任何算子回调栈)。
     pub(super) fn flush_staging(&self, n: NodeId, slot: usize) -> Result<bool> {
+        self.flush_staging_inner(n, slot, false)
+    }
+
+    pub(super) fn flush_staging_inner(
+        &self,
+        n: NodeId,
+        slot: usize,
+        continuing: bool,
+    ) -> Result<bool> {
         let node = &self.nodes[n];
         let input_ts = unsafe { node.ctx_slot(slot) }.input_ts;
         let reservations = {
@@ -543,7 +579,8 @@ impl GraphInner {
                     ctx.next_bounds[i].take(),
                 )
             };
-            let dispatched = self.flush_one(n, edge, &mut packets, explicit_bound, input_ts);
+            let dispatched =
+                self.flush_one(n, edge, &mut packets, explicit_bound, input_ts, continuing);
             // 归还缓冲:清空后放回 staging,容量得以复用 —— 否则下次产出要重新分配。
             // 单接收方路径已直接移交所有权；这里再清理可能残留的引用（例如存在 observer
             // 或被取消/拒收的包），然后才唤醒消费者。
@@ -579,7 +616,10 @@ impl GraphInner {
             for &(consumer, port) in &self.edges[edge].consumers {
                 let node = &self.nodes[consumer];
                 let input = &node.input_ports[port];
-                if input.is_back_edge || matches!(node.policy, InputPolicy::FixedSize { .. }) {
+                if input.is_back_edge
+                    || input.is_sticky
+                    || matches!(node.policy, InputPolicy::FixedSize { .. })
+                {
                     continue;
                 }
                 let Some(capacity) = input.capacity else {
@@ -760,6 +800,7 @@ impl GraphInner {
         packets: &mut Vec<Packet>,
         explicit_bound: Option<Timestamp>,
         input_ts: Timestamp,
+        continuing: bool,
     ) -> bool {
         if !packets.is_empty() {
             if self.basic_stats() {
@@ -775,9 +816,13 @@ impl GraphInner {
         // **没有产出时也必须推进下游边界**,否则下游会永远等这一路。
         // 这是自动的:算子不显式调 SetNextTimestampBound 也不会卡住管线
         // (Filter 这类会丢包的算子因此不必自己操心)。
+        // 协作式流式续跑中间步(`continuing == true`)暂不自动推进边界,
+        // 以便后续步仍可在 `>= input_ts` 上产出该口数据;仅显式 bound 会立即传播。
         let bound = match explicit_bound {
             Some(b) => b,
-            None if input_ts.is_allowed_in_stream() => input_ts.next_allowed_in_stream(),
+            None if !continuing && input_ts.is_allowed_in_stream() => {
+                input_ts.next_allowed_in_stream()
+            }
             None => return false,
         };
         self.propagate_bound(edge, bound);
@@ -872,7 +917,11 @@ mod blocked_flush_tests {
             inner.set_blocked_flush(
                 b,
                 &mut sched,
-                BlockedFlush::Invocation { slot: 0, ok: true },
+                BlockedFlush::Invocation {
+                    slot: 0,
+                    ok: true,
+                    continuing: false,
+                },
             );
         }
 
@@ -899,7 +948,11 @@ mod blocked_flush_tests {
         register_probe();
         for kind in [
             BlockedFlush::Initialize,
-            BlockedFlush::Invocation { slot: 0, ok: true },
+            BlockedFlush::Invocation {
+                slot: 0,
+                ok: true,
+                continuing: false,
+            },
             BlockedFlush::EndRun,
         ] {
             let graph = Graph::from_yaml(
@@ -956,7 +1009,11 @@ mod blocked_flush_tests {
         register_probe();
         for kind in [
             BlockedFlush::Initialize,
-            BlockedFlush::Invocation { slot: 0, ok: true },
+            BlockedFlush::Invocation {
+                slot: 0,
+                ok: true,
+                continuing: false,
+            },
             BlockedFlush::EndRun,
         ] {
             let graph = Graph::from_yaml(

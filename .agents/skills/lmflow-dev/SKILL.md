@@ -81,6 +81,13 @@ with existing kernels via the CLI, use the `lmflow` skill instead.
   without emitting on an output port, call `set_next_bound` /
   `SetNextTimestampBound` so downstream `sync` consumers keep advancing instead
   of stalling.
+- **Cooperative 1-to-N streaming (`continue_streaming` / `ContinueStreaming`):**
+  non-source nodes with `max_in_flight == 1` may emit a token/chunk and call
+  `continue_streaming()` so the engine flushes staged outputs immediately and
+  re-invokes `Process` on the same input slot (`continuation_step()` increments
+  from `0`). Ensure emitted timestamps remain strictly monotonic across steps
+  (e.g. `max(prompt_ts, last_emitted_ts + 1)`). Test with `KernelRunner`'s
+  `wants_continue()` + `continue_process()` loop.
 - **Stateless C ABI kernels:** in raw C `LMFlowKernelVTable`, set `create` to
   `NULL` for stateless kernels; a non-NULL `create` returning `NULL` is treated
   as construction failure (Core ABI v6 rule).

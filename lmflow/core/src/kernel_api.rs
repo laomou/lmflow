@@ -183,6 +183,19 @@ impl KernelCtx<'_> {
     pub fn source_yield(&mut self, delay: std::time::Duration) {
         self.inner.source_yield = Some(delay);
     }
+    /// Cooperatively flush staged outputs for the current invocation and ask the engine to
+    /// schedule another `process` step on the same claimed input(s).
+    ///
+    /// Valid only for non-source nodes with `max_in_flight == 1`. When omitted, the current
+    /// invocation finishes and releases its inputs as usual.
+    pub fn continue_streaming(&mut self) {
+        self.inner.continue_streaming = true;
+    }
+    /// Zero-based streaming continuation step for the current claimed input(s) (`0` on the
+    /// initial invocation, incremented by `1` after each `continue_streaming()` flush).
+    pub fn continuation_step(&self) -> u64 {
+        self.inner.continuation_step
+    }
     /// Record a failure reason (usually paired with `return Err(cc.fail(...))`).
     pub fn set_error(&mut self, msg: &str) {
         self.inner.set_error(msg);

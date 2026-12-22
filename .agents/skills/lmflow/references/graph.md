@@ -61,6 +61,7 @@ Every node declares exactly one of `kernel`, `type`, or `block`.
 | `input_policy` | How forward inputs group into processing calls. |
 | `input_queues` | Lossless forward input queue capacities (`packets` and per-port `ports`). |
 | `back_edges` | Input port names acting as capacity-1 latest-value feedback registers. |
+| `sticky_inputs` | Acyclic capacity-1 non-consuming latest-value inputs (`port` or `{ port, require_initial }`). |
 | `on_error` | `abort` (default) or `skip` (drop failing packet, advance timestamp bound, count + warn). |
 | `rate` | Positive finite Hz limit for **source nodes only** (0 inputs); incompatible with `max_in_flight > 1`. |
 | `mode` | `type: route` only: `first` (default) or `all`. |
@@ -221,7 +222,7 @@ nodes:
 | `immediate` | Each forward input triggers independently. |
 | `fixed_size` | Lossy bounded queue (`capacity >= 1`); drops the oldest packet when full (counted + warned). |
 | `sync_set` | Partition all forward inputs into groups (`sets`); any ready group triggers. |
-| `batch` | Collect `capacity >= 1` aligned tuples into one call; flush remainder at stream close. |
+| `batch` | Collect `capacity >= 1` aligned tuples into one call; flush after `max_wait_ms` (if `> 0`) or at stream close. |
 
 Examples:
 
@@ -236,7 +237,7 @@ input_policy:
 ```
 
 ```yaml
-input_policy: { type: batch, capacity: 8 }
+input_policy: { type: batch, capacity: 8, max_wait_ms: 20 }
 ```
 
 Lossless per-node / per-port queue capacities use `input_queues`:
@@ -255,13 +256,15 @@ Rules:
   default for that input port (`0` overrides back to unbounded).
 - `input_queues` provides cooperative lossless backpressure without blocking
   worker threads. It is mutually exclusive with lossy `input_policy: fixed_size`
-  and cannot override `back_edges` ports.
-- `sync_set` must partition every forward input port exactly once.
-- `batch` capacity counts aligned tuples. If a node has a single forward input
-  port with a bounded `input_queues` capacity smaller than the batch size,
-  preflight rejects it (increase capacity to at least batch size or set `0`).
-- Feedback ports (`back_edges`) are excluded from `sync_set`, `input_queues`,
-  and timestamp alignment.
+  and cannot override `back_edges` or `sticky_inputs` ports.
+- `sync_set` must partition every driving (non-back-edge, non-sticky) input port exactly once.
+- `batch` capacity counts aligned tuples. Optional `max_wait_ms > 0` arms a
+  partial-batch flush deadline on the first aligned tuple (never extended by
+  later arrivals) and requires `ThreadPoolExecutor` (rejected on `DelegatingExecutor`).
+  If a node has a single driving input port with a bounded `input_queues`
+  capacity smaller than the batch size, preflight rejects it.
+- Feedback ports (`back_edges`) and sticky ports (`sticky_inputs`) are excluded
+  from `sync_set`, per-port `input_queues`, timestamp alignment, and termination.
 
 ## Includes and subgraphs
 
@@ -328,6 +331,32 @@ execution, does not participate in timestamp alignment, does not affect
 termination, and starts empty until fed back. Every node with `back_edges`
 must keep at least one forward input (all-back-edge nodes are rejected at
 preflight), and every cycle must be broken by at least one marked back-edge.
+
+## Sticky inputs (multi-rate fusion)
+
+Use `sticky_inputs` to attach a slower or asynchronous context stream (e.g. latest
+vision detections or config) to a node driven by another stream without blocking
+alignment or consuming the cached value:
+
+```yaml
+nodes:
+  - name: prompt_builder
+    kernel: PromptTemplate
+    input_ports: [transcript, scene_objects]
+    output_ports: [prompt]
+    sticky_inputs:
+      - port: scene_objects
+        require_initial: false # omit or use bare string `scene_objects`
+```
+
+- Capacity 1 overwrite (not counted as a lossy drop); each driving trigger receives
+  a zero-copy `Arc` clone of the latest cached packet without emptying the slot.
+- Remains acyclic in the DAG (cannot break cycles — use `back_edges` for cycles),
+  does not overlap `back_edges`, `sync_set`, or per-port `input_queues`, and the
+  node must keep at least one driving input port.
+- When `require_initial: true`, driving inputs wait until the sticky slot has
+  received its first packet (and error clearly if the sticky stream closes empty
+  while driving inputs are waiting).
 
 ## Validation checklist
 

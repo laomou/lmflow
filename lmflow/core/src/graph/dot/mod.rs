@@ -1101,10 +1101,26 @@ impl GraphInner {
         interval: Option<&DotInterval>,
         analysis: Option<&DotAnalysis>,
     ) -> String {
-        let edge = self.nodes[node].input_ports[port].edge;
+        let input = &self.nodes[node].input_ports[port];
+        let edge = input.edge;
         let edge_name = &self.edges[edge].name;
         let edge_label = escape_dot(&truncate_label(edge_name, PORT_LABEL_CHARS));
         let Some(snapshot_us) = snapshot_us else {
+            if input.is_sticky {
+                let tooltip = if input.sticky_require_initial {
+                    format!(
+                        "edge {} (sticky latest-value input, require_initial=true)",
+                        escape_dot(edge_name)
+                    )
+                } else {
+                    format!("edge {} (sticky latest-value input)", escape_dot(edge_name))
+                };
+                return format!(
+                    "label=\"{edge_label}\", style=dotted, color=\"{}\", fontcolor=\"{}\", tooltip=\"{tooltip}\"",
+                    crate::dot::STICKY_EDGE_COLOR,
+                    crate::dot::STICKY_EDGE_COLOR,
+                );
+            }
             return format!(
                 "label=\"{edge_label}\", tooltip=\"edge {}\"",
                 escape_dot(edge_name)
@@ -1196,6 +1212,12 @@ impl GraphInner {
         } else if pressure_path {
             label.push_str("\\nPRESSURE PATH: upstream propagation");
             format!("label=\"{label}\", color=\"#6f42c1\", fontcolor=\"#553096\", penwidth=3, tooltip=\"{tooltip}\"")
+        } else if input.is_sticky {
+            format!(
+                "label=\"{edge_label}\", style=dotted, color=\"{}\", fontcolor=\"{}\", tooltip=\"{tooltip}\"",
+                crate::dot::STICKY_EDGE_COLOR,
+                crate::dot::STICKY_EDGE_COLOR,
+            )
         } else {
             format!("label=\"{edge_label}\", tooltip=\"{tooltip}\"")
         }
@@ -1207,7 +1229,9 @@ impl GraphInner {
             .input_ports
             .iter()
             .enumerate()
-            .filter(|(_, input)| !input.is_back_edge && input.stats.is_blocked(Ordering::Relaxed))
+            .filter(|(_, input)| {
+                !input.is_back_edge && !input.is_sticky && input.stats.is_blocked(Ordering::Relaxed)
+            })
             .map(|(port, _)| port)
             .collect::<Vec<_>>();
         if blocked_ports.is_empty() {
@@ -1215,12 +1239,15 @@ impl GraphInner {
         }
         let is_empty_open = |port: usize| {
             let input = &node.input_ports[port];
-            !input.is_back_edge && !input.is_closed(Ordering::Relaxed) && input.queue_len() == 0
+            !input.is_back_edge
+                && !input.is_sticky
+                && !input.is_closed(Ordering::Relaxed)
+                && input.queue_len() == 0
         };
         match &node.policy {
             InputPolicy::Immediate => std::collections::BTreeSet::new(),
             InputPolicy::Sync | InputPolicy::FixedSize { .. } | InputPolicy::Batch { .. } => node
-                .forward_ports()
+                .driving_ports()
                 .filter(|&port| is_empty_open(port))
                 .collect(),
             InputPolicy::SyncSet { sets } => sets

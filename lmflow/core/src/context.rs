@@ -158,6 +158,12 @@ pub struct Context {
     pub source_done: bool,
     /// 源算子协作式让出 worker，并请求引擎在指定延迟后再次调度。
     pub source_yield: Option<std::time::Duration>,
+    /// 协作式流式续跑请求:置位后引擎先刷出本步暂存输出，并保留当前输入槽再次调度本节点。
+    pub continue_streaming: bool,
+    /// 当前输入的流式续跑步数(首次调用为 0，每次续跑递增 1)。
+    pub continuation_step: u64,
+    /// 流式续跑首步捕获的驱动输入 ingress 时间戳(微秒)，供后续每步统计端到端延迟。
+    pub stream_ingress_us: i64,
     names: CStrArena,
 }
 
@@ -192,6 +198,9 @@ impl Context {
             termination_kind: crate::runtime::TERMINATION_NORMAL,
             source_done: false,
             source_yield: None,
+            continue_streaming: false,
+            continuation_step: 0,
+            stream_ingress_us: 0,
             names: CStrArena::default(),
         }
     }
@@ -213,11 +222,27 @@ impl Context {
         self.output_failed = false;
         self.source_done = false;
         self.source_yield = None;
+        self.continue_streaming = false;
+        self.continuation_step = 0;
+        self.stream_ingress_us = 0;
         // 下面两项在正常流程里使用前会被重写(claim 时写 inputs_done、进 close 前写
         // termination_kind),故单次调用不清也不出错;但 `reset` 要能用于「彻底静态复位」
         // (图 reset 重跑),所以这里一并归位,不留任何上一轮残留。
         self.inputs_done.fill(false);
         self.termination_kind = crate::runtime::TERMINATION_NORMAL;
+    }
+
+    /// 准备同一输入上的下一次流式续跑:保留 `inputs` / `input_batches` / `input_ts` / `stream_ingress_us`，
+    /// 仅清空暂存与单步标志，并将 `continuation_step` 加 1。
+    pub fn prepare_continuation(&mut self) {
+        for s in &mut self.staging {
+            s.clear();
+        }
+        self.next_bounds.fill(None);
+        self.error_msg = None;
+        self.output_failed = false;
+        self.continue_streaming = false;
+        self.continuation_step = self.continuation_step.saturating_add(1);
     }
 
     /// 处理结束后**立即释放**本次输入的引用。

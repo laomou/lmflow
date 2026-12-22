@@ -270,8 +270,8 @@ impl GraphInner {
         for (idx, &(node, port)) in edge.consumers.iter().enumerate() {
             let consumer = &self.nodes[node];
             let input = &consumer.input_ports[port];
-            let cap = if input.is_back_edge {
-                Some(1) // 反馈寄存器:cap-1 drop-old,只留最新一包
+            let cap = if input.is_back_edge || input.is_sticky {
+                Some(1) // 反馈寄存器 / sticky 最新值槽:cap-1 覆盖更新,只留最新一包
             } else {
                 match &consumer.policy {
                     InputPolicy::FixedSize { capacity } => Some(*capacity),
@@ -332,6 +332,9 @@ impl GraphInner {
                 }
                 InputDropCause::FeedbackRegisterClosed => {
                     "due to feedback-register consumer closed (queued or late feedback was discarded; observe with dropped_count)"
+                }
+                InputDropCause::StickyOverwrite | InputDropCause::StickyRetired => {
+                    "due to sticky input cache update"
                 }
             };
             let unit = if n == 1 { "packet" } else { "packets" };
@@ -402,6 +405,72 @@ impl GraphInner {
         self.notify_activity();
     }
 
+    /// 线程池延迟任务入口：仅当前代次的 `batch` `max_wait_ms` 到期后触发部分批冲刷。
+    fn wake_batch_on_worker(&self, n: NodeId, generation: u64) {
+        let node = &self.nodes[n];
+        if node.batch_wake_gen.load(Ordering::Acquire) != generation {
+            self.notify_activity();
+            return;
+        }
+        let should_schedule = {
+            let mut s = node.sched.lock().expect("scheduler lock poisoned");
+            if let Some(wait) = &mut s.batch_wait {
+                if wait.generation == generation {
+                    wait.expired = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if should_schedule
+            && matches!(self.state(), State::Running | State::Draining)
+            && !self.shared.is_cancelled()
+            && !self.shared.has_error()
+        {
+            self.schedule_node(n);
+        } else {
+            let _ = self.maybe_close(n);
+        }
+        self.notify_activity();
+    }
+
+    /// 释放因暂停或终止而驻留在 `sched.continuing` 的槽位(在锁外 drop 输入包,遵守 R1)。
+    pub(super) fn retire_continuing_slot(&self, n: NodeId) -> bool {
+        let node = &self.nodes[n];
+        let slot = {
+            let mut s = node.sched.lock().expect("scheduler lock poisoned");
+            s.continuing.take()
+        };
+        let Some(slot) = slot else {
+            return false;
+        };
+        unsafe { node.ctx_slot(slot) }.clear_inputs();
+        unsafe { node.ctx_slot(slot) }.discard_staging();
+        {
+            let mut s = node.sched.lock().expect("scheduler lock poisoned");
+            s.in_flight -= 1;
+            s.free_slots.push(slot);
+        }
+        if self.mark_close_candidate(n) {
+            self.dispatch_close_candidate(n);
+        }
+        true
+    }
+
+    pub(super) fn cancel_all_batch_waits_and_continuations(&self) {
+        for (i, node) in self.nodes.iter().enumerate() {
+            node.batch_wake_gen.fetch_add(1, Ordering::AcqRel);
+            {
+                let mut s = node.sched.lock().expect("scheduler lock poisoned");
+                s.batch_wait = None;
+            }
+            self.retire_continuing_slot(i);
+        }
+    }
+
     /// 执行器空闲 = 没有已认领调用,且没有委托给宿主线程的待办。
     ///
     /// `in_flight` 在 `try_claim` 内、仍持节点调度锁时递增,覆盖「已认领但尚未入队」
@@ -468,31 +537,86 @@ impl GraphInner {
     }
 
     /// 认领一次调用:在锁下**原子地**取一个 context 槽、按对齐时间戳弹入输入、分配序号,
-    /// 放进 `ready` 待执行。成功返回 true —— 调用方应随即 `dispatch_task` 派一个任务。
+    /// 放进 `ready` 待执行。
     ///
     /// readiness 与弹包必须在同一把锁下完成,否则两个并发认领会取到同一时间戳的包。
-    pub(super) fn try_claim(&self, n: NodeId) -> bool {
-        if self.shared.has_error()
-            || self.shared.is_cancelled()
-            || self.paused.load(Ordering::SeqCst)
-        {
-            return false;
+    fn try_claim(&self, n: NodeId) -> ClaimOutcome {
+        if self.shared.has_error() || self.shared.is_cancelled() {
+            self.retire_continuing_slot(n);
+            return ClaimOutcome::NotReady;
+        }
+        if self.paused.load(Ordering::SeqCst) {
+            return ClaimOutcome::NotReady;
         }
         let node = &self.nodes[n];
         let mut s = node.sched.lock().expect("scheduler lock poisoned");
         if !s.opened || !s.run_active || s.close_started {
-            return false;
+            return ClaimOutcome::NotReady;
         }
         if s.blocked_flush.is_some() {
-            return false; // 先把已完成调用的 staging 刷出去,再认领新输入
+            return ClaimOutcome::NotReady; // 先把已完成调用的 staging 刷出去,再认领新输入
+        }
+        // 优先继续协作式流式续跑(`continue_streaming`):槽位与输入仍留在原 Context,
+        // `s.in_flight` 已保持为 1,只需分配新 seq 再次派发即可。
+        if let Some(slot) = s.continuing.take() {
+            let seq = s.next_seq;
+            s.next_seq += 1;
+            s.ready.push_back((slot, seq));
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            return ClaimOutcome::Claimed {
+                cancel_batch_wake_gen: None,
+            };
         }
         if s.in_flight >= node.max_in_flight {
-            return false; // 达容量上限;释放槽后由 finish→schedule_node 重扫
+            return ClaimOutcome::NotReady; // 达容量上限;释放槽后由 finish→schedule_node 重扫
         }
+        // sticky `require_initial`: 任一要求首包的 sticky 口为空时不能触发驱动口;
+        // 若该 sticky 口已经关闭且驱动口已有积压数据,立即可见地报错而非静默死锁。
+        for (port, input) in node.input_ports.iter().enumerate() {
+            if !input.is_sticky || !input.sticky_require_initial {
+                continue;
+            }
+            if input.queue_len() == 0 {
+                if input.is_closed(Ordering::SeqCst)
+                    && node.driving_ports().any(|p| node.queue_len(p) > 0)
+                {
+                    let port_name = node.in_ports.name(port).unwrap_or("?").to_string();
+                    return ClaimOutcome::StickyMissing(port_name);
+                }
+                return ClaimOutcome::NotReady;
+            }
+        }
+        if let Some(wait) = &mut s.batch_wait {
+            if Instant::now() >= wait.deadline {
+                wait.expired = true;
+            }
+        }
+        let flush_partial_batch = s.batch_wait.as_ref().is_some_and(|w| w.expired);
         // 就绪判定(会短暂锁 input_queues / input_bounds,锁序 sched→queue/bound 一致)
-        let Some(ready) = node.readiness() else {
-            return false;
+        let ready = match node.readiness(flush_partial_batch) {
+            super::node::ReadinessOutcome::Ready(ready) => ready,
+            super::node::ReadinessOutcome::WaitForMore => {
+                if let InputPolicy::Batch { max_wait_ms, .. } = &node.policy {
+                    if *max_wait_ms > 0 && s.batch_wait.is_none() {
+                        let delay = std::time::Duration::from_millis(*max_wait_ms);
+                        let deadline = Instant::now() + delay;
+                        let generation = node.batch_wake_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                        s.batch_wait = Some(super::node::BatchWait {
+                            deadline,
+                            generation,
+                            expired: false,
+                        });
+                        return ClaimOutcome::ArmBatchWake { generation, delay };
+                    }
+                }
+                return ClaimOutcome::NotReady;
+            }
+            super::node::ReadinessOutcome::NotReady => return ClaimOutcome::NotReady,
         };
+        let cancel_batch_wake_gen = s.batch_wait.take().map(|wait| {
+            node.batch_wake_gen.fetch_add(1, Ordering::AcqRel);
+            wait.generation
+        });
         let ts = ready.ts;
         let slot = s
             .free_slots
@@ -508,7 +632,7 @@ impl GraphInner {
         let ctx = unsafe { node.ctx_slot(slot) };
         ctx.reset();
         let stats = self.basic_stats().then_some(&node.stats);
-        // 批处理:按就绪期算好的计划,给每个正向口整批弹包。各口取数可以不同
+        // 批处理:按就绪期算好的计划,给每个驱动口整批弹包。各口取数可以不同
         // (对齐语义,见 `batch_readiness`)。input_ts = 本批末尾的对齐时间戳,下游单调。
         if let Some(plan) = &ready.batch {
             for &(port, count) in &plan.take {
@@ -521,19 +645,21 @@ impl GraphInner {
                 input.advance_bound(plan.last_ts.next_allowed_in_stream());
                 ctx.inputs_done[port] = input.is_closed(Ordering::SeqCst) && remaining == 0;
             }
-            // 反馈口:多输入口的 batch 才使 batch + back_edges 成为可能(单口时它凑不出
-            // 「至少一个正向口 + 一个反馈口」)。语义与其它策略一致 —— 每次触发读一次最新值,
-            // 不参与对齐、不推进 bound。
+            // 非驱动口(back_edges 与 sticky_inputs):每次触发读最新值,不参与对齐、不推进 bound。
             for (port, input) in node.input_ports.iter().enumerate() {
-                if !input.is_back_edge {
-                    continue;
+                if input.is_back_edge {
+                    let (popped, remaining) = input.pop_front(&self.shared, stats);
+                    ctx.inputs[port] = popped;
+                    ctx.inputs_done[port] = input.is_closed(Ordering::SeqCst) && remaining == 0;
+                } else if input.is_sticky {
+                    ctx.inputs[port] = input.peek_front();
+                    ctx.inputs_done[port] = input.is_closed(Ordering::SeqCst);
                 }
-                let (popped, remaining) = input.pop_front(&self.shared, stats);
-                ctx.inputs[port] = popped;
-                ctx.inputs_done[port] = input.is_closed(Ordering::SeqCst) && remaining == 0;
             }
             ctx.input_ts = plan.last_ts;
-            return true;
+            return ClaimOutcome::Claimed {
+                cancel_batch_wake_gen,
+            };
         }
         for (port, input) in node.input_ports.iter().enumerate() {
             if input.is_back_edge {
@@ -544,7 +670,13 @@ impl GraphInner {
                 ctx.inputs_done[port] = input.is_closed(Ordering::SeqCst) && remaining == 0;
                 continue;
             }
-            // 只处理「参与本次触发」的口(SyncSet:就绪组;其余策略:全部口)。
+            if input.is_sticky {
+                // Sticky 最新值槽:零拷贝克隆当前缓存值(不弹出),不参与对齐、不推进 bound。
+                ctx.inputs[port] = input.peek_front();
+                ctx.inputs_done[port] = input.is_closed(Ordering::SeqCst);
+                continue;
+            }
+            // 只处理「参与本次触发」的口(SyncSet:就绪组;其余策略:全部驱动口)。
             // 非参与口原样不动:不弹包、不推进 bound —— 它的包(可能属别的组)留给下次。
             let participates = ready.ports.as_ref().is_none_or(|set| set.contains(&port));
             if !participates {
@@ -566,16 +698,67 @@ impl GraphInner {
         } else {
             ts
         };
-        true
+        ClaimOutcome::Claimed {
+            cancel_batch_wake_gen,
+        }
     }
 
     /// 尽力填满容量:反复认领并派任务,直到无法再认领。
     /// `max_in_flight == 1` 时每轮至多派一个,与串行行为一致。
     pub(super) fn schedule_node(&self, n: NodeId) {
-        while self.try_claim(n) {
-            self.dispatch_task(n);
-            // 本次认领已从某些内部输入队列弹包,可能为上游腾出了容量。
-            self.resume_blocked_flushes();
+        let node = &self.nodes[n];
+        loop {
+            match self.try_claim(n) {
+                ClaimOutcome::Claimed {
+                    cancel_batch_wake_gen,
+                } => {
+                    if let Some(generation) = cancel_batch_wake_gen {
+                        self.executors[node.executor].cancel_batch_wake(n, generation);
+                    }
+                    self.dispatch_task(n);
+                    // 本次认领已从某些内部输入队列弹包,可能为上游腾出了容量。
+                    self.resume_blocked_flushes();
+                }
+                ClaimOutcome::ArmBatchWake { generation, delay } => {
+                    let submitted = self.executors[node.executor].submit_batch_wake_if(
+                        n,
+                        generation,
+                        delay,
+                        || {
+                            !self.shared.is_cancelled()
+                                && !self.shared.has_error()
+                                && node.batch_wake_gen.load(Ordering::Acquire) == generation
+                        },
+                    );
+                    if !submitted {
+                        let mut s = node.sched.lock().expect("scheduler lock poisoned");
+                        if s.batch_wait
+                            .as_ref()
+                            .is_some_and(|wait| wait.generation == generation)
+                        {
+                            s.batch_wait = None;
+                        }
+                    }
+                    self.notify_activity();
+                    break;
+                }
+                ClaimOutcome::StickyMissing(port_name) => {
+                    self.shared.record_error(Error::Kernel(format!(
+                        "node `{}`: sticky input port `{port_name}` closed before delivering an initial packet (require_initial=true)",
+                        node.name
+                    )));
+                    for executor in &self.executors {
+                        executor.clear_delayed();
+                    }
+                    self.cancel_all_batch_waits_and_continuations();
+                    self.resume_blocked_flushes();
+                    self.finish_all_backpressure_blocks();
+                    self.notify_activity();
+                    self.request_wakeup();
+                    break;
+                }
+                ClaimOutcome::NotReady => break,
+            }
         }
     }
 
@@ -675,17 +858,40 @@ impl GraphInner {
         // Retire it through the normal ordered-completion path without entering
         // user code, so slots, input references, and in-flight counts are released.
         if self.shared.is_cancelled() || self.shared.has_error() {
-            self.complete_invocation(n, slot, seq, false);
+            self.complete_invocation(n, slot, seq, false, false);
             return;
         }
 
-        // 契约类型校验(在本槽上)。类型不符宁可报错,也不让算子按错误类型解读内存。
-        let ok = match self.check_input_types(n, slot) {
-            Err(e) => self.on_node_error(n, slot, e),
+        // 契约类型校验(在本槽上,仅首次认领需要;流式续跑沿用同份已校验输入)。
+        let first_step = unsafe { node.ctx_slot(slot) }.continuation_step == 0;
+        let input_check = if first_step {
+            self.check_input_types(n, slot)
+        } else {
+            Ok(())
+        };
+        let (ok, continuing) = match input_check {
+            Err(e) => (self.on_node_error(n, slot, e), false),
             Ok(()) => {
                 let rc = self.call_kernel(n, slot, KernelPhase::Process);
                 let ctx = unsafe { node.ctx_slot(slot) };
                 if node.is_source() {
+                    if ctx.continue_streaming && rc == 0 {
+                        ctx.continue_streaming = false;
+                        return self.complete_invocation(
+                            n,
+                            slot,
+                            seq,
+                            self.on_node_error(
+                                n,
+                                slot,
+                                Error::Kernel(format!(
+                                    "[{}] continue_streaming is not valid for source nodes",
+                                    node.name
+                                )),
+                            ),
+                            false,
+                        );
+                    }
                     if ctx.source_yield.is_some() {
                         node.source.record_yield();
                     }
@@ -702,6 +908,7 @@ impl GraphInner {
                             .source_reschedule = Some(reschedule);
                     }
                 } else if ctx.source_yield.is_some() && rc == 0 {
+                    ctx.continue_streaming = false;
                     return self.complete_invocation(
                         n,
                         slot,
@@ -714,19 +921,38 @@ impl GraphInner {
                                 node.name
                             )),
                         ),
+                        false,
+                    );
+                } else if ctx.continue_streaming && node.max_in_flight > 1 && rc == 0 {
+                    ctx.continue_streaming = false;
+                    return self.complete_invocation(
+                        n,
+                        slot,
+                        seq,
+                        self.on_node_error(
+                            n,
+                            slot,
+                            Error::Kernel(format!(
+                                "[{}] continue_streaming requires max_in_flight == 1 (got {})",
+                                node.name, node.max_in_flight
+                            )),
+                        ),
+                        false,
                     );
                 }
                 if let Err(e) = self.finish_callback(n, slot, rc) {
-                    self.on_node_error(n, slot, e)
+                    unsafe { node.ctx_slot(slot) }.continue_streaming = false;
+                    (self.on_node_error(n, slot, e), false)
                 } else {
                     if self.basic_stats() {
                         node.stats.processed.fetch_add(1, Ordering::Relaxed);
                     }
-                    true
+                    let wants_continue = unsafe { node.ctx_slot(slot) }.continue_streaming;
+                    (true, wants_continue)
                 }
             }
         };
-        self.complete_invocation(n, slot, seq, ok);
+        self.complete_invocation(n, slot, seq, ok, continuing);
     }
 
     /// 调用完成:按 `seq` 顺序刷新输出并释放槽。保证下游看到的时间戳单调 ——
@@ -763,22 +989,31 @@ impl GraphInner {
         }
     }
 
-    pub(super) fn complete_invocation(&self, n: NodeId, slot: usize, seq: u64, ok: bool) {
+    pub(super) fn complete_invocation(
+        &self,
+        n: NodeId,
+        slot: usize,
+        seq: u64,
+        ok: bool,
+        continuing: bool,
+    ) {
         let node = &self.nodes[n];
         if self.full_stats() {
             self.propagate_output_ingress(n, slot);
         }
-        // 算子回调已经返回，后续刷新只依赖 staging / next_bounds / input_ts。
-        // 立即释放本次输入引用；否则本调用若因顺序刷新或内部背压暂存，已经投递到
-        // 下游的同一 payload 仍会被上游 Context 持有，使下游 CoW 静默复制。
-        unsafe { node.ctx_slot(slot) }.clear_inputs();
+        // 非续跑调用立即释放本次输入引用；否则本调用若因顺序刷新或内部背压暂存，
+        // 已经投递到下游的同一 payload 仍会被上游 Context 持有，使下游 CoW 静默复制。
+        // 流式续跑(`continuing == true`)需保留输入直到最后一步或取消/出错。
+        if !continuing {
+            unsafe { node.ctx_slot(slot) }.clear_inputs();
+        }
         // 登记结果;当前无人刷新则由本线程担任刷新者。
         //
         // **快路**:重排缓冲为空、本次恰好就是待刷新序号、且当前无人刷新 —— 直接接手,
         // 不必经 `pending_flush`。`max_in_flight == 1`(默认)时这条恒成立:同一时刻只有
         // 一次调用在飞,`seq` 必然等于 `next_flush_seq`。避免每次调用一次 BTreeMap
         // 插入 + 删除(perf 实测这对增删连带堆分配约占 5~6%)。
-        let mut first: Option<(usize, bool)> = None;
+        let mut first: Option<(usize, bool, bool)> = None;
         let be_flusher = {
             let mut s = node.sched.lock().expect("scheduler lock poisoned");
             if !s.flushing
@@ -787,10 +1022,10 @@ impl GraphInner {
                 && seq == s.next_flush_seq
             {
                 s.flushing = true;
-                first = Some((slot, ok));
+                first = Some((slot, ok, continuing));
                 true
             } else {
-                s.pending_flush.insert(seq, (slot, ok));
+                s.pending_flush.insert(seq, (slot, ok, continuing));
                 if s.flushing {
                     false
                 } else {
@@ -808,21 +1043,41 @@ impl GraphInner {
     pub(super) fn propagate_output_ingress(&self, n: NodeId, slot: usize) {
         let node = &self.nodes[n];
         let ctx = unsafe { node.ctx_slot(slot) };
-        let mut ingress = ctx
-            .inputs
-            .iter()
-            .filter_map(|pkt| pkt.as_ref().map(Packet::ingress_us))
-            .filter(|value| *value != 0)
-            .min()
-            .unwrap_or_else(|| self.epoch_us());
-        for batch in &ctx.input_batches {
-            for pkt in batch {
-                let value = pkt.ingress_us();
-                if value != 0 {
-                    ingress = ingress.min(value);
+        let ingress = if ctx.continuation_step > 0 && ctx.stream_ingress_us != 0 {
+            ctx.stream_ingress_us
+        } else {
+            let mut min_ingress = ctx
+                .inputs
+                .iter()
+                .enumerate()
+                .filter(|&(port, _)| !node.input_ports[port].is_sticky)
+                .filter_map(|(_, pkt)| pkt.as_ref().map(Packet::ingress_us))
+                .filter(|value| *value != 0)
+                .min()
+                .unwrap_or(0);
+            for (port, batch) in ctx.input_batches.iter().enumerate() {
+                if node.input_ports[port].is_sticky {
+                    continue;
+                }
+                for pkt in batch {
+                    let value = pkt.ingress_us();
+                    if value != 0 {
+                        min_ingress = if min_ingress == 0 {
+                            value
+                        } else {
+                            min_ingress.min(value)
+                        };
+                    }
                 }
             }
-        }
+            let resolved = if min_ingress == 0 {
+                self.epoch_us()
+            } else {
+                min_ingress
+            };
+            ctx.stream_ingress_us = resolved;
+            resolved
+        };
         for packets in &ctx.staging {
             for pkt in packets {
                 pkt.mark_ingress_us(ingress);
@@ -1006,11 +1261,27 @@ impl GraphInner {
     }
 }
 
+enum ClaimOutcome {
+    Claimed {
+        cancel_batch_wake_gen: Option<u64>,
+    },
+    ArmBatchWake {
+        generation: u64,
+        delay: std::time::Duration,
+    },
+    StickyMissing(String),
+    NotReady,
+}
+
 impl crate::executor::ExecutorTarget for GraphInner {
     fn run_task(&self, n: crate::executor::TaskId) {
         self.run_node(n);
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         if self.shared.is_cancelled() || self.shared.has_error() {
+            for executor in &self.executors {
+                executor.clear_delayed();
+            }
+            self.cancel_all_batch_waits_and_continuations();
             self.resume_blocked_flushes();
             self.finish_all_backpressure_blocks();
         }
@@ -1019,6 +1290,10 @@ impl crate::executor::ExecutorTarget for GraphInner {
 
     fn wake_source(&self, n: crate::executor::TaskId, generation: u64) {
         self.wake_source_on_worker(n, generation);
+    }
+
+    fn wake_batch(&self, n: crate::executor::TaskId, generation: u64) {
+        self.wake_batch_on_worker(n, generation);
     }
 
     fn advance_close(&self, n: crate::executor::TaskId) {

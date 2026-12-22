@@ -308,6 +308,7 @@ impl KernelRunner {
             released.extend(inputs.into_iter().flatten());
             return Err(error);
         }
+        self.take_inputs_for_release(released);
         self.context.reset();
         self.context.inputs = inputs
             .into_iter()
@@ -331,19 +332,73 @@ impl KernelRunner {
                 other => other,
             });
         }
+        self.run_process_step(released)
+    }
+
+    fn run_process_step(&mut self, released: &mut Vec<Packet>) -> Result<()> {
         let status = unsafe {
             self.kernel
                 .process(&mut self.context as *mut _ as *mut c_void)
         };
-        self.take_inputs_for_release(released);
-        crate::invocation::finish_deferring_discarded(
+        if self.context.continue_streaming && self.context.inputs.is_empty() && status == 0 {
+            self.context.continue_streaming = false;
+            self.take_inputs_for_release(released);
+            self.context.take_staging(released);
+            return Err(Error::Kernel(
+                "continue_streaming is not valid for source nodes".into(),
+            ));
+        }
+        if let Err(error) = crate::invocation::finish_deferring_discarded(
             &mut self.context,
             &self.contract.output_types,
             status,
             released,
-        )?;
+        ) {
+            self.context.continue_streaming = false;
+            self.take_inputs_for_release(released);
+            return Err(error);
+        }
+        if !self.context.continue_streaming {
+            self.take_inputs_for_release(released);
+        }
         self.enqueue_staging();
         Ok(())
+    }
+
+    /// Returns whether the last `process` or `continue_process` call requested cooperative
+    /// streaming continuation via `continue_streaming`.
+    pub fn wants_continue(&self) -> bool {
+        self.context.continue_streaming
+    }
+
+    /// Execute the next cooperative streaming step for the active input.
+    ///
+    /// Fails with [`Error::State`] if the kernel did not request continuation on the previous step.
+    pub fn continue_process(&mut self) -> Result<()> {
+        let (result, released) = self.continue_process_deferring_releases();
+        drop(released);
+        result
+    }
+
+    pub(crate) fn continue_process_deferring_releases(&mut self) -> (Result<()>, Vec<Packet>) {
+        let mut released = Vec::new();
+        if self.shutdown {
+            return (
+                Err(Error::State("kernel runner has already shut down".into())),
+                released,
+            );
+        }
+        if !self.context.continue_streaming {
+            return (
+                Err(Error::State(
+                    "kernel runner has no active streaming continuation".into(),
+                )),
+                released,
+            );
+        }
+        self.context.prepare_continuation();
+        let result = self.run_process_step(&mut released);
+        (result, released)
     }
 
     fn take_pending_inputs(&mut self, released: &mut Vec<Packet>) {
@@ -452,6 +507,8 @@ impl KernelRunner {
         // Closing discards packets that have not entered Process, even when no run
         // ever became active (or Initialize failed).
         self.take_pending_inputs(released);
+        self.take_inputs_for_release(released);
+        self.context.continue_streaming = false;
         if !self.run_active {
             return Ok(());
         }
@@ -504,6 +561,8 @@ impl KernelRunner {
             return Ok(self.cleanup_report());
         }
         self.take_pending_inputs(released);
+        self.take_inputs_for_release(released);
+        self.context.continue_streaming = false;
         if self.run_active {
             let _ = self.end_run_into(RunTermination::Normal, released);
         }

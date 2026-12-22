@@ -374,6 +374,7 @@ impl GraphInner {
         for executor in &self.executors {
             executor.clear_delayed();
         }
+        self.cancel_all_batch_waits_and_continuations();
         if resume_flushes {
             self.resume_blocked_flushes();
         }

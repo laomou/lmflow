@@ -68,18 +68,19 @@ pub enum InputPolicy {
     /// 反馈口不参与对齐。用于「A、B 该配对,C 独立」这类图。存的是输入口序号(建图时由端口名解析)。
     SyncSet { sets: Vec<Vec<usize>> },
     /// **批处理**:攒够 `size` 个**对齐元组**一次交给算子(`process()` 按批读
-    /// `input_count`/`input_at`);关流时不足一批也刷出。多输入口时按时间戳对齐
-    /// (与 `Sync` 同源),各口取数可以不同。用于批推理 / 窗口聚合。见 docs/design.md §7.10。
-    Batch { size: usize },
+    /// `input_count`/`input_at`);关流或超过 `max_wait_ms`(非 0 时)不足一批也刷出。
+    /// 多输入口时按时间戳对齐(与 `Sync` 同源),各口取数可以不同。用于批推理 / 窗口聚合。见 docs/design.md §7.10。
+    Batch { size: usize, max_wait_ms: u64 },
 }
 
 impl InputPolicy {
     /// 从配置构造。`ins` 用于把 `sync_set` 里的端口**名字**解析成序号并校验;
-    /// `back_edges` 中的反馈口不参与 `sync_set` 的完整划分。
+    /// `back_edges` 与 `sticky_inputs` 中的非驱动口不参与 `sync_set` 的完整划分。
     pub(super) fn from_config(
         c: &crate::config::InputPolicyConfig,
         ins: &crate::kernel::PortTable,
         back_edges: &[String],
+        sticky_inputs: &[crate::config::StickyInputConfig],
     ) -> Result<Self> {
         Ok(match c.r#type.as_str() {
             "immediate" => InputPolicy::Immediate,
@@ -88,6 +89,7 @@ impl InputPolicy {
             },
             "batch" => InputPolicy::Batch {
                 size: c.capacity.max(1),
+                max_wait_ms: c.max_wait_ms,
             },
             "sync_set" => {
                 if c.sets.is_empty() {
@@ -113,6 +115,11 @@ impl InputPolicy {
                                 "sync_set back-edge input `{name}` must not appear in a group"
                             )));
                         }
+                        if sticky_inputs.iter().any(|sticky| sticky.port == *name) {
+                            return Err(Error::InvalidArg(format!(
+                                "sync_set sticky input `{name}` must not appear in a group"
+                            )));
+                        }
                         if seen[idx] {
                             return Err(Error::InvalidArg(format!(
                                 "sync_set input port `{name}` appears in multiple groups (groups must be disjoint)"
@@ -128,9 +135,12 @@ impl InputPolicy {
                         && !back_edges
                             .iter()
                             .any(|back_edge| ins.name(i) == Some(back_edge.as_str()))
+                        && !sticky_inputs
+                            .iter()
+                            .any(|sticky| ins.name(i) == Some(sticky.port.as_str()))
                 }) {
                     return Err(Error::InvalidArg(format!(
-                        "sync_set must cover all forward input ports; at least `{}` is missing (put it in its own group to keep it independent)",
+                        "sync_set must cover all driving forward input ports; at least `{}` is missing (put it in its own group to keep it independent)",
                         ins.name(miss).unwrap_or("?")
                     )));
                 }
@@ -375,8 +385,8 @@ pub(super) struct NodeSched {
     pub(super) next_seq: u64,
     /// 下一个可刷新的序号(保证下游时间戳单调)。
     pub(super) next_flush_seq: u64,
-    /// 完成但等待按序刷新的调用:seq -> (slot, 是否成功)。
-    pub(super) pending_flush: BTreeMap<u64, (usize, bool)>,
+    /// 完成但等待按序刷新的调用:seq -> (slot, 是否成功, 是否协作式流式续跑)。
+    pub(super) pending_flush: BTreeMap<u64, (usize, bool, bool)>,
     /// 当前按序轮到、但因下游内部输入队列已满而暂缓刷新的槽。
     pub(super) blocked_flush: Option<BlockedFlush>,
     /// 是否已有线程在做刷新 —— 保证刷新按序、串行(否则并发刷新会打乱下游顺序)。
@@ -387,6 +397,18 @@ pub(super) struct NodeSched {
     pub(super) blocked_input_generation: Option<(NodeId, usize, u64)>,
     /// Source 本次调用刷新完成后，如何延迟唤醒。
     pub(super) source_reschedule: Option<SourceReschedule>,
+    /// 协作式流式续跑(`continue_streaming`):已刷完本步输出、等待重新认领执行下一步的槽。
+    /// 槽保持占用(`in_flight == 1`),不归还 `free_slots`,以确保 `max_in_flight == 1` 串行与不提前关流。
+    pub(super) continuing: Option<usize>,
+    /// `batch` 策略 `max_wait_ms > 0` 时,当前已挂起的超时部分批唤醒状态。
+    pub(super) batch_wait: Option<BatchWait>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BatchWait {
+    pub(super) deadline: Instant,
+    pub(super) generation: u64,
+    pub(super) expired: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -593,6 +615,8 @@ pub(super) enum InputDropCause {
     FixedSize,
     FeedbackRegister,
     FeedbackRegisterClosed,
+    StickyOverwrite,
+    StickyRetired,
 }
 
 /// Single consumer input port: queue, byte/reservation accounting, backpressure stats,
@@ -604,6 +628,14 @@ pub(super) struct InputPort {
     /// 是否为 back-edge(反馈寄存器):true 的口不参与就绪 / 终止 / 对齐,
     /// 入队走 cap-1 drop-old(只留最新反馈)。
     pub(super) is_back_edge: bool,
+    /// 是否为 sticky latest-value 输入口:容量固定为 1、覆盖更新不计丢包、
+    /// 消费时零拷贝只读克隆(不弹出),不参与触发/对齐/终止(可选 `sticky_require_initial`)。
+    pub(super) is_sticky: bool,
+    /// 仅 sticky 口有效:为 true 时要求至少收到 1 包之后才允许驱动口触发。
+    pub(super) sticky_require_initial: bool,
+    /// 仅 sticky 口有效:消费者永久关闭后置位,防止上游延迟到达的包回填已关闭消费者的槽位。
+    /// 与 `closed`(表示上游边关闭)分离,以便上游关闭后仍保留最后一个缓存值供驱动流读取。
+    pub(super) sticky_retired: AtomicBool,
     pub(super) queue: Mutex<VecDeque<Packet>>,
     /// 已由上游刷新预留、尚未真正入队的槽数。与 queue len 合计做并发容量判定。
     pub(super) reserved: AtomicUsize,
@@ -621,11 +653,20 @@ pub(super) struct InputPort {
 }
 
 impl InputPort {
-    pub(super) fn new(edge: EdgeId, capacity: Option<usize>, is_back_edge: bool) -> Self {
+    pub(super) fn new(
+        edge: EdgeId,
+        capacity: Option<usize>,
+        is_back_edge: bool,
+        is_sticky: bool,
+        sticky_require_initial: bool,
+    ) -> Self {
         Self {
             edge,
             capacity,
             is_back_edge,
+            is_sticky,
+            sticky_require_initial,
+            sticky_retired: AtomicBool::new(false),
             queue: Mutex::new(VecDeque::new()),
             reserved: AtomicUsize::new(0),
             capacity_generation: AtomicU64::new(0),
@@ -705,6 +746,15 @@ impl InputPort {
         if let Some(stats) = stats {
             stats.packets_in.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Clone the cached front packet without removing it (zero-copy `Arc` clone for sticky inputs).
+    pub(super) fn peek_front(&self) -> Option<Packet> {
+        self.queue
+            .lock()
+            .expect("queue lock poisoned")
+            .front()
+            .cloned()
     }
 
     /// Pop the front packet (for back-edge registers) and return `(packet, remaining_len)`
@@ -824,20 +874,30 @@ impl InputPort {
                 InputDropCause::FeedbackRegisterClosed,
             ));
         }
+        // Sticky inputs are also retired when their consumer closes while an
+        // upstream sticky branch is still active. Updating or retiring a sticky
+        // cache is normal overwrite/cleanup semantics, never packet loss (dropped = 0).
+        if self.is_sticky && self.sticky_retired.load(Ordering::SeqCst) {
+            return Some((q.len(), 0, evicted, InputDropCause::StickyRetired));
+        }
         let cause = if self.is_back_edge {
             InputDropCause::FeedbackRegister
+        } else if self.is_sticky {
+            InputDropCause::StickyOverwrite
         } else {
             InputDropCause::FixedSize
         };
         push_all(&mut |pkt| {
-            // fixed_size / feedback: 满则丢最旧的。有意的有损策略，不阻塞上游。
+            // fixed_size / feedback / sticky: 满则覆盖/淘汰最旧的，不阻塞上游。
             if let Some(cap) = lossy_cap {
                 while q.len() >= cap {
                     if let Some(old) = q.pop_front() {
                         self.bytes.fetch_sub(old.byte_size(), Ordering::SeqCst);
                         shared.on_dequeue(old.byte_size());
                         evicted.push(old);
-                        dropped += 1;
+                        if !self.is_sticky {
+                            dropped += 1;
+                        }
                     } else {
                         break;
                     }
@@ -874,6 +934,19 @@ impl InputPort {
             (discarded.len() as u64, discarded)
         };
         (dropped, discarded)
+    }
+
+    /// Permanently retire a sticky input cache when its consumer closes, returning
+    /// the cached packet (if any) to drop outside all graph locks (R1) with zero drop count.
+    pub(super) fn retire_sticky(&self, shared: &GraphShared) -> Vec<Packet> {
+        let mut queue = self.queue.lock().expect("queue lock poisoned");
+        self.sticky_retired.store(true, Ordering::SeqCst);
+        let discarded: Vec<Packet> = std::mem::take(&mut *queue).into_iter().collect();
+        self.bytes.store(0, Ordering::SeqCst);
+        for packet in &discarded {
+            shared.on_dequeue(packet.byte_size());
+        }
+        discarded
     }
 
     /// Atomically check capacity + reserve `incoming` slots under the queue lock.
@@ -933,6 +1006,7 @@ impl InputPort {
         self.capacity_generation.store(0, Ordering::SeqCst);
         self.stats.reset();
         self.closed.store(false, Ordering::SeqCst);
+        self.sticky_retired.store(false, Ordering::SeqCst);
         // input_bounds 必须回 pre_stream()(不是上一轮 close 推到的 done())——
         // 否则 readiness/对齐会认为每个空口「已到流尾」,语义崩坏。
         *self.bound.lock().expect("bound lock poisoned") = Timestamp::pre_stream();
@@ -957,6 +1031,8 @@ impl NodeSched {
             flushing: false,
             blocked_input_generation: None,
             source_reschedule: None,
+            continuing: None,
+            batch_wait: None,
         }
     }
 }
@@ -1086,6 +1162,8 @@ pub(super) struct Node {
     pub(super) on_error: OnError,
     /// 源节点的定速、yield 与延迟唤醒状态。
     pub(super) source: SourcePacer,
+    /// `batch` `max_wait_ms` 延迟唤醒代次。用于无锁取消过时的延迟唤醒回调。
+    pub(super) batch_wake_gen: AtomicU64,
 }
 
 // 安全性:Node 内每个 UnsafeCell<Context> 槽只在被「认领」(从 free_slots 取出而未归还)
@@ -1127,53 +1205,68 @@ impl Node {
         self.input_ports.is_empty()
     }
 
-    /// 正向(非 back-edge)输入口下标。back-edge 是反馈寄存器,不参与就绪 / 终止 / 对齐判定 ——
-    /// **核心不变式:back-edge 口永不触发 readiness**,故反馈包不会自激无限重跑。
-    pub(super) fn forward_ports(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.input_ports.len()).filter(move |&i| !self.input_ports[i].is_back_edge)
+    /// 驱动型(非 back-edge、非 sticky)输入口下标。
+    /// **核心不变式**:back-edge 反馈寄存器与 sticky 最新值槽永不触发 readiness,
+    /// 也不参与对齐或终止排空判定。
+    pub(super) fn driving_ports(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.input_ports.len()).filter(move |&i| {
+            let input = &self.input_ports[i];
+            !input.is_back_edge && !input.is_sticky
+        })
     }
 
-    /// 就绪判定。返回本次的**触发计划**(处理时间戳 + 参与的输入口);`None` 表示还不能跑。
+    /// 就绪判定。返回本次的**触发状态**(就绪计划 / 批处理部分就绪等待超时 / 未就绪)。
     ///
     /// `Sync` 采用时间戳对齐:
-    ///   * `min_packet` = 各非空口队首时间戳的最小值;
-    ///   * `min_bound`  = 各空口边界的最小值(空口若还会来包,最早也不早于其边界);
-    ///   * 仅当 `min_bound > min_packet`,才确知「没有任何口还会送来更早的包」,
+    ///   * `min_packet` = 各非空驱动口队首时间戳的最小值;
+    ///   * `min_bound`  = 各空驱动口边界的最小值(空口若还会来包,最早也不早于其边界);
+    ///   * 仅当 `min_bound > min_packet`,才确知「没有任何驱动口还会送来更早的包」,
     ///     于是可以在 `min_packet` 上安全地组一次 Process。
     ///
     /// 这条判据是多输入口正确性的核心:没有它,Zip 之类算子会把不同时刻的数据配到一起。
-    pub(super) fn readiness(&self) -> Option<Ready> {
+    pub(super) fn readiness(&self, flush_partial_batch: bool) -> ReadinessOutcome {
         if self.input_ports.is_empty() {
             // 源节点:无输入口。未自报完成即「可产出」;ts 占位(try_claim 用 seq 覆盖成单调时间戳)。
-            return self.source.can_run().then_some(Ready {
-                ts: Timestamp::unset(),
-                ports: None,
-                batch: None,
-            });
+            return if self.source.can_run() {
+                ReadinessOutcome::Ready(Ready {
+                    ts: Timestamp::unset(),
+                    ports: None,
+                    batch: None,
+                })
+            } else {
+                ReadinessOutcome::NotReady
+            };
         }
         match &self.policy {
             InputPolicy::Immediate => {
-                // 不做对齐:任一**正向**口有数据就跑(back-edge 口不触发)
+                // 不做对齐:任一**驱动**口有数据就跑(back-edge / sticky 口不触发)
                 let mut min = Timestamp::done();
                 let mut any = false;
-                for i in self.forward_ports() {
+                for i in self.driving_ports() {
                     if let Some(ts) = self.front_ts(i) {
                         any = true;
                         min = min.min(ts);
                     }
                 }
-                any.then_some(Ready {
-                    ts: min,
-                    ports: None,
-                    batch: None,
-                })
+                if any {
+                    ReadinessOutcome::Ready(Ready {
+                        ts: min,
+                        ports: None,
+                        batch: None,
+                    })
+                } else {
+                    ReadinessOutcome::NotReady
+                }
             }
             InputPolicy::Sync | InputPolicy::FixedSize { .. } => {
-                self.sync_align(self.forward_ports()).map(|ts| Ready {
-                    ts,
-                    ports: None,
-                    batch: None,
-                })
+                match self.sync_align(self.driving_ports()) {
+                    Some(ts) => ReadinessOutcome::Ready(Ready {
+                        ts,
+                        ports: None,
+                        batch: None,
+                    }),
+                    None => ReadinessOutcome::NotReady,
+                }
             }
             InputPolicy::SyncSet { sets } => {
                 // 每组独立对齐;取**最早就绪**的那组,本次只带该组的口。
@@ -1189,32 +1282,35 @@ impl Node {
                         }
                     }
                 }
-                best
+                match best {
+                    Some(ready) => ReadinessOutcome::Ready(ready),
+                    None => ReadinessOutcome::NotReady,
+                }
             }
-            InputPolicy::Batch { size } => self.batch_readiness(*size),
+            InputPolicy::Batch { size, .. } => self.batch_readiness(*size, flush_partial_batch),
         }
     }
 
     /// `batch` 策略的就绪判定:把 `sync` 的对齐**连续跑 `size` 轮**(只偷看、不弹出),
-    /// 算出每个正向口本次该取的包数。
+    /// 算出每个驱动口本次该取的包数。
     ///
     /// **为什么不是「各口各自攒够 `size` 个」**:那会把 0 号口的第 k 个与 1 号口的第 k 个
     /// 配成一对,而它们未必是同一帧 —— 图像批与掩码批就此错位,且**不会报任何错**。
     /// 本项目不接受静默的错误行为,故一批 = `size` 个**对齐元组**,对齐规则与 `sync` 完全同源。
     ///
-    /// 不足一批时**只有所有正向口都已关闭**才把余量刷出(不可能再来数据了);否则继续等 ——
-    /// 提前交付就是过早切批,那也是一种静默的语义偏差。
+    /// 不足一批时只有所有驱动口都已关闭、或 `flush_partial`(`max_wait_ms` 到期)为 true 才把余量刷出;
+    /// 否则返回 `WaitForMore`(供调度器按需挂起延迟唤醒计时器)。
     ///
     /// 锁:每口只拿一次队列锁,并把前 `size` 个时间戳与同一时刻的 bound 一起快照,
-    /// 之后纯内存模拟(ADR #36)。前缀在此期间稳定 —— `try_claim` 与 `fixed_size`/反馈队列的
+    /// 之后纯内存模拟(ADR #36)。前缀在此期间稳定 —— `try_claim` 与 `fixed_size`/反馈/sticky 队列的
     /// destructive dispatch 都全程持 `sched`,后者按 consumer sched → queue 与
     /// readiness+pop 互斥;其余队列只往队尾 push。bound 必须与前缀同锁序快照,否则新 bound
     /// 配旧前缀可能漏掉对齐时间戳上的包。每口游标每轮至多前进 1、共 `size` 轮,
     /// 故快照 `size` 个足够。
-    pub(super) fn batch_readiness(&self, size: usize) -> Option<Ready> {
-        let ports: Vec<usize> = self.forward_ports().collect();
+    pub(super) fn batch_readiness(&self, size: usize, flush_partial: bool) -> ReadinessOutcome {
+        let ports: Vec<usize> = self.driving_ports().collect();
         if ports.is_empty() || size == 0 {
-            return None;
+            return ReadinessOutcome::NotReady;
         }
 
         let snapshots: Vec<(Vec<Timestamp>, Timestamp)> = ports
@@ -1253,17 +1349,16 @@ impl Node {
         }
 
         if rounds == 0 {
-            return None;
+            return ReadinessOutcome::NotReady;
         }
-        if rounds < size
-            && !ports
-                .iter()
-                .all(|&p| self.input_ports[p].is_closed(Ordering::SeqCst))
-        {
-            return None; // 还会有数据 → 继续攒,别过早切批
+        let all_closed = ports
+            .iter()
+            .all(|&p| self.input_ports[p].is_closed(Ordering::SeqCst));
+        if rounds < size && !all_closed && !flush_partial {
+            return ReadinessOutcome::WaitForMore; // 还会有数据 → 继续攒或等待 max_wait_ms 到期
         }
 
-        Some(Ready {
+        ReadinessOutcome::Ready(Ready {
             ts: first_ts.unwrap_or_else(Timestamp::unset),
             ports: None,
             batch: Some(BatchPlan {
@@ -1298,11 +1393,16 @@ impl Node {
             // 源节点没有输入口;只有内核自报完成才算「排空」(否则 (0..0).all() 空真会开图即关)。
             return self.source.is_done();
         }
-        // 只看正向口:back-edge 口是反馈寄存器,不参与终止判定 —— 否则 A→B→A 里两节点
-        // 互等对方关闭,谁也关不了(终止死锁)。节点靠正向输入排空即可关闭,级联绕环拆解。
-        self.forward_ports()
+        // 只看驱动口:back-edge 反馈寄存器与 sticky 最新值槽不参与终止判定。
+        self.driving_ports()
             .all(|i| self.input_ports[i].is_closed(Ordering::SeqCst) && self.queue_len(i) == 0)
     }
+}
+
+pub(super) enum ReadinessOutcome {
+    Ready(Ready),
+    WaitForMore,
+    NotReady,
 }
 
 #[cfg(test)]
@@ -1323,7 +1423,7 @@ mod tests {
 
     #[test]
     fn batch_snapshot_pairs_prefix_with_matching_bound() {
-        let port = InputPort::new(0, None, false);
+        let port = InputPort::new(0, None, false, false, false);
         port.queue
             .lock()
             .unwrap()
@@ -1340,7 +1440,7 @@ mod tests {
         use std::sync::{mpsc, Arc};
         use std::time::{Duration, Instant};
 
-        let port = Arc::new(InputPort::new(0, None, false));
+        let port = Arc::new(InputPort::new(0, None, false, false, false));
         port.queue
             .lock()
             .unwrap()
@@ -1380,7 +1480,7 @@ mod tests {
 
     #[test]
     fn front_ts_or_bound_pairs_empty_queue_with_matching_bound() {
-        let port = InputPort::new(0, None, false);
+        let port = InputPort::new(0, None, false, false, false);
         port.advance_bound(Timestamp(11));
         assert_eq!(port.front_ts_or_bound(), Err(Timestamp(11)));
 
@@ -1396,7 +1496,7 @@ mod tests {
         use std::sync::{mpsc, Arc};
         use std::time::{Duration, Instant};
 
-        let port = Arc::new(InputPort::new(0, None, false));
+        let port = Arc::new(InputPort::new(0, None, false, false, false));
         let bound_guard = port.bound.lock().unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::channel();
@@ -1434,9 +1534,13 @@ mod tests {
             sets: vec![vec!["in".into()]],
             ..Default::default()
         };
-        let policy =
-            InputPolicy::from_config(&config, &ports(&["in", "feedback"]), &["feedback".into()])
-                .unwrap();
+        let policy = InputPolicy::from_config(
+            &config,
+            &ports(&["in", "feedback"]),
+            &["feedback".into()],
+            &[],
+        )
+        .unwrap();
         assert_eq!(
             policy,
             InputPolicy::SyncSet {
@@ -1452,10 +1556,14 @@ mod tests {
             sets: vec![vec!["in".into(), "feedback".into()]],
             ..Default::default()
         };
-        let error =
-            InputPolicy::from_config(&config, &ports(&["in", "feedback"]), &["feedback".into()])
-                .unwrap_err()
-                .to_string();
+        let error = InputPolicy::from_config(
+            &config,
+            &ports(&["in", "feedback"]),
+            &["feedback".into()],
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("back-edge input `feedback`"), "{error}");
     }
 
@@ -1470,6 +1578,7 @@ mod tests {
             &config,
             &ports(&["in", "other", "feedback"]),
             &["feedback".into()],
+            &[],
         )
         .unwrap_err()
         .to_string();

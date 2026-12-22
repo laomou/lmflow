@@ -608,6 +608,11 @@ void lmflow_ctx_counter_add(const LMFlowContext*, const char* name, int64_t delt
 void lmflow_ctx_source_done(const LMFlowContext*);
 /* 源算子协作式让出 worker，并在 delay_ms 后再次触发 process。 */
 void lmflow_ctx_source_yield(const LMFlowContext*, uint64_t delay_ms);
+/* 协作式流式续跑(非源节点且 max_in_flight == 1): 立即把本次暂存输出刷给下游,
+ * 并在保留当前输入槽的情况下再次调度本节点的 process(适合 1-to-N token/块流式生成)。 */
+void lmflow_ctx_request_continue(const LMFlowContext*);
+/* 当前协作式流式续跑的 0-based 步数(首次调用为 0,每次续跑递增 1)。 */
+uint64_t lmflow_ctx_continuation_step(const LMFlowContext*);
 
 /* ---------- 终止种类 ----------
  * 算子在 end_run/shutdown 里据此决定是否写出结果 / 提交事务 / 落盘。 */
@@ -891,6 +896,10 @@ LMFlowStatus lmflow_kernel_runner_add_input(
  * （包括校验、隐式 initialize/begin_run 和 Process/输出契约失败），
  * 因此其 drop/release 回调可以重入同一个 runner 句柄。 */
 LMFlowStatus lmflow_kernel_runner_process(LMFlowKernelRunner*, int64_t timestamp);
+/* 返回上一次 process / continue_process 是否请求了协作式流式续跑。 */
+bool lmflow_kernel_runner_wants_continue(LMFlowKernelRunner*);
+/* 在保留当前输入的情况下执行协作式流式续跑的下一步;若当前未请求续跑则返回 LMFLOW_ERR_STATE。 */
+LMFlowStatus lmflow_kernel_runner_continue_process(LMFlowKernelRunner*);
 /* 非阻塞读取 initialize/begin_run/process/end_run 产生的输出;暂无输出返回 LMFLOW_ERR_WOULD_BLOCK。
  * 输出按回调顺序排队并可跨 run 边界保留;shutdown 暂存的输出被丢弃。
  * out 必须非 NULL,且必须指向已初始化的结构空包(payload / owner 为 NULL 且 drop_fn 为空,
