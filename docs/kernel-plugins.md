@@ -214,6 +214,16 @@ contributors never need to clone or rebuild the LMFlow monorepo:
   `OnnxDrawBoxes`, `OnnxJsonSink`) demonstrating Python prototyping (`@lmflow.kernel` +
   `lmflow.load_plugin()`) and zero-Python native CLI deployment on the exact same YAML graph,
   complete with a reproducible 4-arm benchmark and `--trace` / `--diag-dot` tuning workflow.
+- **[`lmflow-ai/lmflow-whisper`](https://github.com/lmflow-ai/lmflow-whisper)** —
+  Streaming audio AI plugin combining Silero/energy Voice Activity Detection (`AudioVadGate`)
+  with `whisper.cpp` transcription (`WhisperTranscribe`), demonstrating `type: route` speech
+  branching, `max_in_flight` concurrency, `on_error: skip` resilience, and `--trace` RTF/RSS
+  benchmarks.
+- **[`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn)** —
+  Lightweight edge & mobile inference plugin wrapping Tencent NCNN (`NcnnInfer`) as both a
+  dynamic Plugin ABI v3 shared module (`lmflow_add_plugin()`) and a static library
+  (`liblmflow_ncnn_static.a`) cross-compiled for Android `arm64-v8a`, with `Graph::reset()`
+  weight reuse and same-YAML Python-vs-CLI parity.
 
 ## Authoring a C++ plugin
 

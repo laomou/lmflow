@@ -49,7 +49,10 @@ flowchart LR
 | **macOS arm64** (`macos-15`) | `python_threaded` | 642.9 | 1.80 / 14.74 | 48.4 | 1.00× |
 | **macOS arm64** (`macos-15`) | `lmflow_tuned`（CLI，零 Python） | **1,181.4** | **0.21 / 0.48** | **21.2** | **1.84× FPS · p95 降 30.7× · 内存省 56%** |
 
-想在 5 分钟内写出自己的独立插件？直接从模板仓库起步：[`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)。
+其他官方独立 **Plugin ABI v3** 生态仓库（均直接基于预编译 `v0.7.0+` SDK tarball 构建）：
+- **[`lmflow-ai/lmflow-whisper`](https://github.com/lmflow-ai/lmflow-whisper)** — 流式语音 AI 插件（内置 Silero VAD / 能量 VAD 的 `AudioVadGate` + 基于 `whisper.cpp` 的 `WhisperTranscribe`，支持 `type: route` 语音分支、`on_error: skip` 容错与 `--trace` RTF/RSS 基准）。
+- **[`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn)** — 端侧与移动端轻量推理插件（封装 Tencent NCNN 的 `NcnnInfer`，支持 `Graph::reset()` 权重常驻复用、同构 YAML Python ↔ 原生 CLI 一致性验证，以及桌面动态插件与 Android `arm64-v8a` 静态库）。
+- **[`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)** — 5 分钟快速起步的独立 C++17 插件模板仓库。
 
 ---
 

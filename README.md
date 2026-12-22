@@ -49,7 +49,10 @@ flowchart LR
 | **macOS arm64** (`macos-15`) | `python_threaded` | 642.9 | 1.80 / 14.74 | 48.4 | 1.00× |
 | **macOS arm64** (`macos-15`) | `lmflow_tuned` (CLI, 0 Python) | **1,181.4** | **0.21 / 0.48** | **21.2** | **1.84× FPS · 30.7× lower p95 · 56% less RSS** |
 
-Want to build your own out-of-tree plugin in 5 minutes? Start from the standalone template repository: [`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template).
+Other official out-of-tree **Plugin ABI v3** repositories (all built directly against prebuilt `v0.7.0+` SDK tarballs):
+- **[`lmflow-ai/lmflow-whisper`](https://github.com/lmflow-ai/lmflow-whisper)** — Streaming audio AI (`AudioVadGate` via Silero VAD / energy VAD + `WhisperTranscribe` via `whisper.cpp`, `type: route` speech branching, `on_error: skip`, and `--trace` RTF/RSS benchmarks).
+- **[`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn)** — Lightweight edge & mobile inference (`NcnnInfer` wrapping Tencent NCNN with `Graph::reset()` weight reuse, same-YAML Python ↔ CLI parity, dynamic desktop plugin, and Android `arm64-v8a` static archive).
+- **[`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)** — 5-minute standalone C++17 plugin template repository.
 
 ---
 

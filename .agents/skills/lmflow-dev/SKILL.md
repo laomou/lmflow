@@ -103,4 +103,8 @@ with existing kernels via the CLI, use the `lmflow` skill instead.
   [`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)
   (5-minute CMake `lmflow_add_plugin()` starter against prebuilt `v0.5.1+` SDK) and
   [`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) (flagship ONNX Runtime
-  vision plugin + same-YAML Python/CLI deployment).
+  vision plugin + same-YAML Python/CLI deployment),
+  [`lmflow-ai/lmflow-whisper`](https://github.com/lmflow-ai/lmflow-whisper) (Silero VAD +
+  `whisper.cpp` streaming audio plugin), and
+  [`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn) (NCNN dynamic desktop +
+  Android `arm64-v8a` static inference plugin).
