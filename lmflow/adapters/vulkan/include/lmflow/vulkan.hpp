@@ -1416,19 +1416,34 @@ class Image {
     // host 可见性从「挑类型」那段逻辑里透出来,而不是用设备属性近似。
     const bool use_exportable = exportable && context->supports_external_memory_fd();
     uint32_t ext_handle_bits = 0;
+
+    // Try richest supported external handle mask first, degrading gracefully when
+    // e.g. VK_EXT_external_memory_dma_buf is advertised by lavapipe in a container
+    // without /dev/udmabuf (where vkAllocateMemory returns VK_ERROR_OUT_OF_DEVICE_MEMORY).
+    struct ExportCandidate {
+      VkExternalMemoryHandleTypeFlags vk_types;
+      uint32_t lmflow_bits;
+    };
+    std::array<ExportCandidate, 3> candidates{};
+    size_t candidate_count = 0;
 #if !defined(_WIN32)
-    VkExternalMemoryHandleTypeFlags vk_ext_types = 0;
     if (use_exportable) {
-      vk_ext_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-      ext_handle_bits = LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT;
 #ifdef VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME
       if (context->supports_external_memory_dma_buf()) {
-        vk_ext_types |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-        ext_handle_bits |= LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT;
+        candidates[candidate_count++] = {
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+            LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT | LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT,
+        };
       }
 #endif
+      candidates[candidate_count++] = {
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+          LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT,
+      };
     }
 #endif
+    candidates[candidate_count++] = {0, 0};
 
     Context::BufferSlot slot;
     const bool from_pool = !use_exportable && [&] {
@@ -1439,72 +1454,88 @@ class Image {
     if (!from_pool) {
       slot.capacity = bytes;
       auto cleanup = detail::MakeScopeGuard([&] { context->DestroySlot(slot); });
-      VkBufferCreateInfo buffer_info{};
-      buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-      buffer_info.size = bytes;
-      buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-      buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-#if !defined(_WIN32)
-      VkExternalMemoryBufferCreateInfo ext_buf_info{};
-      if (use_exportable) {
-        ext_buf_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
-        ext_buf_info.handleTypes = vk_ext_types;
-        buffer_info.pNext = &ext_buf_info;
-      }
-#endif
-      Check(vkCreateBuffer(context->device(), &buffer_info, nullptr, &slot.buffer),
-            "vkCreateBuffer");
-
-      VkMemoryRequirements requirements{};
-      vkGetBufferMemoryRequirements(context->device(), slot.buffer, &requirements);
-      slot.allocation_size = requirements.size;
-      VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-      // 统一内存上按三档优先级挑,而不是碰运气,也不要求 cached 与 coherent 兼备:
-      //
-      //   ① cached + coherent —— 最好,零拷贝且无需缓存维护
-      //   ② cached,非 coherent —— 仍可零拷贝,但读写要显式 invalidate / flush
-      //   ③ 只有 coherent(未缓存)—— 退回拷贝路径
-      //
-      // ②这一档是必须的:实测 5 种 Mali(G52/G57/G615/G625/G720)**都没有** cached+coherent
-      // 的类型,只有 cached 非 coherent 的。若像先前那样要求两者兼备,等于在所有 Mali 上
-      // 静默关掉零拷贝下载(分配照样成功、结果照样对,只是白白多一整次回读拷贝)。
-      //
-      // 显式排序同样必要:18 台真机上未缓存的 HOST_VISIBLE|COHERENT 类型**都排在**缓存版
-      // 之前,所以「取第一个匹配」在 memoryTypeBits 放行它时就会选中未缓存的那个。
       uint32_t type_index = Context::kNoMemoryType;
-      if (context->unified_memory()) {
-        const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-        const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        const VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-        type_index = context->FindMemoryTypeOrNone(requirements.memoryTypeBits,
-                                                   want | visible | coherent | cached);
-        if (type_index == Context::kNoMemoryType) {
-          type_index = context->FindMemoryTypeOrNone(requirements.memoryTypeBits,
-                                                    want | visible | cached);
-        }
-        if (type_index == Context::kNoMemoryType) {
-          type_index = context->FindMemoryTypeOrNone(requirements.memoryTypeBits,
-                                                    want | visible | coherent);
-        }
-      }
-      if (type_index == Context::kNoMemoryType) {
-        type_index = context->FindMemoryType(requirements.memoryTypeBits, want);
-      }
-      VkMemoryAllocateInfo allocate{};
-      allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-      allocate.allocationSize = requirements.size;
-      allocate.memoryTypeIndex = type_index;
+
+      for (size_t ci = 0; ci < candidate_count; ++ci) {
+        const auto& cand = candidates[ci];
+        VkBufferCreateInfo buffer_info{};
+        buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        buffer_info.size = bytes;
+        buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 #if !defined(_WIN32)
-      VkExportMemoryAllocateInfo export_info{};
-      if (use_exportable) {
-        export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
-        export_info.handleTypes = vk_ext_types;
-        allocate.pNext = &export_info;
-      }
+        VkExternalMemoryBufferCreateInfo ext_buf_info{};
+        if (cand.vk_types != 0) {
+          ext_buf_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+          ext_buf_info.handleTypes = cand.vk_types;
+          buffer_info.pNext = &ext_buf_info;
+        }
 #endif
-      Check(vkAllocateMemory(context->device(), &allocate, nullptr, &slot.memory),
-            "vkAllocateMemory");
+        Check(vkCreateBuffer(context->device(), &buffer_info, nullptr, &slot.buffer),
+              "vkCreateBuffer");
+
+        VkMemoryRequirements requirements{};
+        vkGetBufferMemoryRequirements(context->device(), slot.buffer, &requirements);
+        slot.allocation_size = requirements.size;
+        VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        // 统一内存上按三档优先级挑,而不是碰运气,也不要求 cached 与 coherent 兼备:
+        //
+        //   ① cached + coherent —— 最好,零拷贝且无需缓存维护
+        //   ② cached,非 coherent —— 仍可零拷贝,但读写要显式 invalidate / flush
+        //   ③ 只有 coherent(未缓存)—— 退回拷贝路径
+        //
+        // ②这一档是必须的:实测 5 种 Mali(G52/G57/G615/G625/G720)**都没有** cached+coherent
+        // 的类型,只有 cached 非 coherent 的。若像先前那样要求两者兼备,等于在所有 Mali 上
+        // 静默关掉零拷贝下载(分配照样成功、结果照样对,只是白白多一整次回读拷贝)。
+        //
+        // 显式排序同样必要:18 台真机上未缓存的 HOST_VISIBLE|COHERENT 类型**都排在**缓存版
+        // 之前,所以「取第一个匹配」在 memoryTypeBits 放行它时就会选中未缓存的那个。
+        type_index = Context::kNoMemoryType;
+        if (context->unified_memory()) {
+          const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+          const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+          const VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+          type_index = context->FindMemoryTypeOrNone(requirements.memoryTypeBits,
+                                                     want | visible | coherent | cached);
+          if (type_index == Context::kNoMemoryType) {
+            type_index = context->FindMemoryTypeOrNone(requirements.memoryTypeBits,
+                                                      want | visible | cached);
+          }
+          if (type_index == Context::kNoMemoryType) {
+            type_index = context->FindMemoryTypeOrNone(requirements.memoryTypeBits,
+                                                      want | visible | coherent);
+          }
+        }
+        if (type_index == Context::kNoMemoryType) {
+          type_index = context->FindMemoryType(requirements.memoryTypeBits, want);
+        }
+        VkMemoryAllocateInfo allocate{};
+        allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocate.allocationSize = requirements.size;
+        allocate.memoryTypeIndex = type_index;
+#if !defined(_WIN32)
+        VkExportMemoryAllocateInfo export_info{};
+        if (cand.vk_types != 0) {
+          export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+          export_info.handleTypes = cand.vk_types;
+          allocate.pNext = &export_info;
+        }
+#endif
+        const VkResult alloc_rc =
+            vkAllocateMemory(context->device(), &allocate, nullptr, &slot.memory);
+        if (alloc_rc == VK_SUCCESS) {
+          ext_handle_bits = cand.lmflow_bits;
+          break;
+        }
+        if (cand.vk_types != 0 && (ci + 1) < candidate_count) {
+          vkDestroyBuffer(context->device(), slot.buffer, nullptr);
+          slot.buffer = VK_NULL_HANDLE;
+          slot.allocation_size = 0;
+          continue;
+        }
+        Check(alloc_rc, "vkAllocateMemory");
+      }
       Check(vkBindBufferMemory(context->device(), slot.buffer, slot.memory, 0),
             "vkBindBufferMemory");
       // capacity 记 **buffer 大小**(= bytes),不是 requirements.size。复用门槛按它判断,
@@ -1521,7 +1552,7 @@ class Image {
     image.allocation_size_ = slot.allocation_size ? slot.allocation_size : slot.capacity;
     image.type_index_ = slot.type_index;
     image.external_handle_types_ = ext_handle_bits;
-    image.poolable_ = !use_exportable;
+    image.poolable_ = (ext_handle_bits == 0);
     image.context_ = context;
     // 三个标志都由**实际挑中的**内存类型推出,而不是由 unified_memory() 推断 ——
     // 落到第 ④ 档(纯 device-local)时 host_visible 必须是 false。

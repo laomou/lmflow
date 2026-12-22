@@ -35,7 +35,7 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER)
   add_library(lmflow::vulkan_kernels ALIAS lmflow_vulkan_kernels)
   set_target_properties(lmflow_vulkan_kernels PROPERTIES EXPORT_NAME vulkan_kernels)
 
-  if(COMMAND lmflow_add_plugin AND (NOT WIN32 OR LMFLOW_BUILD_CLI OR LMFLOW_BUILD_SHARED_LIBS))
+  if(COMMAND lmflow_add_plugin AND NOT ANDROID AND NOT IOS AND (NOT WIN32 OR LMFLOW_BUILD_CLI OR LMFLOW_BUILD_SHARED_LIBS))
     lmflow_add_plugin(lmflow_vulkan_plugin
       "${CMAKE_CURRENT_SOURCE_DIR}/plugin.cc"
       ${_lmflow_vulkan_kernel_sources})

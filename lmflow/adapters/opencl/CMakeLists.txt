@@ -36,7 +36,7 @@ if(LMFLOW_BUILD_OPENCL_ADAPTER)
   add_library(lmflow::opencl_kernels ALIAS lmflow_opencl_kernels)
   set_target_properties(lmflow_opencl_kernels PROPERTIES EXPORT_NAME opencl_kernels)
 
-  if(COMMAND lmflow_add_plugin AND (NOT WIN32 OR LMFLOW_BUILD_CLI OR LMFLOW_BUILD_SHARED_LIBS))
+  if(COMMAND lmflow_add_plugin AND NOT ANDROID AND NOT IOS AND (NOT WIN32 OR LMFLOW_BUILD_CLI OR LMFLOW_BUILD_SHARED_LIBS))
     lmflow_add_plugin(lmflow_opencl_plugin
       "${CMAKE_CURRENT_SOURCE_DIR}/plugin.cc"
       ${_lmflow_opencl_kernel_sources})
