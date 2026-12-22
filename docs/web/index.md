@@ -1,5 +1,5 @@
 <section class="hero">
-  <div class="hero-eyebrow">v0.7.0 &middot; Core ABI v6 &middot; Plugin ABI v3 &middot; Zero Bazel</div>
+  <div class="hero-eyebrow">v0.8.0 &middot; Core ABI v6 &middot; Plugin ABI v3 &middot; Zero Bazel</div>
   <h1>Real-time multimodal &amp; AI dataflow graphs, <span class="accent-text">built in Rust.</span></h1>
   <p class="hero-lead">
     <strong>lmflow</strong> is a single-process, multi-threaded dataflow-graph compute engine behind a frozen
@@ -32,7 +32,7 @@
   </div>
   <div class="metric-card">
     <div class="metric-value">ABI v6 / v3</div>
-    <div class="metric-label">Frozen Across 0.5.x–0.7.x</div>
+    <div class="metric-label">Frozen Across 0.5.x–0.8.x</div>
     <div class="metric-note">Additive-only binary contract &middot; TSan-gated concurrency</div>
   </div>
 </section>
@@ -130,6 +130,11 @@ Nodes hold **kernels**; edges carry queues of immutable, reference-counted, **ti
     <strong>lmflow-ncnn Plugin</strong>
     <span>Tencent NCNN inference as a dynamic desktop plugin and Android <code>arm64-v8a</code> static archive with same-YAML Python &rarr; CLI parity.</span>
   </a>
+  <a href="https://github.com/lmflow-ai/lmflow-llama">
+    <span class="card-badge">LLM &amp; VLM</span>
+    <strong>lmflow-llama Plugin</strong>
+    <span><code>llama.cpp</code> GGUF text LLM + <code>mtmd</code> VLM with cooperative low-TTFT token streaming, <code>PromptTemplate</code>, and the single-YAML See + Hear + Think demo.</span>
+  </a>
   <a href="https://github.com/lmflow-ai/lmflow-plugin-template">
     <span class="card-badge">Template Repo</span>
     <strong>5-Minute Plugin Template</strong>
@@ -144,14 +149,18 @@ Nodes hold **kernels**; edges carry queues of immutable, reference-counted, **ti
 Inspect every installed plugin's port contracts without reading C++ source, validate your graph offline, and profile bottlenecks in a single command:
 
 ```bash
-# 1. Discover loaded kernels and machine-readable port contracts
-LMFLOW_KERNEL_PATH=./build lmflow kernels --json --contracts
+# 1. Install prebuilt official plugins (SHA-256 + Plugin ABI v3 verified)
+lmflow plugin search
+lmflow plugin install lmflow-onnx
 
-# 2. Validate YAML, contracts, and task parameters without starting threads
+# 2. Discover loaded kernels and machine-readable port contracts
+lmflow kernels --json --contracts
+
+# 3. Validate YAML, contracts, and task parameters without starting threads
 lmflow check-config pipeline.yaml --json -- threads=2 queue_size=16
 
-# 3. Execute natively with Chrome Trace (Perfetto) + latency/backpressure DOT heatmap
-lmflow run pipeline.yaml --json --trace trace.json --diag-dot diag.dot -- \
+# 4. Execute natively with live --ui inspector + Perfetto --trace + --diag-dot heatmap
+lmflow run pipeline.yaml --ui 127.0.0.1:8080 --json --trace trace.json --diag-dot diag.dot -- \
   threads=2 queue_size=16
 ```
 
@@ -212,7 +221,7 @@ let graph = Graph::from_yaml(yaml)?;
 ```
 
 <!-- tab: C++ & Out-of-Tree Plugin -->
-Consume a released SDK tarball (`lmflow-v0.7.0-<platform>.tar.gz`) with standard CMake — no monorepo checkout needed:
+Consume a released SDK tarball (`lmflow-v0.8.0-<platform>.tar.gz`) with standard CMake — no monorepo checkout needed:
 
 ```cmake
 find_package(lmflow REQUIRED)

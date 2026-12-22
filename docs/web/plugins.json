@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-22T00:00:00Z",
+  "core_abi": 6,
+  "plugin_abi": 3,
+  "plugins": [
+    {
+      "name": "lmflow-onnx",
+      "repo": "lmflow-ai/lmflow-onnx",
+      "description": "ONNX Runtime vision detection and inference plugin (Plugin ABI v3)",
+      "license": "Apache-2.0",
+      "latest": "v0.6.0",
+      "kernels": [
+        "OnnxDetect",
+        "OnnxDrawBoxes",
+        "OnnxJsonSink"
+      ],
+      "releases": {
+        "v0.6.0": {
+          "core_abi": 6,
+          "plugin_abi": 3,
+          "targets": {
+            "linux-x86_64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-onnx/releases/download/v0.6.0/lmflow-onnx-v0.6.0-linux-x86_64.tar.gz",
+              "sha256": "5bc9d2350e1629b16fb490bdc6b557e4543d5807b3c77f4a49a15fe100c9ecb7",
+              "size_bytes": 6134787
+            },
+            "macos-arm64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-onnx/releases/download/v0.6.0/lmflow-onnx-v0.6.0-macos-arm64.tar.gz",
+              "sha256": "7847476c038db4ae13b9c4d9b2b2e537a796fa8310091f10133d69da7b192f00",
+              "size_bytes": 6895992
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "lmflow-ncnn",
+      "repo": "lmflow-ai/lmflow-ncnn",
+      "description": "Lightweight Tencent NCNN edge and mobile inference plugin (CPU + Vulkan)",
+      "license": "Apache-2.0",
+      "latest": "v0.1.0",
+      "kernels": [
+        "NcnnInfer",
+        "SyntheticTensorSource",
+        "TopKClassify"
+      ],
+      "releases": {
+        "v0.1.0": {
+          "core_abi": 6,
+          "plugin_abi": 3,
+          "targets": {
+            "linux-x86_64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-ncnn/releases/download/v0.1.0/lmflow-ncnn-v0.1.0-linux-x86_64.tar.gz",
+              "sha256": "fcabd4a507311f127919e91545f654e4bc7dcbb521a0a2bfffdda0498e6e900d",
+              "size_bytes": 11490095
+            },
+            "macos-arm64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-ncnn/releases/download/v0.1.0/lmflow-ncnn-v0.1.0-macos-arm64.tar.gz",
+              "sha256": "0190b169d433e3cbe1d6ea672903fc45bf3d74a18af69259e560c7c36c271d1f",
+              "size_bytes": 6048438
+            },
+            "android-arm64": {
+              "kind": "static_lib",
+              "url": "https://github.com/lmflow-ai/lmflow-ncnn/releases/download/v0.1.0/lmflow-ncnn-v0.1.0-android-arm64.tar.gz",
+              "sha256": "7f6252e4d8db28dec9ef970064036296c72361943759ce2ad45624de078f86a0",
+              "size_bytes": 128106
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "lmflow-whisper",
+      "repo": "lmflow-ai/lmflow-whisper",
+      "description": "Streaming Silero VAD + whisper.cpp speech-to-text plugin",
+      "license": "Apache-2.0",
+      "latest": "v0.7.0",
+      "kernels": [
+        "AudioVadGate",
+        "WhisperTranscribe",
+        "WavAudioSource",
+        "TranscriptSink"
+      ],
+      "releases": {
+        "v0.7.0": {
+          "core_abi": 6,
+          "plugin_abi": 3,
+          "targets": {
+            "linux-x86_64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-whisper/releases/download/v0.7.0/lmflow-whisper-v0.7.0-linux-x86_64.tar.gz",
+              "sha256": "3c02e8a45924b1c5a2613fe05fd56a0e112ad8cc632afc8d57497096519ff753",
+              "size_bytes": 1083356
+            },
+            "macos-arm64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-whisper/releases/download/v0.7.0/lmflow-whisper-v0.7.0-macos-arm64.tar.gz",
+              "sha256": "5fa48a360fefd34a146c87cfd17b8a15fa4858f85169a673ab69443b971bfb7e",
+              "size_bytes": 809017
+            }
+          }
+        }
+      }
+    }
+  ]
+}

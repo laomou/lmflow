@@ -20,7 +20,7 @@ flowchart TB
   K2["C++ Kernels\n(flow.hpp · 26 built-ins)"]
   K3["Python Kernels\n(@lmflow.kernel)"]
   K4["Out-of-Tree Plugins\n(ONNX · FFmpeg · Custom)"]
-  H -- "Core ABI v6 (lmflow/flow.h — frozen for 0.5.x–0.7.x)" --> E
+  H -- "Core ABI v6 (lmflow/flow.h — frozen for 0.5.x–0.8.x)" --> E
   E -- "Plugin ABI v3 (lmflow/plugin.h)" --> K1 & K2 & K3 & K4
 ```
 
@@ -49,9 +49,10 @@ flowchart LR
 | **macOS arm64** (`macos-15`) | `python_threaded` | 642.9 | 1.80 / 14.74 | 48.4 | 1.00× |
 | **macOS arm64** (`macos-15`) | `lmflow_tuned` (CLI, 0 Python) | **1,181.4** | **0.21 / 0.48** | **21.2** | **1.84× FPS · 30.7× lower p95 · 56% less RSS** |
 
-Other official out-of-tree **Plugin ABI v3** repositories (all built directly against prebuilt `v0.7.0+` SDK tarballs):
+Other official out-of-tree **Plugin ABI v3** repositories (prebuilt tarballs installable via `lmflow plugin install` with SHA-256 + ABI verification):
+- **[`lmflow-ai/lmflow-llama`](https://github.com/lmflow-ai/lmflow-llama)** — Local LLM & VLM inference (`LlamaGenerate` wrapping `llama.cpp` GGUF + `mtmd` with cooperative low-TTFT token streaming, `Graph::reset()` weight reuse, `PromptTemplate`, CPU / Metal / Vulkan + Android `arm64-v8a` static build, and the single-YAML **See + Hear + Think** multimodal demo combining `lmflow-ncnn` + `lmflow-whisper` + `lmflow-llama`).
 - **[`lmflow-ai/lmflow-whisper`](https://github.com/lmflow-ai/lmflow-whisper)** — Streaming audio AI (`AudioVadGate` via Silero VAD / energy VAD + `WhisperTranscribe` via `whisper.cpp`, `type: route` speech branching, `on_error: skip`, and `--trace` RTF/RSS benchmarks).
-- **[`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn)** — Lightweight edge & mobile inference (`NcnnInfer` wrapping Tencent NCNN with `Graph::reset()` weight reuse, same-YAML Python ↔ CLI parity, dynamic desktop plugin, and Android `arm64-v8a` static archive).
+- **[`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn)** — Lightweight edge & mobile inference (`NcnnInfer` wrapping Tencent NCNN with `Graph::reset()` weight reuse, same-YAML Python ↔ CLI parity, dynamic desktop plugin, Android `arm64-v8a` static archive, and the 30 FPS YOLOv8n CameraX Android APK).
 - **[`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)** — 5-minute standalone C++17 plugin template repository.
 
 ---
@@ -92,14 +93,18 @@ All native numbers below are reproducible directly from this repository using [`
 Download a prebuilt desktop archive from [GitHub Releases](https://github.com/lmflow-ai/lmflow/releases) (or build locally with `-DLMFLOW_BUILD_CLI=ON`):
 
 ```bash
-# 1. Inspect every installed kernel and its machine-readable port contracts
-LMFLOW_KERNEL_PATH=./build lmflow kernels --json --contracts
+# 1. Install prebuilt official plugins (SHA-256 + Plugin ABI v3 verified)
+lmflow plugin search
+lmflow plugin install lmflow-onnx
 
-# 2. Validate YAML, contracts, and task parameters offline (no worker threads started)
+# 2. Inspect every installed kernel and its machine-readable port contracts
+lmflow kernels --json --contracts
+
+# 3. Validate YAML, contracts, and task parameters offline (no worker threads started)
 lmflow check-config graph.yaml --json -- input=numbers.txt output=doubled.txt factor=2
 
-# 3. Run natively and export Chrome Trace (Perfetto) + latency/backpressure DOT heatmap
-lmflow run graph.yaml --json --trace trace.json --diag-dot diag.dot -- \
+# 4. Run natively with live --ui inspector + Perfetto --trace + --diag-dot heatmap
+lmflow run graph.yaml --ui 127.0.0.1:8080 --json --trace trace.json --diag-dot diag.dot -- \
   input=numbers.txt output=doubled.txt factor=2
 ```
 
@@ -222,7 +227,7 @@ cd ../.. && cmake -B build && cmake --build build && ctest --test-dir build
 
 ### 4. C++ Kernel & Out-of-Tree Plugin (Prebuilt SDK + CMake)
 
-Consume any released `lmflow-v0.7.0-<platform>.tar.gz` archive with standard CMake:
+Consume any released `lmflow-v0.8.0-<platform>.tar.gz` archive with standard CMake:
 
 ```cmake
 find_package(lmflow REQUIRED)
@@ -266,8 +271,9 @@ Concrete port contracts are checked across edges at graph-build time (so `I64 �
 The standalone `lmflow` binary (in `lmflow/cli`) validates graphs, executes self-contained pipelines, profiles performance, and introspects installed plugins:
 
 ```bash
+lmflow plugin search|install|list|verify|remove ...
 lmflow check-config graph.yaml [--json|--dot] [-- <key=value>...]
-lmflow run graph.yaml [--json] [--trace <file.json>] [--diag-dot <file.dot>] [-- <key=value>...]
+lmflow run graph.yaml [--ui [addr]] [--json] [--trace <file.json>] [--diag-dot <file.dot>] [-- <key=value>...]
 lmflow kernels [--json] [--contracts]
 lmflow --help | --version
 ```
@@ -285,7 +291,7 @@ lmflow --help | --version
 Each tagged [GitHub Release](https://github.com/lmflow-ai/lmflow/releases) ships per-platform archives (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `ios-arm64`, `android-arm64`, plus `linux-x86_64-ffmpeg` and `macos-arm64-ffmpeg` desktop variants):
 
 ```text
-lmflow-v0.7.0-linux-x86_64/
+lmflow-v0.8.0-linux-x86_64/
 ├── bin/lmflow          executable CLI (desktop archives)
 ├── bin/kernels/        liblmflow_cpp_plugin + optional FFmpeg media plugins
 ├── FFMPEG-ABI.txt      exact native FFmpeg runtime ABI majors (FFmpeg variants)
