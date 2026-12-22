@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Point LMFLOW_SDK_DIR to the unpacked lmflow-v0.5.1-android-arm64.tar.gz directory
+# Point LMFLOW_SDK_DIR to the unpacked lmflow-v0.7.0-android-arm64.tar.gz directory
 # (or pass -DCMAKE_PREFIX_PATH=<sdk_dir>). Gradle sets LMFLOW_SDK_DIR automatically.
 set(LMFLOW_SDK_DIR "" CACHE PATH "Path to unpacked prebuilt LMFlow native SDK")
 option(LMFLOW_BUILD_NATIVE_BENCH "Build standalone native test/benchmark executable" OFF)
@@ -14,7 +14,7 @@ if(LMFLOW_SDK_DIR)
   if(NOT EXISTS "${LMFLOW_SDK_DIR}/lib/cmake/lmflow/lmflowConfig.cmake")
     message(FATAL_ERROR
       "LMFLOW_SDK_DIR='${LMFLOW_SDK_DIR}' does not contain lib/cmake/lmflow/lmflowConfig.cmake. "
-      "Download lmflow-v0.5.1-android-arm64.tar.gz or run Gradle :app:downloadLmflowSdk.")
+      "Download lmflow-v0.7.0-android-arm64.tar.gz or run Gradle :app:downloadLmflowSdk.")
   endif()
   list(PREPEND CMAKE_PREFIX_PATH "${LMFLOW_SDK_DIR}")
   list(PREPEND CMAKE_FIND_ROOT_PATH "${LMFLOW_SDK_DIR}")

@@ -220,14 +220,10 @@ class CameraPipelineActivity : AppCompatActivity() {
 
         binding.hudText.text = String.format(
             Locale.US,
-            "LMFlow v0.5.1 · Session #%d (Graph::reset)
-" +
-                "FPS: cam=%.1f  out=%.1f  |  leases=%d  queued=%d
-" +
-                "Resize: %.0fus avg (max %dus)  |  Vision: %.0fus avg (max %dus)
-" +
-                "Drops: ingress=%d  poller=%d  |  processed=%d
-%s",
+            "LMFlow v0.7.0 · Session #%d (Graph::reset)\n" +
+                "FPS: cam=%.1f  out=%.1f  |  leases=%d  queued=%d\n" +
+                "Resize: %.0fus avg (max %dus)  |  Vision: %.0fus avg (max %dus)\n" +
+                "Drops: ingress=%d  poller=%d  |  processed=%d\n%s",
             s.session,
             measuredCameraFps,
             measuredOutputFps,
