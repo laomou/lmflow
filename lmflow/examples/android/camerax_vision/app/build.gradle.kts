@@ -36,7 +36,7 @@ val downloadLmflowSdk by tasks.registering {
         managedSdkParentDir.mkdirs()
         val archiveName = "lmflow-v${lmflowSdkVersion}-android-arm64.tar.gz"
         val archiveFile = managedSdkParentDir.resolve(archiveName)
-        val url = "https://github.com/laomou/lmflow/releases/download/v${lmflowSdkVersion}/${archiveName}"
+        val url = "https://github.com/lmflow-ai/lmflow/releases/download/v${lmflowSdkVersion}/${archiveName}"
 
         if (!archiveFile.exists()) {
             logger.lifecycle("Downloading LMFlow Android SDK from {}", url)

@@ -1,6 +1,6 @@
 # lmflow-rtsp
 
-Zero-dependency **Plugin ABI v3** (`Core ABI v6`) live RTSP 1.0 / RTP source kernel for [LMFlow](https://github.com/laomou/lmflow).
+Zero-dependency **Plugin ABI v3** (`Core ABI v6`) live RTSP 1.0 / RTP source kernel for [LMFlow](https://github.com/lmflow-ai/lmflow).
 
 ## Kernel
 

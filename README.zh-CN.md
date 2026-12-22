@@ -4,13 +4,13 @@
 
 [![crates.io](https://img.shields.io/crates/v/lmflow.svg?logo=rust)](https://crates.io/crates/lmflow)
 [![PyPI](https://img.shields.io/pypi/v/pylmflow.svg?logo=pypi&logoColor=white)](https://pypi.org/project/pylmflow/)
-[![docs](https://img.shields.io/badge/docs-lmflow-blue)](https://laomou.github.io/lmflow/)
-[![ci](https://github.com/laomou/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/laomou/lmflow/actions/workflows/ci.yml)
+[![docs](https://img.shields.io/badge/docs-lmflow-blue)](https://lmflow-ai.github.io/lmflow/)
+[![ci](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 一个**零 Bazel、零 Protobuf 的实时多模态与 AI 数据流图引擎**：纯 Rust 编写调度核心，对外暴露冻结的 **Core ABI v6（C ABI）** 与版本化 **Plugin ABI v3**。支持在 Python 中分钟级原型验证、动态加载独立 C++/ONNX/FFmpeg 插件，并把**同一份 YAML 图**直接部署到零 Python 的原生 CLI、C++ 或 Rust 宿主运行。
 
-📖 **在线文档**：<https://laomou.github.io/lmflow/> — [Rust API](https://laomou.github.io/lmflow/rust/) · [C / C++ 与插件指南](https://laomou.github.io/lmflow/cpp/) · [Python API](https://laomou.github.io/lmflow/python/) · [工程深度解析](docs/launch-deep-dive.zh-CN.md)（[EN](docs/launch-deep-dive.md)）· [设计方案（中文）](https://laomou.github.io/lmflow/design/)
+📖 **在线文档**：<https://lmflow-ai.github.io/lmflow/> — [Rust API](https://lmflow-ai.github.io/lmflow/rust/) · [C / C++ 与插件指南](https://lmflow-ai.github.io/lmflow/cpp/) · [Python API](https://lmflow-ai.github.io/lmflow/python/) · [工程深度解析](docs/launch-deep-dive.zh-CN.md)（[EN](docs/launch-deep-dive.md)）· [设计方案（中文）](https://lmflow-ai.github.io/lmflow/design/)
 
 ```mermaid
 flowchart TB
@@ -28,7 +28,7 @@ flowchart TB
 
 ## 旗舰示例：同构 YAML 实时 ONNX 视觉流水线
 
-[`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx) 将 ONNX Runtime 封装为独立 **Plugin ABI v3** 插件（`OnnxDetect`、`OnnxDrawBoxes`、`OnnxJsonSink`），直接基于预编译 `v0.5.1` SDK tarball 构建，无需克隆主仓。原型阶段可在 Python 中通过 `lmflow.load_plugin()` 加载并混编 Python 节点，上线时直接用**同一份 YAML** 跑在零 Python 原生 CLI 上，并一键输出 `--trace` 与 `--diag-dot` 瓶颈诊断：
+[`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) 将 ONNX Runtime 封装为独立 **Plugin ABI v3** 插件（`OnnxDetect`、`OnnxDrawBoxes`、`OnnxJsonSink`），直接基于预编译 `v0.5.1` SDK tarball 构建，无需克隆主仓。原型阶段可在 Python 中通过 `lmflow.load_plugin()` 加载并混编 Python 节点，上线时直接用**同一份 YAML** 跑在零 Python 原生 CLI 上，并一键输出 `--trace` 与 `--diag-dot` 瓶颈诊断：
 
 ```mermaid
 flowchart LR
@@ -49,7 +49,7 @@ flowchart LR
 | **macOS arm64** (`macos-15`) | `python_threaded` | 642.9 | 1.80 / 14.74 | 48.4 | 1.00× |
 | **macOS arm64** (`macos-15`) | `lmflow_tuned`（CLI，零 Python） | **1,181.4** | **0.21 / 0.48** | **21.2** | **1.84× FPS · p95 降 30.7× · 内存省 56%** |
 
-想在 5 分钟内写出自己的独立插件？直接从模板仓库起步：[`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template)。
+想在 5 分钟内写出自己的独立插件？直接从模板仓库起步：[`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)。
 
 ---
 
@@ -86,7 +86,7 @@ flowchart LR
 
 ### 1. CLI 自省与性能闭环（零源码查契约 + 一键剖析）
 
-从 [GitHub Releases](https://github.com/laomou/lmflow/releases) 下载对应平台的桌面归档（或本地开启 `-DLMFLOW_BUILD_CLI=ON` 构建）：
+从 [GitHub Releases](https://github.com/lmflow-ai/lmflow/releases) 下载对应平台的桌面归档（或本地开启 `-DLMFLOW_BUILD_CLI=ON` 构建）：
 
 ```bash
 # 1. 静态探测所有已加载插件的端口契约（无需阅读 C++ 源码）
@@ -155,7 +155,7 @@ g.close_all_inputs(); g.wait_done(timeout=5.0)
 - **类型存根与事件循环宿主**：完整类型声明见 `lmflow/python/lmflow/__init__.pyi`；`DelegatingExecutor` 宿主可用 `Graph.pump_steps(max_steps)` 做有界调度推进。
 - **从源码构建 wheel**（PyPI 仅发布预编译 wheel）：
   ```bash
-  git clone --recursive https://github.com/laomou/lmflow
+  git clone --recursive https://github.com/lmflow-ai/lmflow
   pip install ./lmflow          # scikit-build-core 驱动根 CMake → cargo + pybind11
   ```
 
@@ -252,7 +252,7 @@ lmflow --help | --version
 
 ## 原生 SDK、CMake 开关与移动端
 
-每个 tag 的 [GitHub Release](https://github.com/laomou/lmflow/releases) 发布各平台预编译归档（`linux-x86_64`、`linux-aarch64`、`macos-arm64`、`ios-arm64`、`android-arm64`，以及桌面版 `linux-x86_64-ffmpeg` 与 `macos-arm64-ffmpeg`）：
+每个 tag 的 [GitHub Release](https://github.com/lmflow-ai/lmflow/releases) 发布各平台预编译归档（`linux-x86_64`、`linux-aarch64`、`macos-arm64`、`ios-arm64`、`android-arm64`，以及桌面版 `linux-x86_64-ffmpeg` 与 `macos-arm64-ffmpeg`）：
 
 ```text
 lmflow-v0.7.0-linux-x86_64/
@@ -326,7 +326,7 @@ cargo bench --bench packet      # Packet clone 与写时复制
 
 ## 文档与 Agent Skills
 
-- **文档门户**：<https://laomou.github.io/lmflow/> — [Rust API](https://laomou.github.io/lmflow/rust/)（[docs.rs](https://docs.rs/lmflow)）· [C / C++ 与插件指南](https://laomou.github.io/lmflow/cpp/) · [Python API](https://laomou.github.io/lmflow/python/) · [工程深度解析](https://laomou.github.io/lmflow/deep-dive/) · [设计方案（中文）](https://laomou.github.io/lmflow/design/)
+- **文档门户**：<https://lmflow-ai.github.io/lmflow/> — [Rust API](https://lmflow-ai.github.io/lmflow/rust/)（[docs.rs](https://docs.rs/lmflow)）· [C / C++ 与插件指南](https://lmflow-ai.github.io/lmflow/cpp/) · [Python API](https://lmflow-ai.github.io/lmflow/python/) · [工程深度解析](https://lmflow-ai.github.io/lmflow/deep-dive/) · [设计方案（中文）](https://lmflow-ai.github.io/lmflow/design/)
 - **核心文档**：[`docs/launch-deep-dive.zh-CN.md`](docs/launch-deep-dive.zh-CN.md)（[EN](docs/launch-deep-dive.md)）· [`docs/kernel-plugins.md`](docs/kernel-plugins.md) · [`docs/support-tiers.md`](docs/support-tiers.md) · [`ROADMAP.md`](ROADMAP.md) · [`CHANGELOG.md`](CHANGELOG.md)
 - **内置 Agent Skills**：[`lmflow`](.agents/skills/lmflow/SKILL.md)（YAML 编排、契约探测与 `--trace`/`--diag-dot` 瓶颈剖析）与 [`lmflow-dev`](.agents/skills/lmflow-dev/SKILL.md)（Rust/C++/Python 算子与 Plugin ABI v3 开发）。
 
@@ -343,7 +343,7 @@ python -m http.server -d site 8000
 
 ## 参与贡献
 
-欢迎贡献 —— 尤其是基于 **Plugin ABI v3 的独立算子插件**（可从 [`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template) 5 分钟起步）以及 **Tier 2 平台/后端能力**（Windows FFmpeg 打包、OpenCL 算子、Android/iOS/HarmonyOS 真机示例）。
+欢迎贡献 —— 尤其是基于 **Plugin ABI v3 的独立算子插件**（可从 [`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template) 5 分钟起步）以及 **Tier 2 平台/后端能力**（Windows FFmpeg 打包、OpenCL 算子、Android/iOS/HarmonyOS 真机示例）。
 
-- 浏览可认领的新手与社区任务：[`good first issue`](https://github.com/laomou/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) · [`help wanted`](https://github.com/laomou/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
+- 浏览可认领的新手与社区任务：[`good first issue`](https://github.com/lmflow-ai/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) · [`help wanted`](https://github.com/lmflow-ai/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
 - 本地构建/测试命令与 ABI 护栏见 [`CONTRIBUTING.md`](CONTRIBUTING.md)，Tier 1 / Tier 2 支持边界见 [`docs/support-tiers.md`](docs/support-tiers.md)。

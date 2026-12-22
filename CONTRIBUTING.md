@@ -9,7 +9,7 @@ Thank you for your interest in contributing to **LMFlow** (`lm-flow`). This guid
 2. **Deepen a Tier 2 platform or backend:**
    Tier 2 areas (Windows full media packaging, OpenCL ops/hardware tests, Android/iOS/HarmonyOS real-device & camera demos) keep CI baselines green and welcome community ownership. See [`docs/support-tiers.md`](docs/support-tiers.md).
 3. **Core engine, CLI, bindings, docs, or benchmarks:**
-   Bug fixes, diagnostics/CLI ergonomics, Python/C++ ergonomics, and reproducible benchmark coverage are always welcome. Check [`ROADMAP.md`](ROADMAP.md) and open [GitHub Milestones](https://github.com/laomou/lmflow/milestones) before starting large work.
+   Bug fixes, diagnostics/CLI ergonomics, Python/C++ ergonomics, and reproducible benchmark coverage are always welcome. Check [`ROADMAP.md`](ROADMAP.md) and open [GitHub Milestones](https://github.com/lmflow-ai/lmflow/milestones) before starting large work.
 
 ---
 

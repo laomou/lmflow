@@ -1514,7 +1514,7 @@ lm-flow/                          仓库根
 
 ### 11.1 文档站
 
-`https://laomou.github.io/lm-flow/`,由 `.github/workflows/docs.yml` 在每次推 main 时构建部署。
+`https://lmflow-ai.github.io/lmflow/`,由 `.github/workflows/docs.yml` 在每次推 main 时构建部署。
 一个站点覆盖三端,**三端平等**:
 
 | 路径 | 内容 | 生成方式 |

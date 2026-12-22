@@ -1,11 +1,11 @@
 blank_issues_enabled: true
 contact_links:
   - name: Documentation
-    url: https://laomou.github.io/lmflow/
+    url: https://lmflow-ai.github.io/lmflow/
     about: Rust, C/C++, Python API references and design docs.
   - name: Project Roadmap
-    url: https://github.com/laomou/lmflow/blob/main/ROADMAP.md
+    url: https://github.com/lmflow-ai/lmflow/blob/main/ROADMAP.md
     about: Planned milestones, architectural guardrails, and explicit non-goals.
   - name: Milestones
-    url: https://github.com/laomou/lmflow/milestones
+    url: https://github.com/lmflow-ai/lmflow/milestones
     about: Track active release milestones and open deliverables.

@@ -87,7 +87,7 @@
 //! separately by CMake as `lmflow::kernels`; this crate never compiles or bundles C++.
 //!
 //! Full documentation, including the C/C++ and Python interfaces:
-//! <https://laomou.github.io/lm-flow/>. The authoritative design document — scheduling model,
+//! <https://lmflow-ai.github.io/lmflow/>. The authoritative design document — scheduling model,
 //! timestamp and termination semantics, lock ordering rules and the decision log — is
 //! `docs/design.md` (written in Chinese).
 

@@ -1,18 +1,18 @@
 # C / C++ guide
 
 The engine exposes exactly one stable interface: the **C ABI** declared in
-[`lmflow/flow.h`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/flow.h). Everything
+[`lmflow/flow.h`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/flow.h). Everything
 else is optional convenience layered on top of it:
 
 | Header | Purpose | Part of the ABI? |
 |---|---|---|
-| [`flow.h`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/flow.h) | Core ABI v6 — graphs, packets, kernels, contexts. Pure C, includable from C and C++. | **Yes — frozen for 0.5.x–0.7.x** |
-| [`plugin.h`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/plugin.h) | Plugin ABI v3 — versioned entrypoint for runtime-loadable shared-library plugins. | **Yes — frozen for 0.5.x–0.7.x** |
-| [`flow.hpp`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/flow.hpp) | Header-only C++ sugar for writing hosts and kernels: `lmflow::Graph`, `Kernel`, `Packet`, `Context`, `Contract`, `KernelRunner`. Zero runtime overhead — built on `flow.h`. | No |
-| [`plugin.hpp`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/plugin.hpp) | Header-only C++ helper macros (`LMFLOW_DEFINE_PLUGIN`) for Plugin ABI v3 shared libraries. | No |
-| [`mat.hpp`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/mat.hpp) | Header-only RAII for the Rust-native `Mat`: typed views, direct buffer writes, clone/CoW and `Packet` conversion through `LMFlowMat`. | No |
-| [`opencv.hpp`](https://github.com/laomou/lmflow/blob/main/lmflow/adapters/opencv/include/lmflow/opencv.hpp) | Optional OpenCV adapter: `LMFlowBuffer` ↔ `cv::Mat` interop. | No |
-| [`flow_platform_log.hpp`](https://github.com/laomou/lmflow/blob/main/lmflow/include/lmflow/flow_platform_log.hpp) | Bridge engine logs to logcat / os_log / HiLog in one call. | No |
+| [`flow.h`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/flow.h) | Core ABI v6 — graphs, packets, kernels, contexts. Pure C, includable from C and C++. | **Yes — frozen for 0.5.x–0.7.x** |
+| [`plugin.h`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/plugin.h) | Plugin ABI v3 — versioned entrypoint for runtime-loadable shared-library plugins. | **Yes — frozen for 0.5.x–0.7.x** |
+| [`flow.hpp`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/flow.hpp) | Header-only C++ sugar for writing hosts and kernels: `lmflow::Graph`, `Kernel`, `Packet`, `Context`, `Contract`, `KernelRunner`. Zero runtime overhead — built on `flow.h`. | No |
+| [`plugin.hpp`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/plugin.hpp) | Header-only C++ helper macros (`LMFLOW_DEFINE_PLUGIN`) for Plugin ABI v3 shared libraries. | No |
+| [`mat.hpp`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/mat.hpp) | Header-only RAII for the Rust-native `Mat`: typed views, direct buffer writes, clone/CoW and `Packet` conversion through `LMFlowMat`. | No |
+| [`opencv.hpp`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/adapters/opencv/include/lmflow/opencv.hpp) | Optional OpenCV adapter: `LMFlowBuffer` ↔ `cv::Mat` interop. | No |
+| [`flow_platform_log.hpp`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/flow_platform_log.hpp) | Bridge engine logs to logcat / os_log / HiLog in one call. | No |
 
 You can write both hosts and kernels against raw `flow.h` if you prefer; `flow.hpp` exists so you
 do not have to hand-write function-pointer vtables.
@@ -1494,7 +1494,7 @@ fusion, and each inner Kernel retains its normal contract and lifecycle callback
 
 They exist to demonstrate engine semantics — reading options, emitting in EndRun, timestamp
 alignment, advancing bounds, `SourceDone` — and double as worked examples; see
-[`lmflow/cpp/kernels/`](https://github.com/laomou/lmflow/tree/main/lmflow/cpp/kernels). They are
+[`lmflow/cpp/kernels/`](https://github.com/lmflow-ai/lmflow/tree/main/lmflow/cpp/kernels). They are
 present in the released SDK's `liblmflow.a`, but **not** in the crate published to crates.io, since
 their sources live outside the crate directory.
 
@@ -1611,7 +1611,7 @@ non-negative and strictly increasing; duplicate or decreasing timestamps are rej
 `video.fps_num` / `video.fps_den` remains stream rate metadata and supplies the nominal duration of the
 final frame.
 
-See [`lmflow/examples/ffmpeg/`](https://github.com/laomou/lmflow/tree/main/lmflow/examples/ffmpeg)
+See [`lmflow/examples/ffmpeg/`](https://github.com/lmflow-ai/lmflow/tree/main/lmflow/examples/ffmpeg)
 for graph examples, options, packet metadata, platform capture defaults, and the current
 whole-stream memory and cooperative-cancellation limitations.
 ## Kernel plugins
@@ -1637,18 +1637,18 @@ LMFLOW_KERNEL_PATH=./build lmflow kernels --json --contracts
 LMFLOW_KERNEL_PATH=./build lmflow run pipeline.yaml --json --trace trace.json --diag-dot diag.dot
 ```
 
-- **5-minute template:** [`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template)
-- **Flagship ONNX Runtime plugin & benchmark:** [`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx)
-- **Reference:** [Kernel plugin guide](https://github.com/laomou/lmflow/blob/main/docs/kernel-plugins.md) (discovery rules, ABI v3 stability commitment, linking, and security)
+- **5-minute template:** [`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)
+- **Flagship ONNX Runtime plugin & benchmark:** [`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx)
+- **Reference:** [Kernel plugin guide](https://github.com/lmflow-ai/lmflow/blob/main/docs/kernel-plugins.md) (discovery rules, ABI v3 stability commitment, linking, and security)
 
 ## Mobile embedding
 
 Link the **static** library. Working integrations:
 
-- [Android CameraX Real-Time Vision (JNI + Prebuilt SDK)](https://github.com/laomou/lmflow/tree/main/lmflow/examples/android/camerax_vision)
-- [Android Minimal Hello World (JNI)](https://github.com/laomou/lmflow/tree/main/lmflow/examples/android/hello_world)
-- [iOS (Swift)](https://github.com/laomou/lmflow/tree/main/lmflow/examples/ios/hello_world)
-- [HarmonyOS (NAPI)](https://github.com/laomou/lmflow/tree/main/lmflow/examples/harmonyos/hello_world)
+- [Android CameraX Real-Time Vision (JNI + Prebuilt SDK)](https://github.com/lmflow-ai/lmflow/tree/main/lmflow/examples/android/camerax_vision)
+- [Android Minimal Hello World (JNI)](https://github.com/lmflow-ai/lmflow/tree/main/lmflow/examples/android/hello_world)
+- [iOS (Swift)](https://github.com/lmflow-ai/lmflow/tree/main/lmflow/examples/ios/hello_world)
+- [HarmonyOS (NAPI)](https://github.com/lmflow-ai/lmflow/tree/main/lmflow/examples/harmonyos/hello_world)
 
 Call `lmflow::InstallPlatformLogSink()` early so engine diagnostics land in the platform log.
 
@@ -1658,5 +1658,5 @@ Call `lmflow::InstallPlatformLogSink()` early so engine diagnostics land in the 
 - [Python API reference](../python/) — for the `lmflow` Python package
 - [Design document](../design/) — scheduling model, timestamp and termination semantics, lock
   ordering rules, and the decision log (Chinese)
-- [Runnable C++ examples](https://github.com/laomou/lmflow/tree/main/lmflow/examples/cpp) —
+- [Runnable C++ examples](https://github.com/lmflow-ai/lmflow/tree/main/lmflow/examples/cpp) —
   `hello_world` (external host against `flow.h`) and `custom_type` (a custom C++ payload)

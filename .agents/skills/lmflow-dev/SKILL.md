@@ -100,7 +100,7 @@ with existing kernels via the CLI, use the `lmflow` skill instead.
   v6 shared libraries on Linux/macOS/Windows, or running C++ `KernelRunner` and
   CLI plugin verification checks.
 - **Out-of-tree starter & flagship examples:**
-  [`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template)
+  [`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)
   (5-minute CMake `lmflow_add_plugin()` starter against prebuilt `v0.5.1+` SDK) and
-  [`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx) (flagship ONNX Runtime
+  [`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) (flagship ONNX Runtime
   vision plugin + same-YAML Python/CLI deployment).

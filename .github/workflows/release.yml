@@ -5,7 +5,7 @@
 #      装不到匹配平台的 wheel 时 pip 直接失败,而不是在用户机上编译源码。
 #
 # 一次性准备(仓库管理员做一次):pylmflow 尚未在 PyPI 创建,需在账户的 Publishing 页面
-# 配置 pending Trusted Publisher:项目名 pylmflow,仓库 laomou/lmflow,workflow release.yml。
+# 配置 pending Trusted Publisher:项目名 pylmflow,仓库 lmflow-ai/lmflow,workflow release.yml。
 # 首次发布会自动创建项目并转为普通 Trusted Publisher;无需在仓库里存 API token。
 # 见 https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/ 。
 # 之后:`git tag v0.1.0 && git push --tags`。

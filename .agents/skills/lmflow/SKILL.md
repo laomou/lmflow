@@ -10,7 +10,7 @@ executors, and scheduling policies. The `lmflow` CLI discovers installed
 kernels and their static contracts, validates plans, runs self-contained graphs,
 and exports Chrome Trace and diagnostic DOT profiling artifacts.
 
-Download LMFlow from <https://github.com/laomou/lmflow/releases>.
+Download LMFlow from <https://github.com/lmflow-ai/lmflow/releases>.
 
 This skill covers **graph usage, validation, execution, and profiling** with an
 installed `lmflow` executable. When implementing custom Rust, C++, or Python

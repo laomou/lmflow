@@ -38,7 +38,7 @@ Rust `trait Kernel`、C++ `lmflow::Kernel`、Python `@lmflow.kernel` 以及动�
 重型推理框架和媒体依赖绝不塞进核心仓库：
 - 发布到 crates.io 的 `lmflow` crate **纯 Rust 构建，零 C++ 工具链依赖**。
 - 在 Linux x86_64（Release、strip 后）下，`liblmflow_core.so` 仅 **3.7 MB**，独立 `lmflow` CLI 可执行文件仅 **2.6 MB**。
-- 基础/图像 C++ 算子与可选 FFmpeg 媒体算子均以运行时插件交付；ONNX Runtime 等重依赖放在独立生态仓库（如 [`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx)），直接消费预编译 Release SDK 与 CMake 的 `find_package(lmflow REQUIRED)` / `lmflow_add_plugin()`。
+- 基础/图像 C++ 算子与可选 FFmpeg 媒体算子均以运行时插件交付；ONNX Runtime 等重依赖放在独立生态仓库（如 [`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx)），直接消费预编译 Release SDK 与 CMake 的 `find_package(lmflow REQUIRED)` / `lmflow_add_plugin()`。
 
 ### C. 拒绝静默降级：建图期契约检查 + 明确报错
 在流式系统中，静默忽略配置是最难排查的故障。LMFlow 在建图阶段就会跨边校验端口类型契约（`I64 → F64` 在启动任何工作线程前直接拒绝），任何未实现字段都会显式返回 `LMFLOW_ERR_UNSUPPORTED`，算子输出包也会在运行时接受契约校验。
@@ -82,7 +82,7 @@ cmake --build build-bench --target lmflow_native_throughput --parallel
 
 ## 4. 同构 YAML 部署：从 Python 原型到零 Python ONNX 视觉管线
 
-为了验证完整的端到端体验，我们构建了独立插件仓库 [`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx)（包含 `OnnxDetect`、`OnnxDrawBoxes`、`OnnxJsonSink`），运行一条带 **`type: route` 置信度条件路由**的实时视觉推理流水线：
+为了验证完整的端到端体验，我们构建了独立插件仓库 [`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx)（包含 `OnnxDetect`、`OnnxDrawBoxes`、`OnnxJsonSink`），运行一条带 **`type: route` 置信度条件路由**的实时视觉推理流水线：
 
 ```text
 ImageSequenceRead ──► OnnxDetect ──► route（confidence >= threshold）
@@ -106,7 +106,7 @@ LMFLOW_KERNEL_PATH=./build \
     frames_dir=./frames model=./model.onnx threads=2 max_in_flight=2 queue_size=16
 ```
 
-### 可复现 4 组对比实测（`laomou/lmflow-onnx` GitHub Actions CI）
+### 可复现 4 组对比实测（`lmflow-ai/lmflow-onnx` GitHub Actions CI）
 
 同一份 `tiny_vision_detector.onnx` 负载（30 帧 @ 160×160，含 2 帧由 `on_error: skip` 自动容错跳过的损坏输入）：
 
@@ -147,7 +147,7 @@ LMFlow 刻意保持克制：
 
 想把自己的推理后端、传感器驱动或音视频滤镜接入 LMFlow？无需克隆主仓库，直接从模板仓库 5 分钟起步：
 
-- **5 分钟插件模板**：[`laomou/lmflow-plugin-template`](https://github.com/laomou/lmflow-plugin-template)
-- **旗舰 ONNX 实时视觉流水线与基准**：[`laomou/lmflow-onnx`](https://github.com/laomou/lmflow-onnx)
-- **在线文档站**：<https://laomou.github.io/lmflow/>
-- **路线图与社区任务池**：[`ROADMAP.md`](../ROADMAP.md) · [Good First Issues](https://github.com/laomou/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+- **5 分钟插件模板**：[`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)
+- **旗舰 ONNX 实时视觉流水线与基准**：[`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx)
+- **在线文档站**：<https://lmflow-ai.github.io/lmflow/>
+- **路线图与社区任务池**：[`ROADMAP.md`](../ROADMAP.md) · [Good First Issues](https://github.com/lmflow-ai/lmflow/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)

@@ -35,7 +35,7 @@ from pygments.formatters import HtmlFormatter
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]  # docs/web -> docs -> repo root
 
-REPO_URL = "https://github.com/laomou/lmflow"
+REPO_URL = "https://github.com/lmflow-ai/lmflow"
 SITE_VERSION = "v0.7.0"
 
 # markdown2 扩展: 围栏代码块(带 pygments 高亮)、表格、标题锚点、目录。

@@ -36,7 +36,7 @@ Both kernels validate their options and input payloads strictly and expose exact
 
 ## Build and test
 
-Install an SDK from this repository (`cmake --install <build-dir> --prefix <sdk-dir>`) or unpack a release archive from [LMFlow Releases](https://github.com/laomou/lmflow/releases):
+Install an SDK from this repository (`cmake --install <build-dir> --prefix <sdk-dir>`) or unpack a release archive from [LMFlow Releases](https://github.com/lmflow-ai/lmflow/releases):
 
 ```bash
 cmake -S plugins/lmflow-image -B build-image \

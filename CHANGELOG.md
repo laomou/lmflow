@@ -865,7 +865,7 @@ cross-compilation to Android / iOS / HarmonyOS.
 Note: the `v0.1.0` git tag and its GitHub Release were removed after publication; the
 crates.io and PyPI artifacts remain available.
 
-[Unreleased]: https://github.com/laomou/lmflow/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/lmflow-ai/lmflow/compare/v0.7.0...HEAD
 [0.7.0]: https://github.com/laomou/lmflow/releases/tag/v0.7.0
 [0.5.1]: https://github.com/laomou/lmflow/releases/tag/v0.5.1
 [0.5.0]: https://github.com/laomou/lmflow/releases/tag/v0.5.0

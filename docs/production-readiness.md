@@ -207,4 +207,4 @@ fn graph_condition(graph: &Graph) -> &'static str {
 
 `lmflow check-config graph.yaml --json` is a static preflight, not a live readiness probe. `lmflow run graph.yaml --json` reports the outcome of one self-contained execution after it finishes; it does not expose a continuously queryable service state. Do not use a second `lmflow run` invocation as a health check for an already-running graph.
 
-Prometheus / OpenTelemetry export remains owned by [issue #553](https://github.com/laomou/lmflow/issues/553). This contract defines lifecycle/readiness semantics only and adds no metrics pipeline, HTTP server, daemon, or Core API.
+Prometheus / OpenTelemetry export remains owned by [issue #553](https://github.com/lmflow-ai/lmflow/issues/553). This contract defines lifecycle/readiness semantics only and adds no metrics pipeline, HTTP server, daemon, or Core API.
