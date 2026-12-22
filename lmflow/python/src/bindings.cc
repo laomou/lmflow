@@ -1524,6 +1524,71 @@ class Graph {
     auto call = acquire_call();
     return static_cast<int>(lmflow_graph_state(call.get()));
   }
+  std::size_t node_count() const {
+    auto call = acquire_call();
+    return lmflow_graph_num_nodes(call.get());
+  }
+  std::size_t node_input_port_count(std::size_t node_idx) const {
+    auto call = acquire_call();
+    if (node_idx >= lmflow_graph_num_nodes(call.get())) {
+      throw py::index_error("node index out of range");
+    }
+    return lmflow_graph_node_num_input_ports(call.get(), node_idx);
+  }
+  py::dict node_stats(std::size_t node_idx) const {
+    auto call = acquire_call();
+    if (node_idx >= lmflow_graph_num_nodes(call.get())) {
+      throw py::index_error("node index out of range");
+    }
+    LMFlowNodeStats stats{};
+    stats.struct_size = sizeof(stats);
+    if (!lmflow_graph_node_stats(call.get(), node_idx, &stats)) {
+      throw std::runtime_error(std::string("node_stats failed: ") + lmflow_last_error());
+    }
+    py::dict result;
+    result["node_name"] = stats.node_name ? stats.node_name : "";
+    result["kernel_name"] = stats.kernel_name ? stats.kernel_name : "";
+    result["running"] = stats.running;
+    result["running_for_us"] = stats.running_for_us;
+    result["processed"] = stats.processed;
+    result["errors"] = stats.errors;
+    result["total_process_us"] = stats.total_process_us;
+    result["max_process_us"] = stats.max_process_us;
+    result["packets_in"] = stats.packets_in;
+    result["packets_out"] = stats.packets_out;
+    result["peak_queue_depth"] = stats.peak_queue_depth;
+    result["queued"] = stats.queued;
+    return result;
+  }
+  py::dict input_queue_stats(std::size_t node_idx, std::size_t port_idx) const {
+    auto call = acquire_call();
+    if (node_idx >= lmflow_graph_num_nodes(call.get())) {
+      throw py::index_error("node index out of range");
+    }
+    if (port_idx >= lmflow_graph_node_num_input_ports(call.get(), node_idx)) {
+      throw py::index_error("input port index out of range");
+    }
+    LMFlowInputQueueStats stats{};
+    stats.struct_size = sizeof(stats);
+    if (!lmflow_graph_input_queue_stats(call.get(), node_idx, port_idx, &stats)) {
+      throw std::runtime_error(std::string("input_queue_stats failed: ") + lmflow_last_error());
+    }
+    py::dict result;
+    result["node_name"] = stats.node_name ? stats.node_name : "";
+    result["port_name"] = stats.port_name ? stats.port_name : "";
+    result["producer_name"] = stats.producer_name ? stats.producer_name : "";
+    result["packet_capacity"] = stats.packet_capacity;
+    result["queued_packets"] = stats.queued_packets;
+    result["queued_bytes"] = stats.queued_bytes;
+    result["reserved_packets"] = stats.reserved_packets;
+    result["peak_queued_packets"] = stats.peak_queued_packets;
+    result["peak_queued_bytes"] = stats.peak_queued_bytes;
+    result["blocked"] = stats.blocked;
+    result["blocked_for_us"] = stats.blocked_for_us;
+    result["block_events"] = stats.block_events;
+    result["total_blocked_us"] = stats.total_blocked_us;
+    return result;
+  }
   std::string to_dot_view(int view) const {
     auto call = acquire_call();
     const char* s = lmflow_graph_to_dot_view(call.get(), static_cast<LMFlowDotView>(view));
@@ -2097,6 +2162,10 @@ static void pybind11_init__lmflow(py::module_ &m) {
            "input queue to drain.")
       .def("new_buffer", &Graph::new_buffer, py::arg("shape"), py::arg("dtype"))
       .def_property_readonly("state", &Graph::state)
+      .def("node_count", &Graph::node_count)
+      .def("node_input_port_count", &Graph::node_input_port_count, py::arg("node"))
+      .def("node_stats", &Graph::node_stats, py::arg("node"))
+      .def("input_queue_stats", &Graph::input_queue_stats, py::arg("node"), py::arg("port"))
       .def("to_dot_view", &Graph::to_dot_view, py::arg("view"))
       .def("to_chrome_trace", &Graph::to_chrome_trace)
       .def("last_error", &Graph::last_error)

@@ -10,6 +10,10 @@ to each GitHub Release.
 
 ## [Unreleased]
 
+### Added
+
+- **Prometheus exporter for live graph statistics.** Python hosts can expose graph run state and per-node/per-input-queue packet, error, queue-depth, latency, and backpressure metrics at `/metrics` using read-only snapshots, with no scheduler hot-path changes (#553).
+
 ## [0.5.1] — 2026-12-21
 
 Additive-only release on top of Core ABI v6 / Plugin ABI v3: closes the CLI/agent introspection and profiling loop and exports first-class out-of-tree C++ plugin SDK targets and Python plugin loading.

@@ -95,6 +95,7 @@ multiple in-flight data units. The default ``sync`` policy aligns all inputs; us
 from __future__ import annotations
 
 import math
+import operator
 import os
 import sys
 import asyncio
@@ -138,6 +139,8 @@ __all__ = [
     "LogLevel",
     "TerminationKind",
     "GraphState",
+    "NodeStats",
+    "InputQueueStats",
     "DotView",
     "Timeout",
     "KernelError",
@@ -214,6 +217,61 @@ class GraphState:
     RUNNING = 2
     DRAINING = 3
     TERMINATED = 4
+
+
+@dataclass(frozen=True)
+class NodeStats:
+    """Read-only counters and current state for one graph node.
+
+    Durations are integer microseconds. The snapshot is collected from engine
+    atomics, so counters can advance between individual field reads.
+    """
+
+    node_name: str
+    kernel_name: str
+    running: bool
+    running_for_us: int
+    processed: int
+    errors: int
+    total_process_us: int
+    max_process_us: int
+    packets_in: int
+    packets_out: int
+    peak_queue_depth: int
+    queued: int
+
+
+@dataclass(frozen=True)
+class InputQueueStats:
+    """Read-only depth, capacity, and backpressure stats for one input port.
+
+    ``producer_name`` identifies the upstream node when the graph can determine
+    it. Durations are integer microseconds.
+    """
+
+    node_name: str
+    port_name: str
+    producer_name: str
+    packet_capacity: int
+    queued_packets: int
+    queued_bytes: int
+    reserved_packets: int
+    peak_queued_packets: int
+    peak_queued_bytes: int
+    blocked: bool
+    blocked_for_us: int
+    block_events: int
+    total_blocked_us: int
+
+
+def _stats_index(value: int, name: str) -> int:
+    try:
+        index = operator.index(value)
+    except TypeError:
+        raise TypeError(f"{name} must be an integer") from None
+    if index < 0:
+        raise IndexError(f"{name} must be non-negative")
+    return index
 
 
 class DotView:
@@ -1203,6 +1261,39 @@ class Graph:
     def state(self) -> int:
         """Current graph state (values in :class:`GraphState`)."""
         return self._g.state
+
+    def node_count(self) -> int:
+        """Number of nodes in the graph (zero before YAML initialization)."""
+        return self._g.node_count()
+
+    def node_input_port_count(self, node: int) -> int:
+        """Number of input ports on ``node``.
+
+        Raises :class:`IndexError` when the node index is out of range and
+        :class:`TypeError` when it is not an integer.
+        """
+        return self._g.node_input_port_count(_stats_index(node, "node index"))
+
+    def node_stats(self, node: int) -> NodeStats:
+        """Return a read-only :class:`NodeStats` snapshot for ``node``.
+
+        This reads the engine's existing atomic counters and does not add work to
+        the scheduler hot path. Raises :class:`IndexError` for an out-of-range
+        node and :class:`TypeError` for a non-integer index.
+        """
+        return NodeStats(**self._g.node_stats(_stats_index(node, "node index")))
+
+    def input_queue_stats(self, node: int, port: int) -> InputQueueStats:
+        """Return read-only :class:`InputQueueStats` for one input port.
+
+        Raises :class:`IndexError` when either index is out of range and
+        :class:`TypeError` when an index is not an integer.
+        """
+        node_index = _stats_index(node, "node index")
+        port_index = _stats_index(port, "input port index")
+        return InputQueueStats(
+            **self._g.input_queue_stats(node_index, port_index)
+        )
 
     def to_dot(self, view: str = DotView.TOPOLOGY) -> str:
         """Graphviz DOT of the topology (pipe to ``dot -Tsvg``).

@@ -164,6 +164,37 @@ class GraphState:
     DRAINING: int
     TERMINATED: int
 
+@dataclass(frozen=True)
+class NodeStats:
+    node_name: str
+    kernel_name: str
+    running: bool
+    running_for_us: int
+    processed: int
+    errors: int
+    total_process_us: int
+    max_process_us: int
+    packets_in: int
+    packets_out: int
+    peak_queue_depth: int
+    queued: int
+
+@dataclass(frozen=True)
+class InputQueueStats:
+    node_name: str
+    port_name: str
+    producer_name: str
+    packet_capacity: int
+    queued_packets: int
+    queued_bytes: int
+    reserved_packets: int
+    peak_queued_packets: int
+    peak_queued_bytes: int
+    blocked: bool
+    blocked_for_us: int
+    block_events: int
+    total_blocked_us: int
+
 class DotView:
     TOPOLOGY: str
     COMPACT: str
@@ -230,6 +261,10 @@ class Graph:
     def cancel(self) -> None: ...
     @property
     def state(self) -> int: ...
+    def node_count(self) -> int: ...
+    def node_input_port_count(self, node: int) -> int: ...
+    def node_stats(self, node: int) -> NodeStats: ...
+    def input_queue_stats(self, node: int, port: int) -> InputQueueStats: ...
     def last_error(self) -> str: ...
     def dropped_count(self, port: str) -> int: ...
     def counter_value(self, name: str) -> int: ...
