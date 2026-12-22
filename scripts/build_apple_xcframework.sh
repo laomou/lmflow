@@ -63,12 +63,16 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+CMAKE_VERSION="$(sed -nE 's/^project\(lmflow VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' "${ROOT_DIR}/CMakeLists.txt" | head -n1)"
+CMAKE_VERSION="${CMAKE_VERSION:-0.8.0}"
 if [[ -z "$VERSION" ]]; then
-  VERSION="$(sed -nE 's/^project\(lmflow VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' "${ROOT_DIR}/CMakeLists.txt" | head -n1)"
-  VERSION="${VERSION:-0.8.0}"
+  VERSION="$CMAKE_VERSION"
 fi
 BUNDLE_VERSION="${VERSION#v}"
 BUNDLE_VERSION="${BUNDLE_VERSION%%-*}"
+if [[ ! "$BUNDLE_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+  BUNDLE_VERSION="$CMAKE_VERSION"
+fi
 ASSET_VERSION="${VERSION}"
 
 mkdir -p "$OUT_DIR" "$BUILD_DIR"
@@ -78,20 +82,23 @@ BUILD_DIR="$(cd "$BUILD_DIR" && pwd)"
 echo "==> Building LMFlow Apple XCFramework (${ASSET_VERSION}, bundle ${BUNDLE_VERSION})"
 echo "    slices: ${SLICES}"
 
+RESOLVED_SDK_DIR=""
+
 build_static_slice() {
   local slice="$1"
   local existing_dir="$2"
   local sdk_out="${BUILD_DIR}/sdk-${slice}"
 
   if [[ -n "$existing_dir" ]]; then
-    echo "==> Reusing prebuilt ${slice} SDK: ${existing_dir}" >&2
-    echo "$existing_dir"
+    echo "==> Reusing prebuilt ${slice} SDK: ${existing_dir}"
+    RESOLVED_SDK_DIR="$existing_dir"
     return 0
   fi
 
   local bdir="${BUILD_DIR}/cmake-${slice}"
   rm -rf "$bdir" "$sdk_out"
 
+  local rust_target=""
   local cmake_args=(
     -S "${ROOT_DIR}"
     -B "$bdir"
@@ -105,31 +112,34 @@ build_static_slice() {
 
   case "$slice" in
     ios-arm64)
+      rust_target="aarch64-apple-ios"
       export IPHONEOS_DEPLOYMENT_TARGET=15.0
       cmake_args+=(
         -DCMAKE_SYSTEM_NAME=iOS
         -DCMAKE_OSX_SYSROOT=iphoneos
         -DCMAKE_OSX_ARCHITECTURES=arm64
         -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
-        -DLMFLOW_RUST_TARGET=aarch64-apple-ios
+        -DLMFLOW_RUST_TARGET="$rust_target"
       )
       ;;
     ios-arm64-simulator)
+      rust_target="aarch64-apple-ios-sim"
       export IPHONEOS_DEPLOYMENT_TARGET=15.0
       cmake_args+=(
         -DCMAKE_SYSTEM_NAME=iOS
         -DCMAKE_OSX_SYSROOT=iphonesimulator
         -DCMAKE_OSX_ARCHITECTURES=arm64
         -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
-        -DLMFLOW_RUST_TARGET=aarch64-apple-ios-sim
+        -DLMFLOW_RUST_TARGET="$rust_target"
       )
       ;;
     macos-arm64)
+      rust_target="aarch64-apple-darwin"
       export MACOSX_DEPLOYMENT_TARGET=13.0
       cmake_args+=(
         -DCMAKE_OSX_ARCHITECTURES=arm64
         -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
-        -DLMFLOW_RUST_TARGET=aarch64-apple-darwin
+        -DLMFLOW_RUST_TARGET="$rust_target"
       )
       ;;
     *)
@@ -138,11 +148,18 @@ build_static_slice() {
       ;;
   esac
 
-  echo "==> Configuring & building static SDK for ${slice}..." >&2
-  cmake "${cmake_args[@]}" >&2
-  cmake --build "$bdir" --config Release --parallel >&2
-  cmake --install "$bdir" --config Release --prefix "$sdk_out" >&2
-  echo "$sdk_out"
+  if command -v rustup >/dev/null 2>&1; then
+    if ! rustup target list --installed | grep -qx "$rust_target"; then
+      echo "ERROR: Rust target '${rust_target}' is not installed. Run: rustup target add ${rust_target}" >&2
+      exit 1
+    fi
+  fi
+
+  echo "==> Configuring & building static SDK for ${slice}..."
+  cmake "${cmake_args[@]}"
+  cmake --build "$bdir" --config Release --parallel
+  cmake --install "$bdir" --config Release --prefix "$sdk_out"
+  RESOLVED_SDK_DIR="$sdk_out"
 }
 
 write_info_plist() {
@@ -293,7 +310,6 @@ assemble_framework_slice() {
     -Wl,-force_load,"$core_a" \
     -Wl,-force_load,"$kernels_a" \
     -Wl,-exported_symbols_list,"$exports_file" \
-    -lc++ \
     -o "$bin_path"
 
   xcrun strip -x "$bin_path"
@@ -332,8 +348,8 @@ for slice in "${SLICE_LIST[@]}"; do
     ios-arm64-simulator) existing="$IOS_SIM_SDK_DIR" ;;
     macos-arm64) existing="$MACOS_SDK_DIR" ;;
   esac
-  sdk_dir="$(build_static_slice "$slice" "$existing")"
-  assemble_framework_slice "$slice" "$sdk_dir"
+  build_static_slice "$slice" "$existing"
+  assemble_framework_slice "$slice" "$RESOLVED_SDK_DIR"
   XCFW_ARGS+=(-framework "${BUILD_DIR}/frameworks/${slice}/CLmFlow.framework")
 done
 

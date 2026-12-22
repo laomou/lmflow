@@ -209,9 +209,10 @@ jobs:
             --sdk-dir "$SDK_DIR" \
             --out-dir dist/android
           NDK_VER="$(basename "$ANDROID_NDK_LATEST_HOME")"
+          REPO_ROOT="$PWD"
           (cd lmflow/android/smoke-app && ../gradlew :app:assembleDebug \
             -PlmflowVersion="${VER#v}" \
-            -PlmflowMavenRepo="$PWD/../../../dist/android/maven-repo" \
+            -PlmflowMavenRepo="$REPO_ROOT/dist/android/maven-repo" \
             -PlmflowNdkVersion="$NDK_VER" \
             -PsmokeStl=c++_shared \
             --no-daemon)

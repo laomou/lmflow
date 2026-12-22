@@ -697,7 +697,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        with: { targets: aarch64-apple-ios, aarch64-apple-ios-sim }
+        with: { targets: "aarch64-apple-ios,aarch64-apple-ios-sim" }
       - uses: ./.github/actions/rust-cache
       # 原生 macOS:既验证 macOS 分支(QoS 优先级)能编,又让引擎真的在 macOS 上跑一遍
       - name: macOS 原生 core 测试
