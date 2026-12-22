@@ -1,10 +1,15 @@
 """End-to-end tests for the optional FFmpeg audio/video kernel plugins.
 
-Linux/macOS wheels load compatible FFmpeg 7.x libraries from the host at import
-time. Missing/incompatible FFmpeg only skips these media tests; base kernels
-remain usable and other platforms/builds skip the same way.
+Desktop wheels (Linux/macOS/Windows) load compatible FFmpeg 7.x shared
+libraries from the host at import time without bundling FFmpeg binaries.
+Missing or incompatible FFmpeg only skips the media codec tests; base kernels
+remain usable everywhere.
 """
 
+import glob
+import os
+import subprocess
+import sys
 import unittest
 
 try:
@@ -113,6 +118,77 @@ class TestFfmpegKernels(unittest.TestCase):
                     self.assertEqual(result.shape, frame.shape)
                     self.assertLess(float(np.mean(np.abs(
                         result.astype(np.int16) - frame.astype(np.int16)))), 8.0)
+
+
+class TestFfmpegRuntimeContract(unittest.TestCase):
+    def test_disable_env_keeps_base_package_usable(self):
+        env = os.environ.copy()
+        env["LMFLOW_DISABLE_FFMPEG_KERNELS"] = "1"
+        script = (
+            "import lmflow\n"
+            "assert not lmflow.has_ffmpeg_kernels(), lmflow.has_ffmpeg_kernels()\n"
+            "err = lmflow.ffmpeg_kernel_load_error()\n"
+            "assert 'LMFLOW_DISABLE_FFMPEG_KERNELS' in err, err\n"
+            "with lmflow.KernelRunner('ScaleKernel', 1, 1, options={'factor': 2}) as r:\n"
+            "    r.initialize()\n"
+            "    r.begin_run()\n"
+            "    r.add_input(0, 3)\n"
+            "    r.process(0)\n"
+            "    out = r.try_next(0)\n"
+            "    assert out is not None and out.as_int() == 6, out\n"
+            "    r.end_run(lmflow.TerminationKind.NORMAL)\n"
+            "    r.shutdown()\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout!r} stderr={res.stderr!r}")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows FFmpeg DLL search-path contract")
+    def test_windows_missing_ffmpeg_dlls_degrade_gracefully(self):
+        pkg_dir = os.path.dirname(os.path.abspath(lmflow.__file__))
+        audio_plugin = os.path.join(pkg_dir, "kernels", "lmflow_ffmpeg_audio_plugin.dll")
+        if not os.path.isfile(audio_plugin):
+            self.skipTest("wheel was built without optional Windows FFmpeg plugins")
+
+        env = os.environ.copy()
+        env.pop("LMFLOW_FFMPEG_LIBRARY_DIR", None)
+        env.pop("LMFLOW_DISABLE_FFMPEG_KERNELS", None)
+        path_entries = env.get("PATH", "").split(os.pathsep)
+        filtered = []
+        for entry in path_entries:
+            if not entry:
+                continue
+            if glob.glob(os.path.join(entry, "avutil-*.dll")):
+                continue
+            filtered.append(entry)
+        env["PATH"] = os.pathsep.join(filtered)
+
+        script = (
+            "import lmflow\n"
+            "assert not lmflow.has_ffmpeg_kernels(), 'expected FFmpeg absent'\n"
+            "err = lmflow.ffmpeg_kernel_load_error()\n"
+            "assert 'avutil-' in err, f'unexpected error: {err}'\n"
+            "with lmflow.KernelRunner('ScaleKernel', 1, 1, options={'factor': 3}) as r:\n"
+            "    r.initialize()\n"
+            "    r.begin_run()\n"
+            "    r.add_input(0, 4)\n"
+            "    r.process(0)\n"
+            "    out = r.try_next(0)\n"
+            "    assert out is not None and out.as_int() == 12, out\n"
+            "    r.end_run(lmflow.TerminationKind.NORMAL)\n"
+            "    r.shutdown()\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout!r} stderr={res.stderr!r}")
 
 
 if __name__ == "__main__":

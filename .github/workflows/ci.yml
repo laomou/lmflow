@@ -493,6 +493,117 @@ jobs:
           python -m unittest discover -s lmflow/python/tests -v
           python -m compileall -q lmflow/python
 
+      - name: 缓存 Windows FFmpeg 7.1.1 共享开发包
+        id: cache-win-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ffmpeg-7.1.1-shared
+          key: win64-ffmpeg-7.1.1-gyan-shared-v1
+
+      - name: 下载并解压 Windows FFmpeg 7.1.1 共享开发包
+        if: steps.cache-win-ffmpeg.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = "$env:RUNNER_TEMP\ffmpeg-7.1.1-full_build-shared.zip"
+          $dest = "$env:RUNNER_TEMP\ffmpeg-7.1.1-shared"
+          Invoke-WebRequest -Uri "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-full_build-shared.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Remove-Item -Force $zip
+
+      - name: Windows FFmpeg CLI 插件与媒体图测试 (MSVC)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ffBase = "$env:RUNNER_TEMP\ffmpeg-7.1.1-shared"
+          $ffmpegRoot = if (Test-Path "$ffBase\include\libavformat\avformat.h") {
+            $ffBase
+          } else {
+            (Get-ChildItem $ffBase -Directory | Select-Object -First 1).FullName
+          }
+          if (-not (Test-Path "$ffmpegRoot\include\libavformat\avformat.h")) {
+            throw "FFmpeg headers not found under $ffBase"
+          }
+          cmake -S . -B build-windows-ffmpeg -A x64 `
+            -DLMFLOW_BUILD_SHARED_LIBS=OFF `
+            -DLMFLOW_BUILD_CLI=ON `
+            -DLMFLOW_BUILD_FFMPEG_PLUGINS=ON `
+            "-DLMFLOW_FFMPEG_ROOT=$ffmpegRoot"
+          cmake --build build-windows-ffmpeg --config Release --parallel `
+            --target lmflow_cli lmflow_cpp_plugin lmflow_audio_plugin lmflow_video_plugin ffmpeg_graph_test
+          ctest --test-dir build-windows-ffmpeg -C Release `
+            -R "ffmpeg_(graph_test|plugin_fixture|plugin_video_fixture|plugin_cli)" `
+            --output-on-failure
+
+      - name: Windows Python wheel FFmpeg 运行时插件验证 (缺失降级 + 存在端到端)
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ffBase = "$env:RUNNER_TEMP\ffmpeg-7.1.1-shared"
+          $ffmpegRoot = if (Test-Path "$ffBase\include\libavformat\avformat.h") {
+            $ffBase
+          } else {
+            (Get-ChildItem $ffBase -Directory | Select-Object -First 1).FullName
+          }
+          $ffmpegBin = "$ffmpegRoot\bin"
+          if (-not (Test-Path "$ffmpegBin\avutil-59.dll")) {
+            throw "FFmpeg 7.x avutil-59.dll not found under $ffmpegBin"
+          }
+
+          $env:LMFLOW_FFMPEG_ROOT = $ffmpegRoot
+          python -m pip install --force-reinstall --no-deps `
+            --config-settings=build-dir=build/win-ffmpeg -v .
+          Remove-Item Env:LMFLOW_FFMPEG_ROOT -ErrorAction SilentlyContinue
+
+          $pkgDir = python -c "import os, lmflow; print(os.path.dirname(os.path.abspath(lmflow.__file__)))"
+          foreach ($dll in @("lmflow_ffmpeg_audio_plugin.dll", "lmflow_ffmpeg_video_plugin.dll")) {
+            $dllPath = Join-Path $pkgDir "kernels\$dll"
+            if (-not (Test-Path $dllPath)) {
+              throw "Missing installed Windows FFmpeg plugin: $dllPath"
+            }
+            $deps = & dumpbin /nologo /dependents $dllPath | Out-String
+            if ($deps -match '(?i)(avutil|avcodec|avformat|avdevice|swresample|swscale).*\.dll') {
+              throw "$dll has unexpected link-time FFmpeg dependency:\n$deps"
+            }
+          }
+
+          # Strip any pre-installed FFmpeg DLL directories from PATH so absent/explicit
+          # discovery assertions are deterministic on the hosted Windows runner.
+          $savedPath = $env:PATH
+          $cleanPath = (($savedPath -split ';') | Where-Object {
+            $_ -and -not (Test-Path (Join-Path $_ 'avutil-*.dll'))
+          }) -join ';'
+          try {
+            $env:PATH = $cleanPath
+
+            # Case A: FFmpeg absent — import succeeds cleanly and base suite passes.
+            Remove-Item Env:LMFLOW_FFMPEG_LIBRARY_DIR -ErrorAction SilentlyContinue
+            Remove-Item Env:LMFLOW_DISABLE_FFMPEG_KERNELS -ErrorAction SilentlyContinue
+            python -c "import lmflow; assert not lmflow.has_ffmpeg_kernels(), 'expected absent'; err = lmflow.ffmpeg_kernel_load_error(); assert 'avutil-59.dll' in err, err; print('absent-ok:', err)"
+            python -m unittest discover -s lmflow/python/tests -v
+
+            # Case B: FFmpeg discovered via LMFLOW_FFMPEG_LIBRARY_DIR (not on PATH).
+            $env:LMFLOW_FFMPEG_LIBRARY_DIR = $ffmpegBin
+            python -c "import lmflow; assert lmflow.has_ffmpeg_kernels(), lmflow.ffmpeg_kernel_load_error(); assert lmflow.ffmpeg_kernel_load_error() == ''"
+            python -m unittest discover -s lmflow/python/tests -p test_ffmpeg_kernels.py -v
+            Remove-Item Env:LMFLOW_FFMPEG_LIBRARY_DIR -ErrorAction SilentlyContinue
+
+            # Case C: FFmpeg discovered via PATH.
+            $env:PATH = "$ffmpegBin;$cleanPath"
+            python -c "import lmflow; assert lmflow.has_ffmpeg_kernels(), lmflow.ffmpeg_kernel_load_error(); assert lmflow.ffmpeg_kernel_load_error() == ''"
+            python -m unittest discover -s lmflow/python/tests -p test_ffmpeg_kernels.py -v
+            $env:PATH = $cleanPath
+
+            # Case D: FFmpeg discovered via os.add_dll_directory() (keep handle alive across import).
+            python -c "import os; cookie = os.add_dll_directory(r'$ffmpegBin'); import lmflow; assert lmflow.has_ffmpeg_kernels(), lmflow.ffmpeg_kernel_load_error(); cookie.close()"
+          } finally {
+            $env:PATH = $savedPath
+          }
+
   cross-android:
     name: cross-platform · android (ndk)
     runs-on: ubuntu-latest

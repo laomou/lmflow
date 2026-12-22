@@ -34,6 +34,15 @@ file(MAKE_DIRECTORY "${TEST_DIR}/base/bin" "${TEST_DIR}/explicit/bin"
 configure_file("${CLI}" "${TEST_DIR}/base/bin/${CLI_NAME}" COPYONLY)
 configure_file("${CLI}" "${TEST_DIR}/explicit/bin/${CLI_NAME}" COPYONLY)
 
+if(WIN32 AND FFMPEG_BIN_DIR AND EXISTS "${FFMPEG_BIN_DIR}")
+  file(GLOB _ffmpeg_runtime_dlls "${FFMPEG_BIN_DIR}/*.dll")
+  foreach(_dll IN LISTS _ffmpeg_runtime_dlls)
+    get_filename_component(_dll_name "${_dll}" NAME)
+    configure_file("${_dll}" "${TEST_DIR}/base/bin/${_dll_name}" COPYONLY)
+    configure_file("${_dll}" "${TEST_DIR}/explicit/bin/${_dll_name}" COPYONLY)
+  endforeach()
+endif()
+
 # The base CLI has no statically linked FFmpeg operators.
 set(_saved_kernel_path "$ENV{LMFLOW_KERNEL_PATH}")
 unset(ENV{LMFLOW_KERNEL_PATH})

@@ -103,12 +103,16 @@ loader, ABI, registration, or FFmpeg failure is recorded without failing `import
 plugin's registrations are staged and atomically published independently, so a failed optional
 plugin cannot leave partial kernel or type entries behind.
 
-These plugins are compiled against FFmpeg 7.x headers but have no link-time FFmpeg dependency.
-At registration time they resolve versioned FFmpeg 7.x shared libraries with `dlopen`/`dlsym`,
+These plugins are compiled against FFmpeg 7.x headers but have no link-time FFmpeg dependency
+(named `liblmflow_ffmpeg_{audio,video}_plugin.so` on Linux, `.dylib` on macOS, and
+`lmflow_ffmpeg_{audio,video}_plugin.dll` on Windows).
+At registration time they resolve versioned FFmpeg 7.x shared libraries with `dlopen`/`dlsym`
+on POSIX or `LoadLibraryExW`/`GetProcAddress` on Windows,
 validate all required symbols and ABI major versions, and retain the handles for the process
 lifetime. `lmflow.has_ffmpeg_kernels()` reports whether either plugin loaded;
 `lmflow.ffmpeg_kernel_load_error()` returns diagnostics, including partial-load failures.
-`LMFLOW_FFMPEG_LIBRARY_DIR` adds a nonstandard runtime search directory, while
+`LMFLOW_FFMPEG_LIBRARY_DIR` adds a nonstandard runtime search directory (`:`-separated on POSIX,
+`;`-separated on Windows), while
 `LMFLOW_DISABLE_FFMPEG_KERNELS=1` skips loading entirely. On glibc, the preflight
 resolves an already-loaded SONAME first, then the generic `/etc/ld.so.cache`
 entry, before falling back to the standard library directories. The cache is
@@ -152,7 +156,20 @@ undefined symbol at link time instead of doing Linux-style global-symbol preempt
 portable isolation regression runs in macOS CI: it preloads a conflicting host ABI, verifies
 that FFmpeg neither calls nor replaces those host symbols, and executes WAV/MP3/WAV graphs.
 
-If FFmpeg 7.x development files are not found during configuration, CMake warns and disables this
+Windows PE DLLs bind imports by `(DLL name, symbol name)` rather than a flat global namespace,
+so no ELF preflight is needed. At registration time the Windows runtime loader resolves
+`avutil-59.dll`, `swresample-5.dll`, `swscale-8.dll`, `avcodec-61.dll`, `avformat-61.dll`,
+and `avdevice-61.dll` in topological order using `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`:
+
+1. `LMFLOW_FFMPEG_LIBRARY_DIR` (`;`-separated directories, highest priority).
+2. Directories on `PATH` containing the versioned DLL.
+3. `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (directories added via `os.add_dll_directory()` (keeping the returned handle alive across `import lmflow`), the
+   application directory, and `System32`).
+
+On Windows source builds, point CMake to an FFmpeg 7.x shared dev tree (headers + import `.lib`
+files) via `-DLMFLOW_FFMPEG_ROOT=...` or the `LMFLOW_FFMPEG_ROOT` environment variable. If
+FFmpeg 7.x development files are not found during configuration, CMake warns and disables this
 option, producing a base extension without the media plugins.
 
 ## Loading out-of-tree plugins in Python (`lmflow.load_plugin`)

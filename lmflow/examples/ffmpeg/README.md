@@ -41,11 +41,38 @@ through the installed-layout CLI and plugin pack:
 ctest --test-dir build-plugins -R 'ffmpeg_(graph_test|plugin_fixture|plugin_cli)' --output-on-failure
 ```
 
+### Windows (MSVC)
+
+Download an FFmpeg 7.1.x shared development archive containing `include/`, `lib/`, and `bin/`
+(for example `ffmpeg-7.1.1-full_build-shared.zip` from GyanD/codexffmpeg, or install
+`ffmpeg:x64-windows` via vcpkg), extract it, and pass its root via `LMFLOW_FFMPEG_ROOT`:
+
+```powershell
+$ffmpegRoot = "C:\deps\ffmpeg-7.1.1-full_build-shared"
+
+# 1. Native CLI + FFmpeg plugins (MSVC)
+cmake -S . -B build-plugins -A x64 `
+  -DLMFLOW_BUILD_SHARED_LIBS=OFF `
+  -DLMFLOW_BUILD_CLI=ON `
+  -DLMFLOW_BUILD_FFMPEG_PLUGINS=ON `
+  "-DLMFLOW_FFMPEG_ROOT=$ffmpegRoot"
+cmake --build build-plugins --config Release --parallel
+ctest --test-dir build-plugins -C Release `
+  -R "ffmpeg_(graph_test|plugin_fixture|plugin_video_fixture|plugin_cli)" `
+  --output-on-failure
+
+# 2. Installed CLI runtime: place FFmpeg *.dll next to lmflow.exe (or in bin/kernels/ or PATH)
+cmake --install build-plugins --config Release --prefix C:\opt\lmflow
+Copy-Item "$ffmpegRoot\bin\*.dll" C:\opt\lmflow\bin\
+C:\opt\lmflow\bin\lmflow.exe kernels --json
+```
+
 ## Python wheels and runtime plugins
 
-Linux/macOS wheels include the eleven media operators as optional plugins. Install a compatible
-FFmpeg 7.x runtime with the codecs used by your graphs (including `libx264`, `libx265`, and
-`libmp3lame` for the bundled encoding tests):
+Linux, macOS, and Windows builds support the eleven media operators as optional runtime plugins
+without redistributing FFmpeg binaries. Install a compatible FFmpeg 7.x shared runtime with the
+codecs used by your graphs (including `libx264`, `libx265`, and `libmp3lame` for the bundled
+encoding tests):
 
 ```bash
 # Debian/Ubuntu: choose a package source that provides FFmpeg 7.x.
@@ -54,7 +81,19 @@ sudo apt install ffmpeg
 brew install ffmpeg
 ```
 
-For a nonstandard library location, set `LMFLOW_FFMPEG_LIBRARY_DIR` before importing:
+```powershell
+# Windows (PowerShell): build the Python package against FFmpeg 7.x headers
+$env:LMFLOW_FFMPEG_ROOT = "C:\deps\ffmpeg-7.1.1-full_build-shared"
+python -m pip install -v .
+
+# At runtime, expose the FFmpeg 7.x DLL directory via LMFLOW_FFMPEG_LIBRARY_DIR,
+# PATH, or os.add_dll_directory():
+$env:LMFLOW_FFMPEG_LIBRARY_DIR = "C:\deps\ffmpeg-7.1.1-full_build-shared\bin"
+python -c "import lmflow; print(lmflow.has_ffmpeg_kernels(), lmflow.ffmpeg_kernel_load_error())"
+```
+
+For a nonstandard library location on any platform, set `LMFLOW_FFMPEG_LIBRARY_DIR` before
+importing (`:`-separated on Linux/macOS, `;`-separated on Windows):
 
 ```python
 import lmflow
@@ -67,9 +106,9 @@ else:
 
 Missing or incompatible FFmpeg does not prevent importing the base package.
 `LMFLOW_DISABLE_FFMPEG_KERNELS=1` skips plugin loading. To build the plugins from source,
-configure with `LMFLOW_BUILD_PYTHON=ON LMFLOW_BUILD_FFMPEG_PLUGINS=ON` and
-FFmpeg 7.x development files visible to `pkg-config`. The resulting extension and plugins
-have no link-time FFmpeg dependency.
+configure with `LMFLOW_BUILD_PYTHON=ON LMFLOW_BUILD_FFMPEG_PLUGINS=ON` and FFmpeg 7.x
+development files visible to `pkg-config` (Linux/macOS) or `LMFLOW_FFMPEG_ROOT` (Windows).
+The resulting extension and plugins have no link-time FFmpeg dependency.
 
 ## Release binaries and runtime dependencies
 
