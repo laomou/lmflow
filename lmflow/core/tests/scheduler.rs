@@ -874,7 +874,7 @@ nodes:
     kernel: V2BatchSummary
     input_ports: [in]
     output_ports: [out]
-    input_policy: { type: batch, capacity: 10, max_wait_ms: 90 }
+    input_policy: { type: batch, capacity: 10, max_wait_ms: 500 }
 "#,
     )
     .unwrap();
@@ -885,17 +885,23 @@ nodes:
 
     let t0 = Instant::now();
     inp.send(Packet::from_i64(1).at(Timestamp(1))).unwrap();
-    std::thread::sleep(Duration::from_millis(30));
+    std::thread::sleep(Duration::from_millis(100));
     inp.send(Packet::from_i64(2).at(Timestamp(2))).unwrap();
-    std::thread::sleep(Duration::from_millis(30));
+    std::thread::sleep(Duration::from_millis(100));
     inp.send(Packet::from_i64(3).at(Timestamp(3))).unwrap();
+    let after_third = Instant::now();
 
     let pkt = out.next().unwrap();
     let elapsed = t0.elapsed();
+    let since_third = after_third.elapsed();
     assert_eq!(pkt.as_str(), Some("3:1,2,3"));
     assert!(
-        elapsed >= Duration::from_millis(70),
+        elapsed >= Duration::from_millis(450),
         "flushed too early: {elapsed:?}"
+    );
+    assert!(
+        since_third < Duration::from_millis(450),
+        "deadline appears to have been extended by later arrivals: since_third={since_third:?}, total={elapsed:?}"
     );
 
     g.close_all_inputs();
