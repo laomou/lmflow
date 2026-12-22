@@ -20,7 +20,7 @@ flowchart TB
   K2["C++ 算子\n(flow.hpp · 26 个内置)"]
   K3["Python 算子\n(@lmflow.kernel)"]
   K4["独立仓库插件\n(ONNX · FFmpeg · 自定义)"]
-  H -- "Core ABI v6 (lmflow/flow.h — 0.5.x–0.7.x 冻结)" --> E
+  H -- "Core ABI v6 (lmflow/flow.h — 0.5.x–0.8.x 冻结)" --> E
   E -- "Plugin ABI v3 (lmflow/plugin.h)" --> K1 & K2 & K3 & K4
 ```
 
@@ -49,9 +49,10 @@ flowchart LR
 | **macOS arm64** (`macos-15`) | `python_threaded` | 642.9 | 1.80 / 14.74 | 48.4 | 1.00× |
 | **macOS arm64** (`macos-15`) | `lmflow_tuned`（CLI，零 Python） | **1,181.4** | **0.21 / 0.48** | **21.2** | **1.84× FPS · p95 降 30.7× · 内存省 56%** |
 
-其他官方独立 **Plugin ABI v3** 生态仓库（均直接基于预编译 `v0.7.0+` SDK tarball 构建）：
+其他官方独立 **Plugin ABI v3** 生态仓库（预编译包均可通过 `lmflow plugin install` 一键安装并完成 SHA-256 + ABI 校验）：
+- **[`lmflow-ai/lmflow-llama`](https://github.com/lmflow-ai/lmflow-llama)** — 本地 LLM / VLM 推理插件（基于 `llama.cpp` GGUF + `mtmd` 的 `LlamaGenerate`，支持协作式低 TTFT 逐 token 流式输出、`Graph::reset()` 权重复用、`PromptTemplate`、CPU / Metal / Vulkan 与 Android `arm64-v8a` 静态库，并附带单 YAML 串联 `lmflow-ncnn` + `lmflow-whisper` + `lmflow-llama` 的 **See + Hear + Think** 实时多模态示例）。
 - **[`lmflow-ai/lmflow-whisper`](https://github.com/lmflow-ai/lmflow-whisper)** — 流式语音 AI 插件（内置 Silero VAD / 能量 VAD 的 `AudioVadGate` + 基于 `whisper.cpp` 的 `WhisperTranscribe`，支持 `type: route` 语音分支、`on_error: skip` 容错与 `--trace` RTF/RSS 基准）。
-- **[`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn)** — 端侧与移动端轻量推理插件（封装 Tencent NCNN 的 `NcnnInfer`，支持 `Graph::reset()` 权重常驻复用、同构 YAML Python ↔ 原生 CLI 一致性验证，以及桌面动态插件与 Android `arm64-v8a` 静态库）。
+- **[`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn)** — 端侧与移动端轻量推理插件（封装 Tencent NCNN 的 `NcnnInfer`，支持 `Graph::reset()` 权重常驻复用、同构 YAML Python ↔ 原生 CLI 一致性验证、桌面动态插件、Android `arm64-v8a` 静态库与 30 FPS YOLOv8n CameraX Android APK）。
 - **[`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)** — 5 分钟快速起步的独立 C++17 插件模板仓库。
 
 ---
@@ -92,14 +93,18 @@ flowchart LR
 从 [GitHub Releases](https://github.com/lmflow-ai/lmflow/releases) 下载对应平台的桌面归档（或本地开启 `-DLMFLOW_BUILD_CLI=ON` 构建）：
 
 ```bash
-# 1. 静态探测所有已加载插件的端口契约（无需阅读 C++ 源码）
-LMFLOW_KERNEL_PATH=./build lmflow kernels --json --contracts
+# 1. 一键安装预编译官方插件（强制 SHA-256 与 Plugin ABI v3 校验）
+lmflow plugin search
+lmflow plugin install lmflow-onnx
 
-# 2. 离线校验 YAML、端口契约与任务参数（不启动工作线程）
+# 2. 静态探测所有已加载插件的端口契约（无需阅读 C++ 源码）
+lmflow kernels --json --contracts
+
+# 3. 离线校验 YAML、端口契约与任务参数（不启动工作线程）
 lmflow check-config graph.yaml --json -- input=numbers.txt output=doubled.txt factor=2
 
-# 3. 原生运行并输出 Perfetto 火焰图 (--trace) + 耗时/背压热力拓扑图 (--diag-dot)
-lmflow run graph.yaml --json --trace trace.json --diag-dot diag.dot -- \
+# 4. 原生运行并启动实时 Web 监视器 (--ui) + Perfetto 火焰图 (--trace) + 热力图 (--diag-dot)
+lmflow run graph.yaml --ui 127.0.0.1:8080 --json --trace trace.json --diag-dot diag.dot -- \
   input=numbers.txt output=doubled.txt factor=2
 ```
 
@@ -195,7 +200,7 @@ cd ../.. && cmake -B build && cmake --build build && ctest --test-dir build
 
 ### 4. C++ 算子与独立仓库插件（预编译 SDK + CMake）
 
-直接消费已发布的 `lmflow-v0.7.0-<platform>.tar.gz` 归档：
+直接消费已发布的 `lmflow-v0.8.0-<platform>.tar.gz` 归档：
 
 ```cmake
 find_package(lmflow REQUIRED)
@@ -239,8 +244,9 @@ class PassThroughKernel : public lmflow::Kernel {
 独立的 `lmflow` 可执行文件（位于 `lmflow/cli`）提供离线校验、原生执行、性能剖析与插件自省能力：
 
 ```bash
+lmflow plugin search|install|list|verify|remove ...
 lmflow check-config graph.yaml [--json|--dot] [-- <key=value>...]
-lmflow run graph.yaml [--json] [--trace <file.json>] [--diag-dot <file.dot>] [-- <key=value>...]
+lmflow run graph.yaml [--ui [addr]] [--json] [--trace <file.json>] [--diag-dot <file.dot>] [-- <key=value>...]
 lmflow kernels [--json] [--contracts]
 lmflow --help | --version
 ```
@@ -258,7 +264,7 @@ lmflow --help | --version
 每个 tag 的 [GitHub Release](https://github.com/lmflow-ai/lmflow/releases) 发布各平台预编译归档（`linux-x86_64`、`linux-aarch64`、`macos-arm64`、`ios-arm64`、`android-arm64`，以及桌面版 `linux-x86_64-ffmpeg` 与 `macos-arm64-ffmpeg`）：
 
 ```text
-lmflow-v0.7.0-linux-x86_64/
+lmflow-v0.8.0-linux-x86_64/
 ├── bin/lmflow          可执行 CLI（桌面归档）
 ├── bin/kernels/        liblmflow_cpp_plugin + 可选 FFmpeg 音视频插件
 ├── FFMPEG-ABI.txt      原生 FFmpeg 运行时 ABI 主版本清单（FFmpeg 变体）

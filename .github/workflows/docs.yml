@@ -66,12 +66,13 @@ jobs:
       - name: 校验站点产物齐全
         # 宁可构建失败,也不要把半成品站点静默发布出去。
         run: |
-          for f in index.html style.css highlight.css \
+          for f in index.html style.css highlight.css plugins.json \
                    cpp/index.html deep-dive/index.html design/index.html \
                    rust/index.html rust/lmflow/index.html \
                    python/index.html python/lmflow.html; do
             [ -f "site/$f" ] || { echo "缺少产物:site/$f"; exit 1; }
           done
+          python -c "import json; d = json.load(open('site/plugins.json')); assert d['schema_version'] == 1 and len(d['plugins']) >= 3"
           echo "站点产物齐全"
       - uses: actions/configure-pages@v6
         with: { enablement: true }   # 未手动开 Pages 时尝试自动开(需 pages: write)

@@ -36,7 +36,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]  # docs/web -> docs -> repo root
 
 REPO_URL = "https://github.com/lmflow-ai/lmflow"
-SITE_VERSION = "v0.7.0"
+SITE_VERSION = "v0.8.0"
 
 # markdown2 扩展: 围栏代码块(带 pygments 高亮)、表格、标题锚点、目录。
 # code-friendly 关掉 `_` 的强调语义 —— 这是代码密集文档的必需项(`snake_case`
@@ -275,6 +275,15 @@ def build(out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(HERE / "style.css", out_dir / "style.css")
     (out_dir / "highlight.css").write_text(highlight_css(), encoding="utf-8")
+    plugins_src = HERE / "plugins.json"
+    if not plugins_src.exists():
+        raise SystemExit(f"build.py: missing plugin catalog: {plugins_src}")
+    import json
+    catalog = json.loads(plugins_src.read_text(encoding="utf-8"))
+    if catalog.get("schema_version") != 1 or not isinstance(catalog.get("plugins"), list):
+        raise SystemExit("build.py: docs/web/plugins.json failed schema_version=1 validation")
+    shutil.copyfile(plugins_src, out_dir / "plugins.json")
+    print(f"  {plugins_src.relative_to(ROOT)} -> {(out_dir / 'plugins.json').relative_to(out_dir.parent)}")
 
     for src, rel_out, title, active, lang, want_toc, page_class, description in PAGES:
         if not src.exists():

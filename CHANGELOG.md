@@ -10,6 +10,36 @@ to each GitHub Release.
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-22
+
+Multimodal Runtime & Zero-Friction Ecosystem release built on **Core ABI v6** (`LMFLOW_ABI_VERSION == 6`) and **Plugin ABI v3** (`LMFLOW_KERNEL_PLUGIN_ABI_VERSION == 3`) with **zero ABI breaking changes** relative to `v0.5.0`/`v0.5.1`/`v0.7.0`. All new C/C++/Python streaming hooks are strictly additive; existing plugins compiled against `v0.5.x`–`v0.7.x` headers load unmodified into `v0.8.0` CLI, Python, and SDK hosts.
+
+### Added
+
+- **Core Scheduler v2: Multimodal & Streaming Primitives (#579, #589):**
+  - **Port-level `sticky_inputs`:** Orthogonal to `input_policy` (`sync` / `fixed_size` / `batch` / `sync_set`), giving a node a capacity-1 latest-value register that clones packets zero-copy (`Arc`) without clearing on read, never blocks readiness or graph termination (unless `require_initial: true`), and rejects feedback cycles at build time (use `back_edges` for cycles).
+  - **Deadline-bounded micro-batching (`input_policy: { type: batch, size: N, max_wait_ms: M }`):** Reuses `ThreadPoolExecutor`'s delayed wake queue to flush partial batches anchored to the first queued tuple's arrival deadline; rejects `max_wait_ms > 0` on `DelegatingExecutor` at build time.
+  - **Cooperative 1-to-N streaming continuation:** Strictly additive Core ABI v6 exports (`lmflow_ctx_request_continue`, `lmflow_runner_wants_continue`, `lmflow_runner_continue_process`, `lmflow_ctx_continue_streaming`), C++ `flow.hpp` (`Context::ContinueStreaming()`, `KernelRunner::wants_continue()` / `continue_process()`), and Python `KernelCtx.continue_streaming()` / `KernelRunner` bindings enabling low-TTFT token/chunk streaming with strictly monotonic output timestamps.
+- **Prebuilt Official Plugin Releases & Static Catalog (#580):**
+  - Published self-contained relocatable tarballs (`deps/` bundled via `$ORIGIN/deps` on Linux and `@loader_path/deps` + ad-hoc codesign on macOS, plus `SHA256SUMS.txt`) for `lmflow-ai/lmflow-onnx` (`v0.6.0`), `lmflow-ai/lmflow-ncnn` (`v0.1.0`, incl. `android-arm64` static archive), and `lmflow-ai/lmflow-whisper` (`v0.7.0`).
+  - Published machine-readable `docs/web/plugins.json` served at `https://lmflow-ai.github.io/lmflow/plugins.json` and validated by `docs/web/build.py` and `.github/workflows/docs.yml`.
+- **CLI Plugin Manager (`lmflow plugin`) (#581, #590):**
+  - Added `lmflow plugin search | install | list | verify | remove` supporting official catalog names (`lmflow-onnx`, `lmflow-ncnn`, `lmflow-whisper`), direct `github:owner/repo@tag` installs via `SHA256SUMS.txt`, and local `.tar.gz`/`.zip` archives.
+  - Mandatory fail-closed SHA-256 verification, tar/zip path-traversal & escaping-symlink guards, isolated subprocess ABI probing (Plugin ABI v3 / Core ABI v6), and atomic `$LMFLOW_PLUGIN_HOME/installed.json` persistence.
+  - Deterministic zero-network plugin discovery (`<exe-dir>/kernels/` → `LMFLOW_KERNEL_PATH` → `$LMFLOW_PLUGIN_HOME/installed.json`; never scans CWD and never performs network I/O during `lmflow run`). Minimal synchronous pure-Rust crates added exclusively to `lmflow-cli` (`lmflow-core` remains zero-network).
+- **Read-Only Live Web Inspector (`lmflow run --ui [addr]`) (#582, #591):**
+  - Added pure-Rust `Graph::diagnostics_snapshot()` exposing per-node p50/p95/p99 latencies, CoW stats, input queue depths (`is_back_edge`/`is_sticky`), `type: route` per-rule counters, edge drops, and executor utilization without modifying Core ABI v6.
+  - Added `lmflow run --ui [addr]` (default `127.0.0.1:8080`, zero-async stdlib `TcpListener`, single embedded zero-CDN HTML/SVG/JS live DAG inspector) serving strictly read-only `GET /`, `/api/snapshot`, `/api/trace`, and `/metrics` (Prometheus v0.0.4; write methods return `405 Method Not Allowed`).
+- **`lmflow-ai/lmflow-llama` & Flagship "See + Hear + Think" Demo (#583):**
+  - Published out-of-tree [`lmflow-ai/lmflow-llama`](https://github.com/lmflow-ai/lmflow-llama) wrapping `llama.cpp` (`LlamaGenerate` for GGUF text LLM + `mtmd` VLM via optional `mmproj_path`, cooperative low-TTFT token streaming, `Graph::reset()` weight reuse, `PromptTemplate`, `PromptSource`, `TextStreamSink`, sealed 3-symbol plugin export map, CPU/Metal/Vulkan, and Android `arm64-v8a` static build).
+  - Delivered a reproducible single-YAML "See + Hear + Think" multimodal pipeline joining `lmflow-ncnn` (vision) + `lmflow-whisper` (Silero VAD + Whisper ASR) via `sticky_inputs` and `PromptTemplate` into streaming `LlamaGenerate`.
+- **Android `arm64-v8a` Tier 1 Graduation (#584, #588):**
+  - Promoted Android `arm64-v8a` to Tier 1 in `docs/support-tiers.md` and `ROADMAP.md`, backed by physical-device verification (Vulkan/OpenCL, `lmflow-whisper`, `lmflow-ncnn`, CameraX app, and 30 FPS Vulkan/CPU YOLOv8n APK in `lmflow-ai/lmflow-ncnn`) and CI `assembleDebug` APK verification.
+
+### Changed
+
+- **Documentation, Schema & Agent Skills:** Updated `docs/lmflow-config.schema.json`, `docs/kernel-plugins.md` (ABI commitment extended through `0.5.x`–`0.8.x`), `README.md`, `README.zh-CN.md`, the GitHub Pages portal (`docs/web/`), and `.agents/skills/{lmflow,lmflow-dev}/` for `sticky_inputs`, `Batch max_wait_ms`, `continue_streaming`, `lmflow plugin`, and `lmflow run --ui`.
+
 ## [0.7.0] — 2026-12-22
 
 Feature and production-readiness release built directly on **Core ABI v6** (`LMFLOW_ABI_VERSION == 6`) and **Plugin ABI v3** (`LMFLOW_KERNEL_PLUGIN_ABI_VERSION == 3`) with **zero ABI breaking changes** relative to `v0.5.0`/`v0.5.1`. Both ABIs remain frozen (additive-only) across the `0.7.x` line; plugins compiled against `v0.5.x` headers load unmodified into `v0.7.x` CLI, Python, and SDK hosts. Note: `0.6.0` was intentionally skipped so the next release reflects the combined plugin ecosystem, operational hardening, and cross-platform milestones.
@@ -865,8 +895,9 @@ cross-compilation to Android / iOS / HarmonyOS.
 Note: the `v0.1.0` git tag and its GitHub Release were removed after publication; the
 crates.io and PyPI artifacts remain available.
 
-[Unreleased]: https://github.com/lmflow-ai/lmflow/compare/v0.7.0...HEAD
-[0.7.0]: https://github.com/laomou/lmflow/releases/tag/v0.7.0
+[Unreleased]: https://github.com/lmflow-ai/lmflow/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/lmflow-ai/lmflow/releases/tag/v0.8.0
+[0.7.0]: https://github.com/lmflow-ai/lmflow/releases/tag/v0.7.0
 [0.5.1]: https://github.com/laomou/lmflow/releases/tag/v0.5.1
 [0.5.0]: https://github.com/laomou/lmflow/releases/tag/v0.5.0
 [0.4.2]: https://github.com/laomou/lmflow/releases/tag/v0.4.2

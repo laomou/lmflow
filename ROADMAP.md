@@ -39,11 +39,11 @@ To maintain high reliability with a lean core team and give contributors clear o
 
 ---
 
-## Active Milestones (`v0.8.0` & `v0.8.x`)
+## Active Milestones (`v0.8.x`)
 
 Live progress is tracked in [GitHub Milestones](https://github.com/lmflow-ai/lmflow/milestones).
 
-### Milestone 5: [v0.8.0 — Multimodal Runtime & Zero-Friction Ecosystem](https://github.com/lmflow-ai/lmflow/milestone/5)
+### Milestone 5: [v0.8.0 — Multimodal Runtime & Zero-Friction Ecosystem](https://github.com/lmflow-ai/lmflow/milestone/5) *(Completed)*
 
 Upgrade LMFlow from single-model real-time pipelines into a **zero-friction edge multimodal AI runtime** ("See + Hear + Think" in one YAML) with zero ABI v6/v3 breakage. Executed in four sequential steps:
 
