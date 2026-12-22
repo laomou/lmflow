@@ -15,6 +15,7 @@ use super::{ExecutorTarget, TaskId};
 enum Task {
     Run(TaskId),
     WakeSource(TaskId, u64),
+    WakeBatch(TaskId, u64),
     AdvanceClose(TaskId),
 }
 
@@ -332,6 +333,25 @@ impl ThreadPool {
         delay: Duration,
         accept: impl FnOnce() -> bool,
     ) -> bool {
+        self.submit_delayed_wake_if(Task::WakeSource(node, generation), delay, accept)
+    }
+
+    pub(crate) fn submit_batch_wake_if(
+        &self,
+        node: TaskId,
+        generation: u64,
+        delay: Duration,
+        accept: impl FnOnce() -> bool,
+    ) -> bool {
+        self.submit_delayed_wake_if(Task::WakeBatch(node, generation), delay, accept)
+    }
+
+    fn submit_delayed_wake_if(
+        &self,
+        task: Task,
+        delay: Duration,
+        accept: impl FnOnce() -> bool,
+    ) -> bool {
         let mut queue = self
             .shared
             .queue
@@ -340,7 +360,6 @@ impl ThreadPool {
         if self.shared.stop.load(Ordering::SeqCst) || !accept() {
             return false;
         }
-        let task = Task::WakeSource(node, generation);
         if delay.is_zero() {
             queue.ready.push_back(QueuedTask {
                 enqueued_at: self.shared.stats.full().then(Instant::now),
@@ -374,6 +393,37 @@ impl ThreadPool {
         drop(queue);
         self.shared.cv.notify_one();
         true
+    }
+
+    /// Remove any still-delayed batch wake for `node` at or before `max_generation`.
+    pub(crate) fn cancel_batch_wake(&self, node: TaskId, max_generation: u64) {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let before = queue.delayed.len();
+        queue.delayed.retain(|delayed| {
+            !matches!(
+                delayed.task,
+                Task::WakeBatch(id, generation) if id == node && generation <= max_generation
+            )
+        });
+        let removed = before - queue.delayed.len();
+        if removed > 0 {
+            self.shared.stats.dropped(removed);
+            if let Some(oldest) = queue
+                .ready
+                .iter()
+                .filter_map(|task| task.enqueued_at)
+                .chain(queue.delayed.iter().filter_map(|task| task.enqueued_at))
+                .min()
+            {
+                self.shared.stats.reset_queued_since(oldest);
+            }
+            drop(queue);
+            self.shared.cv.notify_all();
+        }
     }
 
     pub(crate) fn pending(&self) -> usize {
@@ -418,7 +468,7 @@ impl ThreadPool {
             .iter()
             .filter_map(|task| match task.task {
                 Task::Run(node) => Some(node),
-                Task::WakeSource(_, _) | Task::AdvanceClose(_) => None,
+                Task::WakeSource(_, _) | Task::WakeBatch(_, _) | Task::AdvanceClose(_) => None,
             })
             .collect()
     }
@@ -452,6 +502,7 @@ fn worker<T: ExecutorTarget>(shared: Arc<Shared>, target: Weak<T>) {
         match task.task {
             Task::Run(node) => target.run_task(node),
             Task::WakeSource(node, generation) => target.wake_source(node, generation),
+            Task::WakeBatch(node, generation) => target.wake_batch(node, generation),
             Task::AdvanceClose(node) => target.advance_close(node),
         }
         shared
@@ -482,6 +533,8 @@ mod tests {
         fn wake_source(&self, task_id: TaskId, generation: u64) {
             self.woke.lock().unwrap().push((task_id, generation));
         }
+
+        fn wake_batch(&self, _task_id: TaskId, _generation: u64) {}
 
         fn advance_close(&self, task_id: TaskId) {
             self.closed.lock().unwrap().push(task_id);
@@ -586,6 +639,7 @@ mod tests {
                 self.closed.lock().unwrap().push(id);
             }
             fn wake_source(&self, _id: TaskId, _generation: u64) {}
+            fn wake_batch(&self, _id: TaskId, _generation: u64) {}
             fn task_completed(&self) {
                 self.completed.fetch_add(1, Ordering::SeqCst);
             }

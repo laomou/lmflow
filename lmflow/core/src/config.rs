@@ -110,8 +110,11 @@ pub struct InputPolicyConfig {
     pub r#type: String,
     #[serde(default)]
     pub capacity: usize,
-    /// `sync_set` 用:正向输入口分组(端口名),须完整划分全部正向输入口;
-    /// 反馈口(`back_edges`)不参与对齐,不得出现在分组中。
+    /// `batch` 用:收到首个对齐元组后最多等待的毫秒数。0(默认)表示仅按满批或关闭冲刷。
+    #[serde(default)]
+    pub max_wait_ms: u64,
+    /// `sync_set` 用:正向驱动输入口分组(端口名),须完整划分全部驱动输入口;
+    /// 反馈口(`back_edges`)与黏性口(`sticky_inputs`)不参与对齐,不得出现在分组中。
     #[serde(default)]
     pub sets: Vec<Vec<String>>,
 }
@@ -125,7 +128,57 @@ impl Default for InputPolicyConfig {
         Self {
             r#type: default_policy_type(),
             capacity: 0,
+            max_wait_ms: 0,
             sets: Vec::new(),
+        }
+    }
+}
+
+/// 黏性输入口配置(支持短写 `"port"` 或对象 `{ port: "port", require_initial: true }`)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickyInputConfig {
+    pub port: String,
+    pub require_initial: bool,
+}
+
+impl StickyInputConfig {
+    pub fn new(port: impl Into<String>) -> Self {
+        Self {
+            port: port.into(),
+            require_initial: false,
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for StickyInputConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StickyInputObject {
+            port: String,
+            #[serde(default)]
+            require_initial: bool,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum StickyInputRepr {
+            Port(String),
+            Object(StickyInputObject),
+        }
+
+        match StickyInputRepr::deserialize(deserializer)? {
+            StickyInputRepr::Port(port) => Ok(Self {
+                port,
+                require_initial: false,
+            }),
+            StickyInputRepr::Object(obj) => Ok(Self {
+                port: obj.port,
+                require_initial: obj.require_initial,
+            }),
         }
     }
 }
@@ -205,6 +258,10 @@ pub struct NodeConfig {
     /// 用它才能让边成环:未被 back_edge 打断的拓扑环仍在建图期报错。
     #[serde(default)]
     pub back_edges: Vec<String>,
+    /// 黏性输入口(sticky input):容量 1、覆盖更新、**消费不清空**(每次触发共享最新包),
+    /// 且不参与时间戳对齐、不单独驱动触发、不阻塞节点关闭。仍参与拓扑无环校验(禁止成环)。
+    #[serde(default)]
+    pub sticky_inputs: Vec<StickyInputConfig>,
     /// 本节点算子失败时怎么办:`"abort"`(默认)或 `"skip"`。
     ///
     /// * `abort` —— 记录首个错误、终止全图(历史行为)。
@@ -310,6 +367,16 @@ impl Default for GraphConfig {
 /// 与 serde 默认逐字段对齐(照 [`InputPolicyConfig`] 的先例手写、不 derive):
 /// `input_policy` 的默认 `type` 是 `"sync"` 而非空串,derive 会给错。
 /// 有了它,以后给 `NodeConfig` 加字段不会再打断仓库内的结构体字面量。
+impl NodeConfig {
+    pub(crate) fn sticky_input(&self, port: &str) -> Option<&StickyInputConfig> {
+        self.sticky_inputs.iter().find(|entry| entry.port == port)
+    }
+
+    pub(crate) fn is_sticky_input(&self, port: &str) -> bool {
+        self.sticky_input(port).is_some()
+    }
+}
+
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
@@ -326,6 +393,7 @@ impl Default for NodeConfig {
             input_queues: InputQueuesConfig::default(),
             r#type: String::new(),
             back_edges: Vec::new(),
+            sticky_inputs: Vec::new(),
             on_error: String::new(),
             rate: 0.0,
             route: None,
@@ -613,6 +681,12 @@ impl GraphConfig {
                 )))
                 }
             }
+            if n.input_policy.max_wait_ms != 0 && n.input_policy.r#type != "batch" {
+                return Err(Error::InvalidArg(format!(
+                    "{node_path}.input_policy.max_wait_ms (node `{who}`): max_wait_ms is only supported when input_policy.type is `batch` (got `{}`)",
+                    n.input_policy.r#type
+                )));
+            }
             let port_names: Vec<String> = n
                 .input_ports
                 .iter()
@@ -637,13 +711,19 @@ impl GraphConfig {
                 }
             }
             for (port, limits) in &n.input_queues.ports {
-                if limits.packets.is_some_and(|capacity| capacity != 0)
-                    && n.back_edges.contains(port)
-                {
-                    return Err(Error::InvalidArg(format!(
-                        "{node_path}.input_queues.ports.{port} (node `{who}`): input queue capacity override for back-edge input `{port}` is not supported; \
-                         back-edges always use their capacity-1 latest-value register"
-                    )));
+                if limits.packets.is_some_and(|capacity| capacity != 0) {
+                    if n.back_edges.contains(port) {
+                        return Err(Error::InvalidArg(format!(
+                            "{node_path}.input_queues.ports.{port} (node `{who}`): input queue capacity override for back-edge input `{port}` is not supported; \
+                             back-edges always use their capacity-1 latest-value register"
+                        )));
+                    }
+                    if n.is_sticky_input(port) {
+                        return Err(Error::InvalidArg(format!(
+                            "{node_path}.input_queues.ports.{port} (node `{who}`): input queue capacity override for sticky input `{port}` is not supported; \
+                             sticky inputs always use their capacity-1 non-consuming latest-value slot"
+                        )));
+                    }
                 }
             }
             let has_lossless_capacity = n.input_queues.packets != 0
@@ -667,7 +747,7 @@ impl GraphConfig {
                 )));
             }
 
-            // 反馈环:back_edges 名字须是本节点输入口;须留至少一个正向输入口驱动;不得出现在 sync_set 分组中。
+            // 反馈环:back_edges 名字须是本节点输入口;须留至少一个驱动输入口;不得出现在 sync_set 分组中。
             if !n.back_edges.is_empty() {
                 for be in &n.back_edges {
                     if !port_names.contains(be) {
@@ -699,13 +779,63 @@ impl GraphConfig {
                     }
                 }
             }
+            if !n.sticky_inputs.is_empty() {
+                let mut seen_sticky = BTreeSet::new();
+                for (si_idx, sticky) in n.sticky_inputs.iter().enumerate() {
+                    if sticky.port.is_empty() {
+                        return Err(Error::InvalidArg(format!(
+                            "{node_path}.sticky_inputs[{si_idx}] (node `{who}`): sticky input port name must not be empty"
+                        )));
+                    }
+                    if !port_names.contains(&sticky.port) {
+                        return Err(Error::InvalidArg(format!(
+                            "{node_path}.sticky_inputs[{si_idx}] (node `{who}`): sticky input `{}` is not one of this node's input ports{}",
+                            sticky.port,
+                            crate::diagnostic::did_you_mean(
+                                &sticky.port,
+                                port_names.iter().map(String::as_str)
+                            )
+                        )));
+                    }
+                    if !seen_sticky.insert(sticky.port.as_str()) {
+                        return Err(Error::InvalidArg(format!(
+                            "{node_path}.sticky_inputs[{si_idx}] (node `{who}`): duplicate sticky input `{}`",
+                            sticky.port
+                        )));
+                    }
+                    if n.back_edges.contains(&sticky.port) {
+                        return Err(Error::InvalidArg(format!(
+                            "{node_path}.sticky_inputs[{si_idx}] (node `{who}`): port `{}` cannot be declared as both a back_edge and a sticky_input",
+                            sticky.port
+                        )));
+                    }
+                }
+                let driving = port_names
+                    .iter()
+                    .filter(|p| !n.back_edges.contains(p) && !n.is_sticky_input(p))
+                    .count();
+                if driving == 0 {
+                    return Err(Error::InvalidArg(format!(
+                        "{node_path}.sticky_inputs (node `{who}`): every input port is sticky or a back_edge -- a node needs at least one driving input to ever fire"
+                    )));
+                }
+                if n.input_policy.r#type == "sync_set" {
+                    for set in &n.input_policy.sets {
+                        if let Some(name) = set.iter().find(|p| n.is_sticky_input(p)) {
+                            return Err(Error::InvalidArg(format!(
+                                "{node_path}.input_policy.sets (node `{who}`): sticky input `{name}` must not appear in a sync_set group"
+                            )));
+                        }
+                    }
+                }
+            }
             if n.input_policy.r#type == "batch" {
-                // A single forward port must supply every aligned tuple. If its lossless
+                // A single driving port must supply every aligned tuple. If its lossless
                 // queue is smaller than the batch size, the producer blocks with the next
                 // packet still in staging and can never reach close to flush a partial batch.
                 let mut forward_ports = port_names
                     .iter()
-                    .filter(|port| !n.back_edges.contains(port));
+                    .filter(|port| !n.back_edges.contains(port) && !n.is_sticky_input(port));
                 if let (Some(port), None) = (forward_ports.next(), forward_ports.next()) {
                     if let Some(capacity) = n.input_queues.effective_capacity(port) {
                         let batch_size = n.input_policy.capacity;
@@ -757,6 +887,8 @@ pub struct GraphPlan {
     pub(crate) output_by_name: BTreeMap<String, usize>,
     pub(crate) edge_by_name: BTreeMap<String, usize>,
     pub(crate) back_edge_mask: Vec<Vec<bool>>,
+    /// Per-node, per-input sticky marker: `None` = non-sticky, `Some(require_initial)` = sticky.
+    pub(crate) sticky_input_mask: Vec<Vec<Option<bool>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -851,10 +983,12 @@ fn validate_manual_blocks(config: &GraphConfig) -> Result<()> {
                 || inner.max_in_flight != 0
                 || inner.input_policy.r#type != "sync"
                 || inner.input_policy.capacity != 0
+                || inner.input_policy.max_wait_ms != 0
                 || !inner.input_policy.sets.is_empty()
                 || inner.input_queues.packets != 0
                 || !inner.input_queues.ports.is_empty()
                 || !inner.back_edges.is_empty()
+                || !inner.sticky_inputs.is_empty()
                 || !inner.on_error.is_empty()
                 || inner.rate != 0.0
                 || inner
@@ -1100,6 +1234,18 @@ impl GraphPlan {
                     .collect()
             })
             .collect();
+        let sticky_input_mask = config
+            .nodes
+            .iter()
+            .zip(&nodes)
+            .map(|(node, planned)| {
+                planned
+                    .inputs
+                    .iter()
+                    .map(|name| node.sticky_input(name).map(|cfg| cfg.require_initial))
+                    .collect()
+            })
+            .collect();
         Ok(Self {
             config,
             nodes,
@@ -1110,6 +1256,7 @@ impl GraphPlan {
             output_by_name,
             edge_by_name,
             back_edge_mask,
+            sticky_input_mask,
         })
     }
 
@@ -1166,7 +1313,9 @@ impl GraphPlan {
                 .iter()
                 .filter_map(|declaration| parse_port_spec(declaration).ok())
                 .map(|spec| spec.name)
-                .filter(|port| !config_node.back_edges.contains(port))
+                .filter(|port| {
+                    !config_node.back_edges.contains(port) && !config_node.is_sticky_input(port)
+                })
                 .collect();
             if forward_ports.len() <= 1 {
                 continue;
@@ -1377,14 +1526,20 @@ fn validate_preflight_executors(config: &GraphConfig) -> Result<()> {
     }
     for (index, node) in config.nodes.iter().enumerate() {
         let node_path = diagnostic_node_path(node, index);
-        if node.input_ports.is_empty()
-            && !node.executor.is_empty()
+        let on_delegating = !node.executor.is_empty()
             && config.executors.iter().any(|executor| {
                 executor.name == node.executor && executor.r#type == "DelegatingExecutor"
-            })
-        {
+            });
+        if node.input_ports.is_empty() && on_delegating {
             return Err(Error::InvalidArg(format!(
                 "{node_path}.executor: source nodes cannot run on DelegatingExecutor"
+            )));
+        }
+        if node.input_policy.r#type == "batch" && node.input_policy.max_wait_ms > 0 && on_delegating
+        {
+            return Err(Error::InvalidArg(format!(
+                "{node_path}.input_policy.max_wait_ms: batch max_wait_ms > 0 requires a ThreadPoolExecutor and cannot run on DelegatingExecutor `{}`",
+                node.executor
             )));
         }
         if node.input_policy.r#type == "sync_set" {
@@ -1395,7 +1550,7 @@ fn validate_preflight_executors(config: &GraphConfig) -> Result<()> {
                 .collect::<Result<_>>()?;
             let ports: BTreeSet<String> = all_ports
                 .iter()
-                .filter(|name| !node.back_edges.contains(*name))
+                .filter(|name| !node.back_edges.contains(*name) && !node.is_sticky_input(name))
                 .cloned()
                 .collect();
             let mut seen = BTreeSet::new();
@@ -1414,6 +1569,11 @@ fn validate_preflight_executors(config: &GraphConfig) -> Result<()> {
                     if node.back_edges.contains(name) {
                         return Err(Error::InvalidArg(format!(
                                 "{node_path}.input_policy.sets[{group_index}]: back-edge input `{name}` must not appear in a sync_set group"
+                            )));
+                    }
+                    if node.is_sticky_input(name) {
+                        return Err(Error::InvalidArg(format!(
+                                "{node_path}.input_policy.sets[{group_index}]: sticky input `{name}` must not appear in a sync_set group"
                             )));
                     }
                     if !seen.insert(name) {

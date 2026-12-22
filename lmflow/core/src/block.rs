@@ -354,6 +354,14 @@ fn invoke_process(stage: &mut BlockStage, packet: Packet, outer: &Context) -> Re
                     .kernel
                     .process(&mut stage.context as *mut Context as *mut c_void)
             };
+            if stage.context.continue_streaming && status == 0 {
+                stage.context.continue_streaming = false;
+                stage.context.discard_staging();
+                return Err(Error::Kernel(format!(
+                    "[{}] continue_streaming is not supported inside manual block stages",
+                    stage.context.node_name
+                )));
+            }
             crate::invocation::finish(&mut stage.context, &stage.contract.output_types, status)
         });
     stage.context.clear_inputs();

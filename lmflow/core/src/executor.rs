@@ -30,6 +30,7 @@ pub(crate) type TaskId = usize;
 pub(crate) trait ExecutorTarget: Send + Sync + 'static {
     fn run_task(&self, task_id: TaskId);
     fn wake_source(&self, task_id: TaskId, generation: u64);
+    fn wake_batch(&self, task_id: TaskId, generation: u64);
     fn advance_close(&self, task_id: TaskId);
     fn task_completed(&self);
 }
@@ -152,6 +153,25 @@ impl Executor {
         match self {
             Self::Pool(pool) => pool.submit_source_wake_if(node, generation, delay, accept),
             Self::Delegating(_) => false,
+        }
+    }
+
+    pub(crate) fn submit_batch_wake_if(
+        &self,
+        node: TaskId,
+        generation: u64,
+        delay: Duration,
+        accept: impl FnOnce() -> bool,
+    ) -> bool {
+        match self {
+            Self::Pool(pool) => pool.submit_batch_wake_if(node, generation, delay, accept),
+            Self::Delegating(_) => false,
+        }
+    }
+
+    pub(crate) fn cancel_batch_wake(&self, node: TaskId, max_generation: u64) {
+        if let Self::Pool(pool) = self {
+            pool.cancel_batch_wake(node, max_generation);
         }
     }
 

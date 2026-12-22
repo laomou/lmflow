@@ -127,6 +127,28 @@ pub unsafe extern "C" fn lmflow_kernel_runner_process(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn lmflow_kernel_runner_wants_continue(p: *mut LMFlowKernelRunner) -> bool {
+    guard_val(false, || {
+        runner_ref(p).is_some_and(|handle| handle.runner.wants_continue())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_kernel_runner_continue_process(p: *mut LMFlowKernelRunner) -> i32 {
+    guard(|| {
+        let (result, released) = match runner_ref(p) {
+            Some(handle) => handle.runner.continue_process_deferring_releases(),
+            None => (
+                Err(Error::InvalidArg("kernel runner handle is null".into())),
+                Vec::new(),
+            ),
+        };
+        drop(released);
+        to_status(result)
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn lmflow_kernel_runner_try_next(
     p: *mut LMFlowKernelRunner,
     port: usize,

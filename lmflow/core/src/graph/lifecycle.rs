@@ -170,7 +170,7 @@ impl GraphInner {
     /// Record that a node can make Close progress without scanning the whole graph
     /// on every delegated Process step. Readiness is monotonic until Close starts:
     /// all inputs are closed and drained, and no invocation still owns a slot.
-    fn mark_close_candidate(&self, n: NodeId) -> bool {
+    pub(super) fn mark_close_candidate(&self, n: NodeId) -> bool {
         let node = &self.nodes[n];
         let force = self.shared.has_error() || self.shared.is_cancelled();
         // Cheap atomic prefilter: an open input cannot become close-ready, so
@@ -181,7 +181,7 @@ impl GraphInner {
                     return false;
                 }
             } else if node
-                .forward_ports()
+                .driving_ports()
                 .any(|port| !node.input_ports[port].is_closed(Ordering::SeqCst))
             {
                 return false;
@@ -214,7 +214,7 @@ impl GraphInner {
         true
     }
 
-    fn dispatch_close_candidate(&self, n: NodeId) {
+    pub(super) fn dispatch_close_candidate(&self, n: NodeId) {
         let executor = &self.executors[self.nodes[n].executor];
         if !executor.is_delegating() && executor.submit_close(n) {
             self.notify_activity();
@@ -246,7 +246,7 @@ impl GraphInner {
             if sched.in_flight != 0 || sched.flushing || sched.blocked_flush.is_some() {
                 return false;
             }
-            if node.forward_ports().any(|port| node.queue_len(port) != 0) {
+            if node.driving_ports().any(|port| node.queue_len(port) != 0) {
                 return false;
             }
         }
@@ -268,7 +268,7 @@ impl GraphInner {
         // 在锁下**认领**关流:并发时(宿主线程与工作线程可能同时到这里)
         // 只有一个线程能置位 close_started,从而保证算子的 Close 只被调用一次。
         // in_flight != 0 表示还有并行调用在跑或等待刷新 —— 必须全部落地才能关。
-        {
+        let cancel_batch_gen = {
             let mut s = node.sched.lock().expect("scheduler lock poisoned");
             if s.close_started || s.in_flight != 0 || !s.opened || !s.run_active {
                 return CloseAdvance::NotReady;
@@ -277,17 +277,27 @@ impl GraphInner {
                 return CloseAdvance::NotReady;
             }
             s.close_started = true;
+            s.batch_wait.take().map(|wait| {
+                node.batch_wake_gen.fetch_add(1, Ordering::AcqRel);
+                wait.generation
+            })
+        };
+        if let Some(generation) = cancel_batch_gen {
+            self.executors[node.executor].cancel_batch_wake(n, generation);
         }
 
-        // Feedback registers never participate in readiness or termination, so a
-        // normal close can leave their latest value queued indefinitely. Retire
-        // them as soon as the consumer permanently closes; later producer sends
-        // observe the closed latch and are discarded instead of refilling it.
+        // Feedback registers and sticky caches never participate in readiness or
+        // termination, so a normal close can leave their latest value queued
+        // indefinitely. Retire them as soon as the consumer permanently closes;
+        // later producer sends observe the closed/retired latch and are discarded.
         let mut retired_feedback = Vec::new();
+        let mut retired_sticky = Vec::new();
         for input in &node.input_ports {
             if input.is_back_edge {
                 let (dropped, discarded) = input.retire_feedback(&self.shared);
                 retired_feedback.push((input.edge, dropped, discarded));
+            } else if input.is_sticky {
+                retired_sticky.extend(input.retire_sticky(&self.shared));
             }
         }
         for &(edge, dropped, _) in &retired_feedback {
@@ -298,7 +308,12 @@ impl GraphInner {
         // Destructors may reenter the graph. All queue/scheduler locks are released
         // and every affected edge counter is current before any payload is dropped.
         drop(retired_feedback);
-        if node.input_ports.iter().any(|input| input.is_back_edge) {
+        drop(retired_sticky);
+        if node
+            .input_ports
+            .iter()
+            .any(|input| input.is_back_edge || input.is_sticky)
+        {
             self.notify_activity();
         }
 
@@ -919,6 +934,7 @@ impl GraphInner {
                 input.reset(&self.shared);
             }
             node.source.reset();
+            node.batch_wake_gen.store(0, Ordering::Release);
             // 逐槽复位 Context:此刻 in_flight==0,与 start/Drop 同为「独占相」,无并发。
             for slot in 0..node.ctxs.len() {
                 unsafe { node.ctx_slot(slot) }.reset();

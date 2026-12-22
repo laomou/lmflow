@@ -3,6 +3,7 @@ pub(crate) const CLUSTER_COLOR: &str = "#888888";
 pub(crate) const PORT_FILL: &str = "#e8e8e8";
 pub(crate) const PORT_COLOR: &str = "#777777";
 pub(crate) const BACK_EDGE_COLOR: &str = "#7b61a8";
+pub(crate) const STICKY_EDGE_COLOR: &str = "#0e7490";
 
 pub(crate) fn escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
@@ -186,6 +187,18 @@ pub(crate) fn render_plan(plan: &crate::config::GraphPlan) -> String {
                     format!("fontcolor=\"{BACK_EDGE_COLOR}\""),
                     "constraint=false".to_string(),
                     "tooltip=\"back-edge latest-value register\"".to_string(),
+                ]);
+            } else if let Some(sticky) = node.sticky_input(&edge.name) {
+                let tooltip = if sticky.require_initial {
+                    "sticky latest-value input (require_initial=true)"
+                } else {
+                    "sticky latest-value input"
+                };
+                attributes.extend([
+                    "style=dotted".to_string(),
+                    format!("color=\"{STICKY_EDGE_COLOR}\""),
+                    format!("fontcolor=\"{STICKY_EDGE_COLOR}\""),
+                    format!("tooltip=\"{tooltip}\""),
                 ]);
             }
             dot.push_str(&format!(
