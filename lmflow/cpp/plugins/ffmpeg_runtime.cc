@@ -6,14 +6,23 @@
 #define LMFLOW_FFMPEG_RUNTIME_NO_ALIASES
 #endif
 #include "ffmpeg_runtime.hpp"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include "ffmpeg_runtime_elf.h"
 #include "ffmpeg_runtime_ld_cache.h"
-
 #include <dlfcn.h>
-
 #if defined(__GLIBC__)
 #include <link.h>
 #include <unistd.h>
+#endif
 #endif
 
 #include <cstdint>
@@ -30,17 +39,18 @@ namespace {
 
 struct LibrarySpec {
   const char* stem;
+  const char* win_stem;
   const char* version_symbol;
   int expected_major;
 };
 
 constexpr LibrarySpec kLibraries[] = {
-    {"libavutil", "avutil_version", LIBAVUTIL_VERSION_MAJOR},
-    {"libswresample", "swresample_version", LIBSWRESAMPLE_VERSION_MAJOR},
-    {"libswscale", "swscale_version", LIBSWSCALE_VERSION_MAJOR},
-    {"libavcodec", "avcodec_version", LIBAVCODEC_VERSION_MAJOR},
-    {"libavformat", "avformat_version", LIBAVFORMAT_VERSION_MAJOR},
-    {"libavdevice", "avdevice_version", LIBAVDEVICE_VERSION_MAJOR},
+    {"libavutil", "avutil", "avutil_version", LIBAVUTIL_VERSION_MAJOR},
+    {"libswresample", "swresample", "swresample_version", LIBSWRESAMPLE_VERSION_MAJOR},
+    {"libswscale", "swscale", "swscale_version", LIBSWSCALE_VERSION_MAJOR},
+    {"libavcodec", "avcodec", "avcodec_version", LIBAVCODEC_VERSION_MAJOR},
+    {"libavformat", "avformat", "avformat_version", LIBAVFORMAT_VERSION_MAJOR},
+    {"libavdevice", "avdevice", "avdevice_version", LIBAVDEVICE_VERSION_MAJOR},
 };
 constexpr size_t kLibraryCount = sizeof(kLibraries) / sizeof(kLibraries[0]);
 
@@ -50,13 +60,209 @@ void* g_handles[kLibraryCount] = {};
 thread_local std::string tls_error;
 
 std::string LibraryName(const LibrarySpec& spec) {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+  return std::string(spec.win_stem) + "-" +
+         std::to_string(spec.expected_major) + ".dll";
+#elif defined(__APPLE__)
   return std::string(spec.stem) + "." + std::to_string(spec.expected_major) +
          ".dylib";
 #else
   return std::string(spec.stem) + ".so." + std::to_string(spec.expected_major);
 #endif
 }
+
+#if defined(_WIN32)
+
+std::wstring Utf8ToWide(const std::string& input) {
+  if (input.empty()) return {};
+  const int wide_len = MultiByteToWideChar(
+      CP_UTF8, 0, input.c_str(), static_cast<int>(input.size()), nullptr, 0);
+  if (wide_len <= 0) return {};
+  std::wstring out(static_cast<size_t>(wide_len), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, 0, input.c_str(),
+                          static_cast<int>(input.size()), out.data(),
+                          wide_len) == 0) {
+    return {};
+  }
+  return out;
+}
+
+std::string WideToUtf8(const std::wstring& input) {
+  if (input.empty()) return {};
+  const int utf8_len = WideCharToMultiByte(
+      CP_UTF8, 0, input.c_str(), static_cast<int>(input.size()), nullptr, 0,
+      nullptr, nullptr);
+  if (utf8_len <= 0) return {};
+  std::string out(static_cast<size_t>(utf8_len), '\0');
+  if (WideCharToMultiByte(CP_UTF8, 0, input.c_str(),
+                          static_cast<int>(input.size()), out.data(), utf8_len,
+                          nullptr, nullptr) == 0) {
+    return {};
+  }
+  return out;
+}
+
+std::string FormatWin32Error(DWORD code) {
+  char* buf = nullptr;
+  const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                      FORMAT_MESSAGE_FROM_SYSTEM |
+                      FORMAT_MESSAGE_IGNORE_INSERTS;
+  const DWORD len = FormatMessageA(flags, nullptr, code,
+                                   MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+                                   reinterpret_cast<LPSTR>(&buf), 0, nullptr);
+  std::string message;
+  if (len > 0 && buf != nullptr) {
+    message.assign(buf, len);
+    while (!message.empty() &&
+           (message.back() == '\r' || message.back() == '\n' ||
+            message.back() == ' ')) {
+      message.pop_back();
+    }
+  }
+  if (buf != nullptr) LocalFree(buf);
+  if (message.empty()) {
+    return "Windows error " + std::to_string(code);
+  }
+  return message + " (Windows error " + std::to_string(code) + ")";
+}
+
+std::wstring GetEnvWide(const wchar_t* name) {
+  const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
+  if (required == 0) return {};
+  std::wstring value(static_cast<size_t>(required), L'\0');
+  const DWORD written = GetEnvironmentVariableW(name, value.data(), required);
+  if (written == 0 || written >= required) return {};
+  value.resize(static_cast<size_t>(written));
+  return value;
+}
+
+std::vector<std::wstring> SplitPathListWide(const std::wstring& raw) {
+  std::vector<std::wstring> out;
+  size_t start = 0;
+  while (start <= raw.size()) {
+    const size_t sep = raw.find(L';', start);
+    const size_t end = (sep == std::wstring::npos) ? raw.size() : sep;
+    std::wstring item = raw.substr(start, end - start);
+    size_t first = 0;
+    while (first < item.size() &&
+           (item[first] == L' ' || item[first] == L'\t' ||
+            item[first] == L'\r' || item[first] == L'\n')) {
+      ++first;
+    }
+    size_t last = item.size();
+    while (last > first &&
+           (item[last - 1] == L' ' || item[last - 1] == L'\t' ||
+            item[last - 1] == L'\r' || item[last - 1] == L'\n')) {
+      --last;
+    }
+    item = item.substr(first, last - first);
+    if (item.size() >= 2 && item.front() == L'"' && item.back() == L'"') {
+      item = item.substr(1, item.size() - 2);
+    }
+    while (item.size() > 1 && (item.back() == L'\\' || item.back() == L'/')) {
+      if (item.size() == 3 && item[1] == L':') break;
+      item.pop_back();
+    }
+    if (!item.empty()) out.push_back(std::move(item));
+    if (sep == std::wstring::npos) break;
+    start = sep + 1;
+  }
+  return out;
+}
+
+std::wstring JoinPathWide(const std::wstring& dir, const std::wstring& leaf) {
+  if (dir.empty()) return leaf;
+  if (dir.back() == L'\\' || dir.back() == L'/') return dir + leaf;
+  return dir + L"\\" + leaf;
+}
+
+std::wstring ResolveFullPathWide(const std::wstring& path) {
+  const DWORD required = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+  if (required == 0) return path;
+  std::wstring full(static_cast<size_t>(required), L'\0');
+  const DWORD written =
+      GetFullPathNameW(path.c_str(), required, full.data(), nullptr);
+  if (written == 0 || written >= required) return path;
+  full.resize(static_cast<size_t>(written));
+  return full;
+}
+
+bool FileExistsWide(const std::wstring& path) {
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES &&
+         (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+int LibraryOpenFlags() { return 0; }
+
+void* OpenLibrary(const LibrarySpec& spec, int /*flags*/,
+                  std::string* attempted) {
+  const std::string name = LibraryName(spec);
+  const std::wstring wname = Utf8ToWide(name);
+  if (wname.empty()) {
+    if (attempted != nullptr) *attempted += name + " (UTF-16 conversion failed)";
+    return nullptr;
+  }
+
+  constexpr DWORD kExplicitFlags =
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+
+  // 1. Highest priority: explicit LMFLOW_FFMPEG_LIBRARY_DIR entries.
+  for (const auto& dir : SplitPathListWide(GetEnvWide(L"LMFLOW_FFMPEG_LIBRARY_DIR"))) {
+    const std::wstring full = ResolveFullPathWide(JoinPathWide(dir, wname));
+    HMODULE mod = LoadLibraryExW(full.c_str(), nullptr, kExplicitFlags);
+    if (mod != nullptr) return static_cast<void*>(mod);
+    if (attempted != nullptr) {
+      const DWORD err = GetLastError();
+      *attempted += WideToUtf8(full) + " (" + FormatWin32Error(err) + "); ";
+    }
+  }
+
+  // 2. Standard Windows FFmpeg installs place DLLs on PATH. Probe only
+  // directories that actually contain the versioned DLL, and load via its full
+  // canonical path with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR so sibling codec/FFmpeg
+  // DLLs resolve reliably under Python 3.8+ DLL search rules.
+  for (const auto& dir : SplitPathListWide(GetEnvWide(L"PATH"))) {
+    if (dir == L".") continue;
+    const std::wstring full = ResolveFullPathWide(JoinPathWide(dir, wname));
+    if (!FileExistsWide(full)) continue;
+    HMODULE mod = LoadLibraryExW(full.c_str(), nullptr, kExplicitFlags);
+    if (mod != nullptr) return static_cast<void*>(mod);
+    if (attempted != nullptr) {
+      const DWORD err = GetLastError();
+      *attempted += WideToUtf8(full) + " (" + FormatWin32Error(err) + "); ";
+    }
+  }
+
+  // 3. Fallback to LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (application directory,
+  // directories added via AddDllDirectory / os.add_dll_directory, System32).
+  HMODULE mod =
+      LoadLibraryExW(wname.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+  if (mod != nullptr) return static_cast<void*>(mod);
+  if (attempted != nullptr) {
+    const DWORD err = GetLastError();
+    *attempted += name + " (" + FormatWin32Error(err) +
+                  "); set LMFLOW_FFMPEG_LIBRARY_DIR or add the FFmpeg bin "
+                  "directory to PATH";
+  }
+  return nullptr;
+}
+
+template <typename Function>
+bool ResolveSymbol(void* handle, const char* name, Function* target,
+                   std::string* error) {
+  FARPROC symbol = GetProcAddress(static_cast<HMODULE>(handle), name);
+  if (symbol == nullptr) {
+    const DWORD err = GetLastError();
+    *error = std::string("required symbol '") + name + "' is unavailable: " +
+             FormatWin32Error(err);
+    return false;
+  }
+  *target = reinterpret_cast<Function>(symbol);
+  return true;
+}
+
+#else
 
 std::vector<std::string> SearchDirectories() {
   std::vector<std::string> dirs;
@@ -331,6 +537,8 @@ bool ResolveSymbol(void* handle, const char* name, Function* target,
   return true;
 }
 
+#endif
+
 void ResetSymbols() {
   av_channel_layout_copy = nullptr;
   av_channel_layout_compare = nullptr;
@@ -414,7 +622,11 @@ void CloseLibraries() {
   ResetSymbols();
   for (size_t i = kLibraryCount; i > 0; --i) {
     if (g_handles[i - 1] != nullptr) {
+#if defined(_WIN32)
+      FreeLibrary(static_cast<HMODULE>(g_handles[i - 1]));
+#else
       dlclose(g_handles[i - 1]);
+#endif
       g_handles[i - 1] = nullptr;
     }
   }
@@ -423,8 +635,8 @@ void CloseLibraries() {
 bool LoadLocked() {
   tls_error.clear();
   const int open_flags = LibraryOpenFlags();
-  const bool validate_host_symbols = ShouldValidateHostSymbols(open_flags);
 #if defined(__GLIBC__)
+  const bool validate_host_symbols = ShouldValidateHostSymbols(open_flags);
   std::vector<std::string> preflight_paths;
   if (validate_host_symbols &&
       !PreflightLibraries(&preflight_paths, &tls_error)) {
@@ -446,8 +658,10 @@ bool LoadLocked() {
       handle = OpenLibrary(spec, open_flags, &attempted);
     }
     if (handle == nullptr) {
+#if !defined(_WIN32)
       if (const char* error = dlerror())
         attempted += " (" + std::string(error) + ")";
+#endif
       tls_error = "FFmpeg runtime library " + LibraryName(spec) +
                   " could not be loaded; tried: " + attempted;
       return false;

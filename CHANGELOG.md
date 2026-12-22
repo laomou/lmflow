@@ -14,6 +14,7 @@ to each GitHub Release.
 
 - **Prometheus exporter for live graph statistics.** Python hosts can expose graph run state and per-node/per-input-queue packet, error, queue-depth, latency, and backpressure metrics at `/metrics` using read-only snapshots, with no scheduler hot-path changes (#553).
 - **OpenCL adapter image & tensor compute kernels.** Added GPU-resident `OclColorConvert`, `OclGaussianBlur`, and `OclToTensor` kernels to `lmflow::opencl_kernels` with `KernelRunner` CPU-parity tests, fixed `DispatchSpec::dtype` sentinel handling so `LMFLOW_DTYPE_U8` (0) outputs are respected instead of inheriting input dtype, and expanded the PoCL OpenCL CI job to execute the full adapter test suite (#555).
+- **Windows FFmpeg runtime plugins & MSVC CI verification.** Added a Win32 `LoadLibraryExW`/`GetProcAddress` runtime loader in `ffmpeg_runtime.cc` (`LMFLOW_FFMPEG_LIBRARY_DIR` → `PATH` → `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`), cross-platform `LMFLOW_FFMPEG_ROOT` CMake discovery, optional Windows Python FFmpeg plugins (`lmflow_ffmpeg_{audio,video}_plugin.dll`) with zero link-time FFmpeg dependencies, and end-to-end MSVC CLI + Python CI verification for both FFmpeg-present and FFmpeg-absent environments (#554).
 
 ## [0.5.1] — 2026-12-21
 

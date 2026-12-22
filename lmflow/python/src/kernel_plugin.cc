@@ -31,6 +31,8 @@ struct PluginSpec {
 #if defined(_WIN32)
 constexpr PluginSpec kPlugins[] = {
     {"lmflow_cpp_plugin.dll", false},
+    {"lmflow_ffmpeg_audio_plugin.dll", true},
+    {"lmflow_ffmpeg_video_plugin.dll", true},
 };
 #elif defined(__APPLE__)
 constexpr PluginSpec kPlugins[] = {

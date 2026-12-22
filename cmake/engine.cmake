@@ -14,9 +14,6 @@ endif()
 
 if(LMFLOW_BUILD_FFMPEG_PLUGINS)
   if(LMFLOW_BUILD_PYTHON)
-    if(WIN32)
-      message(FATAL_ERROR "Python FFmpeg plugins are currently supported on Linux/macOS only")
-    endif()
     set(_lmflow_build_python_ffmpeg_plugins ON)
   endif()
   if(LMFLOW_BUILD_CLI)
@@ -158,40 +155,209 @@ file(GLOB _lmflow_base_kernel_sources CONFIGURE_DEPENDS
      "${LMFLOW_SRC}/cpp/kernels/*.cc"
      "${LMFLOW_SRC}/cpp/kernels/cv/*.cc")
 
+set(LMFLOW_FFMPEG_ROOT "" CACHE PATH
+  "Optional FFmpeg installation prefix containing include/ and lib/ (used on Windows or when pkg-config is unavailable)")
+
+function(_lmflow_read_ffmpeg_major inc_dir subdir macro out_var)
+  set(_major "")
+  foreach(_hdr IN ITEMS "version_major.h" "version.h")
+    set(_hdr_path "${inc_dir}/${subdir}/${_hdr}")
+    if(EXISTS "${_hdr_path}")
+      file(STRINGS "${_hdr_path}" _matches
+        REGEX "^#[ \t]*define[ \t]+${macro}[ \t]+[0-9]+")
+      if(_matches)
+        list(GET _matches 0 _line)
+        string(REGEX REPLACE
+          "^#[ \t]*define[ \t]+${macro}[ \t]+([0-9]+).*$" "\\1"
+          _major "${_line}")
+        break()
+      endif()
+    endif()
+  endforeach()
+  set(${out_var} "${_major}" PARENT_SCOPE)
+endfunction()
+
+# Discover FFmpeg headers (and import libraries when need_libs is TRUE) directly
+# from LMFLOW_FFMPEG_ROOT / FFMPEG_ROOT / CMAKE_PREFIX_PATH without pkg-config.
+# Used primarily on Windows MSVC where pkg-config is typically absent or emits
+# POSIX paths from MSYS2/Strawberry Perl.
+function(_lmflow_find_ffmpeg_manual require_v7 need_libs found_var)
+  set(${found_var} FALSE PARENT_SCOPE)
+  set(_hints)
+  foreach(_candidate IN ITEMS
+      "${LMFLOW_FFMPEG_ROOT}" "${FFMPEG_ROOT}"
+      "$ENV{LMFLOW_FFMPEG_ROOT}" "$ENV{FFMPEG_ROOT}")
+    if(_candidate)
+      list(APPEND _hints "${_candidate}")
+    endif()
+  endforeach()
+
+  unset(_lmflow_ff_inc CACHE)
+  find_path(_lmflow_ff_inc NAMES libavformat/avformat.h
+    HINTS ${_hints}
+    PATH_SUFFIXES include)
+  if(NOT _lmflow_ff_inc)
+    return()
+  endif()
+
+  _lmflow_read_ffmpeg_major("${_lmflow_ff_inc}" libavformat LIBAVFORMAT_VERSION_MAJOR _v_avformat)
+  _lmflow_read_ffmpeg_major("${_lmflow_ff_inc}" libavcodec LIBAVCODEC_VERSION_MAJOR _v_avcodec)
+  _lmflow_read_ffmpeg_major("${_lmflow_ff_inc}" libavutil LIBAVUTIL_VERSION_MAJOR _v_avutil)
+  _lmflow_read_ffmpeg_major("${_lmflow_ff_inc}" libavdevice LIBAVDEVICE_VERSION_MAJOR _v_avdevice)
+  _lmflow_read_ffmpeg_major("${_lmflow_ff_inc}" libswresample LIBSWRESAMPLE_VERSION_MAJOR _v_swresample)
+  _lmflow_read_ffmpeg_major("${_lmflow_ff_inc}" libswscale LIBSWSCALE_VERSION_MAJOR _v_swscale)
+
+  foreach(_v IN ITEMS _v_avformat _v_avcodec _v_avutil _v_avdevice _v_swresample _v_swscale)
+    if(NOT ${_v})
+      return()
+    endif()
+  endforeach()
+
+  if(require_v7)
+    if(NOT (_v_avformat EQUAL 61 AND _v_avcodec EQUAL 61 AND _v_avutil EQUAL 59 AND
+            _v_avdevice EQUAL 61 AND _v_swresample EQUAL 5 AND _v_swscale EQUAL 8))
+      return()
+    endif()
+  else()
+    if(_v_avformat LESS 59 OR _v_avcodec LESS 59 OR _v_avutil LESS 57 OR
+       _v_avdevice LESS 59 OR _v_swresample LESS 4 OR _v_swscale LESS 5)
+      return()
+    endif()
+  endif()
+
+  set(_libs)
+  if(need_libs)
+    foreach(_comp IN ITEMS avformat avcodec avutil avdevice swresample swscale)
+      set(_var "_lmflow_ff_lib_${_comp}")
+      unset(${_var} CACHE)
+      find_library(${_var} NAMES ${_comp} lib${_comp}
+        HINTS ${_hints}
+        PATH_SUFFIXES lib lib64)
+      if(NOT ${_var})
+        return()
+      endif()
+      list(APPEND _libs "${${_var}}")
+    endforeach()
+  endif()
+
+  set(_bin_dir "")
+  if(WIN32)
+    unset(_lmflow_ff_avutil_dll CACHE)
+    find_file(_lmflow_ff_avutil_dll NAMES "avutil-${_v_avutil}.dll"
+      HINTS ${_hints}
+      PATH_SUFFIXES bin)
+    if(_lmflow_ff_avutil_dll)
+      get_filename_component(_bin_dir "${_lmflow_ff_avutil_dll}" DIRECTORY)
+    endif()
+  endif()
+
+  set(LMFLOW_FFMPEG_INCLUDE_DIRS "${_lmflow_ff_inc}" PARENT_SCOPE)
+  set(LMFLOW_FFMPEG_CFLAGS_OTHER "" PARENT_SCOPE)
+  set(LMFLOW_FFMPEG_LIBRARY_DIRS "" PARENT_SCOPE)
+  set(LMFLOW_FFMPEG_LINK_LIBS "${_libs}" PARENT_SCOPE)
+  set(LMFLOW_FFMPEG_BIN_DIR "${_bin_dir}" PARENT_SCOPE)
+  set(LMFLOW_FFMPEG_AVUTIL_MAJOR "${_v_avutil}" PARENT_SCOPE)
+  set(${found_var} TRUE PARENT_SCOPE)
+endfunction()
+
+function(_lmflow_find_ffmpeg_pkgconfig require_v7 found_var)
+  set(${found_var} FALSE PARENT_SCOPE)
+  find_package(PkgConfig QUIET)
+  if(NOT PKG_CONFIG_FOUND)
+    return()
+  endif()
+  if(require_v7)
+    set(_pfx "FFMPEG_V7")
+    pkg_check_modules(${_pfx} QUIET IMPORTED_TARGET
+      libavformat>=61 libavcodec>=61 libavutil>=59 libavdevice>=61
+      libswresample>=5 libswscale>=8)
+    if(NOT ${_pfx}_FOUND OR
+       ${_pfx}_libavformat_VERSION VERSION_GREATER_EQUAL 62 OR
+       ${_pfx}_libavcodec_VERSION VERSION_GREATER_EQUAL 62 OR
+       ${_pfx}_libavutil_VERSION VERSION_GREATER_EQUAL 60 OR
+       ${_pfx}_libavdevice_VERSION VERSION_GREATER_EQUAL 62 OR
+       ${_pfx}_libswresample_VERSION VERSION_GREATER_EQUAL 6 OR
+       ${_pfx}_libswscale_VERSION VERSION_GREATER_EQUAL 9)
+      return()
+    endif()
+  else()
+    set(_pfx "FFMPEG_CLI")
+    pkg_check_modules(${_pfx} QUIET IMPORTED_TARGET
+      libavformat>=59 libavcodec>=59 libavutil>=57 libavdevice>=59
+      libswresample>=4 libswscale>=5)
+    if(NOT ${_pfx}_FOUND)
+      return()
+    endif()
+  endif()
+
+  string(REGEX MATCH "^[0-9]+" _v_avutil "${${_pfx}_libavutil_VERSION}")
+  set(LMFLOW_FFMPEG_INCLUDE_DIRS "${${_pfx}_INCLUDE_DIRS}" PARENT_SCOPE)
+  set(LMFLOW_FFMPEG_CFLAGS_OTHER "${${_pfx}_CFLAGS_OTHER}" PARENT_SCOPE)
+  set(LMFLOW_FFMPEG_LIBRARY_DIRS "${${_pfx}_LIBRARY_DIRS}" PARENT_SCOPE)
+  set(LMFLOW_FFMPEG_LINK_LIBS "PkgConfig::${_pfx}" PARENT_SCOPE)
+  set(LMFLOW_FFMPEG_BIN_DIR "" PARENT_SCOPE)
+  set(LMFLOW_FFMPEG_AVUTIL_MAJOR "${_v_avutil}" PARENT_SCOPE)
+  set(${found_var} TRUE PARENT_SCOPE)
+endfunction()
+
+macro(_lmflow_find_ffmpeg require_v7 need_libs found_var)
+  set(${found_var} FALSE)
+  if(WIN32)
+    _lmflow_find_ffmpeg_manual(${require_v7} ${need_libs} ${found_var})
+    if(NOT ${found_var})
+      _lmflow_find_ffmpeg_pkgconfig(${require_v7} ${found_var})
+    endif()
+  else()
+    _lmflow_find_ffmpeg_pkgconfig(${require_v7} ${found_var})
+    if(NOT ${found_var})
+      _lmflow_find_ffmpeg_manual(${require_v7} ${need_libs} ${found_var})
+    endif()
+  endif()
+endmacro()
+
+set(LMFLOW_FFMPEG_INCLUDE_DIRS "")
+set(LMFLOW_FFMPEG_CFLAGS_OTHER "")
+set(LMFLOW_FFMPEG_LIBRARY_DIRS "")
+set(LMFLOW_FFMPEG_LINK_LIBS "")
+set(LMFLOW_FFMPEG_BIN_DIR "")
+set(LMFLOW_FFMPEG_AVUTIL_MAJOR "")
+
 if(_lmflow_build_python_ffmpeg_plugins)
   # Python plugins load the user's FFmpeg at runtime. They are compiled against
   # FFmpeg 7.x, but Python-only source builds remain usable when those
   # development files are unavailable (or when only an older ABI is installed).
   # When CLI plugins are also requested, fall back to their FFmpeg 5.1+ minimum
   # and disable only the Python plugins if FFmpeg 7.x is unavailable.
-  find_package(PkgConfig QUIET)
-  if(PKG_CONFIG_FOUND)
-    pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET
-      libavformat>=61 libavcodec>=61 libavutil>=59 libavdevice>=61
-      libswresample>=5 libswscale>=8)
-  endif()
-  if(NOT FFMPEG_FOUND OR
-     FFMPEG_libavformat_VERSION VERSION_GREATER_EQUAL 62 OR
-     FFMPEG_libavcodec_VERSION VERSION_GREATER_EQUAL 62 OR
-     FFMPEG_libavutil_VERSION VERSION_GREATER_EQUAL 60 OR
-     FFMPEG_libavdevice_VERSION VERSION_GREATER_EQUAL 62 OR
-     FFMPEG_libswresample_VERSION VERSION_GREATER_EQUAL 6 OR
-     FFMPEG_libswscale_VERSION VERSION_GREATER_EQUAL 9)
+  _lmflow_find_ffmpeg(TRUE "${_lmflow_build_cli_ffmpeg_plugins}" _lmflow_ffmpeg_v7_found)
+  if(NOT _lmflow_ffmpeg_v7_found)
     if(_lmflow_build_cli_ffmpeg_plugins)
-      find_package(PkgConfig REQUIRED)
-      pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
-        libavformat>=59 libavcodec>=59 libavutil>=57 libavdevice>=59
-        libswresample>=4 libswscale>=5)
+      _lmflow_find_ffmpeg(FALSE TRUE _lmflow_ffmpeg_cli_found)
+      if(NOT _lmflow_ffmpeg_cli_found)
+        message(FATAL_ERROR
+          "FFmpeg 5.1+ development libraries not found for CLI plugins; install FFmpeg dev libraries or set LMFLOW_FFMPEG_ROOT")
+      endif()
     endif()
     message(WARNING
       "FFmpeg 7.x development libraries not found; Python FFmpeg kernels disabled")
     set(_lmflow_build_python_ffmpeg_plugins OFF)
   endif()
 elseif(_lmflow_build_cli_ffmpeg_plugins)
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
-    libavformat>=59 libavcodec>=59 libavutil>=57 libavdevice>=59
-    libswresample>=4 libswscale>=5)
+  _lmflow_find_ffmpeg(FALSE TRUE _lmflow_ffmpeg_cli_found)
+  if(NOT _lmflow_ffmpeg_cli_found)
+    message(FATAL_ERROR
+      "FFmpeg 5.1+ development libraries not found for CLI plugins; install FFmpeg dev libraries or set LMFLOW_FFMPEG_ROOT")
+  endif()
+endif()
+
+if(_lmflow_build_cli_ffmpeg_plugins)
+  add_library(lmflow_ffmpeg_libs INTERFACE)
+  if(LMFLOW_FFMPEG_LINK_LIBS MATCHES "^PkgConfig::")
+    target_link_libraries(lmflow_ffmpeg_libs INTERFACE ${LMFLOW_FFMPEG_LINK_LIBS})
+  else()
+    target_include_directories(lmflow_ffmpeg_libs INTERFACE ${LMFLOW_FFMPEG_INCLUDE_DIRS})
+    target_compile_options(lmflow_ffmpeg_libs INTERFACE ${LMFLOW_FFMPEG_CFLAGS_OTHER})
+    target_link_libraries(lmflow_ffmpeg_libs INTERFACE ${LMFLOW_FFMPEG_LINK_LIBS})
+  endif()
 endif()
 
 # Static SDK consumers may still opt into the bundled kernel archive explicitly;
@@ -289,7 +455,11 @@ if(LMFLOW_BUILD_SHARED_LIBS)
         PREFIX "lib"
         OUTPUT_NAME "${target}"
         POSITION_INDEPENDENT_CODE ON
-        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/python/kernels")
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/python/kernels"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/python/kernels")
+      if(WIN32)
+        set_property(TARGET ${target} PROPERTY PREFIX "")
+      endif()
       target_compile_features(${target} PRIVATE cxx_std_17)
       target_compile_definitions(${target} PRIVATE
         LMFLOW_KERNEL_PLUGIN=1 LMFLOW_FFMPEG_RUNTIME_LOADER=1)
@@ -298,29 +468,33 @@ if(LMFLOW_BUILD_SHARED_LIBS)
         "${LMFLOW_SRC}/cpp/plugins"
         "${LMFLOW_SRC}/cpp/kernels"
         "${LMFLOW_ROOT}/third_party/stb"
-        ${FFMPEG_INCLUDE_DIRS})
-      target_compile_options(${target} PRIVATE ${FFMPEG_CFLAGS_OTHER})
+        ${LMFLOW_FFMPEG_INCLUDE_DIRS})
+      target_compile_options(${target} PRIVATE ${LMFLOW_FFMPEG_CFLAGS_OTHER})
       target_link_libraries(${target} PRIVATE lmflow::core ${CMAKE_DL_LIBS})
       if(APPLE)
         set_property(TARGET ${target} PROPERTY SUFFIX ".dylib")
         set_property(TARGET ${target} PROPERTY INSTALL_RPATH "@loader_path/..")
-      else()
+      elseif(UNIX)
         set_property(TARGET ${target} PROPERTY INSTALL_RPATH "$ORIGIN/..")
         set_property(TARGET ${target} PROPERTY BUILD_RPATH_USE_ORIGIN TRUE)
       endif()
     endfunction()
 
+    set(_lmflow_ffmpeg_runtime_sources
+      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime.cc")
+    if(NOT WIN32)
+      list(APPEND _lmflow_ffmpeg_runtime_sources
+        "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_elf.cc"
+        "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_ld_cache.cc")
+    endif()
+
     _lmflow_add_python_ffmpeg_plugin(lmflow_ffmpeg_audio_plugin
       "${LMFLOW_SRC}/cpp/plugins/ffmpeg_audio.cc"
-      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime.cc"
-      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_elf.cc"
-      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_ld_cache.cc"
+      ${_lmflow_ffmpeg_runtime_sources}
       ${_lmflow_python_audio_plugin_sources})
     _lmflow_add_python_ffmpeg_plugin(lmflow_ffmpeg_video_plugin
       "${LMFLOW_SRC}/cpp/plugins/ffmpeg_video.cc"
-      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime.cc"
-      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_elf.cc"
-      "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_ld_cache.cc"
+      ${_lmflow_ffmpeg_runtime_sources}
       ${_lmflow_python_video_plugin_sources})
   endif()
 
@@ -400,7 +574,7 @@ if(LMFLOW_BUILD_CLI)
       "${LMFLOW_SRC}/include" "${LMFLOW_SRC}/cpp/kernels"
       "${LMFLOW_ROOT}/third_party/stb")
     if(use_ffmpeg)
-      target_link_libraries(${target} PRIVATE PkgConfig::FFMPEG)
+      target_link_libraries(${target} PRIVATE lmflow_ffmpeg_libs)
     endif()
     add_dependencies(${target} lmflow_cli)
     if(WIN32)
@@ -408,9 +582,9 @@ if(LMFLOW_BUILD_CLI)
     elseif(APPLE)
       target_link_options(${target} PRIVATE "-Wl,-undefined,dynamic_lookup")
       set_property(TARGET ${target} APPEND PROPERTY SUFFIX ".dylib")
-    elseif(use_ffmpeg AND FFMPEG_LIBRARY_DIRS)
+    elseif(use_ffmpeg AND LMFLOW_FFMPEG_LIBRARY_DIRS)
       set_target_properties(${target} PROPERTIES
-        INSTALL_RPATH "${FFMPEG_LIBRARY_DIRS}")
+        INSTALL_RPATH "${LMFLOW_FFMPEG_LIBRARY_DIRS}")
     endif()
   endfunction()
 

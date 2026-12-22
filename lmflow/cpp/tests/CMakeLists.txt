@@ -356,10 +356,14 @@ if(_lmflow_build_cli_ffmpeg_plugins)
        "${LMFLOW_SRC}/cpp/kernels/video/*.cc")
   target_sources(ffmpeg_graph_test PRIVATE
     ${_ffmpeg_test_sources} "${LMFLOW_SRC}/cpp/abi_assert.cc")
-  target_link_libraries(ffmpeg_graph_test PRIVATE lmflow::core PkgConfig::FFMPEG)
+  target_link_libraries(ffmpeg_graph_test PRIVATE lmflow::core lmflow_ffmpeg_libs)
   add_dependencies(ffmpeg_graph_test flow_engine)
   add_test(NAME ffmpeg_graph_test COMMAND ffmpeg_graph_test)
   set_tests_properties(ffmpeg_graph_test PROPERTIES LABELS "ffmpeg")
+  if(WIN32 AND LMFLOW_FFMPEG_BIN_DIR AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
+    set_tests_properties(ffmpeg_graph_test PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${LMFLOW_FFMPEG_BIN_DIR}")
+  endif()
 
   if(_lmflow_build_cli_ffmpeg_plugins)
     set(_ffmpeg_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/ffmpeg_plugin_media")
@@ -373,12 +377,17 @@ if(_lmflow_build_cli_ffmpeg_plugins)
               "${_ffmpeg_fixture_dir}/input-h264.mp4")
     set_tests_properties(ffmpeg_plugin_video_fixture PROPERTIES
       LABELS "ffmpeg;plugins" FIXTURES_SETUP ffmpeg_plugin_media)
+    if(WIN32 AND LMFLOW_FFMPEG_BIN_DIR AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
+      set_tests_properties(ffmpeg_plugin_fixture ffmpeg_plugin_video_fixture PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${LMFLOW_FFMPEG_BIN_DIR}")
+    endif()
     add_test(NAME ffmpeg_plugin_cli
       COMMAND "${CMAKE_COMMAND}"
               "-DCLI=${_lmflow_cli_binary}"
               "-DCLI_NAME=lmflow${CMAKE_EXECUTABLE_SUFFIX}"
               "-DAUDIO_PLUGIN=$<TARGET_FILE:lmflow_audio_plugin>"
               "-DVIDEO_PLUGIN=$<TARGET_FILE:lmflow_video_plugin>"
+              "-DFFMPEG_BIN_DIR=${LMFLOW_FFMPEG_BIN_DIR}"
               "-DWAV=${_ffmpeg_fixture_dir}/input.wav"
               "-DH264=${_ffmpeg_fixture_dir}/input-h264.mp4"
               "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/ffmpeg_plugin_cli"

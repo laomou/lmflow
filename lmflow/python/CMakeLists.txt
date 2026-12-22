@@ -57,7 +57,7 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
     LABELS "python;lifecycle"
     ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:_lmflow>")
 
-  if(_lmflow_build_python_ffmpeg_plugins)
+  if(_lmflow_build_python_ffmpeg_plugins AND NOT WIN32)
     # Compile the same native loader used by the extension. This test must not
     # link FFmpeg itself: it preloads a conflicting ABI and verifies the runtime
     # loader neither uses nor publishes those overlapping symbols.
@@ -72,8 +72,10 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
     add_library(lmflow_ffmpeg_runtime_consumer MODULE
       tests/fixtures/ffmpeg_runtime_consumer.cc)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-      string(REGEX MATCH "^[0-9]+" _lmflow_avutil_major
-        "${FFMPEG_libavutil_VERSION}")
+      set(_lmflow_avutil_major "${LMFLOW_FFMPEG_AVUTIL_MAJOR}")
+      if(NOT _lmflow_avutil_major)
+        message(FATAL_ERROR "LMFLOW_FFMPEG_AVUTIL_MAJOR is empty; cannot generate libavutil conflict version script")
+      endif()
       set(_lmflow_avutil_conflict_map
         "${CMAKE_CURRENT_BINARY_DIR}/ffmpeg_runtime_avutil_conflict.map")
       file(WRITE "${_lmflow_avutil_conflict_map}"
@@ -112,8 +114,8 @@ if(LMFLOW_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
       "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_elf.cc"
       "${LMFLOW_SRC}/cpp/plugins/ffmpeg_runtime_ld_cache.cc")
     target_include_directories(ffmpeg_runtime_loader
-      PUBLIC "${LMFLOW_SRC}" ${FFMPEG_INCLUDE_DIRS})
-    target_compile_options(ffmpeg_runtime_loader PUBLIC ${FFMPEG_CFLAGS_OTHER})
+      PUBLIC "${LMFLOW_SRC}" ${LMFLOW_FFMPEG_INCLUDE_DIRS})
+    target_compile_options(ffmpeg_runtime_loader PUBLIC ${LMFLOW_FFMPEG_CFLAGS_OTHER})
     add_executable(ffmpeg_runtime_allocator_test
       tests/ffmpeg_runtime_allocator_test.cc)
     target_link_libraries(ffmpeg_runtime_allocator_test
@@ -358,5 +360,6 @@ endif()
 install(TARGETS _lmflow lmflow_core_shared lmflow_python_cpp_plugin DESTINATION lmflow)
 if(_lmflow_build_python_ffmpeg_plugins)
   install(TARGETS lmflow_ffmpeg_audio_plugin lmflow_ffmpeg_video_plugin
-          LIBRARY DESTINATION lmflow/kernels)
+          LIBRARY DESTINATION lmflow/kernels
+          RUNTIME DESTINATION lmflow/kernels)
 endif()
