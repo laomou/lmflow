@@ -111,6 +111,8 @@ strings.
 lmflow run graph.yaml
 lmflow run graph.yaml --json
 lmflow run graph.yaml --json --trace trace.json --diag-dot diag.dot
+lmflow run graph.yaml --ui
+lmflow run graph.yaml --ui 127.0.0.1:9090
 lmflow run task.yaml --json -- input=numbers.txt output=doubled.txt factor=2
 ```
 
@@ -118,7 +120,7 @@ lmflow run task.yaml --json -- input=numbers.txt output=doubled.txt factor=2
 `output_ports`. For host-driven graphs, validate with `check-config` and drive
 execution through an SDK.
 
-Profiling flags:
+Profiling and live-inspection flags:
 
 - `--trace <path>` / `--trace=<path>`: writes Chrome Trace Event JSON
   (`traceEvents` viewable in `chrome://tracing` or Perfetto UI). When the YAML
@@ -130,9 +132,22 @@ Profiling flags:
   annotations. When the YAML sets neither `stats` nor `stats_timing`, the CLI
   enables `stats: full` automatically; explicit YAML `stats` settings are
   preserved.
-- Both artifacts are exported after execution finishes on **both** success and
-  controlled startup/runtime failure paths, so post-mortem inspection still has
-  partial traces and queue depths.
+- `--ui [addr]` / `--ui=<addr>`: starts a strictly read-only local HTTP live
+  DAG inspector (default `127.0.0.1:8080`, port-only shorthand `:9090`, or
+  `127.0.0.1:0` for an ephemeral port; prints the resolved URL to `stderr` so
+  `--json` stdout stays clean). Automatically enables `stats: full` and a
+  `65536`-event trace ring when left unset. Serves:
+  - `GET /`: zero-CDN embedded HTML/SVG/JS live DAG topology, per-node
+    p50/p95/p99 latency & drop heatmap, backpressure queue bars, route match
+    counters, and Chrome trace download.
+  - `GET /api/snapshot`: live `GraphDiagnosticsSnapshot` JSON.
+  - `GET /api/trace`: live Chrome Trace Event JSON (`traceEvents`).
+  - `GET /metrics`: Prometheus text exposition (`lmflow_graph_*`,
+    `lmflow_node_*`, `lmflow_edge_*`, `lmflow_input_queue_*`).
+  - Mutating methods (`POST`/`PUT`/`DELETE`/`PATCH`) return `405 Method Not Allowed`.
+- Both `--trace` and `--diag-dot` artifacts are exported after execution
+  finishes on **both** success and controlled startup/runtime failure paths, so
+  post-mortem inspection still has partial traces and queue depths.
 
 Successful `run --json` output (fields `summary` and `artifacts` are additive):
 

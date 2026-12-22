@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LMFlow Live Inspector</title>
+<style>
+:root{
+  --bg:#0d1117;--panel:#161b22;--panel2:#1c2330;--border:#2d3646;
+  --text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--green:#3fb950;
+  --amber:#d29922;--red:#f85149;--purple:#a371f7;--cyan:#39c5cf;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:var(--sans);font-size:13px;height:100%}
+body{display:flex;flex-direction:column;min-height:100vh}
+header{
+  display:flex;flex-wrap:wrap;align-items:center;gap:12px;
+  padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--border);
+}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px;letter-spacing:.2px}
+.brand-dot{width:10px;height:10px;border-radius:50%;background:var(--accent);box-shadow:0 0 8px var(--accent)}
+.graph-path{font-family:var(--mono);font-size:12px;color:var(--muted);max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.4px;border:1px solid var(--border);background:var(--panel2)}
+.pill.running{color:var(--green);border-color:rgba(63,185,80,.45);background:rgba(63,185,80,.12)}
+.pill.draining{color:var(--amber);border-color:rgba(210,153,34,.45);background:rgba(210,153,34,.12)}
+.pill.done{color:var(--accent);border-color:rgba(88,166,255,.45);background:rgba(88,166,255,.12)}
+.pill.error{color:var(--red);border-color:rgba(248,81,73,.5);background:rgba(248,81,73,.15)}
+.pill.ro{color:var(--cyan);border-color:rgba(57,197,207,.35);background:rgba(57,197,207,.08)}
+.spacer{flex:1}
+.btn{
+  display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:6px;
+  border:1px solid var(--border);background:var(--panel2);color:var(--text);
+  font-size:12px;cursor:pointer;text-decoration:none;transition:border-color .15s,background .15s;
+}
+.btn:hover{border-color:var(--accent);background:#222c3c}
+.btn.active{border-color:var(--amber);color:var(--amber)}
+.kpis{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;
+  padding:10px 16px;background:var(--bg);border-bottom:1px solid var(--border);
+}
+.kpi{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:8px 11px}
+.kpi-label{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.4px}
+.kpi-val{font-family:var(--mono);font-size:16px;font-weight:700;margin-top:3px}
+.kpi-sub{font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:2px}
+.kpi.warn{border-color:rgba(210,153,34,.6)}
+.kpi.err{border-color:rgba(248,81,73,.7)}
+.main{display:grid;grid-template-columns:1fr 360px;min-height:360px;flex:1 1 55%;border-bottom:1px solid var(--border)}
+@media (max-width:980px){.main{grid-template-columns:1fr}.drawer{border-left:none;border-top:1px solid var(--border)}}
+.dag-wrap{position:relative;overflow:auto;background:radial-gradient(circle at 20px 20px,#18202c 1px,transparent 1px);background-size:24px 24px;min-height:340px}
+.dag-legend{
+  position:sticky;top:8px;left:12px;display:inline-flex;flex-wrap:wrap;gap:10px;
+  background:rgba(22,27,34,.92);border:1px solid var(--border);border-radius:6px;
+  padding:5px 10px;margin:8px 12px;font-size:11px;color:var(--muted);z-index:2;
+}
+.lg-item{display:inline-flex;align-items:center;gap:5px}
+.lg-sw{width:10px;height:10px;border-radius:2px;display:inline-block}
+svg#dag{display:block;min-width:100%}
+.node-card{cursor:pointer;transition:filter .15s}
+.node-card:hover{filter:brightness(1.12)}
+.node-card.selected rect.card-bg{stroke:var(--accent)!important;stroke-width:2.5!important}
+@keyframes pulse-bp{0%,100%{stroke-opacity:1}50%{stroke-opacity:.35}}
+.bp-pulse{animation:pulse-bp 1s infinite}
+.drawer{
+  background:var(--panel);border-left:1px solid var(--border);padding:12px 14px;
+  overflow:auto;display:flex;flex-direction:column;gap:10px;
+}
+.drawer h3{margin:0;font-size:14px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.kv-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.kv{background:var(--panel2);border:1px solid var(--border);border-radius:6px;padding:6px 8px}
+.kv-k{font-size:10px;color:var(--muted);text-transform:uppercase}
+.kv-v{font-family:var(--mono);font-size:13px;font-weight:600;margin-top:2px}
+.section-title{font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;margin-top:4px}
+.bar-track{height:6px;background:#0d1117;border-radius:999px;overflow:hidden;margin-top:4px}
+.bar-fill{height:100%;border-radius:999px;background:var(--accent)}
+.badge{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:600;font-family:var(--mono);background:var(--panel2);border:1px solid var(--border);color:var(--muted)}
+.badge.sticky{color:var(--purple);border-color:rgba(163,113,247,.45)}
+.badge.back{color:var(--cyan);border-color:rgba(57,197,207,.45)}
+.badge.blocked{color:var(--red);border-color:rgba(248,81,73,.55);background:rgba(248,81,73,.14)}
+.bottom{background:var(--panel);display:flex;flex-direction:column;min-height:220px;max-height:40vh}
+.tabs{display:flex;gap:4px;padding:8px 14px 0;border-bottom:1px solid var(--border);background:var(--bg)}
+.tab{
+  padding:6px 12px;border:1px solid transparent;border-bottom:none;border-radius:6px 6px 0 0;
+  background:transparent;color:var(--muted);cursor:pointer;font-size:12px;font-weight:600;
+}
+.tab.active{background:var(--panel);color:var(--text);border-color:var(--border)}
+.table-wrap{overflow:auto;flex:1;padding:0 14px 10px}
+table{width:100%;border-collapse:collapse;font-size:12px;font-family:var(--mono)}
+th{
+  position:sticky;top:0;background:var(--panel);color:var(--muted);font-family:var(--sans);
+  font-size:11px;text-transform:uppercase;text-align:left;padding:7px 8px;border-bottom:1px solid var(--border);
+  cursor:pointer;user-select:none;
+}
+td{padding:6px 8px;border-bottom:1px solid rgba(45,54,70,.5);white-space:nowrap}
+tr:hover td{background:rgba(88,166,255,.06)}
+.num{text-align:right}
+.err-banner{background:rgba(248,81,73,.14);border-bottom:1px solid rgba(248,81,73,.45);color:#ffb3ae;padding:8px 16px;font-family:var(--mono);font-size:12px;display:none}
+.empty{color:var(--muted);font-style:italic;padding:12px 0}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="brand-dot"></span>LMFlow Live Inspector</div>
+  <span id="graph-path" class="graph-path">connecting…</span>
+  <span id="state-pill" class="pill">—</span>
+  <span class="pill ro">read-only</span>
+  <div class="spacer"></div>
+  <button id="btn-pause" class="btn" type="button">Pause</button>
+  <a class="btn" href="/api/trace" download="lmflow-trace.json">Perfetto Trace</a>
+  <a class="btn" href="/api/snapshot" target="_blank" rel="noopener">JSON</a>
+  <a class="btn" href="/metrics" target="_blank" rel="noopener">Metrics</a>
+</header>
+<div id="err-banner" class="err-banner"></div>
+<section class="kpis">
+  <div class="kpi"><div class="kpi-label">Uptime</div><div id="k-uptime" class="kpi-val">—</div><div id="k-stats" class="kpi-sub">stats: —</div></div>
+  <div class="kpi"><div class="kpi-label">Throughput</div><div id="k-rate" class="kpi-val">0 /s</div><div id="k-proc" class="kpi-sub">0 processed</div></div>
+  <div class="kpi"><div class="kpi-label">E2E Latency</div><div id="k-e2e" class="kpi-val">—</div><div id="k-e2e-sub" class="kpi-sub">p50 / p95</div></div>
+  <div class="kpi" id="kpi-q"><div class="kpi-label">Queued</div><div id="k-queued" class="kpi-val">0</div><div id="k-qbytes" class="kpi-sub">0 B</div></div>
+  <div class="kpi" id="kpi-bp"><div class="kpi-label">Backpressure</div><div id="k-bp" class="kpi-val">0</div><div id="k-bp-sub" class="kpi-sub">0 blocked ports</div></div>
+  <div class="kpi" id="kpi-err"><div class="kpi-label">Errors</div><div id="k-err" class="kpi-val">0</div><div id="k-nodes" class="kpi-sub">0 nodes · 0 edges</div></div>
+</section>
+<main class="main">
+  <div class="dag-wrap">
+    <div class="dag-legend">
+      <span class="lg-item"><span class="lg-sw" style="background:#3fb950"></span>Healthy</span>
+      <span class="lg-item"><span class="lg-sw" style="background:#d29922"></span>Queued / Warm</span>
+      <span class="lg-item"><span class="lg-sw" style="background:#f85149"></span>Backpressure / Error</span>
+      <span class="lg-item"><span class="lg-sw" style="background:#a371f7"></span>Sticky Edge</span>
+      <span class="lg-item"><span class="lg-sw" style="background:#39c5cf"></span>Feedback Edge</span>
+    </div>
+    <svg id="dag"></svg>
+  </div>
+  <aside class="drawer" id="drawer">
+    <h3><span>Node Inspector</span><span class="badge">click a node</span></h3>
+    <div class="empty">Select any node in the DAG to inspect p50/p95/p99 latencies, input queues, backpressure, CoW copies, and route rule hit rates.</div>
+  </aside>
+</main>
+<section class="bottom">
+  <div class="tabs">
+    <button class="tab active" data-tab="nodes">Nodes</button>
+    <button class="tab" data-tab="queues">Input Queues</button>
+    <button class="tab" data-tab="executors">Executors</button>
+    <button class="tab" data-tab="counters">Counters</button>
+  </div>
+  <div class="table-wrap" id="table-wrap"></div>
+</section>
+<script>
+(function(){
+  let latest = null, prevProc = null, prevTime = null, paused = false, selectedNode = null, activeTab = "nodes", sortKey = "p95", sortAsc = false;
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  function fmtUs(us){
+    if(us == null) return "—";
+    if(us < 1000) return us + " µs";
+    if(us < 1e6) return (us/1000).toFixed(us < 10000 ? 2 : 1) + " ms";
+    return (us/1e6).toFixed(2) + " s";
+  }
+  function fmtBytes(b){
+    if(b < 1024) return b + " B";
+    if(b < 1048576) return (b/1024).toFixed(1) + " KiB";
+    if(b < 1073741824) return (b/1048576).toFixed(1) + " MiB";
+    return (b/1073741824).toFixed(2) + " GiB";
+  }
+  function fmtUptime(us){
+    const s = Math.floor((us||0)/1e6), m = Math.floor(s/60), h = Math.floor(m/60);
+    if(h > 0) return h + "h " + (m%60) + "m " + (s%60) + "s";
+    if(m > 0) return m + "m " + (s%60) + "s";
+    return ((us||0)/1e6).toFixed(1) + "s";
+  }
+  $("btn-pause").onclick = () => {
+    paused = !paused;
+    $("btn-pause").textContent = paused ? "Resume" : "Pause";
+    $("btn-pause").classList.toggle("active", paused);
+    if(!paused) poll();
+  };
+  document.querySelectorAll(".tab").forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      activeTab = btn.dataset.tab;
+      if(latest) renderTable(latest);
+    };
+  });
+
+  function stateClass(st){
+    const s = String(st||"").toLowerCase();
+    if(s.includes("error")) return "error";
+    if(s.includes("run")) return "running";
+    if(s.includes("drain")) return "draining";
+    return "done";
+  }
+
+  function layoutDag(snap){
+    const nodes = snap.nodes || [], edges = snap.edges || [];
+    const byName = new Map();
+    nodes.forEach((n,i) => byName.set(n.name, i));
+    const indeg = new Array(nodes.length).fill(0);
+    const fwdAdj = nodes.map(() => []);
+    edges.forEach(e => {
+      const p = e.producer != null ? byName.get(e.producer) : undefined;
+      if(p === undefined) return;
+      (e.consumers || []).forEach(c => {
+        const ci = byName.get(c.node);
+        if(ci === undefined || c.back_edge) return;
+        fwdAdj[p].push(ci);
+        indeg[ci]++;
+      });
+    });
+    const layer = new Array(nodes.length).fill(0);
+    const q = [];
+    for(let i=0;i<nodes.length;i++) if(indeg[i]===0) q.push(i);
+    let head = 0;
+    while(head < q.length){
+      const u = q[head++];
+      for(const v of fwdAdj[u]){
+        layer[v] = Math.max(layer[v], layer[u] + 1);
+        if(--indeg[v] === 0) q.push(v);
+      }
+    }
+    const cols = new Map();
+    nodes.forEach((n,i) => {
+      const l = layer[i];
+      if(!cols.has(l)) cols.set(l, []);
+      cols.get(l).push(i);
+    });
+    const W = 210, H = 86, GX = 64, GY = 28, PADX = 32, PADY = 48;
+    const pos = new Array(nodes.length);
+    let maxX = 400, maxY = 260;
+    const sortedLayers = Array.from(cols.keys()).sort((a,b)=>a-b);
+    sortedLayers.forEach((l, colIdx) => {
+      const ids = cols.get(l);
+      ids.forEach((id, rowIdx) => {
+        const x = PADX + colIdx * (W + GX);
+        const y = PADY + rowIdx * (H + GY);
+        pos[id] = {x, y, w:W, h:H};
+        maxX = Math.max(maxX, x + W + PADX);
+        maxY = Math.max(maxY, y + H + PADY + 24);
+      });
+    });
+    return {pos, byName, width:maxX, height:maxY};
+  }
+
+  function renderDag(snap){
+    const svg = $("dag");
+    const {pos, byName, width, height} = layoutDag(snap);
+    svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+    svg.setAttribute("width", width);
+    svg.setAttribute("height", height);
+    let out = '<defs>'
+      + '<marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1L10 5L0 9z" fill="#5b6b82"/></marker>'
+      + '<marker id="arr-sticky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1L10 5L0 9z" fill="#a371f7"/></marker>'
+      + '<marker id="arr-back" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1L10 5L0 9z" fill="#39c5cf"/></marker>'
+      + '</defs>';
+
+    (snap.edges || []).forEach(e => {
+      const pi = e.producer != null ? byName.get(e.producer) : undefined;
+      if(pi === undefined) return;
+      const a = pos[pi];
+      (e.consumers || []).forEach(c => {
+        const ci = byName.get(c.node);
+        if(ci === undefined) return;
+        const b = pos[ci];
+        let stroke = "#5b6b82", dash = "", marker = "url(#arr)";
+        if(c.back_edge){ stroke = "#39c5cf"; dash = ' stroke-dasharray="5,4"'; marker = "url(#arr-back)"; }
+        else if(c.sticky){ stroke = "#a371f7"; dash = ' stroke-dasharray="3,3"'; marker = "url(#arr-sticky)"; }
+        else if(e.queued_packets > 0){ stroke = "#d29922"; }
+        let d;
+        if(c.back_edge || b.x <= a.x){
+          const x1 = a.x + a.w/2, y1 = a.y + a.h;
+          const x2 = b.x + b.w/2, y2 = b.y + b.h;
+          const cy = Math.max(y1, y2) + 38;
+          d = "M"+x1+","+y1+" C"+x1+","+cy+" "+x2+","+cy+" "+x2+","+y2;
+        } else {
+          const x1 = a.x + a.w, y1 = a.y + a.h/2;
+          const x2 = b.x, y2 = b.y + b.h/2;
+          const mx = (x1 + x2)/2;
+          d = "M"+x1+","+y1+" C"+mx+","+y1+" "+mx+","+y2+" "+x2+","+y2;
+        }
+        const sw = e.queued_packets > 0 ? 2.4 : 1.6;
+        out += '<path d="'+d+'" fill="none" stroke="'+stroke+'" stroke-width="'+sw+'"'+dash+' marker-end="'+marker+'"><title>'+esc(e.name)+' (queued '+e.queued_packets+', dropped '+e.dropped_packets+')</title></path>';
+      });
+    });
+
+    (snap.nodes || []).forEach((n, i) => {
+      const p = pos[i];
+      const blocked = (n.input_queues || []).some(q => q.blocked);
+      const hasErr = n.errors > 0;
+      const border = hasErr || blocked ? "#f85149" : (n.queued > 0 ? "#d29922" : (n.running ? "#58a6ff" : "#3fb950"));
+      const fill = hasErr ? "#27171a" : (blocked ? "#2a1b1b" : "#161b22");
+      let qRatio = 0;
+      (n.input_queues || []).forEach(q => {
+        if(q.packet_capacity && q.packet_capacity > 0) qRatio = Math.max(qRatio, Math.min(1, q.queued_packets / q.packet_capacity));
+        else if(q.queued_packets > 0) qRatio = Math.max(qRatio, Math.min(1, q.queued_packets / 32));
+      });
+      const sel = selectedNode === n.name ? " selected" : "";
+      const bpCls = blocked ? " bp-pulse" : "";
+      const title = n.name.length > 22 ? n.name.slice(0,21)+"…" : n.name;
+      const sub = (n.route ? "route("+n.route.mode+")" : n.kernel) + " @" + n.executor;
+      const subTrim = sub.length > 28 ? sub.slice(0,27)+"…" : sub;
+      const p50 = n.p50_process_us != null ? fmtUs(n.p50_process_us) : fmtUs(n.avg_process_us);
+      const p95 = n.p95_process_us != null ? fmtUs(n.p95_process_us) : "—";
+      out += '<g class="node-card'+sel+'" data-node="'+esc(n.name)+'" transform="translate('+p.x+','+p.y+')">'
+        + '<rect class="card-bg'+bpCls+'" width="'+p.w+'" height="'+p.h+'" rx="8" fill="'+fill+'" stroke="'+border+'" stroke-width="'+(blocked||hasErr?2.2:1.5)+'"/>'
+        + '<rect x="1" y="1" width="5" height="'+(p.h-2)+'" rx="2" fill="'+border+'"/>'
+        + '<text x="14" y="21" fill="#e6edf3" font-size="12.5" font-weight="700">'+esc(title)+'</text>'
+        + '<text x="14" y="37" fill="#8b949e" font-size="10.5" font-family="monospace">'+esc(subTrim)+'</text>'
+        + '<text x="14" y="55" fill="#c9d1d9" font-size="10.5" font-family="monospace">proc '+n.processed+' · q '+n.queued+(hasErr?' · err '+n.errors:'')+'</text>'
+        + '<text x="14" y="70" fill="#8b949e" font-size="10" font-family="monospace">p50 '+esc(p50)+' · p95 '+esc(p95)+'</text>'
+        + '<rect x="14" y="76" width="'+(p.w-26)+'" height="4" rx="2" fill="#0d1117"/>'
+        + '<rect x="14" y="76" width="'+Math.round((p.w-26)*qRatio)+'" height="4" rx="2" fill="'+(blocked?'#f85149':'#d29922')+'"/>'
+        + '</g>';
+    });
+    svg.innerHTML = out;
+    svg.querySelectorAll(".node-card").forEach(g => {
+      g.onclick = () => {
+        selectedNode = g.getAttribute("data-node");
+        renderDag(snap);
+        renderDrawer(snap);
+      };
+    });
+  }
+
+  function renderDrawer(snap){
+    const d = $("drawer");
+    const n = (snap.nodes || []).find(x => x.name === selectedNode) || (snap.nodes || [])[0];
+    if(!n){ d.innerHTML = '<h3>Node Inspector</h3><div class="empty">No nodes.</div>'; return; }
+    selectedNode = n.name;
+    let html = '<h3><span>'+esc(n.name)+'</span><span class="badge">'+esc(n.kernel)+'</span></h3>';
+    html += '<div class="kv-grid">'
+      + '<div class="kv"><div class="kv-k">Processed</div><div class="kv-v">'+n.processed+'</div></div>'
+      + '<div class="kv"><div class="kv-k">In / Out</div><div class="kv-v">'+n.packets_in+' / '+n.packets_out+'</div></div>'
+      + '<div class="kv"><div class="kv-k">p50 / p95</div><div class="kv-v">'+esc(fmtUs(n.p50_process_us))+' / '+esc(fmtUs(n.p95_process_us))+'</div></div>'
+      + '<div class="kv"><div class="kv-k">p99 / Max</div><div class="kv-v">'+esc(fmtUs(n.p99_process_us))+' / '+esc(fmtUs(n.max_process_us))+'</div></div>'
+      + '<div class="kv"><div class="kv-k">Queued / Peak</div><div class="kv-v">'+n.queued+' / '+n.peak_queue_depth+'</div></div>'
+      + '<div class="kv"><div class="kv-k">CoW Copies</div><div class="kv-v">'+n.cow_copies+' ('+esc(fmtBytes(n.cow_bytes))+')</div></div>'
+      + '</div>';
+    if(n.input_queues && n.input_queues.length){
+      html += '<div class="section-title">Input Queues ('+n.input_queues.length+')</div>';
+      n.input_queues.forEach(q => {
+        const cap = q.packet_capacity != null ? q.packet_capacity : "∞";
+        const ratio = q.packet_capacity ? Math.min(100, Math.round(100*q.queued_packets/q.packet_capacity)) : 0;
+        let tags = "";
+        if(q.is_sticky) tags += ' <span class="badge sticky">sticky</span>';
+        if(q.is_back_edge) tags += ' <span class="badge back">feedback</span>';
+        if(q.blocked) tags += ' <span class="badge blocked">blocked '+esc(fmtUs(q.blocked_for_us))+'</span>';
+        html += '<div class="kv"><div class="kv-k">'+esc(q.port_name)+' ← '+esc(q.edge_name)+tags+'</div>'
+          + '<div class="kv-v">'+q.queued_packets+' / '+cap+' pkt · peak '+q.peak_queued_packets+' · '+esc(fmtBytes(q.queued_bytes))+'</div>'
+          + '<div class="kpi-sub">bp events '+q.block_events+' ('+esc(fmtUs(q.total_blocked_us))+')</div>'
+          + (q.packet_capacity ? '<div class="bar-track"><div class="bar-fill" style="width:'+ratio+'%;background:'+(q.blocked?'#f85149':'#58a6ff')+'"></div></div>' : '')
+          + '</div>';
+      });
+    }
+    if(n.route){
+      const r = n.route;
+      html += '<div class="section-title">Route Rules ('+esc(r.mode)+')</div>';
+      html += '<div class="kpi-sub">default '+r.default_emitted+' · unmatched '+r.unmatched+' · drop '+r.dropped+' · err '+r.errors+'</div>';
+      (r.rules || []).forEach((rule, idx) => {
+        const pct = rule.evaluated > 0 ? Math.round(100 * rule.matched / rule.evaluated) : 0;
+        html += '<div class="kv"><div class="kv-k">#'+(idx+1)+' ['+esc(rule.condition)+'] → '+esc(rule.output_port)+'</div>'
+          + '<div class="kv-v">hit '+pct+'% ('+rule.matched+'/'+rule.evaluated+') · emit '+rule.emitted+'</div>'
+          + '<div class="bar-track"><div class="bar-fill" style="width:'+pct+'%;background:#3fb950"></div></div>'
+          + '</div>';
+      });
+    }
+    d.innerHTML = html;
+  }
+
+  function renderTable(snap){
+    const w = $("table-wrap");
+    if(activeTab === "nodes"){
+      const rows = [...(snap.nodes||[])];
+      const keyFn = {
+        name: x => x.name, processed: x => x.processed, queued: x => x.queued,
+        p50: x => x.p50_process_us ?? -1, p95: x => x.p95_process_us ?? -1,
+        max: x => x.max_process_us, errors: x => x.errors
+      }[sortKey] || (x => x.name);
+      rows.sort((a,b) => {
+        const av = keyFn(a), bv = keyFn(b);
+        const cmp = typeof av === "string" ? av.localeCompare(bv) : (av - bv);
+        return sortAsc ? cmp : -cmp;
+      });
+      w.innerHTML = '<table><thead><tr>'
+        + '<th data-sort="name">Node</th><th>Kernel</th><th>Executor</th>'
+        + '<th class="num" data-sort="processed">Processed</th><th class="num" data-sort="queued">Queued</th>'
+        + '<th class="num" data-sort="p50">p50</th><th class="num" data-sort="p95">p95</th>'
+        + '<th class="num" data-sort="max">Max</th><th class="num" data-sort="errors">Errors</th>'
+        + '</tr></thead><tbody>'
+        + rows.map(n => '<tr data-row="'+esc(n.name)+'"><td>'+esc(n.name)+'</td><td>'+esc(n.kernel)+'</td><td>'+esc(n.executor)+'</td>'
+          + '<td class="num">'+n.processed+'</td><td class="num">'+n.queued+'</td>'
+          + '<td class="num">'+esc(fmtUs(n.p50_process_us))+'</td><td class="num">'+esc(fmtUs(n.p95_process_us))+'</td>'
+          + '<td class="num">'+esc(fmtUs(n.max_process_us))+'</td><td class="num" style="color:'+(n.errors?'#f85149':'inherit')+'">'+n.errors+'</td></tr>').join("")
+        + '</tbody></table>';
+      w.querySelectorAll("th[data-sort]").forEach(th => th.onclick = () => {
+        const k = th.getAttribute("data-sort");
+        if(sortKey === k) sortAsc = !sortAsc; else { sortKey = k; sortAsc = k === "name"; }
+        renderTable(snap);
+      });
+      w.querySelectorAll("tr[data-row]").forEach(tr => tr.onclick = () => {
+        selectedNode = tr.getAttribute("data-row");
+        renderDag(snap);
+        renderDrawer(snap);
+      });
+    } else if(activeTab === "queues"){
+      const qs = [];
+      (snap.nodes||[]).forEach(n => (n.input_queues||[]).forEach(q => qs.push({node:n.name,...q})));
+      if(!qs.length){ w.innerHTML = '<div class="empty">No input queues.</div>'; return; }
+      w.innerHTML = '<table><thead><tr><th>Node</th><th>Port</th><th>Role</th><th class="num">Queued</th><th class="num">Cap</th><th class="num">Peak</th><th class="num">Bytes</th><th class="num">BP Events</th><th class="num">BP Total</th></tr></thead><tbody>'
+        + qs.map(q => '<tr><td>'+esc(q.node)+'</td><td>'+esc(q.port_name)+'</td><td>'+(q.is_sticky?'sticky':q.is_back_edge?'feedback':'normal')+(q.blocked?' · BLOCKED':'')+'</td>'
+          + '<td class="num">'+q.queued_packets+'</td><td class="num">'+(q.packet_capacity??'∞')+'</td>'
+          + '<td class="num">'+q.peak_queued_packets+'</td><td class="num">'+esc(fmtBytes(q.queued_bytes))+'</td>'
+          + '<td class="num">'+q.block_events+'</td><td class="num">'+esc(fmtUs(q.total_blocked_us))+'</td></tr>').join("")
+        + '</tbody></table>';
+    } else if(activeTab === "executors"){
+      const exs = snap.executors || [];
+      w.innerHTML = '<table><thead><tr><th>Executor</th><th>Mode</th><th class="num">Running</th><th class="num">Queued</th><th class="num">Peak Q</th><th class="num">Completed</th><th class="num">Wait Total</th><th>Status</th></tr></thead><tbody>'
+        + exs.map(e => '<tr><td>'+esc(e.name)+'</td><td>'+(e.delegating?'delegating':e.threads+'t')+'</td>'
+          + '<td class="num">'+e.running+'/'+e.threads+'</td><td class="num">'+e.queued+'</td>'
+          + '<td class="num">'+e.peak_queued+'</td><td class="num">'+e.completed+'</td>'
+          + '<td class="num">'+esc(fmtUs(e.total_wait_us))+'</td>'
+          + '<td style="color:'+(e.saturated?'#f85149':'#3fb950')+'">'+(e.saturated?'SATURATED':'OK')+'</td></tr>').join("")
+        + '</tbody></table>';
+    } else {
+      const cs = snap.counters || {};
+      const keys = Object.keys(cs);
+      if(!keys.length){ w.innerHTML = '<div class="empty">No custom counters recorded.</div>'; return; }
+      w.innerHTML = '<table><thead><tr><th>Counter</th><th class="num">Value</th></tr></thead><tbody>'
+        + keys.map(k => '<tr><td>'+esc(k)+'</td><td class="num">'+cs[k]+'</td></tr>').join("")
+        + '</tbody></table>';
+    }
+  }
+
+  function update(snap){
+    latest = snap;
+    $("graph-path").textContent = snap.graph_path || "(graph)";
+    const pill = $("state-pill");
+    pill.textContent = snap.state || "unknown";
+    pill.className = "pill " + stateClass(snap.state);
+    const eb = $("err-banner");
+    if(snap.last_error){ eb.style.display = "block"; eb.textContent = "Error: " + snap.last_error; }
+    else { eb.style.display = "none"; }
+
+    const procTotal = (snap.nodes||[]).reduce((s,n)=>s+(n.processed||0), 0);
+    const errTotal = (snap.nodes||[]).reduce((s,n)=>s+(n.errors||0), 0);
+    let bpEvents = 0, bpPorts = 0;
+    (snap.nodes||[]).forEach(n => (n.input_queues||[]).forEach(q => { bpEvents += q.block_events||0; if(q.blocked) bpPorts++; }));
+    const now = performance.now();
+    let rateText = "—";
+    if(prevProc != null && prevTime != null && now > prevTime){
+      const rate = Math.max(0, (procTotal - prevProc) * 1000 / (now - prevTime));
+      rateText = (rate < 10 ? rate.toFixed(1) : Math.round(rate)) + " /s";
+    }
+    prevProc = procTotal; prevTime = now;
+
+    $("k-uptime").textContent = fmtUptime(snap.uptime_us);
+    $("k-stats").textContent = "stats: " + (snap.stats_level||"—") + " · trace: " + (snap.trace_capacity||0);
+    $("k-rate").textContent = rateText;
+    $("k-proc").textContent = procTotal + " node runs";
+    const e2e = snap.e2e || {};
+    $("k-e2e").textContent = e2e.frames > 0 ? fmtUs(e2e.p95_us ?? e2e.avg_us) : "—";
+    $("k-e2e-sub").textContent = e2e.frames > 0 ? ("p50 "+fmtUs(e2e.p50_us)+" · "+e2e.frames+" frames") : "no e2e frames";
+    $("k-queued").textContent = snap.total_queued_packets + (snap.max_queued_packets ? " / " + snap.max_queued_packets : "");
+    $("k-qbytes").textContent = fmtBytes(snap.total_queued_bytes || 0);
+    $("kpi-q").classList.toggle("warn", (snap.total_queued_packets||0) > 0);
+    $("k-bp").textContent = String(bpEvents);
+    $("k-bp-sub").textContent = bpPorts + " blocked port" + (bpPorts===1?"":"s");
+    $("kpi-bp").classList.toggle("err", bpPorts > 0);
+    $("kpi-bp").classList.toggle("warn", bpPorts === 0 && bpEvents > 0);
+    $("k-err").textContent = String(errTotal);
+    $("k-nodes").textContent = (snap.nodes||[]).length + " nodes · " + (snap.edges||[]).length + " edges";
+    $("kpi-err").classList.toggle("err", errTotal > 0 || !!snap.last_error);
+
+    renderDag(snap);
+    renderDrawer(snap);
+    renderTable(snap);
+  }
+
+  async function poll(){
+    if(paused) return;
+    try{
+      const r = await fetch("/api/snapshot", {cache:"no-store"});
+      if(!r.ok) throw new Error("HTTP " + r.status);
+      update(await r.json());
+    }catch(_){
+      const pill = $("state-pill");
+      if(latest){ pill.textContent = "DISCONNECTED (FINAL)"; pill.className = "pill done"; }
+    }
+    if(!paused) setTimeout(poll, 500);
+  }
+  poll();
+})();
+</script>
+</body>
+</html>

@@ -165,7 +165,7 @@ pub(super) fn duration_us_f64(value: f64) -> String {
     duration_us(value.max(0.0).round().min(u64::MAX as f64) as u64)
 }
 
-pub(super) fn latency_percentile_us(
+pub(in crate::graph) fn latency_percentile_us(
     buckets: &[u64; LATENCY_BUCKETS],
     percentile: u64,
 ) -> Option<u64> {

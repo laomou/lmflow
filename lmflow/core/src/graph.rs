@@ -968,6 +968,13 @@ impl Graph {
     pub fn input_queue_stats(&self, node: usize, port: usize) -> Option<InputQueueStatsSnapshot> {
         self.inner.input_queue_stats(node, port)
     }
+
+    /// Capture a lock-minimal, read-only diagnostics snapshot of graph topology,
+    /// per-node latencies (including p50/p95/p99), input queues, route rule hit rates,
+    /// edges, executors, and counters. Safe to call concurrently while the graph runs.
+    pub fn diagnostics_snapshot(&self) -> GraphDiagnosticsSnapshot {
+        self.inner.diagnostics_snapshot()
+    }
 }
 
 impl std::fmt::Debug for Graph {
@@ -1078,4 +1085,134 @@ pub struct WatermarkBackpressureStatsSnapshot {
     pub blocked_for_us: u64,
     pub block_events: u64,
     pub total_blocked_us: u64,
+}
+
+/// Read-only end-to-end latency snapshot from graph input to graph output.
+#[derive(Debug, Clone)]
+pub struct E2eDiagnosticsSnapshot {
+    pub frames: u64,
+    pub avg_us: u64,
+    pub p50_us: Option<u64>,
+    pub p95_us: Option<u64>,
+    pub p99_us: Option<u64>,
+    pub max_us: u64,
+}
+
+/// Read-only per-rule statistics for a built-in `route` node.
+#[derive(Debug, Clone)]
+pub struct RouteRuleDiagnosticsSnapshot {
+    pub condition: String,
+    pub output_port: String,
+    pub evaluated: u64,
+    pub matched: u64,
+    pub emitted: u64,
+}
+
+/// Read-only aggregate statistics for a built-in `route` node.
+#[derive(Debug, Clone)]
+pub struct RouteDiagnosticsSnapshot {
+    pub mode: String,
+    pub default_emitted: u64,
+    pub unmatched: u64,
+    pub dropped: u64,
+    pub errors: u64,
+    pub missing_metadata: u64,
+    pub evaluation_errors: u64,
+    pub rules: Vec<RouteRuleDiagnosticsSnapshot>,
+}
+
+/// Read-only input queue snapshot including edge/scheduler role flags.
+#[derive(Debug, Clone)]
+pub struct InputQueueDiagnosticsSnapshot {
+    pub port_name: String,
+    pub edge_name: String,
+    pub producer_name: Option<String>,
+    pub packet_capacity: Option<usize>,
+    pub queued_packets: usize,
+    pub queued_bytes: u64,
+    pub reserved_packets: usize,
+    pub peak_queued_packets: usize,
+    pub peak_queued_bytes: u64,
+    pub blocked: bool,
+    pub blocked_for_us: u64,
+    pub block_events: u64,
+    pub total_blocked_us: u64,
+    pub is_back_edge: bool,
+    pub is_sticky: bool,
+}
+
+/// Read-only per-node diagnostics snapshot (latency percentiles, queues, CoW, route stats).
+#[derive(Debug, Clone)]
+pub struct NodeDiagnosticsSnapshot {
+    pub index: usize,
+    pub name: String,
+    pub kernel: String,
+    pub executor: String,
+    pub running: bool,
+    pub running_for_us: i64,
+    pub processed: u64,
+    pub errors: u64,
+    pub packets_in: u64,
+    pub packets_out: u64,
+    pub total_process_us: i64,
+    pub avg_process_us: i64,
+    pub max_process_us: i64,
+    pub p50_process_us: Option<u64>,
+    pub p95_process_us: Option<u64>,
+    pub p99_process_us: Option<u64>,
+    pub queued: usize,
+    pub peak_queue_depth: usize,
+    pub cow_copies: u64,
+    pub cow_bytes: u64,
+    pub input_queues: Vec<InputQueueDiagnosticsSnapshot>,
+    pub route: Option<RouteDiagnosticsSnapshot>,
+}
+
+/// Read-only edge topology and queue/drop snapshot.
+#[derive(Debug, Clone)]
+pub struct EdgeDiagnosticsSnapshot {
+    pub name: String,
+    pub producer: Option<String>,
+    pub consumers: Vec<(String, String, bool, bool)>,
+    pub queued_packets: usize,
+    pub dropped_packets: u64,
+    pub closed: bool,
+    pub is_graph_input: bool,
+    pub is_graph_output: bool,
+}
+
+/// Read-only executor load snapshot.
+#[derive(Debug, Clone)]
+pub struct ExecutorDiagnosticsSnapshot {
+    pub name: String,
+    pub threads: usize,
+    pub delegating: bool,
+    pub queued: usize,
+    pub running: usize,
+    pub peak_queued: usize,
+    pub completed: u64,
+    pub total_wait_us: u64,
+    pub total_execution_us: u64,
+    pub queued_for_us: u64,
+    pub saturated: bool,
+    pub queued_nodes: Vec<String>,
+}
+
+/// Complete read-only graph diagnostics snapshot for live inspection and metrics export.
+#[derive(Debug, Clone)]
+pub struct GraphDiagnosticsSnapshot {
+    pub state: State,
+    pub uptime_us: i64,
+    pub stats_level: StatsLevel,
+    pub trace_capacity: usize,
+    pub max_queued_packets: usize,
+    pub total_queued_packets: usize,
+    pub total_queued_bytes: u64,
+    pub paused: bool,
+    pub last_error: Option<String>,
+    pub e2e: E2eDiagnosticsSnapshot,
+    pub nodes: Vec<NodeDiagnosticsSnapshot>,
+    pub edges: Vec<EdgeDiagnosticsSnapshot>,
+    pub executors: Vec<ExecutorDiagnosticsSnapshot>,
+    pub counters: Vec<(String, i64)>,
 }
