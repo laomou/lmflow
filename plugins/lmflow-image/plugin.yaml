@@ -27,17 +27,17 @@ kernels:
       - { key: pad_top, type: int, description: "Top padding in pixels." }
       - { key: pad_right, type: int, description: "Right padding in pixels." }
       - { key: pad_bottom, type: int, description: "Bottom padding in pixels." }
-    counters: [images_processed]
+    counters: [letterbox.images_processed]
   - name: ImageToTensor
-    summary: Convert a U8 HWC Buffer into a normalized F32 NCHW or NHWC tensor.
+    summary: Convert a U8 HWC Buffer into a normalized F32 NCHW or NHWC tensor while forwarding upstream packet metadata.
     inputs:
       - { index: 0, type: Buffer, optional: false }
     outputs:
       - { index: 0, type: Buffer, optional: false }
     options:
       - { name: layout, type: string, default: NCHW, description: "Output layout, NCHW or NHWC (case-insensitive)." }
-      - { name: mean, type: number, default: 0, description: "Scalar or channel-wise mean; arrays must have one or C entries." }
-      - { name: std, type: number, default: 1, description: "Scalar or channel-wise standard deviation; entries must be finite and non-zero." }
+      - { name: mean, type: number, default: 0, description: "Finite scalar or non-empty numeric array (length 1 or C)." }
+      - { name: std, type: number, default: 1, description: "Finite non-zero scalar or non-empty numeric array (length 1 or C)." }
       - { name: bgr_to_rgb, type: bool, default: false, description: "Swap the first and third channels before normalization." }
     metadata_emitted: []
-    counters: [images_processed]
+    counters: [image_to_tensor.images_processed]

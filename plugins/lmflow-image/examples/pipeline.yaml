@@ -38,4 +38,5 @@ nodes:
     input_ports: [resized_image]
     options:
       pattern: "${output_pattern}"
+      color_order: bgr
       quality: 100
