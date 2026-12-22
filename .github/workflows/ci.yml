@@ -866,7 +866,7 @@ jobs:
             ctest --test-dir build-opencl -R "^lmflow_opencl_" --output-on-failure \
             > /tmp/lmflow-opencl-no-device.log 2>&1
           cat /tmp/lmflow-opencl-no-device.log
-          test "$(grep -c "\*\*\*Skipped" /tmp/lmflow-opencl-no-device.log)" -eq 5
+          test "$(grep -c "\*\*\*Skipped" /tmp/lmflow-opencl-no-device.log)" -eq 6
       - name: 已安装 OpenCL component 可消费
         run: |
           cmake -S lmflow/adapters/opencl/tests/consumer -B /tmp/lmflow-opencl-consumer-build \
@@ -899,7 +899,7 @@ jobs:
             -DLMFLOW_BUILD_TESTS=ON -DLMFLOW_BUILD_BENCHMARKS=ON \
             -DLMFLOW_BUILD_VULKAN_ADAPTER=ON
           cmake --build build-vulkan --parallel
-          ctest --test-dir build-vulkan -R lmflow_vulkan_test --output-on-failure
+          ctest --test-dir build-vulkan -R "^lmflow_vulkan_" --output-on-failure
           cmake --install build-vulkan --prefix /tmp/lmflow-vulkan-sdk
       - name: 无 Vulkan 设备时测试应报告 skipped
         run: |
@@ -910,7 +910,7 @@ jobs:
             ctest --test-dir build-vulkan -R "^lmflow_vulkan_" --output-on-failure \
             > /tmp/lmflow-vulkan-no-device.log 2>&1
           cat /tmp/lmflow-vulkan-no-device.log
-          test "$(grep -c "\*\*\*Skipped" /tmp/lmflow-vulkan-no-device.log)" -eq 8
+          test "$(grep -c "\*\*\*Skipped" /tmp/lmflow-vulkan-no-device.log)" -eq 10
       - name: 已安装 Vulkan component 可消费
         run: |
           cmake -S lmflow/adapters/vulkan/tests/consumer -B /tmp/lmflow-vulkan-consumer-build \

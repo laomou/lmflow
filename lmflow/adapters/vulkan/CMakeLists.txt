@@ -34,6 +34,14 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER)
   target_link_libraries(lmflow_vulkan_kernels INTERFACE lmflow_vulkan)
   add_library(lmflow::vulkan_kernels ALIAS lmflow_vulkan_kernels)
   set_target_properties(lmflow_vulkan_kernels PROPERTIES EXPORT_NAME vulkan_kernels)
+
+  if(COMMAND lmflow_add_plugin AND NOT ANDROID AND NOT IOS AND (NOT WIN32 OR LMFLOW_BUILD_CLI OR LMFLOW_BUILD_SHARED_LIBS))
+    lmflow_add_plugin(lmflow_vulkan_plugin
+      "${CMAKE_CURRENT_SOURCE_DIR}/plugin.cc"
+      ${_lmflow_vulkan_kernel_sources})
+    target_include_directories(lmflow_vulkan_plugin PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
+    target_link_libraries(lmflow_vulkan_plugin PRIVATE lmflow_vulkan_support)
+  endif()
 endif()
 
 if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
@@ -83,6 +91,18 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
   add_test(NAME lmflow_vulkan_chain_test COMMAND lmflow_vulkan_chain_test)
   set_tests_properties(lmflow_vulkan_chain_test PROPERTIES SKIP_RETURN_CODE 77)
 
+  add_executable(lmflow_vulkan_gpu_buffer_test tests/gpu_buffer_vk_test.cc)
+  target_link_libraries(lmflow_vulkan_gpu_buffer_test PRIVATE lmflow::vulkan_kernels lmflow::kernels)
+  add_dependencies(lmflow_vulkan_gpu_buffer_test flow_engine)
+  add_test(NAME lmflow_vulkan_gpu_buffer_test COMMAND lmflow_vulkan_gpu_buffer_test)
+  add_test(NAME lmflow_vulkan_gpu_buffer_test_staging COMMAND lmflow_vulkan_gpu_buffer_test)
+  set_tests_properties(lmflow_vulkan_gpu_buffer_test_staging PROPERTIES
+    ENVIRONMENT "LMFLOW_VK_FORCE_STAGING=1")
+  set_tests_properties(
+    lmflow_vulkan_gpu_buffer_test
+    lmflow_vulkan_gpu_buffer_test_staging
+    PROPERTIES SKIP_RETURN_CODE 77)
+
   # GNU ld --wrap injects failures at the exact Vulkan calls. These regressions do
   # not need a GPU: the init case uses a fake instance, and the submit case skips
   # when no usable device is available.
@@ -112,6 +132,7 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
       "LINKER:--wrap=vkCreateInstance"
       "LINKER:--wrap=vkDestroyInstance"
       "LINKER:--wrap=vkEnumeratePhysicalDevices"
+      "LINKER:--wrap=vkEnumerateDeviceExtensionProperties"
       "LINKER:--wrap=vkGetPhysicalDeviceProperties"
       "LINKER:--wrap=vkGetPhysicalDeviceQueueFamilyProperties"
       "LINKER:--wrap=vkGetPhysicalDeviceFeatures2"

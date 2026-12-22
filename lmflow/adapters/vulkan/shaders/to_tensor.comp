@@ -1,0 +1,108 @@
+#version 450
+// to_tensor.comp — Fused GPU image-to-tensor preprocessing compute shader.
+//
+// Converts an HWC U8 or F32 image into an F32 NCHW or NHWC normalized tensor,
+// with optional bilinear resize (align_corners=false, matching resize.comp),
+// RGBA->RGB alpha stripping, and BGR<->RGB channel swap.
+//
+// Push constants: 72 bytes (well within Vulkan's 128-byte guaranteed minimum).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, binding = 0) readonly  buffer SrcBuf { uint  data[]; } src;
+layout(std430, binding = 1) writeonly buffer DstBuf { float data[]; } dst;
+
+layout(push_constant) uniform Params {
+  uint in_h;
+  uint in_w;
+  uint in_c;
+  uint out_h;
+  uint out_w;
+  uint out_c;
+  uint is_u8;
+  uint swap_rb;
+  uint layout_nchw;
+  float scale_y;
+  float scale_x;
+  float value_scale;
+  float mean0;
+  float mean1;
+  float mean2;
+  float inv_std0;
+  float inv_std1;
+  float inv_std2;
+} params;
+
+float read_src(uint idx) {
+  if (params.is_u8 != 0u) {
+    const uint word = src.data[idx >> 2u];
+    const uint shift = (idx & 3u) * 8u;
+    return float((word >> shift) & 0xFFu);
+  }
+  return uintBitsToFloat(src.data[idx]);
+}
+
+void main() {
+  const uint x = gl_GlobalInvocationID.x;
+  const uint y = gl_GlobalInvocationID.y;
+  if (x >= params.out_w || y >= params.out_h) return;
+
+  const bool exact = (params.in_h == params.out_h && params.in_w == params.out_w);
+  uint y0 = y;
+  uint x0 = x;
+  uint y1 = y;
+  uint x1 = x;
+  float wy = 0.0;
+  float wx = 0.0;
+
+  if (!exact) {
+    float sy = (float(y) + 0.5) * params.scale_y - 0.5;
+    float sx = (float(x) + 0.5) * params.scale_x - 0.5;
+    sy = max(sy, 0.0);
+    sx = max(sx, 0.0);
+    y0 = min(uint(sy), params.in_h - 1u);
+    x0 = min(uint(sx), params.in_w - 1u);
+    y1 = min(y0 + 1u, params.in_h - 1u);
+    x1 = min(x0 + 1u, params.in_w - 1u);
+    wy = sy - float(y0);
+    wx = sx - float(x0);
+  }
+
+  const uint src00_base = (y0 * params.in_w + x0) * params.in_c;
+  const uint src01_base = (y0 * params.in_w + x1) * params.in_c;
+  const uint src10_base = (y1 * params.in_w + x0) * params.in_c;
+  const uint src11_base = (y1 * params.in_w + x1) * params.in_c;
+
+  const uint plane_size = params.out_h * params.out_w;
+  const uint pixel_idx = y * params.out_w + x;
+
+  for (uint c = 0u; c < params.out_c; ++c) {
+    uint sc = c;
+    if (params.swap_rb != 0u && params.out_c >= 3u) {
+      if (c == 0u) sc = 2u;
+      else if (c == 2u) sc = 0u;
+    }
+
+    float val;
+    if (exact) {
+      val = read_src(src00_base + sc);
+    } else {
+      const float v00 = read_src(src00_base + sc);
+      const float v01 = read_src(src01_base + sc);
+      const float v10 = read_src(src10_base + sc);
+      const float v11 = read_src(src11_base + sc);
+      const float top = v00 + (v01 - v00) * wx;
+      const float bottom = v10 + (v11 - v10) * wx;
+      val = top + (bottom - top) * wy;
+    }
+
+    float mean_c = (c == 0u) ? params.mean0 : ((c == 1u) ? params.mean1 : params.mean2);
+    float inv_std_c = (c == 0u) ? params.inv_std0 : ((c == 1u) ? params.inv_std1 : params.inv_std2);
+    const float out_val = (val * params.value_scale - mean_c) * inv_std_c;
+
+    if (params.layout_nchw != 0u) {
+      dst.data[c * plane_size + pixel_idx] = out_val;
+    } else {
+      dst.data[pixel_idx * params.out_c + c] = out_val;
+    }
+  }
+}

@@ -11,6 +11,7 @@
 #include <cstdint>
 
 #include "lmflow/flow.hpp"
+#include "lmflow/gpu_buffer.hpp"
 
 /* 只在 64 位平台断言具体数值;其它平台仅校验相对关系 */
 #if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFu
@@ -107,6 +108,15 @@ static_assert(lmflow::NormalizeTypeId(0) == 16, "NormalizeTypeId must lift 0 out
 static_assert(lmflow::NormalizeTypeId(15) == 31, "NormalizeTypeId must lift 15 out of the builtin range");
 static_assert(lmflow::NormalizeTypeId(16) == 16, "NormalizeTypeId must leave 16 alone");
 static_assert(lmflow::NormalizeTypeId(17) == 17, "NormalizeTypeId must leave 17 alone");
+
+/* LMFlowGpuBuffer ("lmflow.gpu.Buffer") cross-plugin ABI v1 invariants. */
+static_assert(LMFLOW_GPU_BUFFER_ABI_VERSION == 1, "LMFlowGpuBuffer ABI version changed");
+static_assert(offsetof(LMFlowGpuBuffer, struct_size) == 0,
+              "LMFlowGpuBuffer::struct_size must remain at offset 0");
+static_assert(offsetof(LMFlowGpuBuffer, version) == 4,
+              "LMFlowGpuBuffer::version must remain at offset 4");
+static_assert(lmflow::NormalizeTypeId(lmflow::Fnv1a(LMFLOW_GPU_BUFFER_TYPE_NAME)) >= 16,
+              "LMFlowGpuBuffer type id must avoid builtin range");
 
 /* ---- 保持糖层宏路径处于编译状态(不参与运行,仅编译期覆盖)---- */
 namespace {

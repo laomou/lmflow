@@ -136,6 +136,16 @@ and macOS, the same `lmflow_add_plugin()` binary loads in both `lmflow` CLI
 | macOS | `.dylib` | Pass `-Wl,-undefined,dynamic_lookup`; leave host `lmflow_*` symbols dynamic. |
 | Windows | `.dll` | Link against `lmflow_cli.lib` and match MSVC runtime. Place private dependency DLLs beside the plugin; give distinct private DLLs distinct basenames across plugin directories. |
 
+## Cross-plugin zero-copy GPU buffers (`LMFlowGpuBuffer`)
+
+Include `<lmflow/gpu_buffer.hpp>` (zero GPU SDK dependencies) to exchange device
+buffers across independent plugins under the canonical custom type name
+`"lmflow.gpu.Buffer"` (ABI v1, additive on Core ABI v6 / Plugin ABI v3). Register
+with `LMFLOW_REGISTER_GPU_BUFFER_TYPE()`, inspect with `lmflow::gpu::TryGet(pkt)`,
+and fall back cleanly via `lmflow::gpu::HostMapGuard` when crossing GPU backends.
+See `docs/gpu-buffer-contract.md` for `VK_BUFFER` / `AHARDWAREBUFFER` / `DMABUF` /
+`OPENCL_MEM` handles, `export_memory_fd` cross-`VkDevice` sharing, and sync rules.
+
 ## Core ABI v6 & Plugin ABI v3 verification checklist
 
 Every plugin shared library must satisfy all of the following before release:

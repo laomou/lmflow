@@ -545,10 +545,17 @@ void ResetSymbols() {
   av_channel_layout_default = nullptr;
   av_channel_layout_uninit = nullptr;
   av_dict_free = nullptr;
+  av_buffer_ref = nullptr;
+  av_buffer_unref = nullptr;
   av_frame_alloc = nullptr;
   av_frame_free = nullptr;
   av_frame_get_buffer = nullptr;
   av_frame_make_writable = nullptr;
+  av_frame_ref = nullptr;
+  av_hwdevice_ctx_create = nullptr;
+  av_hwdevice_find_type_by_name = nullptr;
+  av_hwframe_map = nullptr;
+  av_hwframe_transfer_data = nullptr;
   av_free = nullptr;
   av_freep = nullptr;
   av_get_bytes_per_sample = nullptr;
@@ -574,6 +581,7 @@ void ResetSymbols() {
   avcodec_find_encoder = nullptr;
   avcodec_find_encoder_by_name = nullptr;
   avcodec_free_context = nullptr;
+  avcodec_get_hw_config = nullptr;
   avcodec_open2 = nullptr;
   avcodec_parameters_copy = nullptr;
   avcodec_parameters_from_context = nullptr;
@@ -681,10 +689,17 @@ bool LoadLocked() {
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_channel_layout_default)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_channel_layout_uninit)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_dict_free)
+        LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_buffer_ref)
+        LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_buffer_unref)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_frame_alloc)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_frame_free)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_frame_get_buffer)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_frame_make_writable)
+        LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_frame_ref)
+        LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_hwdevice_ctx_create)
+        LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_hwdevice_find_type_by_name)
+        LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_hwframe_map)
+        LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_hwframe_transfer_data)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_free)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_freep)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(av_get_bytes_per_sample)
@@ -722,6 +737,7 @@ bool LoadLocked() {
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(avcodec_find_encoder)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(avcodec_find_encoder_by_name)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(avcodec_free_context)
+        LMFLOW_FFMPEG_RUNTIME_RESOLVE(avcodec_get_hw_config)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(avcodec_open2)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(avcodec_parameters_copy)
         LMFLOW_FFMPEG_RUNTIME_RESOLVE(avcodec_parameters_from_context)

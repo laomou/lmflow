@@ -299,6 +299,18 @@ __wrap_vkEnumeratePhysicalDevices(VkInstance instance,
   return VK_SUCCESS;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL
+__wrap_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physical_device,
+                                            const char *layer_name,
+                                            uint32_t *property_count,
+                                            VkExtensionProperties *properties) {
+  (void)physical_device;
+  (void)layer_name;
+  (void)properties;
+  if (property_count) *property_count = 0;
+  return VK_SUCCESS;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 __wrap_vkGetPhysicalDeviceProperties(VkPhysicalDevice physical_device,
                                      VkPhysicalDeviceProperties *properties) {
