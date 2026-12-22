@@ -13,6 +13,7 @@ to each GitHub Release.
 ### Added
 
 - **Prometheus exporter for live graph statistics.** Python hosts can expose graph run state and per-node/per-input-queue packet, error, queue-depth, latency, and backpressure metrics at `/metrics` using read-only snapshots, with no scheduler hot-path changes (#553).
+- **OpenCL adapter image & tensor compute kernels.** Added GPU-resident `OclColorConvert`, `OclGaussianBlur`, and `OclToTensor` kernels to `lmflow::opencl_kernels` with `KernelRunner` CPU-parity tests, fixed `DispatchSpec::dtype` sentinel handling so `LMFLOW_DTYPE_U8` (0) outputs are respected instead of inheriting input dtype, and expanded the PoCL OpenCL CI job to execute the full adapter test suite (#555).
 
 ## [0.5.1] — 2026-12-21
 

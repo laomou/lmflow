@@ -66,6 +66,13 @@ if(LMFLOW_BUILD_OPENCL_ADAPTER AND LMFLOW_BUILD_TESTS
   add_dependencies(lmflow_opencl_chain_test flow_engine)
   add_test(NAME lmflow_opencl_chain_test COMMAND lmflow_opencl_chain_test)
 
+  # OclColorConvert / OclGaussianBlur / OclToTensor: KernelRunner CPU 参考逐点对照、
+  # 契约/参数校验、无设备错误报告以及多算子 GPU 驻留链 + 缓冲池复用测试。
+  add_executable(lmflow_opencl_kernels_test tests/kernels_test.cc)
+  target_link_libraries(lmflow_opencl_kernels_test PRIVATE lmflow::opencl_kernels)
+  add_dependencies(lmflow_opencl_kernels_test flow_engine)
+  add_test(NAME lmflow_opencl_kernels_test COMMAND lmflow_opencl_kernels_test)
+
   # Deterministic driver/allocation failure injection. This uses a fake OpenCL ABI,
   # so it runs even when no GPU or ICD is installed.
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -106,6 +113,7 @@ if(LMFLOW_BUILD_OPENCL_ADAPTER AND LMFLOW_BUILD_TESTS
     lmflow_opencl_pool_test
     lmflow_opencl_resize_test
     lmflow_opencl_chain_test
+    lmflow_opencl_kernels_test
     PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
