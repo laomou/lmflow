@@ -1,0 +1,39 @@
+schema_version: 1
+name: lmflow-rtsp
+version: 0.1.0
+license: Apache-2.0
+abi:
+  core_abi_version: 6
+  plugin_abi_version: 3
+  min_lmflow_version: "0.5.1"
+library_target: lmflow_rtsp_plugin
+kernels:
+  - name: RtspSource
+    summary: Ingest live RTSP 1.0 / RTP streams over TCP or UDP with reconnect backoff, strictly monotonic microsecond timestamps, and responsive cancellation.
+    inputs: []
+    outputs:
+      - { index: 0, type: Bytes, optional: false }
+    options:
+      - { name: url, type: string, required: true, description: "RTSP stream URL (rtsp://[user:pass@]host[:port][/path])." }
+      - { name: transport, type: string, default: tcp, description: "RTP transport mode: 'tcp' (interleaved) or 'udp' (unicast)." }
+      - { name: reconnect_delay_ms, type: int, default: 1000, description: "Cooperative SourceYield backoff before reconnecting (0..300000)." }
+      - { name: max_retries, type: int, default: 3, description: "Consecutive reconnect retries before failing (-1 for unlimited, 0 for no retries)." }
+      - { name: io_timeout_ms, type: int, default: 5000, description: "Connect/handshake/stream stall timeout in milliseconds (10..600000)." }
+      - { name: poll_interval_ms, type: int, default: 25, description: "Maximum blocking socket poll slice per Process() call in milliseconds (1..1000)." }
+      - { name: max_frames, type: int, default: 0, description: "Stop cleanly via SourceDone after N frames (0 for unlimited live streaming)." }
+      - { name: media_type, type: string, default: video, description: "SDP media track to subscribe to ('video' or 'audio')." }
+      - { name: depacketize, type: bool, default: true, description: "Reassemble H.264 RFC 6184 Annex-B access units (or multi-packet RTP frames) when true." }
+      - { name: timestamp_mode, type: string, default: rtp, description: "Timestamp source: 'rtp' (wrap-aware RTP deltas) or 'wall' (steady clock)." }
+      - { name: user_agent, type: string, default: "LMFlow-RtspSource/0.1", description: "RTSP User-Agent header value." }
+    metadata_emitted:
+      - { key: rtsp.url, type: string, description: "Sanitized RTSP URL (credentials stripped)." }
+      - { key: rtsp.transport, type: string, description: "Negotiated transport ('tcp' or 'udp')." }
+      - { key: rtsp.codec, type: string, description: "SDP rtpmap encoding name (e.g. H264, JPEG, RAW)." }
+      - { key: rtsp.clock_rate, type: int, description: "RTP clock rate in Hz from SDP rtpmap." }
+      - { key: rtsp.rtp_timestamp, type: int, description: "Raw 32-bit RTP timestamp of the emitted frame." }
+      - { key: rtsp.sequence, type: int, description: "Last RTP sequence number contributing to the frame." }
+      - { key: rtsp.payload_type, type: int, description: "RTP payload type." }
+      - { key: rtsp.reconnect_count, type: int, description: "Cumulative reconnect count for the current run." }
+      - { key: rtsp.marker, type: bool, description: "Whether the frame was flushed by an RTP Marker bit." }
+      - { key: rtsp.session_id, type: string, description: "Server-assigned RTSP session identifier when present." }
+    counters: [rtsp.frames, rtsp.packets, rtsp.bytes, rtsp.reconnects, rtsp.dropped_fragments]

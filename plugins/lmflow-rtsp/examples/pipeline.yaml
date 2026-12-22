@@ -1,0 +1,25 @@
+stats: full
+max_queue_size: 4
+
+nodes:
+  - name: rtsp_in
+    kernel: RtspSource
+    output_ports: [stream]
+    options:
+      url: "${rtsp_url}"
+      transport: "${transport}"
+      reconnect_delay_ms: 40
+      max_retries: 5
+      io_timeout_ms: 2000
+      poll_interval_ms: 20
+      max_frames: ${max_frames}
+      depacketize: true
+
+  # Bounded latest-frame drop queue: slow downstream consumers keep only the
+  # newest frame instead of accumulating unbounded live-stream latency.
+  - name: latest_sink
+    kernel: SinkKernel
+    input_ports: [stream]
+    input_policy:
+      type: fixed_size
+      capacity: 1
