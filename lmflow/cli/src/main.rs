@@ -31,6 +31,7 @@ const DEFAULT_CLI_TRACE_CAPACITY: usize = 65_536;
 
 mod plugin;
 mod plugin_store;
+mod ui;
 
 fn is_user_visible_kernel(name: &str) -> bool {
     // Core execution primitives such as __lmflow.route and __lmflow.block use
@@ -39,7 +40,7 @@ fn is_user_visible_kernel(name: &str) -> bool {
 }
 
 fn usage() -> &'static str {
-    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]\n       lmflow kernels [--json] [--contracts]\n       lmflow plugin <search|install|list|remove|verify> ...\n       lmflow --help | --version"
+    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [--ui [addr]] [-- <key=value>...]\n       lmflow kernels [--json] [--contracts]\n       lmflow plugin <search|install|list|remove|verify> ...\n       lmflow --help | --version"
 }
 
 fn help() -> &'static str {
@@ -47,7 +48,7 @@ fn help() -> &'static str {
      Commands:\n  \
        check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n      \
            Parse, expand, and validate a graph without instantiating kernels or starting threads.\n  \
-       run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]\n      \
+       run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [--ui [addr]] [-- <key=value>...]\n      \
            Build and run a self-contained graph. FileSource/FileSink read and write I64 lines.\n  \
        kernels [--json] [--contracts]\n      \
            List registered kernels and their implementation language.\n      \
@@ -63,6 +64,7 @@ fn help() -> &'static str {
        --dot              Emit Graphviz DOT (check-config only)\n  \
        --trace <path>     Write Chrome Trace JSON after execution (run only)\n  \
        --diag-dot <path>  Write diagnostic Graphviz DOT after execution (run only)\n  \
+       --ui [addr]        Serve read-only live DAG & metrics inspector (default 127.0.0.1:8080, run only)\n  \
        --                 Separate LMFlow options from task key=value parameters\n\n\
       Task parameters:\n  \
         YAML scalars may reference ${key}. A whole-value placeholder preserves the\n  \
@@ -129,6 +131,7 @@ struct GraphArgs {
     dot_output: bool,
     trace_path: Option<PathBuf>,
     diag_dot_path: Option<PathBuf>,
+    ui_addr: Option<String>,
     params: BTreeMap<String, String>,
 }
 
@@ -164,6 +167,31 @@ fn set_path_option(
     Ok(())
 }
 
+fn looks_like_ui_bind_addr(token: &str) -> bool {
+    if token.starts_with('-') || token.is_empty() {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        return false;
+    }
+    token.contains(':')
+}
+
+fn set_ui_option(slot: &mut Option<String>, value: &str) -> std::result::Result<(), UsageError> {
+    if slot.is_some() {
+        return Err(UsageError("duplicate option `--ui`".into()));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(UsageError(
+            "option `--ui` requires a non-empty bind address".into(),
+        ));
+    }
+    *slot = Some(trimmed.to_string());
+    Ok(())
+}
+
 fn parse_graph_args(
     args: &[String],
     mode: GraphCommandMode,
@@ -178,6 +206,7 @@ fn parse_graph_args(
     let mut dot_output = false;
     let mut trace_path = None;
     let mut diag_dot_path = None;
+    let mut ui_addr = None;
     let mut index = 0;
     while index < options.len() {
         let arg = &options[index];
@@ -218,6 +247,22 @@ fn parse_graph_args(
                 let value = &arg["--diag-dot=".len()..];
                 set_path_option(&mut diag_dot_path, "--diag-dot", value)?;
             }
+            "--ui" if mode == GraphCommandMode::Run => {
+                if let Some(next) = options.get(index + 1) {
+                    if looks_like_ui_bind_addr(next) {
+                        set_ui_option(&mut ui_addr, next)?;
+                        index += 1;
+                    } else {
+                        set_ui_option(&mut ui_addr, ui::DEFAULT_UI_ADDR)?;
+                    }
+                } else {
+                    set_ui_option(&mut ui_addr, ui::DEFAULT_UI_ADDR)?;
+                }
+            }
+            _ if mode == GraphCommandMode::Run && arg.starts_with("--ui=") => {
+                let value = &arg["--ui=".len()..];
+                set_ui_option(&mut ui_addr, value)?;
+            }
             _ if arg.starts_with('-') => {
                 return Err(UsageError(format!("unexpected option `{arg}`")));
             }
@@ -249,6 +294,7 @@ fn parse_graph_args(
         dot_output,
         trace_path,
         diag_dot_path,
+        ui_addr,
         params,
     })
 }
@@ -628,6 +674,7 @@ fn check_config(args: &[String]) -> ExitCode {
         dot_output,
         trace_path: _,
         diag_dot_path: _,
+        ui_addr: _,
         params,
     } = parsed;
 
@@ -830,6 +877,7 @@ fn run_graph_command(args: &[String]) -> ExitCode {
         parsed.json_output,
         parsed.trace_path.as_deref(),
         parsed.diag_dot_path.as_deref(),
+        parsed.ui_addr.as_deref(),
         &parsed.params,
     )
 }
@@ -986,6 +1034,7 @@ fn run_graph(
     json_output: bool,
     trace_path: Option<&Path>,
     diag_dot_path: Option<&Path>,
+    ui_addr: Option<&str>,
     params: &BTreeMap<String, String>,
 ) -> ExitCode {
     install_log_sink();
@@ -1009,18 +1058,37 @@ fn run_graph(
     if let Err(error) = prepare_run_config(&mut config, Path::new(path)) {
         return report_error("run", Some(path), json_output, &error, 1);
     }
-    if trace_path.is_some() && config.trace_capacity == 0 {
+    if (trace_path.is_some() || ui_addr.is_some()) && config.trace_capacity == 0 {
         config.trace_capacity = DEFAULT_CLI_TRACE_CAPACITY;
     }
-    if diag_dot_path.is_some() && config.stats.is_none() && config.stats_timing.is_none() {
+    if (diag_dot_path.is_some() || ui_addr.is_some())
+        && config.stats.is_none()
+        && config.stats_timing.is_none()
+    {
         config.stats = Some(StatsLevel::Full);
     }
     let effective_stats = config.effective_stats_level();
     let effective_trace_capacity = config.trace_capacity;
 
-    let graph = match Graph::from_config(config) {
+    let graph = Arc::new(match Graph::from_config(config) {
         Ok(graph) => graph,
         Err(error) => return report_error("run", Some(path), json_output, &error, 1),
+    });
+    let ui_server = match ui_addr {
+        Some(addr) => match ui::UiServer::start(Arc::clone(&graph), path, addr) {
+            Ok(server) => {
+                eprintln!("ui: listening on {} (read-only)", server.url());
+                if !server.is_loopback() {
+                    eprintln!(
+                        "ui: warning: bound to non-loopback address {}; inspector endpoints are unauthenticated read-only",
+                        server.local_addr()
+                    );
+                }
+                Some(server)
+            }
+            Err(error) => return report_error("run", Some(path), json_output, &error, 1),
+        },
+        None => None,
     };
     let result = match graph.start() {
         Ok(()) => {
@@ -1029,6 +1097,7 @@ fn run_graph(
         }
         Err(error) => Err(error),
     };
+    drop(ui_server);
 
     let elapsed_ms = started.elapsed().as_millis();
     let artifacts = export_run_artifacts(&graph, trace_path, diag_dot_path);

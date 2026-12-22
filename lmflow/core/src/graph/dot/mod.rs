@@ -15,6 +15,7 @@ mod theme;
 
 pub(super) use snapshot::DotIntervalBaselines;
 use snapshot::*;
+pub(super) use theme::latency_percentile_us;
 use theme::*;
 
 impl GraphInner {

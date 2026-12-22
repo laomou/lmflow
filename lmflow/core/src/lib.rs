@@ -115,8 +115,11 @@ pub mod timestamp;
 pub mod trace;
 
 pub use graph::{
-    DotView, Graph, Input, OutputEvent, Poller, PollerBackpressureStatsSnapshot, PollerOptions,
-    PollerOverflow, PollerStatus, State, WatermarkBackpressureStatsSnapshot,
+    DotView, E2eDiagnosticsSnapshot, EdgeDiagnosticsSnapshot, ExecutorDiagnosticsSnapshot, Graph,
+    GraphDiagnosticsSnapshot, Input, InputQueueDiagnosticsSnapshot, NodeDiagnosticsSnapshot,
+    OutputEvent, Poller, PollerBackpressureStatsSnapshot, PollerOptions, PollerOverflow,
+    PollerStatus, RouteDiagnosticsSnapshot, RouteRuleDiagnosticsSnapshot, State,
+    WatermarkBackpressureStatsSnapshot,
 };
 pub use kernel::{
     probe_kernel_contract, ContractPortInfo, ContractProbeStatus, KernelContractInfo,
