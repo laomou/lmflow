@@ -82,10 +82,16 @@ binary interfaces**:
 - Out-of-tree plugins compiled against `v0.5.0`, `v0.5.1`, or `v0.7.0` headers remain
   binary-compatible with `v0.8.x` CLI, Python, and native SDK hosts without recompilation.
 - New capabilities across `0.5.x`–`0.8.x` (sticky inputs, deadline-bounded batching, additive
-  `lmflow_ctx_request_continue` streaming continuation, `lmflow plugin` CLI, live `--ui`
-  inspector, Prometheus stats export, OpenCL kernels, Windows FFmpeg runtime loading, and
-  standalone plugins) layer on top of existing ABI v6 / Plugin ABI v3 contracts or strictly
+  `lmflow_ctx_request_continue` streaming continuation, zero-downtime live options control plane
+  via `LMFlowKernelHooks` / `LMFlowKernelPluginApi::register_kernel_hooks`, `lmflow plugin` CLI,
+  live `--ui` inspector, Prometheus stats export, OpenCL kernels, Windows FFmpeg runtime loading,
+  and standalone plugins) layer on top of existing ABI v6 / Plugin ABI v3 contracts or strictly
   additive host APIs.
+- `LMFlowKernelPluginApi` grew strictly additively in v0.8.x by appending `register_kernel_hooks`
+  at offset 40 (base v3 size `LMFLOW_KERNEL_PLUGIN_API_V3_BASE_SIZE == 40`, current size 48).
+  `lmflow/plugin.hpp` checks `api->struct_size >= LMFLOW_KERNEL_PLUGIN_API_V3_BASE_SIZE` and copies
+  only `min(api->struct_size, sizeof(LMFlowKernelPluginApi))` bytes, preserving bidirectional
+  compatibility with v0.5–v0.7 hosts and plugins. See [runtime-control-plane.md](runtime-control-plane.md).
 - Any future breaking ABI cleanup (if ever required) is deferred to `v1.0.0`, with an explicit
   increment to `LMFLOW_ABI_VERSION` and/or `LMFLOW_KERNEL_PLUGIN_ABI_VERSION` and a migration
   note in `CHANGELOG.md`.

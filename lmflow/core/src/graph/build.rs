@@ -150,6 +150,7 @@ impl GraphInner {
 
         // ---- 建节点 ----
         let mut nodes = Vec::new();
+        let mut node_by_name: BTreeMap<String, super::options::OptionTarget> = BTreeMap::new();
         let mut required: Vec<(String, String)> = Vec::new();
         for ((idx, n), (contract, kernel)) in cfg
             .nodes
@@ -166,7 +167,15 @@ impl GraphInner {
 
             // 0 视作 1。max_in_flight 个并行调用各需一个 context 槽。
             let mif = n.max_in_flight.max(1);
-            let options = Arc::new(Options::new(n.options.clone()));
+            let initial_raw_options = if n.r#type == "route" {
+                n.route
+                    .as_ref()
+                    .expect("validated route node has route configuration")
+                    .to_yaml_value()
+            } else {
+                n.options.clone()
+            };
+            let options = Arc::new(Options::new(initial_raw_options.clone()));
             let kernel_name = if n.block.is_some() {
                 "__lmflow.block".to_string()
             } else if n.r#type == "route" {
@@ -217,11 +226,54 @@ impl GraphInner {
             } else {
                 None
             };
+            let node_id = nodes.len();
+            let block_stage_options: Vec<crate::options_control::NodeOptionsState> = if let Some(
+                block,
+            ) =
+                kernel.block_runtime()
+            {
+                let mut stages = Vec::new();
+                for (stage_idx, (stage_name, stage_raw, stage_opts)) in
+                    block.stage_descriptors().into_iter().enumerate()
+                {
+                    if node_by_name
+                        .insert(
+                            stage_name.clone(),
+                            super::options::OptionTarget::BlockStage {
+                                node: node_id,
+                                stage: stage_idx,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(Error::InvalidArg(format!(
+                                "block stage name `{stage_name}` collides with another node or block stage name"
+                            )));
+                    }
+                    stages.push(crate::options_control::NodeOptionsState::new(
+                        stage_raw, stage_opts,
+                    ));
+                }
+                stages
+            } else {
+                Vec::new()
+            };
+            if node_by_name
+                .insert(name.clone(), super::options::OptionTarget::Node(node_id))
+                .is_some()
+            {
+                return Err(Error::InvalidArg(format!(
+                    "node name `{name}` collides with an existing node or block stage name"
+                )));
+            }
+            let node_options_state =
+                crate::options_control::NodeOptionsState::new(initial_raw_options, options);
             nodes.push(Node {
                 name,
                 kernel_name,
                 outputs: output_edges,
                 in_ports: ins.clone(),
+                out_ports: outs.clone(),
                 executor,
                 policy: InputPolicy::from_config(
                     &n.input_policy,
@@ -234,7 +286,7 @@ impl GraphInner {
                 kernel,
                 ctxs,
                 max_in_flight: mif,
-                sched: Mutex::new(NodeSched::new(mif)),
+                sched: Mutex::new(NodeSched::new(mif, node_options_state, block_stage_options)),
                 close_ready: AtomicBool::new(false),
                 stats: NodeStats::default(),
                 input_ports,
@@ -275,6 +327,7 @@ impl GraphInner {
             input_by_name,
             output_by_name,
             edge_by_name,
+            node_by_name,
             state: Mutex::new(State::Initialized),
             lifecycle: RwLock::new(()),
             admission: super::Admission::default(),

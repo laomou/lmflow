@@ -11,6 +11,9 @@ use crate::config::GraphConfig;
 use crate::context::{Context, Options};
 use crate::kernel::{Contract, KernelInstance, PortTable};
 use crate::lifecycle::{CleanupPhase, CleanupReport, RunTermination};
+use crate::options_control::{
+    apply_options_update, normalize_options_root, parse_options_object_json, OptionsUpdateMode,
+};
 use crate::packet::Packet;
 use crate::runtime::GraphShared;
 use crate::status::{Error, Result};
@@ -23,6 +26,8 @@ pub struct KernelRunner {
     kernel: KernelInstance,
     contract: Contract,
     context: Context,
+    options_raw: serde_yaml::Value,
+    options_version: u64,
     initialize_attempted: bool,
     initialized: bool,
     run_active: bool,
@@ -76,6 +81,8 @@ impl KernelRunner {
             kernel,
             contract,
             context,
+            options_raw: serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+            options_version: 0,
             initialize_attempted: false,
             initialized: false,
             run_active: false,
@@ -106,8 +113,79 @@ impl KernelRunner {
         }
         let value: serde_yaml::Value = serde_json::from_str(json)
             .map_err(|error| Error::InvalidArg(format!("kernel runner options: {error}")))?;
+        self.options_raw = normalize_options_root(value.clone());
         self.context.options = Arc::new(Options::new(value));
         Ok(())
+    }
+
+    /// Update kernel options at runtime (before or after `initialize`).
+    ///
+    /// When the runner has already been initialized, synchronously invokes the kernel's
+    /// `on_options_updated` hook (if registered). If the hook fails, options and
+    /// `options_version` are atomically rolled back to the previous valid snapshot.
+    pub fn update_options_json(&mut self, json: &str, mode: OptionsUpdateMode) -> Result<u64> {
+        self.ensure_accepting_packets()?;
+        if let Some(error) = &self.lifecycle_error {
+            return Err(error.clone());
+        }
+        let patch = parse_options_object_json(json)?;
+        let candidate_raw = apply_options_update(&self.options_raw, &patch, mode);
+        let candidate_opts = Arc::new(Options::new(candidate_raw.clone()));
+        let next_version = self.options_version.saturating_add(1);
+        if !self.initialized || !self.kernel.has_options_hook() {
+            self.options_raw = candidate_raw;
+            self.options_version = next_version;
+            self.context.options = candidate_opts;
+            self.context.options_version = next_version;
+            return Ok(next_version);
+        }
+        let prev_opts = self.context.options.clone();
+        let prev_ver = self.context.options_version;
+        self.context.clear_inputs();
+        self.context.input_ts = Timestamp::unset();
+        self.context.options = candidate_opts;
+        self.context.options_version = next_version;
+        self.context.in_options_hook = true;
+        self.context.error_msg = None;
+        self.context.output_failed = false;
+        let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            self.kernel
+                .on_options_updated(&mut self.context as *mut Context as *mut c_void)
+        })) {
+            Ok(rc) => rc,
+            Err(_) => {
+                self.context
+                    .set_error("kernel panicked inside on_options_updated");
+                crate::status::code::PANIC
+            }
+        };
+        self.context.in_options_hook = false;
+        self.context.output_failed = false;
+        self.context.source_done = false;
+        self.context.source_yield = None;
+        self.context.continue_streaming = false;
+        self.context.discard_staging();
+        if status == 0 {
+            self.context.error_msg = None;
+            self.options_raw = candidate_raw;
+            self.options_version = next_version;
+            Ok(next_version)
+        } else {
+            let err = self.context.take_error(status);
+            self.context.options = prev_opts;
+            self.context.options_version = prev_ver;
+            Err(Error::Kernel(format!(
+                "kernel runner on_options_updated failed: {err}"
+            )))
+        }
+    }
+
+    pub fn options_version(&self) -> u64 {
+        self.options_version
+    }
+
+    pub fn options_json(&self) -> &str {
+        self.context.options.json()
     }
 
     /// Set or replace a side packet before successful initialization.

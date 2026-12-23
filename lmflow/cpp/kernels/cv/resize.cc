@@ -17,29 +17,11 @@ public:
   }
 
   lmflow::Status BeginRun(lmflow::Context &cc) override {
-    LMFLOW_RET_CHECK_MSG(
-        cc, cc.RequireOption("width", &width_) == LMFLOW_OK,
-        "options.width missing or type mismatch (required option)");
-    LMFLOW_RET_CHECK_MSG(
-        cc, cc.RequireOption("height", &height_) == LMFLOW_OK,
-        "options.height missing or type mismatch (required option)");
-    if (width_ <= 0 || height_ <= 0)
-      return cc.Fail("resize width and height must be positive");
-    if (width_ > std::numeric_limits<int>::max() ||
-        height_ > std::numeric_limits<int>::max()) {
-      return cc.Fail(
-          "resize width and height exceed the supported integer range");
-    }
-    const char *interpolation = nullptr;
-    if (cc.HasOption("interpolation")) {
-      LMFLOW_RET_CHECK_MSG(
-          cc, cc.RequireOption("interpolation", &interpolation) == LMFLOW_OK,
-          "options.interpolation must be a string");
-      if (std::string(interpolation) != "nearest") {
-        return cc.Fail("options.interpolation must be 'nearest'");
-      }
-    }
-    return lmflow::Status::Ok();
+    return LoadOptions(cc);
+  }
+
+  lmflow::Status OnOptionsUpdated(lmflow::Context &cc) override {
+    return LoadOptions(cc);
   }
 
   lmflow::Status Process(lmflow::Context &cc) override {
@@ -74,6 +56,36 @@ public:
   }
 
 private:
+  lmflow::Status LoadOptions(lmflow::Context &cc) {
+    int64_t next_width = 0;
+    int64_t next_height = 0;
+    LMFLOW_RET_CHECK_MSG(
+        cc, cc.RequireOption("width", &next_width) == LMFLOW_OK,
+        "options.width missing or type mismatch (required option)");
+    LMFLOW_RET_CHECK_MSG(
+        cc, cc.RequireOption("height", &next_height) == LMFLOW_OK,
+        "options.height missing or type mismatch (required option)");
+    if (next_width <= 0 || next_height <= 0)
+      return cc.Fail("resize width and height must be positive");
+    if (next_width > std::numeric_limits<int>::max() ||
+        next_height > std::numeric_limits<int>::max()) {
+      return cc.Fail(
+          "resize width and height exceed the supported integer range");
+    }
+    const char *interpolation = nullptr;
+    if (cc.HasOption("interpolation")) {
+      LMFLOW_RET_CHECK_MSG(
+          cc, cc.RequireOption("interpolation", &interpolation) == LMFLOW_OK,
+          "options.interpolation must be a string");
+      if (std::string(interpolation) != "nearest") {
+        return cc.Fail("options.interpolation must be 'nearest'");
+      }
+    }
+    width_ = next_width;
+    height_ = next_height;
+    return lmflow::Status::Ok();
+  }
+
   int64_t width_ = 0;
   int64_t height_ = 0;
 };

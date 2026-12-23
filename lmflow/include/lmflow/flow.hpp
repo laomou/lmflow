@@ -80,6 +80,7 @@ namespace LMFLOW_PLUGIN_DETAIL_VISIBILITY plugin_detail {
 struct PendingKernel {
   const char* name;
   const LMFlowKernelVTable* vtable;
+  const LMFlowKernelHooks* hooks;
 };
 struct PendingType {
   uint64_t id;
@@ -111,10 +112,11 @@ inline std::atomic<bool>& RegistrationFinished() {
 inline void SetError(const char* message) {
   if (ActiveApi() && ActiveApi()->set_error) ActiveApi()->set_error(message);
 }
-inline LMFlowStatus QueueKernel(const char* name, const LMFlowKernelVTable* vtable) {
+inline LMFlowStatus QueueKernel(const char* name, const LMFlowKernelVTable* vtable,
+                                const LMFlowKernelHooks* hooks = nullptr) {
   if (RegistrationFinished().load(std::memory_order_acquire)) return LMFLOW_ERR_STATE;
   try {
-    PendingKernels().push_back({name, vtable});
+    PendingKernels().push_back({name, vtable, hooks});
     return LMFLOW_OK;
   } catch (const std::exception& e) {
     PendingError() = std::string("cannot queue kernel registration: ") + e.what();
@@ -520,6 +522,28 @@ class Graph {
     return lmflow_status(lmflow_graph_set_side_packet(handle_, name, packet.release()));
   }
 
+  Status update_node_options(const char* node, const char* options_json) {
+    ensure_handle();
+    return lmflow_status(lmflow_graph_update_node_options(handle_, node, options_json));
+  }
+  Status update_node_options_ex(
+      const char* node, const char* options_json,
+      uint32_t mode = LMFLOW_OPTIONS_MERGE_PATCH,
+      int64_t effective_ts = LMFLOW_TS_UNSET,
+      uint64_t* version_out = nullptr) {
+    ensure_handle();
+    return lmflow_status(lmflow_graph_update_node_options_ex(
+        handle_, node, options_json, mode, effective_ts, version_out));
+  }
+  std::string node_options_json(const char* node, uint64_t* version_out = nullptr) const {
+    ensure_handle();
+    const char* json = nullptr;
+    const LMFlowStatus status =
+        lmflow_graph_node_options_json(handle_, node, &json, version_out);
+    if (status != LMFLOW_OK) throw std::runtime_error(error_message());
+    return json ? std::string(json) : std::string("{}");
+  }
+
   Poller add_poller(const char* port);
   Poller add_poller_ex(const char* port, bool observe_timestamp_bounds);
   Poller add_poller_with_options(const char* port, PollerOptions options);
@@ -740,6 +764,18 @@ class KernelRunner {
   Status set_options_json(const char* json) {
     ensure_handle();
     return Status(lmflow_kernel_runner_set_options_json(handle_, json));
+  }
+  /// Initialize 前后均可热更新选项;Initialize 后会同步触发 OnOptionsUpdated 并在失败时回滚。
+  Status update_options_json(
+      const char* json,
+      uint32_t mode = LMFLOW_OPTIONS_MERGE_PATCH,
+      uint64_t* version_out = nullptr) {
+    ensure_handle();
+    return Status(lmflow_kernel_runner_update_options_json(handle_, json, mode, version_out));
+  }
+  uint64_t options_version() const {
+    ensure_handle();
+    return lmflow_kernel_runner_options_version(handle_);
   }
   /// 调用即消费 packet;shutdown 后返回 State。被替换包的释放回调可重入同一 runner。
   Status set_side_packet(const char* name, Packet packet) {
@@ -989,6 +1025,7 @@ class Context {
     return lmflow_ctx_option_str(c_, key, def);
   }
   const char* OptionsJson() const { return lmflow_ctx_options_json(c_); }
+  uint64_t OptionsVersion() const { return lmflow_ctx_options_version(c_); }
 
   /// 必需参数:缺失或类型不符即返回错误(算子应在 Initialize/BeginRun 里直接失败,
   /// 让配置问题当场暴露,而不是静默走默认值)。
@@ -1043,6 +1080,10 @@ class Kernel {
   virtual Status Initialize(Context&) { return Status::Ok(); }
   virtual Status BeginRun(Context&) { return Status::Ok(); }
   virtual Status Process(Context&) = 0;
+  /// Optional zero-downtime live option update notification hook (v0.8.x).
+  /// Runs exclusively on a worker thread before the first Process observing the update.
+  /// Returning non-OK rolls back that update without failing the graph or dropping frames.
+  virtual Status OnOptionsUpdated(Context&) { return Status::Ok(); }
   virtual Status EndRun(Context&) { return Status::Ok(); }
   virtual Status Shutdown(Context&) { return Status::Ok(); }
 };
@@ -1054,6 +1095,11 @@ struct HasGetContract : std::false_type {};
 template <typename T>
 struct HasGetContract<T, std::void_t<decltype(T::GetContract(std::declval<Contract&>()))>>
     : std::true_type {};
+
+template <typename T>
+struct HasOnOptionsUpdated
+    : std::integral_constant<bool, !std::is_same<decltype(&T::OnOptionsUpdated),
+                                                 decltype(&Kernel::OnOptionsUpdated)>::value> {};
 
 }  // namespace internal
 
@@ -1129,8 +1175,20 @@ struct KernelAdapter {
   static LMFlowStatus end_run(void* self, LMFlowContext* c, uint32_t, const char*) {
     return invoke<&T::EndRun>(self, c, "EndRun");
   }
+  static LMFlowStatus on_options_updated(void* self, LMFlowContext* c) {
+    return invoke<&T::OnOptionsUpdated>(self, c, "OnOptionsUpdated");
+  }
   static LMFlowStatus shutdown(void* self, LMFlowContext* c) {
     return invoke<&T::Shutdown>(self, c, "Shutdown");
+  }
+
+  static const LMFlowKernelHooks* hooks() {
+    if constexpr (internal::HasOnOptionsUpdated<T>::value) {
+      static const LMFlowKernelHooks h = {sizeof(LMFlowKernelHooks), &on_options_updated};
+      return &h;
+    } else {
+      return nullptr;
+    }
   }
 
   static const LMFlowKernelVTable* vtable() {
@@ -1152,10 +1210,16 @@ struct KernelAdapter {
 template <typename T>
 inline LMFlowStatus RegisterKernel(const char* name) {
 #ifdef LMFLOW_KERNEL_PLUGIN
-  return plugin_detail::QueueKernel(name, KernelAdapter<T>::vtable());
+  return plugin_detail::QueueKernel(
+      name, KernelAdapter<T>::vtable(), KernelAdapter<T>::hooks());
 #else
-  return lmflow_register_kernel_with_language(
+  const LMFlowStatus status = lmflow_register_kernel_with_language(
       name, KernelAdapter<T>::vtable(), nullptr, LMFLOW_KERNEL_LANGUAGE_CPP);
+  if (status != LMFLOW_OK) return status;
+  if (const LMFlowKernelHooks* h = KernelAdapter<T>::hooks()) {
+    return lmflow_register_kernel_hooks(name, h);
+  }
+  return LMFLOW_OK;
 #endif
 }
 
@@ -1223,15 +1287,8 @@ struct KernelRegistration {
   static LMFlowReg_##T g_flow_reg_##T;                                                     \
   }
 
-#ifdef LMFLOW_KERNEL_PLUGIN
 #define LMFLOW_REGISTER_KERNEL_IMPL(T, name_str)                                          \
-  static_cast<void>(lmflow::plugin_detail::QueueKernel(                                    \
-      name_str, lmflow::KernelAdapter<T>::vtable()))
-#else
-#define LMFLOW_REGISTER_KERNEL_IMPL(T, name_str)                                          \
-  static_cast<void>(lmflow_register_kernel_with_language(                                 \
-      name_str, lmflow::KernelAdapter<T>::vtable(), nullptr, LMFLOW_KERNEL_LANGUAGE_CPP))
-#endif
+  static_cast<void>(lmflow::RegisterKernel<T>(name_str))
 
 #define LMFLOW_REGISTER_KERNEL(T) LMFLOW_REGISTER_KERNEL_AS(T, #T)
 

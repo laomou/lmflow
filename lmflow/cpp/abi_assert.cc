@@ -12,6 +12,7 @@
 
 #include "lmflow/flow.hpp"
 #include "lmflow/gpu_buffer.hpp"
+#include "lmflow/plugin.h"
 
 /* 只在 64 位平台断言具体数值;其它平台仅校验相对关系 */
 #if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFu
@@ -54,6 +55,24 @@ static_assert(offsetof(LMFlowTypeRegistration, name) == 8, "type registration na
 static_assert(offsetof(LMFlowTypeRegistration, size) == 16, "type registration size offset changed");
 static_assert(offsetof(LMFlowTypeRegistration, align) == 24, "type registration align offset changed");
 
+/* Additive Core ABI v6 / Plugin ABI v3 runtime control-plane structs (v0.8.x). */
+static_assert(sizeof(LMFlowKernelHooks) == 16, "LMFlowKernelHooks size changed — sync tests/abi_layout.rs");
+static_assert(alignof(LMFlowKernelHooks) == 8, "LMFlowKernelHooks alignment changed");
+static_assert(offsetof(LMFlowKernelHooks, struct_size) == 0, "hooks::struct_size offset changed");
+static_assert(offsetof(LMFlowKernelHooks, on_options_updated) == 8, "hooks::on_options_updated offset changed");
+
+static_assert(sizeof(LMFlowKernelHooksRegistration) == 16, "LMFlowKernelHooksRegistration size changed");
+static_assert(alignof(LMFlowKernelHooksRegistration) == 8, "LMFlowKernelHooksRegistration alignment changed");
+static_assert(offsetof(LMFlowKernelHooksRegistration, name) == 0, "hooks registration name offset changed");
+static_assert(offsetof(LMFlowKernelHooksRegistration, hooks) == 8, "hooks registration hooks offset changed");
+
+static_assert(LMFLOW_KERNEL_PLUGIN_API_V3_BASE_SIZE == 40,
+              "Plugin ABI v3 base size must remain 40 bytes on 64-bit for v0.5-v0.7 plugins");
+static_assert(sizeof(LMFlowKernelPluginApi) == 48,
+              "LMFlowKernelPluginApi size changed — sync cli/src/plugin.rs and tests/c_abi_v6.rs");
+static_assert(offsetof(LMFlowKernelPluginApi, register_kernel_hooks) == 40,
+              "LMFlowKernelPluginApi::register_kernel_hooks must be strictly appended at offset 40");
+
 /* LMFlowBuffer: data | shape[8] | strides[8] | ndim | dtype | flags | device | reserved[2] */
 static_assert(sizeof(LMFlowBuffer) == 8 + 64 + 64 + 4 + 4 + 4 + 4 + 16,
               "LMFlowBuffer size changed — sync Rust side and bump LMFLOW_ABI_VERSION");
@@ -85,6 +104,8 @@ static_assert(LMFLOW_TS_MAX < LMFLOW_TS_POST_STREAM, "timestamp sentinel orderin
 static_assert(LMFLOW_TS_POST_STREAM < LMFLOW_TS_ONE_OVER_POST_STREAM, "timestamp sentinel ordering is wrong");
 static_assert(LMFLOW_TS_ONE_OVER_POST_STREAM < LMFLOW_TS_DONE, "timestamp sentinel ordering is wrong");
 static_assert(LMFLOW_ABI_VERSION == 6, "C ABI version must track the v6 lifecycle interface");
+static_assert(LMFLOW_OPTIONS_MERGE_PATCH == 0u, "LMFLOW_OPTIONS_MERGE_PATCH must be 0");
+static_assert(LMFLOW_OPTIONS_REPLACE == 1u, "LMFLOW_OPTIONS_REPLACE must be 1");
 
 /* ---- type_id 的哈希算法:C++ 与 Rust 各有一份独立实现,必须同结果 ----
  *

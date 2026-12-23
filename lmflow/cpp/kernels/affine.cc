@@ -11,14 +11,10 @@ class AffineKernel : public lmflow::Kernel {
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
   lmflow::Status BeginRun(lmflow::Context& cc) override {
-    scale_ = cc.OptionF64("scale", 1.0);
-    shift_ = cc.OptionF64("shift", 0.0);
-    const char* dt = cc.OptionStr("dtype", "");
-    if (dt[0] != '\0') {
-      out_dt_ = lmflow_bufutil::dtype_from_name(dt);
-      LMFLOW_RET_CHECK_MSG(cc, out_dt_ >= 0, "options.dtype unknown/unsupported");
-    }
-    return lmflow::Status::Ok();
+    return LoadOptions(cc);
+  }
+  lmflow::Status OnOptionsUpdated(lmflow::Context& cc) override {
+    return LoadOptions(cc);
   }
   lmflow::Status Process(lmflow::Context& cc) override {
     LMFlowBuffer in{};
@@ -72,6 +68,20 @@ class AffineKernel : public lmflow::Kernel {
   }
 
  private:
+  lmflow::Status LoadOptions(lmflow::Context& cc) {
+    const double next_scale = cc.OptionF64("scale", 1.0);
+    const double next_shift = cc.OptionF64("shift", 0.0);
+    int32_t next_out_dt = -1;
+    const char* dt = cc.OptionStr("dtype", "");
+    if (dt[0] != '\0') {
+      next_out_dt = lmflow_bufutil::dtype_from_name(dt);
+      LMFLOW_RET_CHECK_MSG(cc, next_out_dt >= 0, "options.dtype unknown/unsupported");
+    }
+    scale_ = next_scale;
+    shift_ = next_shift;
+    out_dt_ = next_out_dt;
+    return lmflow::Status::Ok();
+  }
   double scale_ = 1.0, shift_ = 0.0;
   int32_t out_dt_ = -1;  // -1 = 同输入
 };

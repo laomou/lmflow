@@ -55,6 +55,51 @@ pub unsafe extern "C" fn lmflow_kernel_runner_set_options_json(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn lmflow_kernel_runner_update_options_json(
+    p: *mut LMFlowKernelRunner,
+    json: *const c_char,
+    mode: u32,
+    version_out: *mut u64,
+) -> i32 {
+    guard(|| {
+        let Some(handle) = runner_ref(p) else {
+            return fail(Error::InvalidArg("kernel runner handle is null".into()));
+        };
+        let Some(json) = cstr(json) else {
+            return fail(Error::InvalidArg(
+                "options JSON is null or invalid UTF-8".into(),
+            ));
+        };
+        let mode = match crate::options_control::OptionsUpdateMode::from_u32(mode) {
+            Ok(m) => m,
+            Err(e) => return fail(e),
+        };
+        match handle.runner.update_options_json(json, mode) {
+            Ok(ver) => {
+                if !version_out.is_null() {
+                    *version_out = ver;
+                }
+                code::OK
+            }
+            Err(e) => fail(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lmflow_kernel_runner_options_version(p: *const LMFlowKernelRunner) -> u64 {
+    guard_val(0, || {
+        if p.is_null() {
+            0
+        } else {
+            (&*(p as *const KernelRunnerHandle))
+                .runner
+                .options_version()
+        }
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn lmflow_kernel_runner_set_side_packet(
     p: *mut LMFlowKernelRunner,
     name: *const c_char,

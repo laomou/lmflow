@@ -16,19 +16,11 @@ public:
   }
 
   lmflow::Status BeginRun(lmflow::Context &cc) override {
-    LMFLOW_RET_CHECK_MSG(
-        cc, cc.RequireOption("width", &width_) == LMFLOW_OK,
-        "options.width missing or type mismatch (required option)");
-    LMFLOW_RET_CHECK_MSG(
-        cc, cc.RequireOption("height", &height_) == LMFLOW_OK,
-        "options.height missing or type mismatch (required option)");
-    x_ = cc.OptionI64("x", 0);
-    y_ = cc.OptionI64("y", 0);
-    if (x_ < 0 || y_ < 0 || width_ <= 0 || height_ <= 0) {
-      return cc.Fail(
-          "crop x/y must be non-negative and width/height must be positive");
-    }
-    return lmflow::Status::Ok();
+    return LoadOptions(cc);
+  }
+
+  lmflow::Status OnOptionsUpdated(lmflow::Context &cc) override {
+    return LoadOptions(cc);
   }
 
   lmflow::Status Process(lmflow::Context &cc) override {
@@ -68,6 +60,28 @@ public:
   }
 
 private:
+  lmflow::Status LoadOptions(lmflow::Context &cc) {
+    int64_t next_width = 0;
+    int64_t next_height = 0;
+    LMFLOW_RET_CHECK_MSG(
+        cc, cc.RequireOption("width", &next_width) == LMFLOW_OK,
+        "options.width missing or type mismatch (required option)");
+    LMFLOW_RET_CHECK_MSG(
+        cc, cc.RequireOption("height", &next_height) == LMFLOW_OK,
+        "options.height missing or type mismatch (required option)");
+    const int64_t next_x = cc.OptionI64("x", 0);
+    const int64_t next_y = cc.OptionI64("y", 0);
+    if (next_x < 0 || next_y < 0 || next_width <= 0 || next_height <= 0) {
+      return cc.Fail(
+          "crop x/y must be non-negative and width/height must be positive");
+    }
+    x_ = next_x;
+    y_ = next_y;
+    width_ = next_width;
+    height_ = next_height;
+    return lmflow::Status::Ok();
+  }
+
   int64_t x_ = 0;
   int64_t y_ = 0;
   int64_t width_ = 0;

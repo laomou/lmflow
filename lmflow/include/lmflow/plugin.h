@@ -36,7 +36,7 @@ extern "C" {
  * resolving or calling register. The api->core_abi_version field remains a host-owned marker
  * function that plugins must also call and require to equal LMFLOW_ABI_VERSION. */
 typedef struct LMFlowKernelPluginApi {
-  /* Size of this struct in bytes. Must be at least sizeof(LMFlowKernelPluginApi). */
+  /* Size of this struct in bytes. Must be at least LMFLOW_KERNEL_PLUGIN_API_V3_BASE_SIZE. */
   uint32_t struct_size;
   uint32_t abi_version;
   LMFlowStatus (*register_kernel)(
@@ -47,7 +47,14 @@ typedef struct LMFlowKernelPluginApi {
   /* Optional diagnostic callback. The host copies the message during the call. */
   void (*set_error)(const char* message);
   uint32_t (*core_abi_version)(void);
+  /* Additive Plugin ABI v3 extension (v0.8.x): attach optional kernel hooks such as
+   * on_options_updated to a kernel staged in this registration batch. Present when
+   * struct_size >= sizeof(LMFlowKernelPluginApi) and non-NULL. */
+  LMFlowStatus (*register_kernel_hooks)(
+      const char* name, const LMFlowKernelHooks* hooks);
 } LMFlowKernelPluginApi;
+
+#define LMFLOW_KERNEL_PLUGIN_API_V3_BASE_SIZE                                               (offsetof(LMFlowKernelPluginApi, core_abi_version) +                                       sizeof(((const LMFlowKernelPluginApi*)0)->core_abi_version))
 
 LMFLOW_PLUGIN_EXPORT uint32_t lmflow_kernel_plugin_abi_version(void);
 /* Core ABI required by this plugin. Loaders reject missing or incompatible exports before

@@ -13,9 +13,10 @@ class ClampKernel : public lmflow::Kernel {
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
   lmflow::Status BeginRun(lmflow::Context& cc) override {
-    min_ = cc.OptionF64("min", -std::numeric_limits<double>::infinity());
-    max_ = cc.OptionF64("max", std::numeric_limits<double>::infinity());
-    return lmflow::Status::Ok();
+    return LoadOptions(cc);
+  }
+  lmflow::Status OnOptionsUpdated(lmflow::Context& cc) override {
+    return LoadOptions(cc);
   }
   lmflow::Status Process(lmflow::Context& cc) override {
     LMFlowBuffer in{};
@@ -48,6 +49,16 @@ class ClampKernel : public lmflow::Kernel {
   }
 
  private:
+  lmflow::Status LoadOptions(lmflow::Context& cc) {
+    const double next_min = cc.OptionF64("min", -std::numeric_limits<double>::infinity());
+    const double next_max = cc.OptionF64("max", std::numeric_limits<double>::infinity());
+    if (next_min > next_max) {
+      return cc.Fail("clamp options.min must be <= options.max");
+    }
+    min_ = next_min;
+    max_ = next_max;
+    return lmflow::Status::Ok();
+  }
   double min_ = 0.0, max_ = 0.0;
 };
 }  // namespace

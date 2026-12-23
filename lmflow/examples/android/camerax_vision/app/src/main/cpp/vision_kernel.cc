@@ -80,17 +80,29 @@ class CameraVisionKernel final : public lmflow::Kernel {
   }
 
   lmflow::Status Initialize(lmflow::Context& ctx) override {
-    const int64_t thr = ctx.OptionI64("edge_threshold", 48);
-    const int64_t alpha = ctx.OptionI64("overlay_alpha", 185);
-    edge_threshold_ = static_cast<int>(std::clamp<int64_t>(thr, 8, 255));
-    overlay_alpha_ = static_cast<uint8_t>(std::clamp<int64_t>(alpha, 0, 255));
-    enable_overlay_ = ctx.OptionBool("enable_overlay", true);
+    auto st = LoadOptions(ctx, /*strict=*/false);
+    if (!st.ok()) return st;
 
     char msg[128];
     std::snprintf(
         msg, sizeof(msg),
         "CameraVisionKernel initialized (edge_threshold=%d, overlay_alpha=%u)",
         edge_threshold_, static_cast<unsigned>(overlay_alpha_));
+    ctx.LogInfo(msg);
+    return lmflow::Status::Ok();
+  }
+
+  lmflow::Status OnOptionsUpdated(lmflow::Context& ctx) override {
+    auto st = LoadOptions(ctx, /*strict=*/true);
+    if (!st.ok()) return st;
+
+    char msg[160];
+    std::snprintf(
+        msg, sizeof(msg),
+        "CameraVisionKernel live options updated (v%llu: edge_threshold=%d, overlay_alpha=%u, enable_overlay=%d)",
+        static_cast<unsigned long long>(ctx.OptionsVersion()),
+        edge_threshold_, static_cast<unsigned>(overlay_alpha_),
+        enable_overlay_ ? 1 : 0);
     ctx.LogInfo(msg);
     return lmflow::Status::Ok();
   }
@@ -284,13 +296,16 @@ class CameraVisionKernel final : public lmflow::Kernel {
     const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - t0).count();
 
-    char json[384];
+    char json[448];
     std::snprintf(
         json, sizeof(json),
-        R"JSON({"ts_us":%lld,"width":%d,"height":%d,"luma":%.1f,"edge_density":%.4f,"motion":%.2f,"roi":[%.3f,%.3f,%.3f,%.3f],"kernel_us":%lld,"frame_index":%llu})JSON",
+        R"JSON({"ts_us":%lld,"width":%d,"height":%d,"luma":%.1f,"edge_density":%.4f,"motion":%.2f,"roi":[%.3f,%.3f,%.3f,%.3f],"edge_threshold":%d,"overlay_alpha":%u,"enable_overlay":%s,"options_version":%llu,"kernel_us":%lld,"frame_index":%llu})JSON",
         static_cast<long long>(ctx.InputTimestamp()),
         width, height, mean_luma, edge_density, mean_motion,
         roi_x0, roi_y0, roi_x1, roi_y1,
+        edge_threshold_, static_cast<unsigned>(overlay_alpha_),
+        enable_overlay_ ? "true" : "false",
+        static_cast<unsigned long long>(ctx.OptionsVersion()),
         static_cast<long long>(elapsed_us),
         static_cast<unsigned long long>(frames_in_run_));
 
@@ -312,6 +327,24 @@ class CameraVisionKernel final : public lmflow::Kernel {
   }
 
  private:
+  lmflow::Status LoadOptions(lmflow::Context& ctx, bool strict) {
+    const int64_t thr = ctx.OptionI64("edge_threshold", 48);
+    const int64_t alpha = ctx.OptionI64("overlay_alpha", 185);
+    const bool enable = ctx.OptionBool("enable_overlay", true);
+    if (strict) {
+      if (thr < 8 || thr > 255) {
+        return ctx.Fail("CameraVisionKernel options.edge_threshold must be in [8, 255]");
+      }
+      if (alpha < 0 || alpha > 255) {
+        return ctx.Fail("CameraVisionKernel options.overlay_alpha must be in [0, 255]");
+      }
+    }
+    edge_threshold_ = static_cast<int>(std::clamp<int64_t>(thr, 8, 255));
+    overlay_alpha_ = static_cast<uint8_t>(std::clamp<int64_t>(alpha, 0, 255));
+    enable_overlay_ = enable;
+    return lmflow::Status::Ok();
+  }
+
   int edge_threshold_ = 48;
   uint8_t overlay_alpha_ = 185;
   bool enable_overlay_ = true;

@@ -14,6 +14,10 @@ class FilterKernel : public lmflow::Kernel {
     threshold_ = cc.OptionI64("threshold", 0);
     return lmflow::Status::Ok();
   }
+  lmflow::Status OnOptionsUpdated(lmflow::Context& cc) override {
+    threshold_ = cc.OptionI64("threshold", 0);
+    return lmflow::Status::Ok();
+  }
   lmflow::Status Process(lmflow::Context& cc) override {
     int64_t v = 0;
     LMFLOW_RET_CHECK_MSG(cc, cc.Input(0).AsI64(&v), "input is not an integer packet");

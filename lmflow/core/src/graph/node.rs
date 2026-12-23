@@ -402,6 +402,10 @@ pub(super) struct NodeSched {
     pub(super) continuing: Option<usize>,
     /// `batch` 策略 `max_wait_ms > 0` 时,当前已挂起的超时部分批唤醒状态。
     pub(super) batch_wait: Option<BatchWait>,
+    /// Zero-downtime runtime control plane state for this node.
+    pub(super) options: crate::options_control::NodeOptionsState,
+    /// Per-stage runtime control plane state when this node is a `type: block`.
+    pub(super) block_stage_options: Vec<crate::options_control::NodeOptionsState>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1013,7 +1017,11 @@ impl InputPort {
     }
 }
 impl NodeSched {
-    pub(super) fn new(max_in_flight: usize) -> Self {
+    pub(super) fn new(
+        max_in_flight: usize,
+        options: crate::options_control::NodeOptionsState,
+        block_stage_options: Vec<crate::options_control::NodeOptionsState>,
+    ) -> Self {
         Self {
             opened: false,
             initialize_attempted: false,
@@ -1033,6 +1041,8 @@ impl NodeSched {
             source_reschedule: None,
             continuing: None,
             batch_wait: None,
+            options,
+            block_stage_options,
         }
     }
 }
@@ -1063,6 +1073,8 @@ pub(super) struct NodeStats {
     /// **归零时不清零** —— 读侧一律先看 `in_flight > 0` 再用它,从而避开
     /// 「清零」与「新一次开始」互相覆盖的竞争(那会让诊断值瞬时错乱)。
     pub(super) started_us: AtomicI64,
+    pub(super) options_updates_applied: AtomicU64,
+    pub(super) options_updates_rejected: AtomicU64,
 }
 
 impl Default for NodeStats {
@@ -1080,6 +1092,8 @@ impl Default for NodeStats {
             peak_queue_depth: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             started_us: AtomicI64::new(0),
+            options_updates_applied: AtomicU64::new(0),
+            options_updates_rejected: AtomicU64::new(0),
         }
     }
 }
@@ -1106,6 +1120,8 @@ impl NodeStats {
         self.peak_queue_depth.store(0, Ordering::Relaxed);
         self.in_flight.store(0, Ordering::Relaxed);
         self.started_us.store(0, Ordering::Relaxed);
+        self.options_updates_applied.store(0, Ordering::Relaxed);
+        self.options_updates_rejected.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1137,6 +1153,7 @@ pub(super) struct Node {
     pub(super) kernel_name: String,
     pub(super) outputs: Vec<EdgeId>,
     pub(super) in_ports: Arc<PortTable>,
+    pub(super) out_ports: Arc<PortTable>,
     /// 本节点所属执行器在 `GraphInner::executors` 中的下标。
     pub(super) executor: usize,
     pub(super) policy: InputPolicy,

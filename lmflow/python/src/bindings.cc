@@ -672,6 +672,9 @@ class Context {
     const char* s = lmflow_ctx_options_json(c_);
     return s ? s : "{}";
   }
+  uint64_t options_version() const {
+    return lmflow_ctx_options_version(c_);
+  }
   /// 必需参数:缺失或类型不符直接抛异常 —— 让配置错误当场暴露,而不是静默用默认值。
   int64_t require_option_int(const std::string& k) const {
     int64_t v = 0;
@@ -902,6 +905,10 @@ LMFlowStatus py_end_run(void* self, LMFlowContext* c, uint32_t kind,
   return py_invoke(self, c, "end_run");
 }
 
+LMFlowStatus py_on_options_updated(void* self, LMFlowContext* c) noexcept {
+  return py_invoke(self, c, "on_options_updated");
+}
+
 LMFlowStatus py_shutdown(void* self, LMFlowContext* c) noexcept {
   return py_invoke(self, c, "shutdown");
 }
@@ -927,6 +934,7 @@ void py_get_contract(void* factory, LMFlowContract* out) noexcept {
 
 const LMFlowKernelVTable kPyVTable = {&py_create, &py_get_contract, &py_initialize, &py_begin_run,
                                     &py_process, &py_end_run, &py_shutdown, &py_destroy};
+const LMFlowKernelHooks kPyHooks = {sizeof(LMFlowKernelHooks), &py_on_options_updated};
 
 void register_python_kernel(const std::string& name, const py::object& cls) {
   auto& registry = py_registry();
@@ -961,6 +969,10 @@ void register_python_kernel(const std::string& name, const py::object& cls) {
   if (status != LMFLOW_OK) {
     registry.slots.erase(inserted.first);
     check(status, "register_kernel");
+  }
+  const LMFlowStatus hook_status = lmflow_register_kernel_hooks(name.c_str(), &kPyHooks);
+  if (hook_status != LMFLOW_OK) {
+    check(hook_status, "register_kernel_hooks");
   }
   stable_slot->current.store(reg.release(), std::memory_order_release);
 }
@@ -1161,6 +1173,54 @@ class KernelRunner {
     }
     check(status, "KernelRunner.begin_run");
   }
+  uint64_t update_options(const py::object& options,
+                          const py::object& mode = py::int_(LMFLOW_OPTIONS_MERGE_PATCH)) {
+    Operation operation(*this);
+    uint32_t raw_mode = LMFLOW_OPTIONS_MERGE_PATCH;
+    if (py::isinstance<py::str>(mode)) {
+      std::string text = mode.cast<std::string>();
+      const auto first = text.find_first_not_of(" \t\r\n");
+      const auto last = text.find_last_not_of(" \t\r\n");
+      text = (first == std::string::npos) ? std::string() : text.substr(first, last - first + 1);
+      for (char& ch : text) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+      }
+      if (text == "merge" || text == "merge_patch") {
+        raw_mode = LMFLOW_OPTIONS_MERGE_PATCH;
+      } else if (text == "replace") {
+        raw_mode = LMFLOW_OPTIONS_REPLACE;
+      } else {
+        throw py::value_error("unknown options update mode: '" + text +
+                              "' (expected 'merge' or 'replace')");
+      }
+    } else if (py::isinstance<py::bool_>(mode)) {
+      throw py::type_error("options update mode must be an int or 'merge'/'replace'");
+    } else {
+      const int64_t idx = mode.cast<int64_t>();
+      if (idx < 0 || idx > static_cast<int64_t>(UINT32_MAX)) {
+        throw py::value_error("options update mode out of range");
+      }
+      raw_mode = static_cast<uint32_t>(idx);
+    }
+    std::string json;
+    if (py::isinstance<py::str>(options)) {
+      json = options.cast<std::string>();
+    } else {
+      json = py::module_::import("json").attr("dumps")(options).cast<std::string>();
+    }
+    uint64_t version = 0;
+    LMFlowStatus status;
+    {
+      py::gil_scoped_release unlock;
+      status = lmflow_kernel_runner_update_options_json(h_, json.c_str(), raw_mode, &version);
+    }
+    check(status, "KernelRunner.update_options");
+    return version;
+  }
+  uint64_t options_version() {
+    Operation operation(*this);
+    return lmflow_kernel_runner_options_version(h_);
+  }
   void add_input(std::size_t port, const py::object& value, std::optional<int64_t> ts) {
     Operation operation(*this);
     const LMFlowPacket packet = to_flow_packet(value, ts.value_or(LMFLOW_TS_UNSET));
@@ -1344,6 +1404,31 @@ class Graph {
     auto call = acquire_call();
     check(lmflow_graph_set_side_packet(call.get(), name.c_str(), to_flow_packet(value, LMFLOW_TS_UNSET)),
           "set_side_packet");
+  }
+
+  uint64_t update_node_options(const std::string& node, const std::string& options_json,
+                               uint32_t mode, std::optional<int64_t> effective_ts) {
+    auto call = acquire_call();
+    uint64_t version = 0;
+    LMFlowStatus status;
+    const int64_t ts = effective_ts.value_or(LMFLOW_TS_UNSET);
+    {
+      py::gil_scoped_release unlock;
+      status = lmflow_graph_update_node_options_ex(
+          call.get(), node.c_str(), options_json.c_str(), mode, ts, &version);
+    }
+    check(status, "update_node_options");
+    return version;
+  }
+
+  std::pair<std::string, uint64_t> node_options_json(const std::string& node) const {
+    auto call = acquire_call();
+    const char* json = nullptr;
+    uint64_t version = 0;
+    const LMFlowStatus status =
+        lmflow_graph_node_options_json(call.get(), node.c_str(), &json, &version);
+    check(status, "node_options_json");
+    return {json ? std::string(json) : std::string("{}"), version};
   }
 
   Poller* add_poller(const std::string& port, bool observe_timestamp_bounds) {
@@ -1930,6 +2015,8 @@ static void pybind11_init__lmflow(py::module_ &m) {
   m.attr("TERMINATION_NORMAL") = static_cast<int>(LMFLOW_TERMINATION_KIND_NORMAL);
   m.attr("TERMINATION_ERROR") = static_cast<int>(LMFLOW_TERMINATION_KIND_ERROR);
   m.attr("TERMINATION_CANCELLED") = static_cast<int>(LMFLOW_TERMINATION_KIND_CANCELLED);
+  m.attr("OPTIONS_MERGE_PATCH") = static_cast<uint32_t>(LMFLOW_OPTIONS_MERGE_PATCH);
+  m.attr("OPTIONS_REPLACE") = static_cast<uint32_t>(LMFLOW_OPTIONS_REPLACE);
 
   m.def("abi_version", &lmflow_abi_version);
   m.def("load_kernels", &lmflow::LoadKernelPlugins,
@@ -2076,6 +2163,8 @@ static void pybind11_init__lmflow(py::module_ &m) {
       .def("option_int_array", &Context::option_int_array)
       .def("option_float_array", &Context::option_float_array)
       .def("options_json", &Context::options_json, "The whole options block as a raw JSON string.")
+      .def("options_version", &Context::options_version,
+           "Monotonically increasing active options version (0 for initial YAML options).")
       .def("require_option_int", &Context::require_option_int)
       .def("require_option_float", &Context::require_option_float)
       .def("require_option_str", &Context::require_option_str)
@@ -2127,6 +2216,11 @@ static void pybind11_init__lmflow(py::module_ &m) {
            py::arg("side_packets") = py::dict())
        .def("initialize", &KernelRunner::initialize)
        .def("begin_run", &KernelRunner::begin_run)
+      .def("update_options", &KernelRunner::update_options, py::arg("options"),
+           py::arg("mode") = py::int_(static_cast<uint32_t>(LMFLOW_OPTIONS_MERGE_PATCH)),
+           "Update kernel options (merge-patch or replace); invokes on_options_updated after initialize.")
+      .def("options_version", &KernelRunner::options_version,
+           "Return the active options version for this runner.")
       .def("__enter__", &KernelRunner::enter, py::return_value_policy::reference_internal)
       .def("__exit__", &KernelRunner::exit)
       .def("add_input", &KernelRunner::add_input, py::arg("port"), py::arg("value"),
@@ -2146,6 +2240,10 @@ static void pybind11_init__lmflow(py::module_ &m) {
       .def("init_from_yaml", &Graph::init_from_yaml)
       .def("init_from_yaml_file", &Graph::init_from_yaml_file)
       .def("set_side_packet", &Graph::set_side_packet)
+      .def("update_node_options", &Graph::update_node_options, py::arg("node"),
+           py::arg("options_json"), py::arg("mode") = static_cast<uint32_t>(LMFLOW_OPTIONS_MERGE_PATCH),
+           py::arg("effective_ts") = std::nullopt)
+      .def("node_options_json", &Graph::node_options_json, py::arg("node"))
       .def("add_poller", &Graph::add_poller, py::arg("port"),
            py::arg("observe_timestamp_bounds") = false)
       .def("observe", &Graph::observe, py::arg("port"), py::arg("fn"),

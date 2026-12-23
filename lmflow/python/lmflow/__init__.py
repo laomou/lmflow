@@ -94,6 +94,7 @@ multiple in-flight data units. The default ``sync`` policy aligns all inputs; us
 
 from __future__ import annotations
 
+import json
 import math
 import operator
 import os
@@ -138,6 +139,7 @@ __all__ = [
     "AsyncOutputEvents",
     "LogLevel",
     "TerminationKind",
+    "OptionsUpdateMode",
     "GraphState",
     "NodeStats",
     "InputQueueStats",
@@ -207,6 +209,30 @@ class TerminationKind:
     NORMAL = _native.TERMINATION_NORMAL
     ERROR = _native.TERMINATION_ERROR
     CANCELLED = _native.TERMINATION_CANCELLED
+
+
+class OptionsUpdateMode:
+    """Mode constants accepted by :meth:`Graph.update_node_options` and :meth:`KernelRunner.update_options`."""
+
+    MERGE_PATCH = _native.OPTIONS_MERGE_PATCH
+    REPLACE = _native.OPTIONS_REPLACE
+
+
+def _coerce_options_mode(mode: str | int) -> int:
+    if isinstance(mode, str):
+        normalized = mode.strip().lower()
+        if normalized in ("merge", "merge_patch"):
+            return OptionsUpdateMode.MERGE_PATCH
+        if normalized == "replace":
+            return OptionsUpdateMode.REPLACE
+        raise ValueError(f"unknown options update mode: {mode!r} (expected 'merge' or 'replace')")
+    return operator.index(mode)
+
+
+def _encode_options_json(options: Any) -> str:
+    if isinstance(options, str):
+        return options
+    return json.dumps(options)
 
 
 class GraphState:
@@ -792,6 +818,12 @@ class Kernel:
     def begin_run(self, cc: Context) -> None:
         """Called before every run. Acquire or reset per-run resources here."""
 
+    def on_options_updated(self, cc: Context) -> None:
+        """Called exclusively on a worker thread before the first ``process`` observing live option updates.
+
+        Raising an exception rolls back that update without dropping in-flight packets or failing the graph.
+        """
+
     def end_run(self, cc: Context) -> None:
         """Called once per run. Emit final results only for normal termination."""
 
@@ -995,6 +1027,38 @@ class Graph:
     def set_side_packet(self, name: str, value: Any) -> None:
         """Inject a constant input (model handle, calibration params…). Must be before :meth:`start`."""
         self._g.set_side_packet(name, value)
+
+    def update_node_options(
+        self,
+        node: str,
+        options: dict[str, Any] | str,
+        *,
+        mode: str | int = "merge",
+        effective_ts: int | None = None,
+    ) -> int:
+        """Zero-downtime live update of a node's options (or a ``type: route`` node's rules).
+
+        ``options`` may be a JSON object string or a Python ``dict``. ``mode`` is ``"merge"``
+        (RFC 7396 JSON Merge Patch, default) or ``"replace"``. Pass ``effective_ts`` to schedule
+        the switch deterministically at ``input_timestamp >= effective_ts``; omit for immediate.
+        Block stages may be addressed as ``"<block>/<stage>"``. Returns the assigned version.
+        """
+        return self._g.update_node_options(
+            node,
+            _encode_options_json(options),
+            _coerce_options_mode(mode),
+            effective_ts,
+        )
+
+    def node_options_json(self, node: str) -> str:
+        """Return the active options JSON string for ``node``."""
+        text, _ = self._g.node_options_json(node)
+        return text
+
+    def node_options_version(self, node: str) -> int:
+        """Return the active options version for ``node`` (0 for initial YAML options)."""
+        _, version = self._g.node_options_json(node)
+        return version
 
     def add_poller(self, port: str, *, observe_timestamp_bounds: bool = False) -> Poller:
         """Pull-mode subscription to a graph output port. Must be before :meth:`start`.
