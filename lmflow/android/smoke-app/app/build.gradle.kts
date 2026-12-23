@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val lmflowVersion = providers.gradleProperty("lmflowVersion").orElse("0.8.0").get()
+val lmflowVersion = providers.gradleProperty("lmflowVersion").orElse("0.9.0").get()
 val smokeStl = providers.gradleProperty("smokeStl").orElse("c++_shared").get()
 val configuredNdkVersion = providers.gradleProperty("lmflowNdkVersion").orNull
 

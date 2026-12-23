@@ -1,6 +1,6 @@
 [package]
 name = "lmflow-cli"
-version = "0.8.0"
+version = "0.9.0"
 description = "Command-line interface for the lmflow dataflow graph engine"
 edition = "2021"
 license = "Apache-2.0"
@@ -15,7 +15,7 @@ name = "lmflow"
 path = "src/main.rs"
 
 [dependencies]
-lmflow = { path = "../core", version = "0.8.0" }
+lmflow = { path = "../core", version = "0.9.0" }
 ctrlc = "3"
 flate2 = "1"
 serde = { version = "1", features = ["derive"] }

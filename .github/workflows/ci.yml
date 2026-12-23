@@ -692,7 +692,7 @@ jobs:
 
   cross-darwin:
     name: cross-platform · macos/ios
-    runs-on: macos-latest
+    runs-on: macos-15
     defaults: { run: { working-directory: lmflow } }
     steps:
       - uses: actions/checkout@v7
@@ -757,7 +757,7 @@ jobs:
 
   python-ffmpeg-macos:
     name: bindings · macOS FFmpeg runtime isolation
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
         with: { submodules: recursive }

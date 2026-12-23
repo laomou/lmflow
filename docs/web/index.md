@@ -1,5 +1,5 @@
 <section class="hero">
-  <div class="hero-eyebrow">v0.8.0 &middot; Core ABI v6 &middot; Plugin ABI v3 &middot; Zero Bazel</div>
+  <div class="hero-eyebrow">v0.9.0 &middot; Core ABI v6 &middot; Plugin ABI v3 &middot; Zero Bazel</div>
   <h1>Real-time multimodal &amp; AI dataflow graphs, <span class="accent-text">built in Rust.</span></h1>
   <p class="hero-lead">
     <strong>lmflow</strong> is a single-process, multi-threaded dataflow-graph compute engine behind a frozen
@@ -221,7 +221,7 @@ let graph = Graph::from_yaml(yaml)?;
 ```
 
 <!-- tab: C++ & Out-of-Tree Plugin -->
-Consume a released SDK tarball (`lmflow-v0.8.0-<platform>.tar.gz`) with standard CMake — no monorepo checkout needed:
+Consume a released SDK tarball (`lmflow-v0.9.0-<platform>.tar.gz`) with standard CMake — no monorepo checkout needed:
 
 ```cmake
 find_package(lmflow REQUIRED)
