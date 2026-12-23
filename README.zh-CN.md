@@ -19,8 +19,8 @@ flowchart TB
   K1["Rust 算子\n(trait Kernel)"]
   K2["C++ 算子\n(flow.hpp · 26 个内置)"]
   K3["Python 算子\n(@lmflow.kernel)"]
-  K4["独立仓库插件\n(ONNX · FFmpeg · 自定义)"]
-  H -- "Core ABI v6 (lmflow/flow.h — 0.5.x–0.8.x 冻结)" --> E
+  K4["独立仓库插件\n(ONNX · NCNN · Whisper · Llama · TTS)"]
+  H -- "Core ABI v6 (lmflow/flow.h — 0.5.x–0.11.x 冻结)" --> E
   E -- "Plugin ABI v3 (lmflow/plugin.h)" --> K1 & K2 & K3 & K4
 ```
 
@@ -28,7 +28,7 @@ flowchart TB
 
 ## 旗舰示例：同构 YAML 实时 ONNX 视觉流水线
 
-[`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) 将 ONNX Runtime 封装为独立 **Plugin ABI v3** 插件（`OnnxDetect`、`OnnxDrawBoxes`、`OnnxJsonSink`），直接基于预编译 `v0.5.1` SDK tarball 构建，无需克隆主仓。原型阶段可在 Python 中通过 `lmflow.load_plugin()` 加载并混编 Python 节点，上线时直接用**同一份 YAML** 跑在零 Python 原生 CLI 上，并一键输出 `--trace` 与 `--diag-dot` 瓶颈诊断：
+[`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) 将 ONNX Runtime 封装为独立 **Plugin ABI v3** 插件（`OnnxDetect`、`OnnxDrawBoxes`、`OnnxJsonSink`，支持 `LMFlowGpuBuffer` 零拷贝输入），直接基于预编译 SDK tarball 构建，无需克隆主仓。原型阶段可在 Python 中通过 `lmflow.load_plugin()` 加载并混编 Python 节点，上线时直接用**同一份 YAML** 跑在零 Python 原生 CLI 上，并一键输出 `--trace` 与 `--diag-dot` 瓶颈诊断：
 
 ```mermaid
 flowchart LR
@@ -50,10 +50,13 @@ flowchart LR
 | **macOS arm64** (`macos-15`) | `lmflow_tuned`（CLI，零 Python） | **1,181.4** | **0.21 / 0.48** | **21.2** | **1.84× FPS · p95 降 30.7× · 内存省 56%** |
 
 其他官方独立 **Plugin ABI v3** 生态仓库（预编译包均可通过 `lmflow plugin install` 一键安装并完成 SHA-256 + ABI 校验）：
-- **[`lmflow-ai/lmflow-llama`](https://github.com/lmflow-ai/lmflow-llama)** — 本地 LLM / VLM 推理插件（基于 `llama.cpp` GGUF + `mtmd` 的 `LlamaGenerate`，支持协作式低 TTFT 逐 token 流式输出、`Graph::reset()` 权重复用、`PromptTemplate`、CPU / Metal / Vulkan 与 Android `arm64-v8a` 静态库，并附带单 YAML 串联 `lmflow-ncnn` + `lmflow-whisper` + `lmflow-llama` 的 **See + Hear + Think** 实时多模态示例）。
+- **[`lmflow-ai/lmflow-llama`](https://github.com/lmflow-ai/lmflow-llama)** — 本地 LLM / VLM 推理插件（基于 `llama.cpp` GGUF + `mtmd` 的 `LlamaGenerate`，支持 `LMFlowGpuBuffer` 零拷贝 VLM 输入、协作式低 TTFT 逐 token 流式输出、`Graph::reset()` 权重复用、`PromptTemplate`、CPU / Metal / Vulkan 与 Android `arm64-v8a` 静态库）。
+- **[`lmflow-ai/lmflow-tts`](https://github.com/lmflow-ai/lmflow-tts)** — 流式神经网络 TTS 插件（封装 `sherpa-onnx` Kokoro / Piper VITS / Matcha 及离线合成回退的 `TtsSynthesize`，支持 `continue_streaming` 协作式 PCM 分块流式合成与 `update_node_options` 实时打断/barge-in）。与 `lmflow-ncnn` + `lmflow-whisper` + `lmflow-llama` 组合构成单 YAML 全双工 **See + Hear + Think + Speak** 语音助手示例（[指南](docs/demos/voice-assistant.md)）。
 - **[`lmflow-ai/lmflow-whisper`](https://github.com/lmflow-ai/lmflow-whisper)** — 流式语音 AI 插件（内置 Silero VAD / 能量 VAD 的 `AudioVadGate` + 基于 `whisper.cpp` 的 `WhisperTranscribe`，支持 `type: route` 语音分支、`on_error: skip` 容错与 `--trace` RTF/RSS 基准）。
-- **[`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn)** — 端侧与移动端轻量推理插件（封装 Tencent NCNN 的 `NcnnInfer`，支持 `Graph::reset()` 权重常驻复用、同构 YAML Python ↔ 原生 CLI 一致性验证、桌面动态插件、Android `arm64-v8a` 静态库与 30 FPS YOLOv8n CameraX Android APK）。
+- **[`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn)** — 端侧与移动端轻量推理插件（封装 Tencent NCNN 的 `NcnnInfer`，支持 `LMFlowGpuBuffer` 零拷贝输入、`Graph::reset()` 权重常驻复用、同构 YAML Python ↔ 原生 CLI 一致性验证、桌面动态插件、Android `arm64-v8a` 静态库与 30 FPS YOLOv8n CameraX Android APK）。
 - **[`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)** — 5 分钟快速起步的独立 C++17 插件模板仓库。
+
+仓库内 [`plugins/`](plugins/) 目录另提供基于已安装 SDK 构建的领域插件：`lmflow-record`（确定性多端口录制、离线回放与黄金输出 diff）、`lmflow-realtime-sinks`（非阻塞音频播放与画面预览 sink）、`lmflow-rtsp`（支持实时选项热更新与断线重连的 RTSP 拉流）、`lmflow-jsonl` 与 `lmflow-image`。
 
 ---
 
@@ -109,7 +112,7 @@ lmflow kernels --json --contracts
 # 3. 离线校验 YAML、端口契约与任务参数（不启动工作线程）
 lmflow check-config graph.yaml --json -- input=numbers.txt output=doubled.txt factor=2
 
-# 4. 原生运行并启动实时 Web 监视器 (--ui) + Perfetto 火焰图 (--trace) + 热力图 (--diag-dot)
+# 4. 原生运行并启动实时 Web 监视器 (--ui，或显式 --ui-control 开启实时调参/路由热切换) + Perfetto 火焰图 (--trace) + 热力图 (--diag-dot)
 lmflow run graph.yaml --ui 127.0.0.1:8080 --json --trace trace.json --diag-dot diag.dot -- \
   input=numbers.txt output=doubled.txt factor=2
 ```
@@ -117,7 +120,7 @@ lmflow run graph.yaml --ui 127.0.0.1:8080 --json --trace trace.json --diag-dot d
 ### 2. Python（`pylmflow`）
 
 ```bash
-pip install pylmflow                # 预编译 wheel（Linux manylinux / macOS arm64）
+pip install pylmflow                # 预编译 wheel（Linux x86_64/aarch64、macOS arm64、Windows x64）
 ```
 
 ```python
@@ -166,6 +169,7 @@ g.close_all_inputs(); g.wait_done(timeout=5.0)
   assert runner.try_next(0).as_int() == 42
   runner.end_run(); runner.shutdown()
   ```
+- **DLPack 零拷贝互通与实时控制面**：`Packet` / `from_dlpack()` / `from_dlpack_gpu()` 实现 DLPack v0.8 & v1.0（`__dlpack__` / `__dlpack_device__`），零额外构建依赖与 PyTorch、JAX、CuPy 零拷贝交换张量；`Graph.update_node_options()` / `node_options_json()` 支持不断流热更新节点参数与 `route` 路由规则。
 - **类型存根与事件循环宿主**：完整类型声明见 `lmflow/python/lmflow/__init__.pyi`；`DelegatingExecutor` 宿主可用 `Graph.pump_steps(max_steps)` 做有界调度推进。
 - **从源码构建 wheel**（PyPI 仅发布预编译 wheel）：
   ```bash
@@ -252,13 +256,13 @@ class PassThroughKernel : public lmflow::Kernel {
 ```bash
 lmflow plugin search|install|list|verify|remove ...
 lmflow check-config graph.yaml [--json|--dot] [-- <key=value>...]
-lmflow run graph.yaml [--ui [addr]] [--json] [--trace <file.json>] [--diag-dot <file.dot>] [-- <key=value>...]
+lmflow run graph.yaml [--ui [addr]] [--ui-control [addr]] [--json] [--trace <file.json>] [--diag-dot <file.dot>] [-- <key=value>...]
 lmflow kernels [--json] [--contracts]
 lmflow --help | --version
 ```
 
 - **`check-config`**：解析 YAML、展开 `include` 与 `subgraphs`、替换 `${key}` 任务参数，并校验拓扑、端口、队列策略与执行器引用，不启动工作线程。
-- **`run`**：运行自包含图至结束，`--json` 模式仅向 stdout 输出 JSON（引擎/算子日志统一写 stderr）；可选导出 Perfetto / Chrome Trace 时间线（`--trace`）及耗时/背压标注的 Graphviz 拓扑（`--diag-dot`）。
+- **`run`**：运行自包含图至结束，`--json` 模式仅向 stdout 输出 JSON（引擎/算子日志统一写 stderr）；可选启动默认只读的实时 Web 监视器（`--ui`）或显式回环实时调参/路由热切换控制面板（`--ui-control`，见 [`docs/runtime-control-plane.md`](docs/runtime-control-plane.md)），以及 Perfetto / Chrome Trace 时间线（`--trace`）与耗时/背压热力图（`--diag-dot`）。
 - **`kernels --json --contracts`**：在只读探测模式下调用每个已加载算子的 `GetContract`，输出确定性 JSON（实现语言、端口名/tag、载荷类型与 `required_side_packets`）。
 - **任务参数（`-- key=value`）**：整值占位符保留标量类型（`factor=2` → 整数），嵌入占位符按原始文本拼接（`output-${name}.txt`）；缺失、重复、非法或未使用的参数一律明确报错。
 - **内置算子**：`lmflow` 内置 Rust `FileSource` / `FileSink`；全部 26 个官方基础/图像 C++ 算子（含 `ImageSequenceRead`、`ImageSequenceWrite`、`ImageToAscii`）从可执行文件旁的 `kernels/` 或 `LMFLOW_KERNEL_PATH` 加载。完整示例见 [`lmflow/examples/cli`](lmflow/examples/cli)，编辑器 Schema 见 [`docs/lmflow-config.schema.json`](docs/lmflow-config.schema.json)。
@@ -267,14 +271,14 @@ lmflow --help | --version
 
 ## 原生 SDK、CMake 开关与移动端
 
-每个 tag 的 [GitHub Release](https://github.com/lmflow-ai/lmflow/releases) 发布各平台预编译归档（`linux-x86_64`、`linux-aarch64`、`macos-arm64`、`ios-arm64`、`android-arm64`，以及桌面版 `linux-x86_64-ffmpeg` 与 `macos-arm64-ffmpeg`）：
+每个 tag 的 [GitHub Release](https://github.com/lmflow-ai/lmflow/releases) 发布各平台预编译归档（`linux-x86_64`、`linux-aarch64`、`macos-arm64`、`windows-x86_64`、`ios-arm64`、`android-arm64`，以及桌面版 `-ffmpeg` 变体、Android Prefab AAR 与 Apple `CLmFlow.xcframework`）：
 
 ```text
 lmflow-v0.9.0-linux-x86_64/
 ├── bin/lmflow          可执行 CLI（桌面归档）
 ├── bin/kernels/        liblmflow_cpp_plugin + 可选 FFmpeg 音视频插件
 ├── FFMPEG-ABI.txt      原生 FFmpeg 运行时 ABI 主版本清单（FFmpeg 变体）
-├── include/lmflow/     flow.h · flow.hpp · plugin.h · plugin.hpp · mat.hpp · flow_platform_log.hpp
+├── include/lmflow/     flow.h · flow.hpp · plugin.h · plugin.hpp · mat.hpp · gpu_buffer.h · gpu_buffer.hpp · flow_platform_log.hpp
 └── lib/                liblmflow_core.{a,so} · liblmflow_kernels.a · liblmflow.so · cmake/lmflow/
 ```
 
@@ -312,15 +316,18 @@ lmflow/
 ├── lmflow/                    全部第一方源码
 │   ├── core/                  纯 Rust 引擎 crate（`lmflow`，Core ABI v6）
 │   ├── cli/                   独立 CLI crate（`lmflow-cli`，--contracts / --trace / --diag-dot）
-│   ├── include/lmflow/        公开头文件 — flow.h · flow.hpp · plugin.h · plugin.hpp · mat.hpp · flow_platform_log.hpp
+│   ├── include/lmflow/        公开头文件 — flow.h · flow.hpp · plugin.h · plugin.hpp · mat.hpp · gpu_buffer.{h,hpp} · flow_platform_log.hpp
 │   ├── adapters/              可选后端适配器 — opencv/ · opencl/ · vulkan/
+│   ├── android/               Android Prefab AAR + Kotlin SDK（16 KB 页对齐、stl: none）
+│   ├── apple/                 Apple CLmFlow.xcframework + SwiftPM 包（`import LmFlow`）
 │   ├── cpp/                   26 个官方 C++ 算子 · ABI 断言 · 测试
-│   ├── python/                pybind11 绑定 + `lmflow` 包 + .pyi 类型存根
+│   ├── python/                pybind11 绑定 + `lmflow` 包 + DLPack + .pyi 类型存根
 │   ├── benchmarks/            原生 C ABI、Python/NumPy 与可重复采样基准框架
-│   └── examples/              cli/ · cpp/ · rust/ · python/ · ffmpeg/ · android/ · ios/ · harmonyos/
+│   └── examples/              cli/ · cpp/ · rust/ · python/ · ffmpeg/ · voice_assistant/ · android/ · ios/ · harmonyos/
+├── plugins/                   仓库内 SDK 插件 — lmflow-record · lmflow-realtime-sinks · lmflow-rtsp · lmflow-jsonl · lmflow-image
 ├── .agents/skills/            内置 Agent Skill：`lmflow`（编排与剖析）与 `lmflow-dev`（算子/插件开发）
 ├── cmake/                     engine.cmake · install-sdk.cmake · lmflowConfig.cmake.in
-├── docs/                      design.md · kernel-plugins.md · support-tiers.md · launch-deep-dive*.md · web/
+├── docs/                      design.md · installation.md · runtime-control-plane.md · gpu-buffer-contract.md · benchmarks/ · demos/ · web/
 ├── ROADMAP.md                 阶段路线图与明确非目标
 ├── CHANGELOG.md               crate / wheel / 原生 SDK 统一发布说明
 ├── CMakeLists.txt             统一顶层原生与 Python 构建定义
@@ -343,7 +350,7 @@ cargo bench --bench packet      # Packet clone 与写时复制
 ## 文档与 Agent Skills
 
 - **文档门户**：<https://lmflow-ai.github.io/lmflow/> — [Rust API](https://lmflow-ai.github.io/lmflow/rust/)（[docs.rs](https://docs.rs/lmflow)）· [C / C++ 与插件指南](https://lmflow-ai.github.io/lmflow/cpp/) · [Python API](https://lmflow-ai.github.io/lmflow/python/) · [工程深度解析](https://lmflow-ai.github.io/lmflow/deep-dive/) · [设计方案（中文）](https://lmflow-ai.github.io/lmflow/design/)
-- **核心文档**：[`docs/launch-deep-dive.zh-CN.md`](docs/launch-deep-dive.zh-CN.md)（[EN](docs/launch-deep-dive.md)）· [`docs/kernel-plugins.md`](docs/kernel-plugins.md) · [`docs/support-tiers.md`](docs/support-tiers.md) · [`ROADMAP.md`](ROADMAP.md) · [`CHANGELOG.md`](CHANGELOG.md)
+- **核心文档**：[`docs/installation.md`](docs/installation.md) · [`docs/launch-deep-dive.zh-CN.md`](docs/launch-deep-dive.zh-CN.md)（[EN](docs/launch-deep-dive.md)）· [`docs/runtime-control-plane.md`](docs/runtime-control-plane.md) · [`docs/gpu-buffer-contract.md`](docs/gpu-buffer-contract.md) · [`docs/benchmarks/gpu-zero-copy.md`](docs/benchmarks/gpu-zero-copy.md) · [`docs/demos/voice-assistant.md`](docs/demos/voice-assistant.md) · [`docs/kernel-plugins.md`](docs/kernel-plugins.md) · [`docs/support-tiers.md`](docs/support-tiers.md) · [`ROADMAP.md`](ROADMAP.md) · [`CHANGELOG.md`](CHANGELOG.md)
 - **内置 Agent Skills**：[`lmflow`](.agents/skills/lmflow/SKILL.md)（YAML 编排、契约探测与 `--trace`/`--diag-dot` 瓶颈剖析）与 [`lmflow-dev`](.agents/skills/lmflow-dev/SKILL.md)（Rust/C++/Python 算子与 Plugin ABI v3 开发）。
 
 本地预览文档站（每次推 `main` 由 `.github/workflows/docs.yml` 自动部署）：

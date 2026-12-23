@@ -19,8 +19,8 @@ flowchart TB
   K1["Rust Kernels\n(trait Kernel)"]
   K2["C++ Kernels\n(flow.hpp · 26 built-ins)"]
   K3["Python Kernels\n(@lmflow.kernel)"]
-  K4["Out-of-Tree Plugins\n(ONNX · FFmpeg · Custom)"]
-  H -- "Core ABI v6 (lmflow/flow.h — frozen for 0.5.x–0.8.x)" --> E
+  K4["Out-of-Tree Plugins\n(ONNX · NCNN · Whisper · Llama · TTS)"]
+  H -- "Core ABI v6 (lmflow/flow.h — frozen for 0.5.x–0.11.x)" --> E
   E -- "Plugin ABI v3 (lmflow/plugin.h)" --> K1 & K2 & K3 & K4
 ```
 
@@ -28,7 +28,7 @@ flowchart TB
 
 ## Flagship Demo: Same-YAML Real-Time ONNX Vision Pipeline
 
-[`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) wraps ONNX Runtime as an out-of-tree **Plugin ABI v3** shared library (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`) built against the prebuilt `v0.5.1` SDK tarball — no monorepo checkout required. Prototype custom nodes in Python via `lmflow.load_plugin()`, then run the **exact same YAML** natively in the CLI with zero Python overhead and built-in `--trace` / `--diag-dot` profiling:
+[`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) wraps ONNX Runtime as an out-of-tree **Plugin ABI v3** shared library (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`, with `LMFlowGpuBuffer` zero-copy input) built against a prebuilt SDK tarball — no monorepo checkout required. Prototype custom nodes in Python via `lmflow.load_plugin()`, then run the **exact same YAML** natively in the CLI with zero Python overhead and built-in `--trace` / `--diag-dot` profiling:
 
 ```mermaid
 flowchart LR
@@ -50,10 +50,13 @@ flowchart LR
 | **macOS arm64** (`macos-15`) | `lmflow_tuned` (CLI, 0 Python) | **1,181.4** | **0.21 / 0.48** | **21.2** | **1.84× FPS · 30.7× lower p95 · 56% less RSS** |
 
 Other official out-of-tree **Plugin ABI v3** repositories (prebuilt tarballs installable via `lmflow plugin install` with SHA-256 + ABI verification):
-- **[`lmflow-ai/lmflow-llama`](https://github.com/lmflow-ai/lmflow-llama)** — Local LLM & VLM inference (`LlamaGenerate` wrapping `llama.cpp` GGUF + `mtmd` with cooperative low-TTFT token streaming, `Graph::reset()` weight reuse, `PromptTemplate`, CPU / Metal / Vulkan + Android `arm64-v8a` static build, and the single-YAML **See + Hear + Think** multimodal demo combining `lmflow-ncnn` + `lmflow-whisper` + `lmflow-llama`).
+- **[`lmflow-ai/lmflow-llama`](https://github.com/lmflow-ai/lmflow-llama)** — Local LLM & VLM inference (`LlamaGenerate` wrapping `llama.cpp` GGUF + `mtmd` with `LMFlowGpuBuffer` zero-copy VLM input, cooperative low-TTFT token streaming, `Graph::reset()` weight reuse, `PromptTemplate`, CPU / Metal / Vulkan + Android `arm64-v8a` static build).
+- **[`lmflow-ai/lmflow-tts`](https://github.com/lmflow-ai/lmflow-tts)** — Streaming neural TTS (`TtsSynthesize` wrapping `sherpa-onnx` Kokoro / Piper VITS / Matcha + offline synth fallback, cooperative `continue_streaming` PCM chunking, and live barge-in cancellation via `update_node_options`). Together with `lmflow-ncnn` + `lmflow-whisper` + `lmflow-llama`, it powers the flagship single-YAML **See + Hear + Think + Speak** full-duplex voice assistant ([guide](docs/demos/voice-assistant.md)).
 - **[`lmflow-ai/lmflow-whisper`](https://github.com/lmflow-ai/lmflow-whisper)** — Streaming audio AI (`AudioVadGate` via Silero VAD / energy VAD + `WhisperTranscribe` via `whisper.cpp`, `type: route` speech branching, `on_error: skip`, and `--trace` RTF/RSS benchmarks).
-- **[`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn)** — Lightweight edge & mobile inference (`NcnnInfer` wrapping Tencent NCNN with `Graph::reset()` weight reuse, same-YAML Python ↔ CLI parity, dynamic desktop plugin, Android `arm64-v8a` static archive, and the 30 FPS YOLOv8n CameraX Android APK).
+- **[`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn)** — Lightweight edge & mobile inference (`NcnnInfer` wrapping Tencent NCNN with `LMFlowGpuBuffer` zero-copy input, `Graph::reset()` weight reuse, same-YAML Python ↔ CLI parity, dynamic desktop plugin, Android `arm64-v8a` static archive, and the 30 FPS YOLOv8n CameraX Android APK).
 - **[`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)** — 5-minute standalone C++17 plugin template repository.
+
+In-repo domain plugins under [`plugins/`](plugins/) (built cleanly against an installed SDK): `lmflow-record` (deterministic multi-port capture, offline replay & golden diff), `lmflow-realtime-sinks` (non-blocking audio playback & preview sinks), `lmflow-rtsp` (RTSP ingest with live reconnect/options), `lmflow-jsonl`, and `lmflow-image`.
 
 ---
 
@@ -109,7 +112,7 @@ lmflow kernels --json --contracts
 # 3. Validate YAML, contracts, and task parameters offline (no worker threads started)
 lmflow check-config graph.yaml --json -- input=numbers.txt output=doubled.txt factor=2
 
-# 4. Run natively with live --ui inspector + Perfetto --trace + --diag-dot heatmap
+# 4. Run natively with live --ui inspector (or opt-in --ui-control for live option/route tuning) + Perfetto --trace + --diag-dot heatmap
 lmflow run graph.yaml --ui 127.0.0.1:8080 --json --trace trace.json --diag-dot diag.dot -- \
   input=numbers.txt output=doubled.txt factor=2
 ```
@@ -117,7 +120,7 @@ lmflow run graph.yaml --ui 127.0.0.1:8080 --json --trace trace.json --diag-dot d
 ### 2. Python (`pylmflow`)
 
 ```bash
-pip install pylmflow                # prebuilt wheels (Linux manylinux / macOS arm64)
+pip install pylmflow                # prebuilt wheels (Linux x86_64/aarch64, macOS arm64, Windows x64)
 ```
 
 ```python
@@ -193,6 +196,7 @@ The server binds to loopback by default. A non-loopback bind exposes graph, node
   assert runner.try_next(0).as_int() == 42
   runner.end_run(); runner.shutdown()
   ```
+- **DLPack zero-copy interop & live control plane:** `Packet` / `from_dlpack()` / `from_dlpack_gpu()` implement DLPack v0.8 & v1.0 (`__dlpack__` / `__dlpack_device__`) for zero-copy tensor exchange with PyTorch, JAX, and CuPy without extra build dependencies; `Graph.update_node_options()` / `node_options_json()` update node options and `route` rules live without restarting the graph.
 - **Type stubs & event-loop hosts:** full pybind11 declarations live in `lmflow/python/lmflow/__init__.pyi`; `DelegatingExecutor` hosts can bound work per tick via `Graph.pump_steps(max_steps)`.
 - **Building wheels from source** (only prebuilt wheels are published to PyPI):
   ```bash
@@ -279,13 +283,13 @@ The standalone `lmflow` binary (in `lmflow/cli`) validates graphs, executes self
 ```bash
 lmflow plugin search|install|list|verify|remove ...
 lmflow check-config graph.yaml [--json|--dot] [-- <key=value>...]
-lmflow run graph.yaml [--ui [addr]] [--json] [--trace <file.json>] [--diag-dot <file.dot>] [-- <key=value>...]
+lmflow run graph.yaml [--ui [addr]] [--ui-control [addr]] [--json] [--trace <file.json>] [--diag-dot <file.dot>] [-- <key=value>...]
 lmflow kernels [--json] [--contracts]
 lmflow --help | --version
 ```
 
 - **`check-config`**: parses YAML, expands `include` and `subgraphs`, substitutes `${key}` task parameters, and validates topology, ports, queue policies, and executor references without starting worker threads.
-- **`run`**: executes the graph to completion, emits machine-readable stats under `--json` (stdout only; engine/kernel logs go to stderr), and optionally writes Chrome Trace / Perfetto timelines (`--trace`) and latency/backpressure-annotated Graphviz topologies (`--diag-dot`).
+- **`run`**: executes the graph to completion, emits machine-readable stats under `--json` (stdout only; engine/kernel logs go to stderr), and optionally serves the read-only live Web Inspector (`--ui`) or opt-in loopback live option/route control panel (`--ui-control`, see [`docs/runtime-control-plane.md`](docs/runtime-control-plane.md)), plus Chrome Trace / Perfetto timelines (`--trace`) and latency/backpressure-annotated Graphviz topologies (`--diag-dot`).
 - **`kernels --json --contracts`**: invokes each loaded kernel's `GetContract` in read-only probing mode and emits deterministic JSON with implementation language, port names/tags, payload types, and `required_side_packets`.
 - **Task parameters (`-- key=value`)**: whole-value `${key}` preserves parsed scalar type (`factor=2` → integer); embedded placeholders insert raw text (`output-${name}.txt`). Missing, duplicate, invalid, or unused parameters fail loudly.
 - **Built-in CLI kernels**: `FileSource` / `FileSink` (Rust `i64` line adapters) are built into `lmflow`; all 26 bundled base/image C++ kernels (including `ImageSequenceRead`, `ImageSequenceWrite`, `ImageToAscii`) load from `kernels/` beside the executable or `LMFLOW_KERNEL_PATH`. See [`lmflow/examples/cli`](lmflow/examples/cli) and the YAML editor schema [`docs/lmflow-config.schema.json`](docs/lmflow-config.schema.json).
@@ -294,14 +298,14 @@ lmflow --help | --version
 
 ## Native SDK, CMake Switches & Mobile
 
-Each tagged [GitHub Release](https://github.com/lmflow-ai/lmflow/releases) ships per-platform archives (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `ios-arm64`, `android-arm64`, plus `linux-x86_64-ffmpeg` and `macos-arm64-ffmpeg` desktop variants):
+Each tagged [GitHub Release](https://github.com/lmflow-ai/lmflow/releases) ships per-platform archives (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `windows-x86_64`, `ios-arm64`, `android-arm64`, plus `-ffmpeg` desktop variants, Android Prefab AAR, and Apple `CLmFlow.xcframework`):
 
 ```text
 lmflow-v0.9.0-linux-x86_64/
 ├── bin/lmflow          executable CLI (desktop archives)
 ├── bin/kernels/        liblmflow_cpp_plugin + optional FFmpeg media plugins
 ├── FFMPEG-ABI.txt      exact native FFmpeg runtime ABI majors (FFmpeg variants)
-├── include/lmflow/     flow.h · flow.hpp · plugin.h · plugin.hpp · mat.hpp · flow_platform_log.hpp
+├── include/lmflow/     flow.h · flow.hpp · plugin.h · plugin.hpp · mat.hpp · gpu_buffer.h · gpu_buffer.hpp · flow_platform_log.hpp
 └── lib/                liblmflow_core.{a,so} · liblmflow_kernels.a · liblmflow.so · cmake/lmflow/
 ```
 
@@ -339,15 +343,18 @@ lmflow/
 ├── lmflow/                    All first-party source
 │   ├── core/                  Pure-Rust engine crate (`lmflow`, Core ABI v6)
 │   ├── cli/                   Standalone CLI crate (`lmflow-cli`, --contracts / --trace / --diag-dot)
-│   ├── include/lmflow/        Public headers — flow.h · flow.hpp · plugin.h · plugin.hpp · mat.hpp · flow_platform_log.hpp
+│   ├── include/lmflow/        Public headers — flow.h · flow.hpp · plugin.h · plugin.hpp · mat.hpp · gpu_buffer.{h,hpp} · flow_platform_log.hpp
 │   ├── adapters/              Optional adapters — opencv/ · opencl/ · vulkan/
+│   ├── android/               Android Prefab AAR + Kotlin SDK (16 KB aligned, stl: none)
+│   ├── apple/                 Apple CLmFlow.xcframework + SwiftPM package (`import LmFlow`)
 │   ├── cpp/                   26 bundled C++ kernels · ABI checks · tests
-│   ├── python/                pybind11 extension + `lmflow` package + .pyi stubs
+│   ├── python/                pybind11 extension + `lmflow` package + DLPack + .pyi stubs
 │   ├── benchmarks/            Native C ABI, Python/NumPy, and repeatable benchmark runners
-│   └── examples/              cli/ · cpp/ · rust/ · python/ · ffmpeg/ · android/ · ios/ · harmonyos/
+│   └── examples/              cli/ · cpp/ · rust/ · python/ · ffmpeg/ · voice_assistant/ · android/ · ios/ · harmonyos/
+├── plugins/                   In-repo SDK plugins — lmflow-record · lmflow-realtime-sinks · lmflow-rtsp · lmflow-jsonl · lmflow-image
 ├── .agents/skills/            Agent skills: `lmflow` (YAML/CLI/profiling) & `lmflow-dev` (kernel/plugin authoring)
 ├── cmake/                     engine.cmake · install-sdk.cmake · lmflowConfig.cmake.in
-├── docs/                      design.md · kernel-plugins.md · support-tiers.md · launch-deep-dive*.md · web/
+├── docs/                      design.md · installation.md · runtime-control-plane.md · gpu-buffer-contract.md · benchmarks/ · demos/ · web/
 ├── ROADMAP.md                 Milestones & non-goals
 ├── CHANGELOG.md               Unified release notes across crate, wheel, and native SDK
 ├── CMakeLists.txt             Single top-level native + Python build definition
@@ -370,7 +377,7 @@ cargo bench --bench packet      # Packet clone and copy-on-write
 ## Documentation & Agent Skills
 
 - **Portal:** <https://lmflow-ai.github.io/lmflow/> — [Rust API](https://lmflow-ai.github.io/lmflow/rust/) ([docs.rs](https://docs.rs/lmflow)) · [C / C++ & Plugin Guide](https://lmflow-ai.github.io/lmflow/cpp/) · [Python API](https://lmflow-ai.github.io/lmflow/python/) · [Deep Dive](https://lmflow-ai.github.io/lmflow/deep-dive/) · [Design (中文)](https://lmflow-ai.github.io/lmflow/design/)
-- **Key Docs:** [`docs/launch-deep-dive.md`](docs/launch-deep-dive.md) ([中文](docs/launch-deep-dive.zh-CN.md)) · [`docs/kernel-plugins.md`](docs/kernel-plugins.md) · [`docs/support-tiers.md`](docs/support-tiers.md) · [`ROADMAP.md`](ROADMAP.md) · [`CHANGELOG.md`](CHANGELOG.md)
+- **Key Docs:** [`docs/installation.md`](docs/installation.md) · [`docs/launch-deep-dive.md`](docs/launch-deep-dive.md) ([中文](docs/launch-deep-dive.zh-CN.md)) · [`docs/runtime-control-plane.md`](docs/runtime-control-plane.md) · [`docs/gpu-buffer-contract.md`](docs/gpu-buffer-contract.md) · [`docs/benchmarks/gpu-zero-copy.md`](docs/benchmarks/gpu-zero-copy.md) · [`docs/demos/voice-assistant.md`](docs/demos/voice-assistant.md) · [`docs/kernel-plugins.md`](docs/kernel-plugins.md) · [`docs/support-tiers.md`](docs/support-tiers.md) · [`ROADMAP.md`](ROADMAP.md) · [`CHANGELOG.md`](CHANGELOG.md)
 - **Built-in Agent Skills:** [`lmflow`](.agents/skills/lmflow/SKILL.md) (YAML authoring, contract discovery & `--trace`/`--diag-dot` profiling) and [`lmflow-dev`](.agents/skills/lmflow-dev/SKILL.md) (Rust/C++/Python kernel & Plugin ABI v3 authoring).
 
 Local site preview (`.github/workflows/docs.yml` deploys on every push to `main`):
