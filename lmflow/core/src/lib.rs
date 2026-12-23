@@ -133,7 +133,7 @@ pub use kernel_runner::KernelRunner;
 pub use lifecycle::{CleanupFailure, CleanupPhase, CleanupReport, RunTermination};
 pub use mat::{Mat, MatElement, MatView, MatViewMut, Roi};
 pub use metadata::{Metadata, MetadataPredicate, MetadataValue};
-pub use options_control::OptionsUpdateMode;
+pub use options_control::{NodeOptionsStatus, OptionsUpdateMode};
 pub use packet::{AlignedBytes, BufferData, Builtin, InteropType, Packet};
 pub use plugin_host::{
     load_plugin, load_plugin_batch, verify_plugin, LoadPluginOptions, PluginAbiInfo,

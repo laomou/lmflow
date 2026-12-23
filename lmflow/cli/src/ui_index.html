@@ -16,19 +16,28 @@
 html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:var(--sans);font-size:13px;height:100%}
 body{display:flex;flex-direction:column;min-height:100vh}
 header{
-  display:flex;flex-wrap:wrap;align-items:center;gap:12px;
+  display:flex;flex-wrap:wrap;align-items:center;gap:10px;
   padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--border);
 }
 .brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px;letter-spacing:.2px}
 .brand-dot{width:10px;height:10px;border-radius:50%;background:var(--accent);box-shadow:0 0 8px var(--accent)}
-.graph-path{font-family:var(--mono);font-size:12px;color:var(--muted);max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.graph-path{font-family:var(--mono);font-size:12px;color:var(--muted);max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.4px;border:1px solid var(--border);background:var(--panel2)}
 .pill.running{color:var(--green);border-color:rgba(63,185,80,.45);background:rgba(63,185,80,.12)}
 .pill.draining{color:var(--amber);border-color:rgba(210,153,34,.45);background:rgba(210,153,34,.12)}
 .pill.done{color:var(--accent);border-color:rgba(88,166,255,.45);background:rgba(88,166,255,.12)}
 .pill.error{color:var(--red);border-color:rgba(248,81,73,.5);background:rgba(248,81,73,.15)}
 .pill.ro{color:var(--cyan);border-color:rgba(57,197,207,.35);background:rgba(57,197,207,.08)}
+.pill.ctrl{color:var(--amber);border-color:rgba(210,153,34,.55);background:rgba(210,153,34,.14)}
 .spacer{flex:1}
+.token-wrap{display:none;align-items:center;gap:6px}
+.token-wrap.show{display:inline-flex}
+.token-input,.ctrl-input,.ctrl-select,.ctrl-textarea{
+  background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;
+  font-family:var(--mono);font-size:12px;padding:5px 8px;outline:none;
+}
+.token-input:focus,.ctrl-input:focus,.ctrl-select:focus,.ctrl-textarea:focus{border-color:var(--accent)}
+.token-input{width:170px}
 .btn{
   display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:6px;
   border:1px solid var(--border);background:var(--panel2);color:var(--text);
@@ -36,6 +45,10 @@ header{
 }
 .btn:hover{border-color:var(--accent);background:#222c3c}
 .btn.active{border-color:var(--amber);color:var(--amber)}
+.btn.primary{border-color:rgba(63,185,80,.6);background:rgba(63,185,80,.16);color:#8be29a;font-weight:600}
+.btn.primary:hover{background:rgba(63,185,80,.26);border-color:var(--green)}
+.btn.danger{border-color:rgba(248,81,73,.5);color:#ff9b95}
+.btn.sm{padding:3px 7px;font-size:11px}
 .kpis{
   display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;
   padding:10px 16px;background:var(--bg);border-bottom:1px solid var(--border);
@@ -46,8 +59,8 @@ header{
 .kpi-sub{font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:2px}
 .kpi.warn{border-color:rgba(210,153,34,.6)}
 .kpi.err{border-color:rgba(248,81,73,.7)}
-.main{display:grid;grid-template-columns:1fr 360px;min-height:360px;flex:1 1 55%;border-bottom:1px solid var(--border)}
-@media (max-width:980px){.main{grid-template-columns:1fr}.drawer{border-left:none;border-top:1px solid var(--border)}}
+.main{display:grid;grid-template-columns:1fr 410px;min-height:380px;flex:1 1 56%;border-bottom:1px solid var(--border)}
+@media (max-width:1020px){.main{grid-template-columns:1fr}.drawer{border-left:none;border-top:1px solid var(--border)}}
 .dag-wrap{position:relative;overflow:auto;background:radial-gradient(circle at 20px 20px,#18202c 1px,transparent 1px);background-size:24px 24px;min-height:340px}
 .dag-legend{
   position:sticky;top:8px;left:12px;display:inline-flex;flex-wrap:wrap;gap:10px;
@@ -64,21 +77,38 @@ svg#dag{display:block;min-width:100%}
 .bp-pulse{animation:pulse-bp 1s infinite}
 .drawer{
   background:var(--panel);border-left:1px solid var(--border);padding:12px 14px;
-  overflow:auto;display:flex;flex-direction:column;gap:10px;
+  overflow:auto;display:flex;flex-direction:column;gap:12px;
 }
+.drawer-section{display:flex;flex-direction:column;gap:8px}
 .drawer h3{margin:0;font-size:14px;display:flex;align-items:center;justify-content:space-between;gap:8px}
 .kv-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .kv{background:var(--panel2);border:1px solid var(--border);border-radius:6px;padding:6px 8px}
 .kv-k{font-size:10px;color:var(--muted);text-transform:uppercase}
 .kv-v{font-family:var(--mono);font-size:13px;font-weight:600;margin-top:2px}
-.section-title{font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;margin-top:4px}
+.section-title{font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;margin-top:4px;display:flex;align-items:center;justify-content:space-between;gap:6px}
 .bar-track{height:6px;background:#0d1117;border-radius:999px;overflow:hidden;margin-top:4px}
 .bar-fill{height:100%;border-radius:999px;background:var(--accent)}
 .badge{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:600;font-family:var(--mono);background:var(--panel2);border:1px solid var(--border);color:var(--muted)}
 .badge.sticky{color:var(--purple);border-color:rgba(163,113,247,.45)}
 .badge.back{color:var(--cyan);border-color:rgba(57,197,207,.45)}
 .badge.blocked{color:var(--red);border-color:rgba(248,81,73,.55);background:rgba(248,81,73,.14)}
-.bottom{background:var(--panel);display:flex;flex-direction:column;min-height:220px;max-height:40vh}
+.badge.ok{color:var(--green);border-color:rgba(63,185,80,.45)}
+.badge.warn{color:var(--amber);border-color:rgba(210,153,34,.5)}
+.ctrl-box{background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px}
+.ctrl-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.ctrl-tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);padding-bottom:6px}
+.ctrl-tab{padding:3px 9px;border-radius:5px;border:1px solid var(--border);background:transparent;color:var(--muted);font-size:11px;font-weight:600;cursor:pointer}
+.ctrl-tab.active{background:var(--bg);color:var(--text);border-color:var(--accent)}
+.ctrl-textarea{width:100%;min-height:132px;resize:vertical;line-height:1.45}
+.ctrl-feedback{padding:7px 9px;border-radius:6px;font-family:var(--mono);font-size:11.5px;line-height:1.4;display:none;word-break:break-word}
+.ctrl-feedback.ok{display:block;background:rgba(63,185,80,.12);border:1px solid rgba(63,185,80,.45);color:#8be29a}
+.ctrl-feedback.warn{display:block;background:rgba(210,153,34,.12);border:1px solid rgba(210,153,34,.45);color:#f0c66c}
+.ctrl-feedback.err{display:block;background:rgba(248,81,73,.14);border:1px solid rgba(248,81,73,.5);color:#ffb3ae}
+.form-field{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:6px;font-size:12px}
+.form-field label{font-family:var(--mono);font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rule-card{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:7px;display:flex;flex-direction:column;gap:5px}
+.rule-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.bottom{background:var(--panel);display:flex;flex-direction:column;min-height:200px;max-height:38vh}
 .tabs{display:flex;gap:4px;padding:8px 14px 0;border-bottom:1px solid var(--border);background:var(--bg)}
 .tab{
   padding:6px 12px;border:1px solid transparent;border-bottom:none;border-radius:6px 6px 0 0;
@@ -96,7 +126,7 @@ td{padding:6px 8px;border-bottom:1px solid rgba(45,54,70,.5);white-space:nowrap}
 tr:hover td{background:rgba(88,166,255,.06)}
 .num{text-align:right}
 .err-banner{background:rgba(248,81,73,.14);border-bottom:1px solid rgba(248,81,73,.45);color:#ffb3ae;padding:8px 16px;font-family:var(--mono);font-size:12px;display:none}
-.empty{color:var(--muted);font-style:italic;padding:12px 0}
+.empty{color:var(--muted);font-style:italic;padding:8px 0}
 </style>
 </head>
 <body>
@@ -104,7 +134,10 @@ tr:hover td{background:rgba(88,166,255,.06)}
   <div class="brand"><span class="brand-dot"></span>LMFlow Live Inspector</div>
   <span id="graph-path" class="graph-path">connecting…</span>
   <span id="state-pill" class="pill">—</span>
-  <span class="pill ro">read-only</span>
+  <span id="mode-pill" class="pill ro">read-only</span>
+  <div id="token-wrap" class="token-wrap">
+    <input id="ctrl-token" class="token-input" type="password" placeholder="Bearer token" autocomplete="off">
+  </div>
   <div class="spacer"></div>
   <button id="btn-pause" class="btn" type="button">Pause</button>
   <a class="btn" href="/api/trace" download="lmflow-trace.json">Perfetto Trace</a>
@@ -132,8 +165,11 @@ tr:hover td{background:rgba(88,166,255,.06)}
     <svg id="dag"></svg>
   </div>
   <aside class="drawer" id="drawer">
-    <h3><span>Node Inspector</span><span class="badge">click a node</span></h3>
-    <div class="empty">Select any node in the DAG to inspect p50/p95/p99 latencies, input queues, backpressure, CoW copies, and route rule hit rates.</div>
+    <div id="drawer-metrics" class="drawer-section">
+      <h3><span>Node Inspector</span><span class="badge">click a node</span></h3>
+      <div class="empty">Select any node in the DAG to inspect p50/p95/p99 latencies, input queues, backpressure, CoW copies, and route rule hit rates.</div>
+    </div>
+    <div id="drawer-control" class="drawer-section"></div>
   </aside>
 </main>
 <section class="bottom">
@@ -148,8 +184,17 @@ tr:hover td{background:rgba(88,166,255,.06)}
 <script>
 (function(){
   let latest = null, prevProc = null, prevTime = null, paused = false, selectedNode = null, activeTab = "nodes", sortKey = "p95", sortAsc = false;
+  let controlState = { renderedNode: null, renderedControl: false, targetName: null, editorTab: "form", isRoute: false, outputPorts: [], data: null, pendingTargetVer: null, pollTimer: null };
   const $ = id => document.getElementById(id);
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const ROUTE_OPS = ["eq","ne","gt","gte","lt","lte","exists","contains"];
+
+  function authHeaders(extra){
+    const h = Object.assign({}, extra || {});
+    const tok = ($("ctrl-token").value || "").trim();
+    if(tok) h["Authorization"] = "Bearer " + tok;
+    return h;
+  }
   function fmtUs(us){
     if(us == null) return "—";
     if(us < 1000) return us + " µs";
@@ -295,7 +340,8 @@ tr:hover td{background:rgba(88,166,255,.06)}
       });
       const sel = selectedNode === n.name ? " selected" : "";
       const bpCls = blocked ? " bp-pulse" : "";
-      const title = n.name.length > 22 ? n.name.slice(0,21)+"…" : n.name;
+      const title = n.name.length > 20 ? n.name.slice(0,19)+"…" : n.name;
+      const verTag = n.options_version > 0 ? (" v" + n.options_version) : "";
       const sub = (n.route ? "route("+n.route.mode+")" : n.kernel) + " @" + n.executor;
       const subTrim = sub.length > 28 ? sub.slice(0,27)+"…" : sub;
       const p50 = n.p50_process_us != null ? fmtUs(n.p50_process_us) : fmtUs(n.avg_process_us);
@@ -303,7 +349,7 @@ tr:hover td{background:rgba(88,166,255,.06)}
       out += '<g class="node-card'+sel+'" data-node="'+esc(n.name)+'" transform="translate('+p.x+','+p.y+')">'
         + '<rect class="card-bg'+bpCls+'" width="'+p.w+'" height="'+p.h+'" rx="8" fill="'+fill+'" stroke="'+border+'" stroke-width="'+(blocked||hasErr?2.2:1.5)+'"/>'
         + '<rect x="1" y="1" width="5" height="'+(p.h-2)+'" rx="2" fill="'+border+'"/>'
-        + '<text x="14" y="21" fill="#e6edf3" font-size="12.5" font-weight="700">'+esc(title)+'</text>'
+        + '<text x="14" y="21" fill="#e6edf3" font-size="12.5" font-weight="700">'+esc(title+verTag)+'</text>'
         + '<text x="14" y="37" fill="#8b949e" font-size="10.5" font-family="monospace">'+esc(subTrim)+'</text>'
         + '<text x="14" y="55" fill="#c9d1d9" font-size="10.5" font-family="monospace">proc '+n.processed+' · q '+n.queued+(hasErr?' · err '+n.errors:'')+'</text>'
         + '<text x="14" y="70" fill="#8b949e" font-size="10" font-family="monospace">p50 '+esc(p50)+' · p95 '+esc(p95)+'</text>'
@@ -321,10 +367,399 @@ tr:hover td{background:rgba(88,166,255,.06)}
     });
   }
 
+  function parseScalarInput(raw, origType){
+    if(origType === "boolean") return raw === "true";
+    if(origType === "number"){
+      const num = Number(raw);
+      return Number.isFinite(num) ? num : raw;
+    }
+    return raw;
+  }
+
+  function setFeedback(kind, msg){
+    const el = $("ctrl-feedback");
+    if(!el) return;
+    if(!msg){ el.className = "ctrl-feedback"; el.textContent = ""; return; }
+    el.className = "ctrl-feedback " + kind;
+    el.textContent = msg;
+  }
+
+  function updateControlMeta(payload){
+    const pill = $("ctrl-ver-badge");
+    const stats = $("ctrl-stats-line");
+    if(pill) pill.textContent = "v" + (payload.version ?? 0) + (payload.pending_updates ? " (+" + payload.pending_updates + " pending)" : "");
+    if(stats){
+      stats.textContent = "applied " + (payload.applied_updates ?? 0) + " · rejected " + (payload.rejected_updates ?? 0);
+    }
+    if(payload.last_rejection_error && !controlState.pendingTargetVer){
+      setFeedback("err", "Last rollback (v" + payload.last_rejected_version + " → stayed on v" + payload.version + "): " + payload.last_rejection_error);
+    }
+  }
+
+  function renderFormEditor(){
+    const host = $("ctrl-form-wrap");
+    if(!host) return;
+    let obj;
+    try{
+      obj = JSON.parse($("ctrl-json").value || "{}");
+    }catch(e){
+      host.innerHTML = '<div class="empty">Invalid JSON in editor — fix syntax in Raw JSON tab to use form controls.</div>';
+      return;
+    }
+    if(!obj || typeof obj !== "object" || Array.isArray(obj)){
+      host.innerHTML = '<div class="empty">Options must be a JSON object.</div>';
+      return;
+    }
+
+    if(controlState.isRoute){
+      const mode = obj.mode || "first";
+      const unmatched = obj.unmatched || "drop";
+      const rules = Array.isArray(obj.routes) ? obj.routes : [];
+      const ports = controlState.outputPorts || [];
+      const portOpts = sel => (ports.length ? ports : [sel].filter(Boolean))
+        .map(p => '<option value="'+esc(p)+'"'+(p===sel?' selected':'')+'>'+esc(p)+'</option>').join("");
+      const unmatchedOpts = ["drop","error"].concat(ports)
+        .map(u => '<option value="'+esc(u)+'"'+(u===unmatched?' selected':'')+'>'+esc(u)+'</option>').join("");
+      let html = '<div class="ctrl-row">'
+        + '<label style="font-size:11px;color:var(--muted)">mode</label>'
+        + '<select id="rf-mode" class="ctrl-select"><option value="first"'+(mode==="first"?' selected':'')+'>first</option><option value="all"'+(mode==="all"?' selected':'')+'>all</option></select>'
+        + '<label style="font-size:11px;color:var(--muted)">unmatched</label>'
+        + '<select id="rf-unmatched" class="ctrl-select">'+unmatchedOpts+'</select>'
+        + '<button id="rf-add" type="button" class="btn sm">+ Rule</button>'
+        + '</div>';
+      rules.forEach((rule, idx) => {
+        const isDef = !!rule.default;
+        const w = rule.when || {};
+        const isSimpleMeta = !isDef && w && typeof w === "object" && ("metadata" in w) && ("op" in w);
+        html += '<div class="rule-card" data-ridx="'+idx+'">'
+          + '<div class="rule-head">'
+          + '<span class="badge">#'+(idx+1)+'</span>'
+          + '<label style="font-size:11px;color:var(--muted)">to</label>'
+          + '<select class="ctrl-select rf-to">'+portOpts(rule.to || (ports[0]||""))+'</select>'
+          + '<label style="font-size:11px;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" class="rf-def"'+(isDef?' checked':'')+'>default</label>'
+          + '<div class="spacer"></div>'
+          + '<button type="button" class="btn sm danger rf-del">×</button>'
+          + '</div>';
+        if(!isDef){
+          if(isSimpleMeta || !rule.when){
+            const opVal = w.op || "eq";
+            const opOpts = ROUTE_OPS.map(o => '<option value="'+o+'"'+(o===opVal?' selected':'')+'>'+o+'</option>').join("");
+            const valStr = w.value === undefined ? "" : (typeof w.value === "string" ? w.value : JSON.stringify(w.value));
+            html += '<div class="ctrl-row">'
+              + '<input class="ctrl-input rf-meta" style="width:92px" placeholder="metadata" value="'+esc(w.metadata || "")+'">'
+              + '<select class="ctrl-select rf-op">'+opOpts+'</select>'
+              + (opVal === "exists" ? '' : '<input class="ctrl-input rf-val" style="flex:1;min-width:70px" placeholder="value" value="'+esc(valStr)+'">')
+              + '</div>';
+          } else {
+            html += '<div class="kpi-sub">Complex predicate (edit in Raw JSON): '+esc(JSON.stringify(w))+'</div>';
+          }
+        }
+        html += '</div>';
+      });
+      host.innerHTML = html;
+
+      const syncRouteFromForm = () => {
+        const nextRules = [];
+        host.querySelectorAll(".rule-card").forEach((card, i) => {
+          const orig = rules[i] || {};
+          const to = card.querySelector(".rf-to").value;
+          const isDef = card.querySelector(".rf-def").checked;
+          if(isDef){
+            nextRules.push({ to, default: true });
+          } else {
+            const metaEl = card.querySelector(".rf-meta");
+            if(metaEl){
+              const op = card.querySelector(".rf-op").value;
+              const valEl = card.querySelector(".rf-val");
+              const cond = { metadata: metaEl.value, op };
+              if(op !== "exists" && valEl){
+                const raw = valEl.value.trim();
+                let parsed = raw;
+                if(raw === "true") parsed = true;
+                else if(raw === "false") parsed = false;
+                else if(raw !== "" && !Number.isNaN(Number(raw))) parsed = Number(raw);
+                cond.value = parsed;
+              }
+              nextRules.push({ to, when: cond });
+            } else {
+              nextRules.push({ to, when: orig.when });
+            }
+          }
+        });
+        const nextObj = {
+          mode: $("rf-mode").value,
+          unmatched: $("rf-unmatched").value,
+          routes: nextRules,
+        };
+        $("ctrl-json").value = JSON.stringify(nextObj, null, 2);
+      };
+      $("rf-mode").onchange = syncRouteFromForm;
+      $("rf-unmatched").onchange = syncRouteFromForm;
+      $("rf-add").onclick = () => {
+        const next = Object.assign({}, obj, { routes: rules.concat([{ to: ports[0] || "", when: { metadata: "tag", op: "eq", value: "" } }]) });
+        $("ctrl-json").value = JSON.stringify(next, null, 2);
+        renderFormEditor();
+      };
+      host.querySelectorAll(".rf-to,.rf-meta,.rf-val").forEach(el => { el.oninput = syncRouteFromForm; el.onchange = syncRouteFromForm; });
+      host.querySelectorAll(".rf-op,.rf-def").forEach(el => el.onchange = () => { syncRouteFromForm(); renderFormEditor(); });
+      host.querySelectorAll(".rf-del").forEach((btn, idx) => btn.onclick = () => {
+        const next = Object.assign({}, obj, { routes: rules.filter((_, i) => i !== idx) });
+        $("ctrl-json").value = JSON.stringify(next, null, 2);
+        renderFormEditor();
+      });
+      return;
+    }
+
+    const keys = Object.keys(obj);
+    if(!keys.length){
+      host.innerHTML = '<div class="empty">No scalar keys yet — switch to Raw JSON to add options.</div>';
+      return;
+    }
+    let html = "";
+    keys.forEach(k => {
+      const v = obj[k];
+      const t = typeof v;
+      if(t === "boolean"){
+        html += '<div class="form-field"><label title="'+esc(k)+'">'+esc(k)+'</label>'
+          + '<select class="ctrl-select kv-edit" data-key="'+esc(k)+'" data-type="boolean">'
+          + '<option value="true"'+(v?' selected':'')+'>true</option><option value="false"'+(!v?' selected':'')+'>false</option></select></div>';
+      } else if(t === "number" || t === "string"){
+        html += '<div class="form-field"><label title="'+esc(k)+'">'+esc(k)+'</label>'
+          + '<input class="ctrl-input kv-edit" data-key="'+esc(k)+'" data-type="'+t+'" value="'+esc(String(v))+'"></div>';
+      } else {
+        html += '<div class="form-field"><label title="'+esc(k)+'">'+esc(k)+'</label>'
+          + '<span class="kpi-sub">nested JSON (edit in Raw JSON)</span></div>';
+      }
+    });
+    host.innerHTML = html;
+    host.querySelectorAll(".kv-edit").forEach(el => {
+      const sync = () => {
+        try{
+          const cur = JSON.parse($("ctrl-json").value || "{}");
+          cur[el.dataset.key] = parseScalarInput(el.value, el.dataset.type);
+          $("ctrl-json").value = JSON.stringify(cur, null, 2);
+        }catch(_){}
+      };
+      el.oninput = sync;
+      el.onchange = sync;
+    });
+  }
+
+  async function loadTargetOptions(targetName){
+    if(controlState.pollTimer){ clearTimeout(controlState.pollTimer); controlState.pollTimer = null; }
+    controlState.targetName = targetName;
+    controlState.pendingTargetVer = null;
+    setFeedback("", "");
+    try{
+      const r = await fetch("/api/nodes/" + encodeURIComponent(targetName) + "/options", { cache: "no-store", headers: authHeaders() });
+      const data = await r.json();
+      if(!r.ok){
+        setFeedback("err", data.error || ("HTTP " + r.status));
+        return;
+      }
+      controlState.data = data;
+      controlState.isRoute = !!data.is_route;
+      controlState.outputPorts = data.output_ports || [];
+      $("ctrl-json").value = JSON.stringify(data.options || {}, null, 2);
+      updateControlMeta(data);
+      if(controlState.editorTab === "form") renderFormEditor();
+    }catch(e){
+      setFeedback("err", "Failed to load options: " + e.message);
+    }
+  }
+
+  function watchPendingUpdate(targetName, targetVer, attemptsLeft){
+    if(controlState.targetName !== targetName || controlState.pendingTargetVer !== targetVer) return;
+    if(attemptsLeft <= 0){
+      setFeedback("warn", "Queued v" + targetVer + " (still waiting for next invocation or effective_ts)");
+      controlState.pendingTargetVer = null;
+      return;
+    }
+    controlState.pollTimer = setTimeout(async () => {
+      try{
+        const r = await fetch("/api/nodes/" + encodeURIComponent(targetName) + "/options", { cache: "no-store", headers: authHeaders() });
+        const data = await r.json();
+        if(!r.ok) return;
+        updateControlMeta(data);
+        if(data.version >= targetVer){
+          controlState.pendingTargetVer = null;
+          $("ctrl-json").value = JSON.stringify(data.options || {}, null, 2);
+          if(controlState.editorTab === "form") renderFormEditor();
+          setFeedback("ok", "Applied v" + data.version + " live.");
+          poll();
+          return;
+        }
+        if(data.last_rejected_version != null && data.last_rejected_version >= targetVer){
+          controlState.pendingTargetVer = null;
+          $("ctrl-json").value = JSON.stringify(data.options || {}, null, 2);
+          if(controlState.editorTab === "form") renderFormEditor();
+          setFeedback("err", "Rolled back v" + data.last_rejected_version + " (stayed on v" + data.version + "): " + (data.last_rejection_error || "rejected by kernel"));
+          poll();
+          return;
+        }
+      }catch(_){}
+      watchPendingUpdate(targetName, targetVer, attemptsLeft - 1);
+    }, 250);
+  }
+
+  async function applyLiveOptions(){
+    const targetName = controlState.targetName;
+    if(!targetName) return;
+    let parsed;
+    try{
+      parsed = JSON.parse($("ctrl-json").value || "{}");
+    }catch(e){
+      setFeedback("err", "Invalid JSON: " + e.message);
+      return;
+    }
+    if(!parsed || typeof parsed !== "object" || Array.isArray(parsed)){
+      setFeedback("err", "Options payload must be a JSON object ({...}).");
+      return;
+    }
+    const mode = $("ctrl-mode").value;
+    const rawTs = ($("ctrl-ts").value || "").trim();
+    let effective_ts = null;
+    if(rawTs !== ""){
+      const n = Number(rawTs);
+      if(!Number.isInteger(n)){
+        setFeedback("err", "effective_ts must be an integer.");
+        return;
+      }
+      effective_ts = n;
+    }
+    const body = { options: parsed, mode };
+    if(effective_ts !== null) body.effective_ts = effective_ts;
+    else body.wait_ms = 250;
+
+    setFeedback("warn", "Applying update…");
+    try{
+      const r = await fetch("/api/nodes/" + encodeURIComponent(targetName) + "/options", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(body),
+      });
+      const data = await r.json();
+      if(!r.ok){
+        if(data.status === "rolled_back"){
+          updateControlMeta(data);
+          if(data.options) $("ctrl-json").value = JSON.stringify(data.options, null, 2);
+          if(controlState.editorTab === "form") renderFormEditor();
+          setFeedback("err", "Rolled back v" + data.target_version + " (stayed on v" + data.active_version + "): " + (data.error || "rejected by kernel"));
+        } else {
+          setFeedback("err", (data.error || ("HTTP " + r.status)) + (data.active_version != null ? " (active v" + data.active_version + ")" : ""));
+        }
+        return;
+      }
+      updateControlMeta(data);
+      if(data.status === "applied"){
+        controlState.pendingTargetVer = null;
+        if(data.options) $("ctrl-json").value = JSON.stringify(data.options, null, 2);
+        if(controlState.editorTab === "form") renderFormEditor();
+        setFeedback("ok", "Applied v" + data.active_version + " live.");
+        poll();
+      } else if(data.status === "scheduled"){
+        controlState.pendingTargetVer = data.target_version;
+        setFeedback("warn", "Scheduled v" + data.target_version + " at effective_ts=" + effective_ts + " (active v" + data.active_version + ").");
+        watchPendingUpdate(targetName, data.target_version, 24);
+      } else {
+        controlState.pendingTargetVer = data.target_version;
+        setFeedback("warn", "Queued v" + data.target_version + " — waiting for next invocation…");
+        watchPendingUpdate(targetName, data.target_version, 24);
+      }
+    }catch(e){
+      setFeedback("err", "Request failed: " + e.message);
+    }
+  }
+
+  function renderControlPanel(snap, n){
+    const c = $("drawer-control");
+    if(!snap.control_enabled || !n){
+      if(controlState.renderedControl || c.innerHTML !== ""){
+        c.innerHTML = "";
+        controlState.renderedControl = false;
+        controlState.renderedNode = null;
+      }
+      return;
+    }
+    const stages = n.block_stages || [];
+    const needRebuild = !controlState.renderedControl || controlState.renderedNode !== n.name;
+    if(!needRebuild){
+      if(!stages.length && n.options_version != null){
+        updateControlMeta({
+          version: n.options_version,
+          pending_updates: n.options_pending || 0,
+          applied_updates: n.options_applied || 0,
+          rejected_updates: n.options_rejected || 0,
+          last_rejected_version: n.last_options_rejected_version,
+          last_rejection_error: n.last_options_error,
+        });
+      }
+      return;
+    }
+
+    controlState.renderedControl = true;
+    controlState.renderedNode = n.name;
+    const initialTarget = stages.length ? stages[0] : n.name;
+    let stagePicker = "";
+    if(stages.length){
+      stagePicker = '<div class="ctrl-row"><label style="font-size:11px;color:var(--muted)">Block Stage</label>'
+        + '<select id="ctrl-stage" class="ctrl-select" style="flex:1">'
+        + stages.map(s => '<option value="'+esc(s)+'">'+esc(s)+'</option>').join("")
+        + '</select></div>';
+    }
+    c.innerHTML = '<div class="section-title"><span>Live Control</span><span id="ctrl-ver-badge" class="badge ok">v0</span></div>'
+      + '<div class="ctrl-box">'
+      + stagePicker
+      + '<div class="ctrl-row" style="justify-content:space-between">'
+      + '<div class="ctrl-tabs">'
+      + '<button type="button" class="ctrl-tab'+(controlState.editorTab==="form"?' active':'')+'" data-etab="form">'+(n.route?'Route Builder':'Form')+'</button>'
+      + '<button type="button" class="ctrl-tab'+(controlState.editorTab==="json"?' active':'')+'" data-etab="json">Raw JSON</button>'
+      + '</div>'
+      + '<span id="ctrl-stats-line" class="kpi-sub">applied 0 · rejected 0</span>'
+      + '</div>'
+      + '<div id="ctrl-form-wrap" style="display:'+(controlState.editorTab==="form"?'flex':'none')+';flex-direction:column;gap:6px"></div>'
+      + '<textarea id="ctrl-json" class="ctrl-textarea" spellcheck="false" style="display:'+(controlState.editorTab==="json"?'block':'none')+'"></textarea>'
+      + '<div class="ctrl-row">'
+      + '<select id="ctrl-mode" class="ctrl-select"><option value="merge_patch">Merge Patch</option><option value="replace">Replace</option></select>'
+      + '<input id="ctrl-ts" class="ctrl-input" style="width:128px" placeholder="effective_ts">'
+      + '</div>'
+      + '<div class="ctrl-row">'
+      + '<button id="ctrl-apply" type="button" class="btn primary">Apply Live</button>'
+      + '<button id="ctrl-reload" type="button" class="btn">Reload Active</button>'
+      + '<button id="ctrl-fmt" type="button" class="btn">Format</button>'
+      + '</div>'
+      + '<div id="ctrl-feedback" class="ctrl-feedback"></div>'
+      + '</div>';
+
+    c.querySelectorAll(".ctrl-tab").forEach(btn => btn.onclick = () => {
+      controlState.editorTab = btn.dataset.etab;
+      c.querySelectorAll(".ctrl-tab").forEach(b => b.classList.toggle("active", b === btn));
+      $("ctrl-form-wrap").style.display = controlState.editorTab === "form" ? "flex" : "none";
+      $("ctrl-json").style.display = controlState.editorTab === "json" ? "block" : "none";
+      if(controlState.editorTab === "form") renderFormEditor();
+    });
+    if($("ctrl-stage")){
+      $("ctrl-stage").onchange = () => loadTargetOptions($("ctrl-stage").value);
+    }
+    $("ctrl-apply").onclick = applyLiveOptions;
+    $("ctrl-reload").onclick = () => loadTargetOptions(controlState.targetName || initialTarget);
+    $("ctrl-fmt").onclick = () => {
+      try{
+        const p = JSON.parse($("ctrl-json").value || "{}");
+        $("ctrl-json").value = JSON.stringify(p, null, 2);
+      }catch(e){ setFeedback("err", "Invalid JSON: " + e.message); }
+    };
+    loadTargetOptions(initialTarget);
+  }
+
   function renderDrawer(snap){
-    const d = $("drawer");
+    const d = $("drawer-metrics");
     const n = (snap.nodes || []).find(x => x.name === selectedNode) || (snap.nodes || [])[0];
-    if(!n){ d.innerHTML = '<h3>Node Inspector</h3><div class="empty">No nodes.</div>'; return; }
+    if(!n){
+      d.innerHTML = '<h3>Node Inspector</h3><div class="empty">No nodes.</div>';
+      renderControlPanel(snap, null);
+      return;
+    }
     selectedNode = n.name;
     let html = '<h3><span>'+esc(n.name)+'</span><span class="badge">'+esc(n.kernel)+'</span></h3>';
     html += '<div class="kv-grid">'
@@ -364,6 +799,7 @@ tr:hover td{background:rgba(88,166,255,.06)}
       });
     }
     d.innerHTML = html;
+    renderControlPanel(snap, n);
   }
 
   function renderTable(snap){
@@ -436,6 +872,17 @@ tr:hover td{background:rgba(88,166,255,.06)}
     const pill = $("state-pill");
     pill.textContent = snap.state || "unknown";
     pill.className = "pill " + stateClass(snap.state);
+
+    const mp = $("mode-pill");
+    if(snap.control_enabled){
+      mp.textContent = snap.control_auth_required ? "live control · auth" : "live control";
+      mp.className = "pill ctrl";
+    } else {
+      mp.textContent = "read-only";
+      mp.className = "pill ro";
+    }
+    $("token-wrap").classList.toggle("show", !!snap.control_auth_required);
+
     const eb = $("err-banner");
     if(snap.last_error){ eb.style.display = "block"; eb.textContent = "Error: " + snap.last_error; }
     else { eb.style.display = "none"; }

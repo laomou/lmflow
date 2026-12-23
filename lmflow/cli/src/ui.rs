@@ -1,45 +1,107 @@
-//! Read-only live HTTP diagnostics & DAG inspector server (`lmflow run --ui [addr]`).
+//! Live HTTP diagnostics & DAG inspector server (`lmflow run --ui [addr]`),
+//! with an explicit opt-in live control panel (`--ui-control`).
 //!
 //! Zero async runtime, zero external CDN dependencies: built directly on
 //! `std::net::TcpListener` with a single embedded HTML/SVG/JS frontend.
 //!
-//! Endpoints (strictly `GET` / `HEAD`; all mutating verbs return `405 Method Not Allowed`):
-//! - `GET /`             — interactive zero-CDN live DAG & latency inspector
-//! - `GET /api/snapshot` — live JSON snapshot of topology, latencies, queues, routes, executors
-//! - `GET /api/trace`    — live Perfetto-compatible Chrome Trace JSON
-//! - `GET /metrics`      — Prometheus text exposition v0.0.4
+//! Default read-only endpoints (`--ui`; all mutating verbs return `405 Method Not Allowed`):
+//! - `GET /`                         — interactive zero-CDN live DAG & latency inspector
+//! - `GET /api/snapshot`             — live JSON snapshot of topology, latencies, queues, routes, executors
+//! - `GET /api/trace`                — live Perfetto-compatible Chrome Trace JSON
+//! - `GET /metrics`                  — Prometheus text exposition v0.0.4
+//!
+//! Opt-in live control endpoints (`--ui-control`, loopback by default or Bearer-protected):
+//! - `GET /api/nodes/<name>/options` — active options JSON, version, pending/applied/rejected stats
+//! - `POST /api/nodes/<name>/options` — apply live merge-patch / replace update with optional `effective_ts`
 
-use std::io::{BufRead, BufReader, Write};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lmflow::config::StatsLevel;
-use lmflow::{Error, Graph, GraphDiagnosticsSnapshot, Result, State};
+use lmflow::{
+    Error, Graph, GraphDiagnosticsSnapshot, NodeOptionsStatus, OptionsUpdateMode, Result, State,
+    Timestamp,
+};
 use serde_json::{json, Map, Value};
 
 pub const DEFAULT_UI_ADDR: &str = "127.0.0.1:8080";
 const INDEX_HTML: &str = include_str!("ui_index.html");
 const MAX_REQUEST_LINE_BYTES: usize = 8192;
 const MAX_HEADER_LINES: usize = 64;
+const MAX_HEADER_LINE_BYTES: usize = 8192;
+const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
+const MAX_WAIT_MS: u64 = 1000;
 
-/// Running background read-only HTTP inspector server tied to a single `Graph`.
+/// Configuration for `UiServer`. Defaults to strictly read-only mode.
+#[derive(Debug, Clone, Default)]
+pub struct UiServerOptions {
+    /// Enable live control-plane endpoints (`GET/POST /api/nodes/<name>/options`).
+    pub control_enabled: bool,
+    /// Optional Bearer token required on control endpoints. Mandatory when
+    /// `control_enabled` is true on a non-loopback bind address.
+    pub control_token: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ServerConfig {
+    graph_path: String,
+    local_addr: SocketAddr,
+    control_enabled: bool,
+    control_token: Option<String>,
+}
+
+/// Running background HTTP inspector (and optional live control) server tied to a single `Graph`.
 pub struct UiServer {
     local_addr: SocketAddr,
+    control_enabled: bool,
+    control_auth_required: bool,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl UiServer {
     /// Normalize bind address (`:8080` -> `127.0.0.1:8080`), bind `TcpListener`
-    /// immediately (fail-fast on invalid address or port-in-use), and start serving.
+    /// immediately (fail-fast on invalid address or port-in-use), and start serving
+    /// in strictly read-only mode.
+    #[allow(dead_code)]
     pub fn start(
         graph: Arc<Graph>,
         graph_path: impl Into<String>,
         bind_addr: &str,
     ) -> Result<Self> {
+        Self::start_with_options(graph, graph_path, bind_addr, UiServerOptions::default())
+    }
+
+    /// Start the HTTP inspector with explicit read-only / live-control options.
+    pub fn start_with_options(
+        graph: Arc<Graph>,
+        graph_path: impl Into<String>,
+        bind_addr: &str,
+        options: UiServerOptions,
+    ) -> Result<Self> {
+        let control_token = match options.control_token {
+            Some(token) => {
+                let trimmed = token.trim();
+                if trimmed.is_empty() {
+                    return Err(Error::InvalidArg(
+                        "--ui-control-token must not be empty".into(),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+        if !options.control_enabled && control_token.is_some() {
+            return Err(Error::InvalidArg(
+                "--ui-control-token requires --ui-control".into(),
+            ));
+        }
+
         let normalized = normalize_bind_addr(bind_addr);
         let listener = TcpListener::bind(&normalized).map_err(|error| {
             Error::InvalidArg(format!("cannot bind --ui server on `{bind_addr}`: {error}"))
@@ -54,19 +116,34 @@ impl UiServer {
                 "cannot inspect bound --ui address for `{bind_addr}`: {error}"
             ))
         })?;
+
+        if options.control_enabled && !local_addr.ip().is_loopback() && control_token.is_none() {
+            return Err(Error::InvalidArg(format!(
+                "refusing --ui-control on non-loopback address {local_addr}; bind to loopback (127.0.0.1 or [::1]) or pass --ui-control-token / LMFLOW_UI_CONTROL_TOKEN"
+            )));
+        }
+
+        let control_auth_required = options.control_enabled && control_token.is_some();
+        let config = ServerConfig {
+            graph_path: graph_path.into(),
+            local_addr,
+            control_enabled: options.control_enabled,
+            control_token,
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
-        let graph_path = graph_path.into();
 
         let thread = thread::Builder::new()
             .name("lmflow-ui".into())
-            .spawn(move || serve_loop(listener, graph, graph_path, stop_flag))
+            .spawn(move || serve_loop(listener, graph, config, stop_flag))
             .map_err(|error| {
                 Error::InvalidArg(format!("cannot spawn --ui server thread: {error}"))
             })?;
 
         Ok(Self {
             local_addr,
+            control_enabled: options.control_enabled,
+            control_auth_required,
             stop,
             thread: Some(thread),
         })
@@ -85,6 +162,14 @@ impl UiServer {
 
     pub fn is_loopback(&self) -> bool {
         self.local_addr.ip().is_loopback()
+    }
+
+    pub fn control_enabled(&self) -> bool {
+        self.control_enabled
+    }
+
+    pub fn control_auth_required(&self) -> bool {
+        self.control_auth_required
     }
 
     fn shutdown_inner(&mut self) {
@@ -110,11 +195,16 @@ pub fn normalize_bind_addr(raw: &str) -> String {
     }
 }
 
-fn serve_loop(listener: TcpListener, graph: Arc<Graph>, graph_path: String, stop: Arc<AtomicBool>) {
+fn serve_loop(
+    listener: TcpListener,
+    graph: Arc<Graph>,
+    config: ServerConfig,
+    stop: Arc<AtomicBool>,
+) {
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _peer)) => {
-                let _ = handle_connection(stream, &graph, &graph_path);
+                let _ = handle_connection(stream, &graph, &config);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -126,10 +216,446 @@ fn serve_loop(listener: TcpListener, graph: Arc<Graph>, graph_path: String, stop
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_bearer_auth(headers: &BTreeMap<String, String>, expected_token: &str) -> bool {
+    let Some(auth) = headers.get("authorization") else {
+        return false;
+    };
+    let trimmed = auth.trim();
+    let Some((scheme, token)) = trimmed.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    constant_time_eq(token.trim().as_bytes(), expected_token.as_bytes())
+}
+
+fn is_origin_allowed(headers: &BTreeMap<String, String>, local_addr: SocketAddr) -> bool {
+    let Some(origin) = headers.get("origin") else {
+        // Non-browser HTTP clients (curl, tests, native tools) omit Origin.
+        return true;
+    };
+    let origin = origin.trim();
+    let Some(authority) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("HTTP://"))
+    else {
+        return false;
+    };
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if authority.is_empty() || authority.contains('/') {
+        return false;
+    }
+    let port = local_addr.port();
+    if local_addr.ip().is_loopback() {
+        let lower = authority.to_ascii_lowercase();
+        return lower == format!("127.0.0.1:{port}")
+            || lower == format!("localhost:{port}")
+            || lower == format!("[::1]:{port}");
+    }
+    // Non-loopback bindings also require Bearer authentication; ensure Origin
+    // matches the requested Host header when browsers submit requests.
+    match headers.get("host") {
+        Some(host) => authority.eq_ignore_ascii_case(host.trim()),
+        None => false,
+    }
+}
+
+fn percent_decode(raw: &str) -> std::result::Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("incomplete percent-encoding in URL path".into());
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex digit in URL percent-encoding".to_string())?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex digit in URL percent-encoding".to_string())?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "node name in URL path is not valid UTF-8".into())
+}
+
+fn parse_node_options_path(path: &str) -> Option<std::result::Result<String, String>> {
+    let rest = path.strip_prefix("/api/nodes/")?;
+    let raw_name = rest.strip_suffix("/options")?;
+    if raw_name.is_empty() {
+        return Some(Err(
+            "node name in `/api/nodes/<name>/options` must not be empty".into(),
+        ));
+    }
+    match percent_decode(raw_name) {
+        Ok(decoded) if decoded.trim().is_empty() => Some(Err(
+            "node name in `/api/nodes/<name>/options` must not be empty".into(),
+        )),
+        other => Some(other),
+    }
+}
+
+fn read_request_body(
+    reader: &mut BufReader<TcpStream>,
+    headers: &BTreeMap<String, String>,
+) -> std::result::Result<Vec<u8>, (&'static str, String)> {
+    if let Some(te) = headers.get("transfer-encoding") {
+        if te.to_ascii_lowercase().contains("chunked") {
+            return Err((
+                "400 Bad Request",
+                "chunked transfer-encoding is not supported; send Content-Length".into(),
+            ));
+        }
+    }
+    let Some(raw_len) = headers.get("content-length") else {
+        return Err((
+            "411 Length Required",
+            "POST requests require a Content-Length header".into(),
+        ));
+    };
+    let len: usize = raw_len
+        .trim()
+        .parse()
+        .map_err(|_| ("400 Bad Request", "invalid Content-Length header".into()))?;
+    if len > MAX_REQUEST_BODY_BYTES {
+        return Err((
+            "413 Payload Too Large",
+            format!("request body exceeds maximum size of {MAX_REQUEST_BODY_BYTES} bytes"),
+        ));
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut body).map_err(|err| {
+            (
+                "400 Bad Request",
+                format!("failed reading request body: {err}"),
+            )
+        })?;
+    }
+    Ok(body)
+}
+
+fn parse_json_or_empty(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
+}
+
+fn status_payload(
+    graph: &Graph,
+    node_name: &str,
+    st: &NodeOptionsStatus,
+    extra: Option<(&str, u64)>,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("ok".into(), json!(true));
+    obj.insert("node".into(), json!(node_name));
+    if let Some((status_label, target_version)) = extra {
+        obj.insert("status".into(), json!(status_label));
+        obj.insert("target_version".into(), json!(target_version));
+        obj.insert("active_version".into(), json!(st.version));
+    }
+    obj.insert("version".into(), json!(st.version));
+    obj.insert("options".into(), parse_json_or_empty(&st.json));
+    obj.insert("pending_updates".into(), json!(st.pending_updates));
+    obj.insert("applied_updates".into(), json!(st.applied_updates));
+    obj.insert("rejected_updates".into(), json!(st.rejected_updates));
+    obj.insert(
+        "last_rejected_version".into(),
+        json!(st.last_rejected_version),
+    );
+    obj.insert(
+        "last_rejection_error".into(),
+        json!(st.last_rejection_error),
+    );
+    obj.insert("is_route".into(), json!(graph.is_route_node(node_name)));
+    if let Some(ports) = graph.node_output_ports(node_name) {
+        obj.insert("output_ports".into(), json!(ports));
+    }
+    Value::Object(obj)
+}
+
+fn error_http_status(err: &Error) -> &'static str {
+    match err {
+        Error::NotFound(_) => "404 Not Found",
+        Error::InvalidArg(_) => "400 Bad Request",
+        Error::State(_) => "409 Conflict",
+        _ => "500 Internal Server Error",
+    }
+}
+
+fn control_error_payload(graph: &Graph, node_name: &str, err: &Error) -> Value {
+    let mut obj = Map::new();
+    obj.insert("ok".into(), json!(false));
+    obj.insert("status".into(), json!("rejected"));
+    obj.insert("node".into(), json!(node_name));
+    obj.insert("code".into(), json!(err.code()));
+    obj.insert("error".into(), json!(err.to_string()));
+    if let Some(stages) = graph.block_stage_names(node_name) {
+        obj.insert("block_stages".into(), json!(stages));
+    } else if let Ok(st) = graph.node_options_status(node_name) {
+        obj.insert("active_version".into(), json!(st.version));
+        obj.insert("version".into(), json!(st.version));
+        obj.insert("options".into(), parse_json_or_empty(&st.json));
+    }
+    Value::Object(obj)
+}
+
+fn handle_get_node_options(
+    stream: &mut TcpStream,
+    graph: &Graph,
+    node_name: &str,
+    head_only: bool,
+) -> std::io::Result<()> {
+    match graph.node_options_status(node_name) {
+        Ok(st) => {
+            let body = status_payload(graph, node_name, &st, None).to_string();
+            write_response(
+                stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+                head_only,
+                &[("Cache-Control", "no-store")],
+            )
+        }
+        Err(err) => {
+            let body = control_error_payload(graph, node_name, &err).to_string();
+            write_response(
+                stream,
+                error_http_status(&err),
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+                head_only,
+                &[("Cache-Control", "no-store")],
+            )
+        }
+    }
+}
+
+struct ParsedOptionsRequest {
+    options_json: String,
+    mode: OptionsUpdateMode,
+    effective_ts: Option<Timestamp>,
+    wait_ms: u64,
+}
+
+fn parse_options_post_body(body: &[u8]) -> std::result::Result<ParsedOptionsRequest, String> {
+    let value: Value =
+        serde_json::from_slice(body).map_err(|err| format!("invalid JSON body: {err}"))?;
+    let Some(obj) = value.as_object() else {
+        return Err("request body must be a JSON object".into());
+    };
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "options" | "mode" | "effective_ts" | "wait_ms"
+        ) {
+            return Err(format!(
+                "unknown field `{key}`; expected `options`, `mode`, `effective_ts`, or `wait_ms`"
+            ));
+        }
+    }
+    let Some(options_val) = obj.get("options") else {
+        return Err("missing required field `options` (JSON object)".into());
+    };
+    if !options_val.is_object() {
+        return Err("field `options` must be a JSON object ({...})".into());
+    }
+    let options_json = serde_json::to_string(options_val)
+        .map_err(|err| format!("failed serializing `options`: {err}"))?;
+
+    let mode = match obj.get("mode") {
+        None | Some(Value::Null) => OptionsUpdateMode::MergePatch,
+        Some(Value::String(s)) => match s.as_str() {
+            "merge_patch" | "merge" => OptionsUpdateMode::MergePatch,
+            "replace" => OptionsUpdateMode::Replace,
+            other => {
+                return Err(format!(
+                    "invalid `mode` `{other}`; expected `merge_patch` or `replace`"
+                ));
+            }
+        },
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(0) => OptionsUpdateMode::MergePatch,
+            Some(1) => OptionsUpdateMode::Replace,
+            _ => {
+                return Err(
+                    "invalid numeric `mode`; expected 0 (merge_patch) or 1 (replace)".into(),
+                );
+            }
+        },
+        Some(_) => {
+            return Err("field `mode` must be a string (`merge_patch`|`replace`) or 0/1".into());
+        }
+    };
+
+    let effective_ts = match obj.get("effective_ts") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let raw = n.as_i64().ok_or_else(|| {
+                "field `effective_ts` must be a signed 64-bit integer".to_string()
+            })?;
+            if raw == i64::MIN {
+                return Err("field `effective_ts` must not be i64::MIN (unset sentinel)".into());
+            }
+            Some(Timestamp(raw))
+        }
+        Some(_) => return Err("field `effective_ts` must be an integer or null".into()),
+    };
+
+    let wait_ms = match obj.get("wait_ms") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| "field `wait_ms` must be a non-negative integer".to_string())?
+            .min(MAX_WAIT_MS),
+        Some(_) => return Err("field `wait_ms` must be a non-negative integer".into()),
+    };
+
+    Ok(ParsedOptionsRequest {
+        options_json,
+        mode,
+        effective_ts,
+        wait_ms,
+    })
+}
+
+fn handle_post_node_options(
+    stream: &mut TcpStream,
+    graph: &Graph,
+    node_name: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let parsed = match parse_options_post_body(body) {
+        Ok(p) => p,
+        Err(msg) => {
+            let err = Error::InvalidArg(msg);
+            let payload = control_error_payload(graph, node_name, &err).to_string();
+            return write_response(
+                stream,
+                "400 Bad Request",
+                "application/json; charset=utf-8",
+                payload.as_bytes(),
+                false,
+                &[("Cache-Control", "no-store")],
+            );
+        }
+    };
+
+    let target_version = match graph.update_node_options_ex(
+        node_name,
+        &parsed.options_json,
+        parsed.mode,
+        parsed.effective_ts,
+    ) {
+        Ok(ver) => ver,
+        Err(err) => {
+            let payload = control_error_payload(graph, node_name, &err).to_string();
+            return write_response(
+                stream,
+                error_http_status(&err),
+                "application/json; charset=utf-8",
+                payload.as_bytes(),
+                false,
+                &[("Cache-Control", "no-store")],
+            );
+        }
+    };
+
+    if parsed.wait_ms > 0 && parsed.effective_ts.is_none() {
+        let deadline = Instant::now() + Duration::from_millis(parsed.wait_ms);
+        while Instant::now() < deadline {
+            if let Ok(st) = graph.node_options_status(node_name) {
+                if st.version >= target_version
+                    || st.last_rejected_version == Some(target_version)
+                    || graph.state() == State::Terminated
+                {
+                    break;
+                }
+            } else {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let st = match graph.node_options_status(node_name) {
+        Ok(st) => st,
+        Err(err) => {
+            let payload = control_error_payload(graph, node_name, &err).to_string();
+            return write_response(
+                stream,
+                error_http_status(&err),
+                "application/json; charset=utf-8",
+                payload.as_bytes(),
+                false,
+                &[("Cache-Control", "no-store")],
+            );
+        }
+    };
+
+    if st.last_rejected_version == Some(target_version) && st.version < target_version {
+        let mut payload =
+            status_payload(graph, node_name, &st, Some(("rolled_back", target_version)));
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("ok".into(), json!(false));
+            map.insert(
+                "error".into(),
+                json!(st
+                    .last_rejection_error
+                    .as_deref()
+                    .unwrap_or("options update rejected by kernel and rolled back")),
+            );
+        }
+        return write_response(
+            stream,
+            "422 Unprocessable Entity",
+            "application/json; charset=utf-8",
+            payload.to_string().as_bytes(),
+            false,
+            &[("Cache-Control", "no-store")],
+        );
+    }
+
+    let status_label = if st.version >= target_version {
+        "applied"
+    } else if parsed.effective_ts.is_some() {
+        "scheduled"
+    } else {
+        "queued"
+    };
+    let payload = status_payload(graph, node_name, &st, Some((status_label, target_version)));
+    write_response(
+        stream,
+        "200 OK",
+        "application/json; charset=utf-8",
+        payload.to_string().as_bytes(),
+        false,
+        &[("Cache-Control", "no-store")],
+    )
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     graph: &Graph,
-    graph_path: &str,
+    config: &ServerConfig,
 ) -> std::io::Result<()> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -141,13 +667,28 @@ fn handle_connection(
     if n == 0 || request_line.len() > MAX_REQUEST_LINE_BYTES {
         return Ok(());
     }
-    // Drain request headers cleanly up to blank line (bounded).
+
+    // Parse request headers up to blank line (bounded).
+    let mut headers = BTreeMap::new();
     let mut header_buf = String::new();
     for _ in 0..MAX_HEADER_LINES {
         header_buf.clear();
         let read = reader.read_line(&mut header_buf)?;
         if read == 0 || header_buf == "\r\n" || header_buf == "\n" {
             break;
+        }
+        if header_buf.len() > MAX_HEADER_LINE_BYTES {
+            return write_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "application/json; charset=utf-8",
+                b"{\"error\":\"request header line too large\"}",
+                false,
+                &[],
+            );
+        }
+        if let Some((name, val)) = header_buf.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_string());
         }
     }
 
@@ -173,22 +714,113 @@ fn handle_connection(
         );
     };
 
-    let head_only = match method {
-        "GET" => false,
-        "HEAD" => true,
-        _ => {
+    // Strict read-only guardrail: reject every non-GET/HEAD method before routing.
+    if !config.control_enabled && !matches!(method, "GET" | "HEAD") {
+        return write_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "application/json; charset=utf-8",
+            b"{\"error\":\"read-only inspector: only GET and HEAD are allowed\"}",
+            false,
+            &[("Allow", "GET, HEAD")],
+        );
+    }
+
+    if !matches!(method, "GET" | "HEAD" | "POST") {
+        return write_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "application/json; charset=utf-8",
+            b"{\"error\":\"method not allowed\"}",
+            false,
+            &[("Allow", "GET, HEAD, POST")],
+        );
+    }
+
+    let head_only = method == "HEAD";
+    let path = raw_target.split('?').next().unwrap_or(raw_target);
+
+    if let Some(parsed_node) = parse_node_options_path(path) {
+        if !config.control_enabled {
             return write_response(
                 &mut stream,
-                "405 Method Not Allowed",
+                "403 Forbidden",
                 "application/json; charset=utf-8",
-                b"{\"error\":\"read-only inspector: only GET and HEAD are allowed\"}",
-                false,
-                &[("Allow", "GET, HEAD")],
+                b"{\"error\":\"live control endpoints are disabled; restart with --ui-control\"}",
+                head_only,
+                &[("Cache-Control", "no-store")],
             );
         }
-    };
+        if method == "POST" && !is_origin_allowed(&headers, config.local_addr) {
+            return write_response(
+                &mut stream,
+                "403 Forbidden",
+                "application/json; charset=utf-8",
+                b"{\"ok\":false,\"error\":\"cross-origin control request rejected\"}",
+                false,
+                &[("Cache-Control", "no-store")],
+            );
+        }
+        if let Some(expected_token) = config.control_token.as_deref() {
+            if !check_bearer_auth(&headers, expected_token) {
+                return write_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "application/json; charset=utf-8",
+                    b"{\"ok\":false,\"error\":\"unauthorized: missing or invalid bearer token\"}",
+                    head_only,
+                    &[
+                        ("Cache-Control", "no-store"),
+                        ("WWW-Authenticate", "Bearer realm=\"lmflow-ui-control\""),
+                    ],
+                );
+            }
+        }
+        let node_name = match parsed_node {
+            Ok(name) => name,
+            Err(msg) => {
+                let body = json!({ "ok": false, "error": msg }).to_string();
+                return write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    body.as_bytes(),
+                    head_only,
+                    &[("Cache-Control", "no-store")],
+                );
+            }
+        };
+        return match method {
+            "GET" | "HEAD" => handle_get_node_options(&mut stream, graph, &node_name, head_only),
+            "POST" => match read_request_body(&mut reader, &headers) {
+                Ok(body) => handle_post_node_options(&mut stream, graph, &node_name, &body),
+                Err((status, msg)) => {
+                    let body = json!({ "ok": false, "error": msg }).to_string();
+                    write_response(
+                        &mut stream,
+                        status,
+                        "application/json; charset=utf-8",
+                        body.as_bytes(),
+                        false,
+                        &[("Cache-Control", "no-store")],
+                    )
+                }
+            },
+            _ => unreachable!(),
+        };
+    }
 
-    let path = raw_target.split('?').next().unwrap_or(raw_target);
+    if method == "POST" {
+        return write_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "application/json; charset=utf-8",
+            b"{\"error\":\"endpoint only accepts GET and HEAD\"}",
+            false,
+            &[("Allow", "GET, HEAD")],
+        );
+    }
+
     match path {
         "/" | "/index.html" => write_response(
             &mut stream,
@@ -200,7 +832,14 @@ fn handle_connection(
         ),
         "/api/snapshot" => {
             let snap = graph.diagnostics_snapshot();
-            let body = snapshot_to_json(&snap, graph_path).to_string();
+            let body = snapshot_to_json_with_control(
+                &snap,
+                graph,
+                &config.graph_path,
+                config.control_enabled,
+                config.control_token.is_some(),
+            )
+            .to_string();
             write_response(
                 &mut stream,
                 "200 OK",
@@ -442,6 +1081,8 @@ pub fn snapshot_to_json(snap: &GraphDiagnosticsSnapshot, graph_path: &str) -> Va
     json!({
         "schema_version": 1,
         "read_only": true,
+        "control_enabled": false,
+        "control_auth_required": false,
         "graph_path": graph_path,
         "state": state_name(snap.state),
         "uptime_us": snap.uptime_us,
@@ -465,6 +1106,52 @@ pub fn snapshot_to_json(snap: &GraphDiagnosticsSnapshot, graph_path: &str) -> Va
         "executors": executors,
         "counters": counters,
     })
+}
+
+fn snapshot_to_json_with_control(
+    snap: &GraphDiagnosticsSnapshot,
+    graph: &Graph,
+    graph_path: &str,
+    control_enabled: bool,
+    control_auth_required: bool,
+) -> Value {
+    let mut val = snapshot_to_json(snap, graph_path);
+    if let Some(root) = val.as_object_mut() {
+        root.insert("read_only".into(), json!(!control_enabled));
+        root.insert("control_enabled".into(), json!(control_enabled));
+        root.insert("control_auth_required".into(), json!(control_auth_required));
+        if let Some(nodes) = root.get_mut("nodes").and_then(Value::as_array_mut) {
+            for node_val in nodes {
+                let Some(node_obj) = node_val.as_object_mut() else {
+                    continue;
+                };
+                let Some(name) = node_obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                if let Some(ports) = graph.node_output_ports(&name) {
+                    node_obj.insert("output_ports".into(), json!(ports));
+                }
+                if let Some(stages) = graph.block_stage_names(&name) {
+                    node_obj.insert("block_stages".into(), json!(stages));
+                } else if let Ok(st) = graph.node_options_status(&name) {
+                    node_obj.insert("options_version".into(), json!(st.version));
+                    node_obj.insert("options_pending".into(), json!(st.pending_updates));
+                    node_obj.insert("options_applied".into(), json!(st.applied_updates));
+                    node_obj.insert("options_rejected".into(), json!(st.rejected_updates));
+                    node_obj.insert(
+                        "last_options_rejected_version".into(),
+                        json!(st.last_rejected_version),
+                    );
+                    node_obj.insert("last_options_error".into(), json!(st.last_rejection_error));
+                }
+            }
+        }
+    }
+    val
 }
 
 fn prom_escape(value: &str) -> String {
@@ -723,6 +1410,92 @@ pub fn snapshot_to_prometheus(snap: &GraphDiagnosticsSnapshot) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lmflow::{register_kernel, Kernel, KernelCtx, MetadataValue, Packet};
+    use std::sync::Once;
+
+    #[derive(Default)]
+    struct UiControlThresholdKernel {
+        threshold: f64,
+    }
+
+    impl Kernel for UiControlThresholdKernel {
+        fn initialize(&mut self, cc: &mut KernelCtx) -> Result<()> {
+            self.threshold = cc.option_f64("threshold", 0.5);
+            Ok(())
+        }
+
+        fn on_options_updated(&mut self, cc: &mut KernelCtx) -> Result<()> {
+            let next = cc.option_f64("threshold", self.threshold);
+            if !(0.0..=1.0).contains(&next) {
+                return Err(cc.fail(&format!("threshold {next} out of valid range [0.0, 1.0]")));
+            }
+            self.threshold = next;
+            Ok(())
+        }
+
+        fn process(&mut self, cc: &mut KernelCtx) -> Result<()> {
+            let score = cc.input(0).and_then(Packet::as_f64).unwrap_or(0.0);
+            let mut pkt = Packet::from_string(&format!(
+                "pass={};th={:.2};ver={}",
+                if score >= self.threshold { 1 } else { 0 },
+                self.threshold,
+                cc.options_version()
+            ));
+            pkt.set_metadata("score", MetadataValue::F64(score));
+            cc.emit(0, pkt)?;
+            Ok(())
+        }
+    }
+
+    fn register_ui_test_kernels() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let _ = register_kernel::<UiControlThresholdKernel>("UiControlThresholdKernel");
+        });
+    }
+
+    fn raw_http(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect to test UiServer");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let body_bytes = body.unwrap_or("").as_bytes();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if body.is_some() {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body_bytes.len()
+            ));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).expect("write request");
+        if !body_bytes.is_empty() {
+            stream.write_all(body_bytes).expect("write body");
+        }
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).expect("read response");
+        let text = String::from_utf8(buf).expect("UTF-8 HTTP response");
+        let (headers, resp_body) = text.split_once("\r\n\r\n").expect("HTTP separator");
+        let status: u16 = headers
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, headers.to_string(), resp_body.to_string())
+    }
 
     #[test]
     fn normalize_bind_addr_handles_port_shorthand() {
@@ -744,5 +1517,316 @@ mod tests {
         assert!(INDEX_HTML.contains("/api/snapshot"));
         assert!(INDEX_HTML.contains("/api/trace"));
         assert!(INDEX_HTML.contains("/metrics"));
+        assert!(INDEX_HTML.contains("/api/nodes/"));
+    }
+
+    #[test]
+    fn parse_node_options_path_handles_encoded_block_stages_and_rejects_malformed() {
+        assert_eq!(
+            parse_node_options_path("/api/nodes/router/options"),
+            Some(Ok("router".into()))
+        );
+        assert_eq!(
+            parse_node_options_path("/api/nodes/pipe%2Fgate/options"),
+            Some(Ok("pipe/gate".into()))
+        );
+        assert_eq!(
+            parse_node_options_path("/api/nodes/pipe/gate/options"),
+            Some(Ok("pipe/gate".into()))
+        );
+        assert!(matches!(
+            parse_node_options_path("/api/nodes/%ZZ/options"),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_node_options_path("/api/nodes//options"),
+            Some(Err(_))
+        ));
+        assert_eq!(parse_node_options_path("/api/snapshot"), None);
+    }
+
+    #[test]
+    fn origin_guard_blocks_cross_origin_and_dns_rebinding_on_loopback() {
+        let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let no_origin = BTreeMap::new();
+        assert!(is_origin_allowed(&no_origin, local));
+
+        for ok in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            let mut h = BTreeMap::new();
+            h.insert("origin".into(), ok.into());
+            assert!(is_origin_allowed(&h, local), "should allow {ok}");
+        }
+
+        for bad in [
+            "http://evil.example:8080",
+            "https://127.0.0.1:8080",
+            "http://127.0.0.1:9999",
+            "null",
+            "http://127.0.0.1:8080/extra",
+        ] {
+            let mut h = BTreeMap::new();
+            h.insert("origin".into(), bad.into());
+            h.insert("host".into(), "evil.example:8080".into());
+            assert!(!is_origin_allowed(&h, local), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn non_loopback_control_requires_bearer_token() {
+        register_ui_test_kernels();
+        let graph = Arc::new(
+            Graph::from_yaml(
+                r#"
+nodes:
+  - name: gate
+    kernel: UiControlThresholdKernel
+    input_ports: [in]
+    output_ports: [out]
+input_ports: [in]
+output_ports: [out]
+"#,
+            )
+            .unwrap(),
+        );
+
+        let err = UiServer::start_with_options(
+            Arc::clone(&graph),
+            "test.yaml",
+            "0.0.0.0:0",
+            UiServerOptions {
+                control_enabled: true,
+                control_token: None,
+            },
+        )
+        .err()
+        .expect("non-loopback --ui-control without token must fail");
+        assert!(matches!(err, Error::InvalidArg(_)));
+
+        let srv = UiServer::start_with_options(
+            Arc::clone(&graph),
+            "test.yaml",
+            "0.0.0.0:0",
+            UiServerOptions {
+                control_enabled: true,
+                control_token: Some("top-secret-token".into()),
+            },
+        )
+        .expect("non-loopback --ui-control with token should start");
+        assert!(srv.control_enabled());
+        assert!(srv.control_auth_required());
+    }
+
+    #[test]
+    fn live_control_updates_rollback_diagnostics_block_stages_routes_and_auth() {
+        register_ui_test_kernels();
+        let graph = Arc::new(
+            Graph::from_yaml(
+                r#"
+nodes:
+  - name: gate
+    kernel: UiControlThresholdKernel
+    input_ports: [score]
+    output_ports: [scored]
+    options: { threshold: 0.50, tag: init }
+  - name: router
+    type: route
+    input_ports: [scored]
+    output_ports: [high, low]
+    mode: first
+    routes:
+      - to: high
+        when: { metadata: score, op: gte, value: 0.8 }
+      - to: low
+        default: true
+  - name: pipe
+    input_ports: [low]
+    output_ports: [low_out]
+    block:
+      - name: stage
+        kernel: UiControlThresholdKernel
+        input_ports: [low]
+        output_ports: [low_out]
+        options: { threshold: 0.40 }
+input_ports: [score]
+output_ports: [high, low_out]
+"#,
+            )
+            .unwrap(),
+        );
+        let high = graph.add_poller("high").unwrap();
+        let low = graph.add_poller("low_out").unwrap();
+        graph.start().unwrap();
+        let input = graph.input("score").unwrap();
+
+        // Start with bearer token to test auth guard + live updates end-to-end.
+        let srv = UiServer::start_with_options(
+            Arc::clone(&graph),
+            "control_test.yaml",
+            "127.0.0.1:0",
+            UiServerOptions {
+                control_enabled: true,
+                control_token: Some("s3cr3t".into()),
+            },
+        )
+        .unwrap();
+        let addr = srv.local_addr();
+        let auth = [("Authorization", "Bearer s3cr3t")];
+
+        // 1. Snapshot advertises control_enabled=true, read_only=false, block_stages, output_ports.
+        let (st, _, body) = raw_http(addr, "GET", "/api/snapshot", &[], None);
+        assert_eq!(st, 200);
+        let snap: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(snap["read_only"], false);
+        assert_eq!(snap["control_enabled"], true);
+        assert_eq!(snap["control_auth_required"], true);
+        let pipe_node = snap["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == "pipe")
+            .unwrap();
+        assert_eq!(pipe_node["block_stages"], json!(["pipe/stage"]));
+
+        // 2. Missing/wrong bearer token rejected with 401; cross-origin rejected with 403.
+        let (st, hdrs, _) = raw_http(addr, "GET", "/api/nodes/gate/options", &[], None);
+        assert_eq!(st, 401);
+        assert!(hdrs.contains("WWW-Authenticate: Bearer"));
+        let (st, _, _) = raw_http(
+            addr,
+            "POST",
+            "/api/nodes/gate/options",
+            &[
+                ("Authorization", "Bearer s3cr3t"),
+                ("Origin", "http://evil.test:8080"),
+            ],
+            Some(r#"{"options":{"threshold":0.7}}"#),
+        );
+        assert_eq!(st, 403);
+
+        // 3. GET active options for node and block stage; outer block node gives helpful 400.
+        let (st, _, body) = raw_http(addr, "GET", "/api/nodes/gate/options", &auth, None);
+        assert_eq!(st, 200);
+        let gopt: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(gopt["version"], 0);
+        assert_eq!(gopt["options"]["threshold"], 0.5);
+
+        let (st, _, body) = raw_http(addr, "GET", "/api/nodes/pipe/options", &auth, None);
+        assert_eq!(st, 400);
+        let berr: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(berr["block_stages"], json!(["pipe/stage"]));
+
+        let (st, _, body) = raw_http(addr, "GET", "/api/nodes/pipe%2Fstage/options", &auth, None);
+        assert_eq!(st, 200);
+        let sopt: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sopt["options"]["threshold"], 0.4);
+
+        // 4. Valid live merge-patch update on gate takes effect on next packet.
+        let (st, _, body) = raw_http(
+            addr,
+            "POST",
+            "/api/nodes/gate/options",
+            &auth,
+            Some(r#"{"options":{"threshold":0.70},"mode":"merge_patch"}"#),
+        );
+        assert_eq!(st, 200);
+        let res: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["target_version"], 1);
+        input.send(Packet::from_f64(0.60).at(Timestamp(1))).unwrap();
+        let out1 = low.next().unwrap();
+        assert!(out1.as_str().unwrap().contains("pass=0;th=0.40"));
+        let (st, _, body) = raw_http(addr, "GET", "/api/nodes/gate/options", &auth, None);
+        assert_eq!(st, 200);
+        let gopt: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(gopt["version"], 1);
+        assert_eq!(gopt["options"]["threshold"], 0.7);
+        assert_eq!(gopt["options"]["tag"], "init");
+        assert_eq!(gopt["applied_updates"], 1);
+        assert_eq!(gopt["rejected_updates"], 0);
+
+        // 5. Invalid kernel update (-0.5) triggers async rollback and reports diagnostic via API!
+        let (st, _, body) = raw_http(
+            addr,
+            "POST",
+            "/api/nodes/gate/options",
+            &auth,
+            Some(r#"{"options":{"threshold":-0.5}}"#),
+        );
+        assert_eq!(st, 200);
+        let queued: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(queued["target_version"], 2);
+        input.send(Packet::from_f64(0.60).at(Timestamp(2))).unwrap();
+        let _ = low.next().unwrap();
+        let (st, _, body) = raw_http(addr, "GET", "/api/nodes/gate/options", &auth, None);
+        assert_eq!(st, 200);
+        let gopt: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            gopt["version"], 1,
+            "active version must stay rolled back at v1"
+        );
+        assert_eq!(gopt["rejected_updates"], 1);
+        assert_eq!(gopt["last_rejected_version"], 2);
+        assert!(gopt["last_rejection_error"]
+            .as_str()
+            .unwrap()
+            .contains("out of valid range"));
+
+        // 6. Live route rule switch + invalid route sync rejection!
+        let (st, _, body) = raw_http(
+            addr,
+            "POST",
+            "/api/nodes/router/options",
+            &auth,
+            Some(r#"{"options":{"routes":[{"to":"no_such_port","default":true}]}}"#),
+        );
+        assert_eq!(st, 400);
+        let rerr: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(rerr["ok"], false);
+        assert!(rerr["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown output port"));
+
+        let (st, _, body) = raw_http(
+            addr,
+            "POST",
+            "/api/nodes/router/options",
+            &auth,
+            Some(
+                r#"{"options":{"routes":[{"to":"high","when":{"metadata":"score","op":"gte","value":0.5}},{"to":"low","default":true}]}}"#,
+            ),
+        );
+        assert_eq!(st, 200);
+        let rres: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(rres["ok"], true);
+        input.send(Packet::from_f64(0.60).at(Timestamp(3))).unwrap();
+        let hi_pkt = high.next().expect("score 0.60 should now route to high");
+        assert!(hi_pkt.as_str().unwrap().contains("th=0.70;ver=1"));
+
+        // 7. Scheduled effective_ts update on block stage pipe/stage.
+        let (st, _, body) = raw_http(
+            addr,
+            "POST",
+            "/api/nodes/pipe%2Fstage/options",
+            &auth,
+            Some(r#"{"options":{"threshold":0.9},"mode":"replace","effective_ts":10}"#),
+        );
+        assert_eq!(st, 200);
+        let sres: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sres["status"], "scheduled");
+
+        // 8. POST to non-control path returns 405; PUT/DELETE return 405.
+        let (st, _, _) = raw_http(addr, "POST", "/api/snapshot", &auth, Some("{}"));
+        assert_eq!(st, 405);
+        let (st, _, _) = raw_http(addr, "DELETE", "/api/nodes/gate/options", &auth, None);
+        assert_eq!(st, 405);
+
+        graph.close_all_inputs();
+        graph.wait_done().unwrap();
+        let _ = graph.shutdown();
     }
 }

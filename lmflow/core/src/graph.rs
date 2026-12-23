@@ -694,6 +694,30 @@ impl Graph {
         self.inner.node_options_json(node)
     }
 
+    /// Read back a node's detailed live options status (active JSON, revision, pending count,
+    /// applied/rejected totals, and last rollback rejection diagnostic).
+    pub fn node_options_status(
+        &self,
+        node: &str,
+    ) -> Result<crate::options_control::NodeOptionsStatus> {
+        self.inner.node_options_status(node)
+    }
+
+    /// Return the inner stage names (e.g. `pipe/gate`) when `node` is a fused `block` node.
+    pub fn block_stage_names(&self, node: &str) -> Option<Vec<String>> {
+        self.inner.block_stage_names(node)
+    }
+
+    /// Return the declared output port names of `node` (useful for live `route` rule editing).
+    pub fn node_output_ports(&self, node: &str) -> Option<Vec<String>> {
+        self.inner.node_output_ports(node)
+    }
+
+    /// Return `true` when `node` is a built-in `type: route` node.
+    pub fn is_route_node(&self, node: &str) -> bool {
+        self.inner.is_route_node(node)
+    }
+
     pub fn input(&self, port: &str) -> Result<Input> {
         let edge =
             *self.inner.input_by_name.get(port).ok_or_else(|| {
