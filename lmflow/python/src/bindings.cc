@@ -45,6 +45,7 @@
 #include <unordered_map>
 
 #include "lmflow/flow.h"
+#include "dlpack_interop.h"
 #include "kernel_plugin.h"
 #include "python_callback.h"
 
@@ -488,6 +489,26 @@ class Packet {
     return new Packet(raw, true);
   }
 
+  bool is_gpu_buffer() const { return lmflow_python::is_gpu_buffer_packet(raw_); }
+
+  py::object gpu_buffer_info() const { return lmflow_python::gpu_buffer_info_dict(raw_); }
+
+  py::tuple dlpack_device() const { return lmflow_python::packet_dlpack_device(raw_); }
+
+  py::capsule dlpack(const py::object& stream, const py::object& max_version,
+                     const py::object& dl_device, const py::object& copy) {
+    revoke_writable_views();
+    return lmflow_python::packet_to_dlpack(raw_, stream, max_version, dl_device, copy);
+  }
+
+  static Packet* from_dlpack(const py::object& obj, int64_t ts = LMFLOW_TS_UNSET) {
+    return new Packet(lmflow_python::packet_from_dlpack(obj, ts), true);
+  }
+
+  static Packet* from_dlpack_gpu(const py::object& obj, int64_t ts = LMFLOW_TS_UNSET) {
+    return new Packet(lmflow_python::gpu_buffer_packet_from_dlpack(obj, ts), true);
+  }
+
  private:
   void require_owned() const {
     if (ownership_ == Ownership::Transferred) {
@@ -541,8 +562,11 @@ static LMFlowPacket to_flow_packet(const py::object& o, int64_t ts) {
   if (py::isinstance<py::str>(o)) {
     return lmflow_packet_from_str(o.cast<std::string>().c_str(), ts);
   }
+  if (py::hasattr(o, "__dlpack__")) {
+    return lmflow_python::packet_from_dlpack(o, ts);
+  }
   throw py::type_error(
-      "can only send a Packet or a built-in type (int/float/bool/str/bytes/ndarray). "
+      "can only send a Packet, DLPack tensor, or built-in type (int/float/bool/str/bytes/ndarray). "
       "Python kernels cannot put arbitrary Python objects into the dataflow; "
       "for structured data use an N×K ndarray or a JSON string");
 }
@@ -2056,7 +2080,11 @@ static void pybind11_init__lmflow(py::module_ &m) {
         return id;
       },
       py::arg("stable_name"), "Compute the canonical id for a stable custom type name.");
+  lmflow_python::ensure_gpu_buffer_type_registered();
   m.def("type_name", [](uint64_t id) { return std::string(lmflow_type_name(id)); });
+  m.def(
+      "from_dlpack", &Packet::from_dlpack, py::arg("obj"), py::arg("ts") = LMFLOW_TS_UNSET,
+      "Adopt a DLPack tensor (NumPy / PyTorch / JAX / CuPy host) as a zero-copy Packet.");
 
   py::class_<Packet>(
       m, "Packet",
@@ -2067,6 +2095,10 @@ static void pybind11_init__lmflow(py::module_ &m) {
       .def_property_readonly("is_empty", &Packet::is_empty, "Whether this is an empty packet.")
       .def_property_readonly("type_id", &Packet::type_id, "Payload type id.")
       .def_property_readonly("type_name", &Packet::type_name, "Human-readable payload type name.")
+      .def_property_readonly("is_gpu_buffer", &Packet::is_gpu_buffer,
+                             "Whether this packet carries a validated LMFlowGpuBuffer payload.")
+      .def("gpu_buffer_info", &Packet::gpu_buffer_info,
+           "Return device/format/layout metadata dict for an LMFlowGpuBuffer packet, or None.")
       .def("as_int", &Packet::as_int, "Read the int payload; None on type mismatch.")
       .def("set_metadata", &Packet::set_metadata, py::arg("key"), py::arg("value"))
       .def("metadata", &Packet::metadata, py::arg("key"))
@@ -2084,6 +2116,17 @@ static void pybind11_init__lmflow(py::module_ &m) {
           "make_mutable",
           [](const py::object& self) { return self.cast<Packet&>().make_mutable(self); },
           "Writable numpy view (copy-on-write: zero-copy when exclusively owned)")
+      .def(
+          "__dlpack__",
+          &Packet::dlpack,
+          py::kw_only(),
+          py::arg("stream") = py::none(),
+          py::arg("max_version") = py::none(),
+          py::arg("dl_device") = py::none(),
+          py::arg("copy") = py::none(),
+          "Export an LMFlowBuffer or host-accessible LMFlowGpuBuffer via the DLPack protocol.")
+      .def("__dlpack_device__", &Packet::dlpack_device,
+           "Return the DLPack (device_type, device_id) tuple for this packet.")
       .def("__repr__", &Packet::repr)
       .def_static("from_int", &Packet::from_int, py::arg("value"), py::arg("ts") = LMFLOW_TS_UNSET,
                   "Make a packet from an int.")
@@ -2098,7 +2141,13 @@ static void pybind11_init__lmflow(py::module_ &m) {
       .def_static("from_numpy", &Packet::from_numpy, py::arg("array"),
                   py::arg("ts") = LMFLOW_TS_UNSET,
                   "Adopt a numpy array without copying; it stays read-only until the final packet "
-                  "reference is released");
+                  "reference is released")
+      .def_static("from_dlpack", &Packet::from_dlpack, py::arg("obj"),
+                  py::arg("ts") = LMFLOW_TS_UNSET,
+                  "Adopt a DLPack tensor (or DLPack capsule) as a zero-copy LMFlowBuffer packet.")
+      .def_static("from_dlpack_gpu", &Packet::from_dlpack_gpu, py::arg("obj"),
+                  py::arg("ts") = LMFLOW_TS_UNSET,
+                  "Adopt a contiguous host-accessible DLPack tensor as a zero-copy LMFlowGpuBuffer packet.");
 
   py::class_<Contract>(
       m, "Contract",

@@ -23,7 +23,7 @@ endif()
 
 # The extension is a thin host. Base/image kernels live in a plugin, and the
 # optional FFmpeg audio/video kernels live in separate plugins.
-set(_srcs src/bindings.cc src/kernel_plugin.cc src/python_callback.cc)
+set(_srcs src/bindings.cc src/dlpack_interop.cc src/kernel_plugin.cc src/python_callback.cc)
 if(LMFLOW_WITH_CV_TEST)
   # 测试专用:把 CV 算子(链 OpenCV)也编进扩展,让 Python 能调用 CvInvertTest。
   list(APPEND _srcs "${LMFLOW_SRC}/cpp/tests/cv_test_register.cc")
