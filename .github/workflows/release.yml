@@ -34,6 +34,18 @@ jobs:
       # Linux 的 Rust 在 manylinux 容器内由 cibuildwheel 的 before-all 装;
       # macOS 与 Windows 直接在宿主机 runner 上装。
       - uses: dtolnay/rust-toolchain@stable
+      - name: 缓存 Linux manylinux FFmpeg 7.1.1 预编译前缀
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: .cache/lmflow-ffmpeg-manylinux.tar.gz
+          key: ffmpeg-7.1.1-manylinux_2_28-${{ matrix.arch }}-${{ hashFiles('.github/scripts/build_ffmpeg_for_wheels.sh') }}
+      - name: 缓存 macOS FFmpeg 7.1.1 预编译前缀
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ~/.lmflow-ffmpeg
+          key: ffmpeg-7.1.1-macOS-${{ runner.arch }}-${{ hashFiles('.github/scripts/build_ffmpeg_for_wheels.sh') }}
       - name: 缓存 Windows FFmpeg 7.1.1 共享开发包
         if: runner.os == 'Windows'
         id: cache-win-ffmpeg
@@ -75,6 +87,7 @@ jobs:
         uses: pypa/cibuildwheel@v3.4.1
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
+          LMFLOW_FFMPEG_PREFIX_TARBALL: /project/.cache/lmflow-ffmpeg-manylinux.tar.gz
         # 配置在 pyproject.toml 的 [tool.cibuildwheel];scikit-build-core 调根 CMake。
       - name: 验证 wheel 内容与 FFmpeg 零打包隔离
         shell: python
@@ -131,6 +144,14 @@ jobs:
         with:
           packages: ${{ matrix.apt }}
           key: ${{ matrix.name }}
+      - name: 缓存 macOS Homebrew 下载目录
+        if: matrix.plugins == 'ON' && runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-ffmpeg-${{ runner.os }}-${{ runner.arch }}-v1
+          restore-keys: |
+            brew-ffmpeg-${{ runner.os }}-${{ runner.arch }}-
       - name: FFmpeg(macOS)
         if: matrix.plugins == 'ON' && runner.os == 'macOS'
         run: brew install ffmpeg pkg-config
@@ -397,6 +418,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
       - uses: actions/download-artifact@v8
         with:
           name: sdk-android-arm64

@@ -317,12 +317,22 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       # Linux wheels/pip builds enable optional FFmpeg plugins through the
-      # scikit-build override. Build the supported FFmpeg 7.x runtime once.
+      # scikit-build override. Cache both apt dev headers and the compiled FFmpeg 7.x prefix.
       - name: Install FFmpeg development libraries
+        uses: ./.github/actions/cache-apt-pkgs
+        with:
+          packages: pkg-config libavformat-dev libavcodec-dev libavutil-dev libavdevice-dev libswresample-dev libswscale-dev
+          key: python-ffmpeg-dev
+      - name: Prepare /opt/lmflow-ffmpeg cache directory
         run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libavformat-dev libavcodec-dev \
-            libavutil-dev libavdevice-dev libswresample-dev libswscale-dev
+          sudo mkdir -p /opt/lmflow-ffmpeg
+          sudo chown -R "$(id -u):$(id -g)" /opt/lmflow-ffmpeg
+      - name: Cache FFmpeg 7.x runtime prefix
+        id: cache-linux-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: /opt/lmflow-ffmpeg
+          key: ffmpeg-7.1.1-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('.github/scripts/build_ffmpeg_for_wheels.sh') }}
       - name: Build FFmpeg 7.x for runtime plugin tests
         run: |
           bash .github/scripts/build_ffmpeg_for_wheels.sh
@@ -643,6 +653,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Setup Gradle cache (avoid Maven Central rate limits)
+        uses: gradle/actions/setup-gradle@v4
       - name: 构建 Android Prefab AAR + ELF/16KB 校验 + 1-line Prefab 消费端验证 (c++_shared & c++_static)
         working-directory: .
         run: |
@@ -762,11 +774,19 @@ jobs:
       - uses: actions/checkout@v7
         with: { submodules: recursive }
       - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-cache
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Install Python build dependencies
         run: python -m pip install numpy
+      - name: Cache macOS FFmpeg 7.x runtime prefix
+        uses: actions/cache@v4
+        with:
+          path: ~/.lmflow-ffmpeg
+          key: ffmpeg-7.1.1-macOS-${{ runner.arch }}-${{ hashFiles('.github/scripts/build_ffmpeg_for_wheels.sh') }}
       - name: Build FFmpeg 7.x runtime for loader tests
         run: |
           bash .github/scripts/build_ffmpeg_for_wheels.sh

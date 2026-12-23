@@ -101,6 +101,7 @@ test-command = "python -m unittest discover -s {project}/lmflow/python/tests -v"
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
 before-all = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal && bash .github/scripts/build_ffmpeg_for_wheels.sh"
+environment-pass = ["LMFLOW_FFMPEG_PREFIX_TARBALL"]
 environment = { PATH = "$HOME/.cargo/bin:$PATH", PKG_CONFIG_PATH = "/opt/lmflow-ffmpeg/lib/pkgconfig:$PKG_CONFIG_PATH" }
 # Exercise the success path against the build prefix only in wheel tests.
 test-environment = { LD_LIBRARY_PATH = "/opt/lmflow-ffmpeg/lib", LMFLOW_FFMPEG_LIBRARY_DIR = "/opt/lmflow-ffmpeg/lib" }
