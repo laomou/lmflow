@@ -37,12 +37,23 @@ class VideoDecodeKernel : public lmflow::Kernel {
     std::string error;
     if (!decoder.OpenMemory(bytes, &error, codec_id_))
       return cc.Fail(("VideoDecode: " + error).c_str());
+    const int64_t input_ts = cc.InputTimestamp();
+    const int64_t ts_offset =
+        (input_ts > 0 && input_ts <= LMFLOW_TS_MAX) ? input_ts : 0;
     for (;;) {
       lmflow::ffmpeg::VideoFrame frame;
       bool eof = false;
       if (!decoder.NextFrame(&frame, &eof, &error))
         return cc.Fail(("VideoDecode: " + error).c_str());
       if (eof) break;
+      if (ts_offset > 0) {
+        const int64_t rel_ts = frame.timestamp_us > 0 ? frame.timestamp_us : 0;
+        if (rel_ts >= LMFLOW_TS_MAX - ts_offset) {
+          frame.timestamp_us = LMFLOW_TS_MAX;
+        } else {
+          frame.timestamp_us = rel_ts + ts_offset;
+        }
+      }
       lmflow::Packet packet = lmflow::ffmpeg::MakeVideoPacket(frame);
       if (packet.IsEmpty())
         return cc.Fail("VideoDecode: failed to allocate output buffer");

@@ -84,9 +84,10 @@ void TestOclGpuBufferGraph() {
   auto verify = [&](const lmflow::Packet& p, const char* tag) {
     LMFlowBuffer b{};
     Check(p.AsBuffer(&b), std::string(tag) + " is LMFlowBuffer");
-    Check(b.dtype == LMFLOW_DTYPE_F32 && b.ndim == 3 &&
-              b.shape[0] == kC && b.shape[1] == kH && b.shape[2] == kW,
-          std::string(tag) + " shape matches [3,4,6] F32");
+    Check(b.dtype == LMFLOW_DTYPE_F32 && b.ndim == 4 &&
+              b.shape[0] == 1 && b.shape[1] == kC && b.shape[2] == kH &&
+              b.shape[3] == kW,
+          std::string(tag) + " shape matches [1,3,4,6] F32");
     const auto* data = static_cast<const float*>(b.data);
     for (int c = 0; c < kC; ++c) {
       for (int y = 0; y < kH; ++y) {

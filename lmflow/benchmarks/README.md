@@ -116,6 +116,14 @@ python lmflow/benchmarks/test_repeat_benchmark.py
 
 For comparisons, `compare_reports.py` continues to use the aggregated median
 fields, so the existing baseline/candidate workflow works with repeat-run reports.
+To enforce noise-calibrated regression thresholds on dedicated benchmark hardware,
+pass `--fail-on-regression` (which scales the tolerance to
+`max(min_regression_percent, mad_multiplier * max(baseline_mad_pct, candidate_mad_pct))`):
+
+```sh
+python lmflow/benchmarks/compare_reports.py baseline.json candidate.json \
+  --fail-on-regression --min-regression-percent 5.0 --mad-multiplier 5.0
+```
 Use the same device, driver/runtime, power mode, build type, benchmark command,
 payload sizes, and iteration counts for both reports. Do not compare GPU dispatch
 enqueue/submit time with GPU execution time; each backend benchmark labels these
