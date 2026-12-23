@@ -636,27 +636,32 @@ impl GraphInner {
             (0..self.nodes.len()).map(|_| None).collect();
         for (i, node) in self.nodes.iter().enumerate() {
             let (initialized, active_opts, active_ver, stage_snapshots) = {
-                let sc = node.sched.lock().expect("scheduler lock poisoned");
+                let mut sc = node.sched.lock().expect("scheduler lock poisoned");
                 let stages: Vec<(Arc<crate::context::Options>, u64)> = sc
                     .block_stage_options
                     .iter()
                     .map(|st| (st.active.clone(), st.active_version))
                     .collect();
+                let opened = sc.opened;
+                if !opened {
+                    // Mark initialize_attempted atomically with the options snapshot so any
+                    // concurrent/reentrant update_node_options queues rather than mutating
+                    // active options behind Initialize's back.
+                    sc.initialize_attempted = true;
+                }
                 (
-                    sc.opened,
+                    opened,
                     sc.options.active.clone(),
                     sc.options.active_version,
                     stages,
                 )
             };
-            let route_gen = node.kernel.route_generation();
             for slot in 0..node.max_in_flight {
                 // 安全性:尚未开始调度,所有槽空闲,可独占写入。
                 let ctx = unsafe { node.ctx_slot(slot) };
                 ctx.side_packets = sp.clone();
                 ctx.options = active_opts.clone();
                 ctx.options_version = active_ver;
-                ctx.route_generation = route_gen.clone();
                 ctx.reset();
                 ctx.input_ts = Timestamp::min();
             }
@@ -670,10 +675,6 @@ impl GraphInner {
                 self.apply_pre_run_pending_options(i);
                 continue;
             }
-            node.sched
-                .lock()
-                .expect("scheduler lock poisoned")
-                .initialize_attempted = true;
             let rc = self.call_kernel(i, 0, KernelPhase::Initialize);
             if rc == 0 {
                 node.sched.lock().expect("scheduler lock poisoned").opened = true;

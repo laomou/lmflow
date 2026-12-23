@@ -149,9 +149,9 @@ LMFlowStatus RegisterTypeCallback(uint64_t type_id, const char* name,
 
 LMFlowStatus RegisterKernelHooksCallback(const char* name,
                                          const LMFlowKernelHooks* hooks) {
-  if (name == nullptr || hooks == nullptr || tls_staged_hooks == nullptr) {
+  if (name == nullptr || name[0] == '\0' || hooks == nullptr || tls_staged_hooks == nullptr) {
     SetErrorCallback(
-        "kernel hooks registration called outside an active plugin load or received null");
+        "kernel hooks registration called outside an active plugin load or received null/empty name");
     return LMFLOW_ERR_INVALID_ARG;
   }
   constexpr size_t kMinSize =
@@ -161,8 +161,10 @@ LMFlowStatus RegisterKernelHooksCallback(const char* name,
     SetErrorCallback("LMFlowKernelHooks.struct_size is too small");
     return LMFLOW_ERR_ABI;
   }
+  const size_t copy_len = std::min<size_t>(hooks->struct_size, sizeof(LMFlowKernelHooks));
   LMFlowKernelHooks copied{};
-  std::memcpy(&copied, hooks, std::min<size_t>(hooks->struct_size, sizeof(copied)));
+  std::memcpy(&copied, hooks, copy_len);
+  copied.struct_size = static_cast<uint32_t>(copy_len);
   try {
     tls_staged_hooks->push_back(StagedHooks{name, copied});
     return LMFLOW_OK;

@@ -361,7 +361,7 @@ LMFlowStatus StageKernel(const char* name, const LMFlowKernelVTable* vt,
                          void* factory, LMFlowKernelLanguage lang) {
   if (!g_staging || !name || !vt) return LMFLOW_ERR_INVALID_ARG;
   g_staging->kernel_names.emplace_back(name);
-  g_staging->kernels.push_back({nullptr, vt, factory, lang});
+  g_staging->kernels.push_back({nullptr, vt, factory, static_cast<uint32_t>(lang)});
   return LMFLOW_OK;
 }
 LMFlowStatus StageType(uint64_t, const char*, size_t, size_t) { return LMFLOW_OK; }

@@ -936,7 +936,7 @@ impl GraphInner {
         };
         let (ok, continuing) = match input_check {
             Err(e) => {
-                self.release_unrun_options_hook(n, slot);
+                self.requeue_unrun_options_hook(n, slot);
                 (self.on_node_error(n, slot, e), false)
             }
             Ok(()) => {

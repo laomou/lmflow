@@ -1173,8 +1173,35 @@ class KernelRunner {
     }
     check(status, "KernelRunner.begin_run");
   }
-  uint64_t update_options(const py::object& options, uint32_t mode = LMFLOW_OPTIONS_MERGE_PATCH) {
+  uint64_t update_options(const py::object& options,
+                          const py::object& mode = py::int_(LMFLOW_OPTIONS_MERGE_PATCH)) {
     Operation operation(*this);
+    uint32_t raw_mode = LMFLOW_OPTIONS_MERGE_PATCH;
+    if (py::isinstance<py::str>(mode)) {
+      std::string text = mode.cast<std::string>();
+      const auto first = text.find_first_not_of(" \t\r\n");
+      const auto last = text.find_last_not_of(" \t\r\n");
+      text = (first == std::string::npos) ? std::string() : text.substr(first, last - first + 1);
+      for (char& ch : text) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+      }
+      if (text == "merge" || text == "merge_patch") {
+        raw_mode = LMFLOW_OPTIONS_MERGE_PATCH;
+      } else if (text == "replace") {
+        raw_mode = LMFLOW_OPTIONS_REPLACE;
+      } else {
+        throw py::value_error("unknown options update mode: '" + text +
+                              "' (expected 'merge' or 'replace')");
+      }
+    } else if (py::isinstance<py::bool_>(mode)) {
+      throw py::type_error("options update mode must be an int or 'merge'/'replace'");
+    } else {
+      const int64_t idx = mode.cast<int64_t>();
+      if (idx < 0 || idx > static_cast<int64_t>(UINT32_MAX)) {
+        throw py::value_error("options update mode out of range");
+      }
+      raw_mode = static_cast<uint32_t>(idx);
+    }
     std::string json;
     if (py::isinstance<py::str>(options)) {
       json = options.cast<std::string>();
@@ -1185,7 +1212,7 @@ class KernelRunner {
     LMFlowStatus status;
     {
       py::gil_scoped_release unlock;
-      status = lmflow_kernel_runner_update_options_json(h_, json.c_str(), mode, &version);
+      status = lmflow_kernel_runner_update_options_json(h_, json.c_str(), raw_mode, &version);
     }
     check(status, "KernelRunner.update_options");
     return version;
@@ -2190,7 +2217,7 @@ static void pybind11_init__lmflow(py::module_ &m) {
        .def("initialize", &KernelRunner::initialize)
        .def("begin_run", &KernelRunner::begin_run)
       .def("update_options", &KernelRunner::update_options, py::arg("options"),
-           py::arg("mode") = static_cast<uint32_t>(LMFLOW_OPTIONS_MERGE_PATCH),
+           py::arg("mode") = py::int_(static_cast<uint32_t>(LMFLOW_OPTIONS_MERGE_PATCH)),
            "Update kernel options (merge-patch or replace); invokes on_options_updated after initialize.")
       .def("options_version", &KernelRunner::options_version,
            "Return the active options version for this runner.")

@@ -774,9 +774,11 @@ void TestLiveControlPlaneZeroDroppedFrames() {
     return g_rtsp_alerts.frame_ids.size() >= 10u;
   }, 3000));
 
-  // 1) Live-update RtspSource operational option (poll_interval_ms) + invalid URL rollback.
-  CHECK(g.update_node_options("src", R"({"poll_interval_ms":5,"io_timeout_ms":3000})").ok());
+  // 1) Live-update RtspSource operational options (poll_interval_ms, user_agent) +
+  //    reject structural URL, credential, and timestamp_mode changes via rollback.
+  CHECK(g.update_node_options("src", R"({"poll_interval_ms":5,"io_timeout_ms":3000,"user_agent":"LMFlow-Test/2.0"})").ok());
   CHECK(g.update_node_options("src", R"({"url":"rtsp://127.0.0.1:9/forbidden"})").ok());
+  CHECK(g.update_node_options("src", R"({"timestamp_mode":"wall"})").ok());
 
   // 2) Live-update detector confidence_threshold above score (0.85 > 0.60) + ROI width 320,
   //    plus invalid negative threshold (must roll back cleanly).
@@ -835,9 +837,32 @@ void TestLiveControlPlaneZeroDroppedFrames() {
   const std::string src_json = g.node_options_json("src");
   CHECK(!src_json.empty());
   CHECK(src_json.find("forbidden") == std::string::npos);
+  CHECK(src_json.find("wall") == std::string::npos);
+  CHECK(src_json.find("LMFlow-Test/2.0") != std::string::npos);
+
+  // Verify post-reset endpoint update is allowed before the next BeginRun().
+  MockRtspConfig cfg2;
+  cfg2.codec = "RAW";
+  cfg2.payload_type = 96;
+  cfg2.clock_rate = 90000;
+  cfg2.sessions = {{{{0x77}, 90000, 1, 96, true, 0}}};
+  MockRtspServer server2(cfg2);
+  CHECK(server2.Start());
+  CHECK(g.reset().ok());
+  const std::string next_url_patch =
+      std::string(R"({"url":")") + server2.Url("/live2") + R"(","max_frames":1})";
+  CHECK(g.update_node_options("src", next_url_patch.c_str()).ok());
+  g_rtsp_alerts.Clear();
+  g_rtsp_archive.Clear();
+  CHECK(g.start().ok());
+  CHECK(g.wait_done().ok());
+  server2.Stop();
+  const std::string src_json_run2 = g.node_options_json("src");
+  CHECK(src_json_run2.find("/live2") != std::string::npos);
+
   std::cout << "[PASS] Desktop RTSP live control plane (" << total_alerts
             << " alert + " << total_archives << " archive = " << kTotalFrames
-            << "/" << kTotalFrames << " frames, 0 drops, 0 reconnects)\n";
+            << "/" << kTotalFrames << " frames, 0 drops, 0 reconnects, post-reset URL switch ok)\n";
 }
 }  // namespace
 

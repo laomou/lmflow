@@ -699,7 +699,7 @@ size_t lmflow_ctx_option_str_array(const LMFlowContext*, const char* key, const 
 
 /* 整个 options 子树的 JSON;无 options 时返回 "{}"。生命周期随当前回调。 */
 const char* lmflow_ctx_options_json(const LMFlowContext*);
-/* 当前生效的 options 版本号(初始配置为 0,每次成功提交 live update 单调递增 1)。 */
+/* 当前生效的 options 版本号(初始配置为 0,每次成功提交 live update 严格单调递增)。 */
 uint64_t lmflow_ctx_options_version(const LMFlowContext*);
 
 /* ---------- 执行器与算子的归属 ----------

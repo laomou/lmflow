@@ -227,27 +227,45 @@ impl GraphInner {
                 None
             };
             let node_id = nodes.len();
-            let block_stage_options: Vec<crate::options_control::NodeOptionsState> =
-                if let Some(block) = kernel.block_runtime() {
-                    block
-                        .stage_descriptors()
-                        .into_iter()
-                        .enumerate()
-                        .map(|(stage_idx, (stage_name, stage_raw, stage_opts))| {
-                            node_by_name.insert(
-                                stage_name,
-                                super::options::OptionTarget::BlockStage {
-                                    node: node_id,
-                                    stage: stage_idx,
-                                },
-                            );
-                            crate::options_control::NodeOptionsState::new(stage_raw, stage_opts)
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-            node_by_name.insert(name.clone(), super::options::OptionTarget::Node(node_id));
+            let block_stage_options: Vec<crate::options_control::NodeOptionsState> = if let Some(
+                block,
+            ) =
+                kernel.block_runtime()
+            {
+                let mut stages = Vec::new();
+                for (stage_idx, (stage_name, stage_raw, stage_opts)) in
+                    block.stage_descriptors().into_iter().enumerate()
+                {
+                    if node_by_name
+                        .insert(
+                            stage_name.clone(),
+                            super::options::OptionTarget::BlockStage {
+                                node: node_id,
+                                stage: stage_idx,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(Error::InvalidArg(format!(
+                                "block stage name `{stage_name}` collides with another node or block stage name"
+                            )));
+                    }
+                    stages.push(crate::options_control::NodeOptionsState::new(
+                        stage_raw, stage_opts,
+                    ));
+                }
+                stages
+            } else {
+                Vec::new()
+            };
+            if node_by_name
+                .insert(name.clone(), super::options::OptionTarget::Node(node_id))
+                .is_some()
+            {
+                return Err(Error::InvalidArg(format!(
+                    "node name `{name}` collides with an existing node or block stage name"
+                )));
+            }
             let node_options_state =
                 crate::options_control::NodeOptionsState::new(initial_raw_options, options);
             nodes.push(Node {

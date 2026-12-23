@@ -686,3 +686,360 @@ fn kernel_runner_and_c_ffi_live_options() {
         lmflow_kernel_runner_free(kr);
     }
 }
+
+#[derive(Default)]
+struct TypedI64LiveMul {
+    mul: i64,
+}
+
+impl Kernel for TypedI64LiveMul {
+    fn get_contract(c: &mut lmflow::KernelContract) {
+        c.input_type(0, lmflow::packet::type_id::I64);
+        c.output_type(0, lmflow::packet::type_id::I64);
+    }
+    fn initialize(&mut self, cc: &mut KernelCtx) -> Result<()> {
+        self.mul = cc.option_i64("mul", 1);
+        Ok(())
+    }
+    fn on_options_updated(&mut self, cc: &mut KernelCtx) -> Result<()> {
+        self.mul = cc.option_i64("mul", 1);
+        Ok(())
+    }
+    fn process(&mut self, cc: &mut KernelCtx) -> Result<()> {
+        let v = cc.input(0).and_then(|p| p.as_i64()).unwrap_or(0);
+        let ver = cc.options_version() as i64;
+        cc.emit(0, Packet::from_i64(v * self.mul * 100 + ver))
+    }
+}
+
+unsafe extern "C" fn emit_and_ignore_on_options(_: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
+    if lmflow_ctx_option_i64(ctx, c"bad_emit".as_ptr(), 0) != 0 {
+        // Forbidden emit inside on_options_updated sets output_failed; return 0 to
+        // ensure callback_status converts it into rollback without poisoning Process.
+        let pkt = lmflow_packet_from_i64(42, 0);
+        lmflow_ctx_emit(ctx, 0, pkt);
+        return 0;
+    }
+    0
+}
+
+unsafe extern "C" fn emit_and_ignore_process(_: *mut c_void, ctx: *mut LMFlowContext) -> i32 {
+    let val = lmflow_ctx_option_i64(ctx, c"val".as_ptr(), 1);
+    let ver = lmflow_ctx_options_version(ctx) as i64;
+    let ts = lmflow_ctx_input_timestamp(ctx);
+    let pkt = lmflow_packet_from_i64(val * 100 + ver, ts);
+    lmflow_ctx_emit(ctx, 0, pkt);
+    0
+}
+
+fn register_regression_kernels() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        register_test_kernels();
+        register_kernel::<TypedI64LiveMul>("TestTypedI64LiveMul").unwrap();
+        let vt = LMFlowKernelVTable {
+            create: None,
+            get_contract: None,
+            initialize: None,
+            begin_run: None,
+            process: Some(emit_and_ignore_process),
+            end_run: None,
+            shutdown: None,
+            destroy: None,
+        };
+        let hooks = LMFlowKernelHooks {
+            struct_size: std::mem::size_of::<LMFlowKernelHooks>() as u32,
+            on_options_updated: Some(emit_and_ignore_on_options),
+        };
+        unsafe {
+            assert_eq!(
+                lmflow_register_kernel(c"TestEmitIgnoreHook".as_ptr(), &vt, std::ptr::null_mut()),
+                0
+            );
+            assert_eq!(
+                lmflow_register_kernel_hooks(c"TestEmitIgnoreHook".as_ptr(), &hooks),
+                0
+            );
+        }
+    });
+}
+
+#[test]
+fn options_version_is_strictly_monotonic_under_out_of_order_and_mixed_schedules() {
+    register_regression_kernels();
+    let graph = Graph::from_yaml(
+        r#"
+nodes:
+  - name: det
+    kernel: TestThresholdFilter
+    input_ports: [score]
+    output_ports: [out]
+    options:
+      threshold: 0.90
+      tag: v0
+input_ports: [score]
+output_ports: [out]
+"#,
+    )
+    .unwrap();
+    // Pre-start scheduled update (ts=10 -> queued as v1), followed by pre-start immediate
+    // update (applied immediately as v2 before Initialize).
+    let v1 = graph
+        .update_node_options_ex(
+            "det",
+            r#"{"tag": "at10"}"#,
+            OptionsUpdateMode::MergePatch,
+            Some(Timestamp(10)),
+        )
+        .unwrap();
+    assert_eq!(v1, 1);
+    let v2 = graph
+        .update_node_options("det", r#"{"tag": "pre_imm"}"#)
+        .unwrap();
+    assert_eq!(v2, 2);
+
+    let poller = graph.add_poller("out").unwrap();
+    graph.start().unwrap();
+    let input = graph.input("score").unwrap();
+
+    // Schedule ts=6 AFTER ts=10 was already scheduled, and also send an immediate update!
+    let _v3 = graph
+        .update_node_options_ex(
+            "det",
+            r#"{"tag": "at6"}"#,
+            OptionsUpdateMode::MergePatch,
+            Some(Timestamp(6)),
+        )
+        .unwrap();
+    let _v4 = graph
+        .update_node_options("det", r#"{"tag": "run_imm"}"#)
+        .unwrap();
+
+    let mut seen_versions = Vec::new();
+    let mut seen_tags = Vec::new();
+    for ts in [1i64, 5, 6, 9, 10, 11] {
+        input
+            .send(Packet::from_f64(0.50).at(Timestamp(ts)))
+            .unwrap();
+        let text = poller.next().unwrap().as_str().unwrap().to_string();
+        let ver: u64 = text
+            .split(';')
+            .find_map(|part| part.strip_prefix("ver="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let tag = text
+            .split(';')
+            .find_map(|part| part.strip_prefix("tag="))
+            .unwrap()
+            .to_string();
+        seen_versions.push(ver);
+        seen_tags.push(tag);
+    }
+    graph.close_all_inputs();
+    graph.wait_done().unwrap();
+
+    // Verify activation sequence: run_imm (ts=1,5) -> at6 (ts=6,9) -> at10 (ts=10,11).
+    assert_eq!(
+        seen_tags,
+        vec!["run_imm", "run_imm", "at6", "at6", "at10", "at10"]
+    );
+    // Versions must never decrease and must strictly advance on each distinct cutover!
+    for w in seen_versions.windows(2) {
+        assert!(
+            w[1] >= w[0],
+            "options_version regressed backwards: {seen_versions:?}"
+        );
+    }
+    assert!(seen_versions[2] > seen_versions[1], "{seen_versions:?}");
+    assert!(seen_versions[4] > seen_versions[3], "{seen_versions:?}");
+}
+
+#[test]
+fn on_error_skip_preserves_pending_live_options_updates() {
+    register_regression_kernels();
+    let graph = Graph::from_yaml(
+        r#"
+nodes:
+  - name: mul
+    kernel: TestTypedI64LiveMul
+    input_ports: [x]
+    output_ports: [y]
+    on_error: skip
+    options:
+      mul: 2
+input_ports: [x]
+output_ports: [y]
+"#,
+    )
+    .unwrap();
+    let poller = graph.add_poller("y").unwrap();
+    graph.start().unwrap();
+    let input = graph.input("x").unwrap();
+
+    // ts=1: valid I64 -> 10 * 2 * 100 + 0 = 2000
+    input.send(Packet::from_i64(10).at(Timestamp(1))).unwrap();
+    assert_eq!(poller.next().unwrap().as_i64(), Some(2000));
+
+    // Queue live update mul=5, then send a wrong-type packet that triggers on_error: skip.
+    let v1 = graph.update_node_options("mul", r#"{"mul": 5}"#).unwrap();
+    assert_eq!(v1, 1);
+    input
+        .send(Packet::from_string("wrong_type").at(Timestamp(2)))
+        .unwrap();
+    // Next valid packet must still receive mul=5 (5001), proving v1 was NOT dropped!
+    input.send(Packet::from_i64(10).at(Timestamp(3))).unwrap();
+    let out3 = poller.next().unwrap();
+    assert_eq!(out3.timestamp(), Timestamp(3));
+    assert_eq!(out3.as_i64(), Some(5001));
+
+    let (_, committed_ver) = graph.node_options_json("mul").unwrap();
+    assert_eq!(committed_ver, 1);
+
+    graph.close_all_inputs();
+    graph.wait_done().unwrap();
+}
+
+#[test]
+fn concurrent_update_on_running_block_node_is_safe_and_rejects_outer_name() {
+    register_regression_kernels();
+    let graph = Arc::new(
+        Graph::from_yaml(
+            r#"
+executors:
+  - { name: workers, num_threads: 2 }
+nodes:
+  - name: pipe
+    executor: workers
+    input_ports: [score]
+    output_ports: [out]
+    block:
+      - name: gate
+        kernel: TestThresholdFilter
+        input_ports: [score]
+        output_ports: [out]
+        options: { threshold: 0.50, tag: init }
+input_ports: [score]
+output_ports: [out]
+"#,
+        )
+        .unwrap(),
+    );
+    let poller = graph.add_poller("out").unwrap();
+    graph.start().unwrap();
+    let input = graph.input("score").unwrap();
+
+    let g_probe = Arc::clone(&graph);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_probe = Arc::clone(&stop);
+    let prober = std::thread::spawn(move || {
+        let mut i = 0u64;
+        while !stop_probe.load(Ordering::Acquire) {
+            let err = g_probe.update_node_options("pipe", r#"{"threshold": 0.2}"#);
+            assert!(matches!(err, Err(Error::InvalidArg(_))));
+            if i.is_multiple_of(4) {
+                let th = if (i / 4).is_multiple_of(2) { 0.3 } else { 0.7 };
+                let _ =
+                    g_probe.update_node_options("pipe/gate", &format!(r#"{{"threshold": {th}}}"#));
+            }
+            i += 1;
+            std::thread::yield_now();
+        }
+    });
+
+    for ts in 0..80i64 {
+        input.send(Packet::from_f64(0.5).at(Timestamp(ts))).unwrap();
+        let pkt = poller.next().expect("zero dropped frames in block");
+        assert_eq!(pkt.timestamp(), Timestamp(ts));
+    }
+    stop.store(true, Ordering::Release);
+    prober.join().unwrap();
+    graph.close_all_inputs();
+    graph.wait_done().unwrap();
+}
+
+#[test]
+fn duplicate_block_stage_name_and_node_collision_rejected() {
+    register_regression_kernels();
+    let dup_stage = Graph::from_yaml(
+        r#"
+nodes:
+  - name: pipe
+    input_ports: [a]
+    output_ports: [c]
+    block:
+      - name: step
+        kernel: TestThresholdFilter
+        input_ports: [a]
+        output_ports: [b]
+      - name: step
+        kernel: TestThresholdFilter
+        input_ports: [b]
+        output_ports: [c]
+input_ports: [a]
+output_ports: [c]
+"#,
+    );
+    assert!(matches!(dup_stage, Err(Error::InvalidArg(_))));
+
+    let cross_collision = Graph::from_yaml(
+        r#"
+nodes:
+  - name: pipe/gate
+    kernel: TestThresholdFilter
+    input_ports: [a]
+    output_ports: [b]
+  - name: pipe
+    input_ports: [b]
+    output_ports: [c]
+    block:
+      - name: gate
+        kernel: TestThresholdFilter
+        input_ports: [b]
+        output_ports: [c]
+input_ports: [a]
+output_ports: [c]
+"#,
+    );
+    assert!(matches!(cross_collision, Err(Error::InvalidArg(_))));
+}
+
+#[test]
+fn c_abi_forbidden_emit_in_hook_ignored_rc_rolls_back_without_poisoning_process() {
+    register_regression_kernels();
+    let graph = Graph::from_yaml(
+        r#"
+nodes:
+  - name: n
+    kernel: TestEmitIgnoreHook
+    input_ports: [in]
+    output_ports: [out]
+    options: { val: 3 }
+input_ports: [in]
+output_ports: [out]
+"#,
+    )
+    .unwrap();
+    let poller = graph.add_poller("out").unwrap();
+    graph.start().unwrap();
+    let input = graph.input("in").unwrap();
+
+    // Update calls lmflow_ctx_emit inside hook and returns 0 -> must roll back and NOT poison Process.
+    graph
+        .update_node_options("n", r#"{"bad_emit": 1, "val": 9}"#)
+        .unwrap();
+    input.send(Packet::from_i64(0).at(Timestamp(1))).unwrap();
+    let p1 = poller.next().unwrap();
+    assert_eq!(p1.as_i64(), Some(300)); // val=3, ver=0 (rolled back!)
+
+    // Follow-up valid update applies cleanly.
+    graph
+        .update_node_options("n", r#"{"bad_emit": 0, "val": 7}"#)
+        .unwrap();
+    input.send(Packet::from_i64(0).at(Timestamp(2))).unwrap();
+    let p2 = poller.next().unwrap();
+    assert_eq!(p2.as_i64(), Some(702)); // val=7, ver=2
+
+    graph.close_all_inputs();
+    graph.wait_done().unwrap();
+}

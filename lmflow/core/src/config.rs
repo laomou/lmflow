@@ -986,7 +986,18 @@ fn validate_manual_blocks(config: &GraphConfig) -> Result<()> {
         let outer_input = parse_port_spec(&outer.input_ports[0])?.name;
         let outer_output = parse_port_spec(&outer.output_ports[0])?.name;
         let mut expected_input = outer_input;
+        let mut seen_stage_names = BTreeSet::new();
         for (inner_index, inner) in block.iter().enumerate() {
+            let stage_label = if inner.name.is_empty() {
+                format!("block[{inner_index}]")
+            } else {
+                inner.name.clone()
+            };
+            if !seen_stage_names.insert(stage_label.clone()) {
+                return Err(Error::InvalidArg(format!(
+                    "{path}[{inner_index}].name: duplicate block stage name `{stage_label}`"
+                )));
+            }
             let inner_path = format!("{path}[{inner_index}]");
             if inner.block.is_some() {
                 return Err(Error::InvalidArg(format!(

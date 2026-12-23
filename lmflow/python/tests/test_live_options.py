@@ -257,6 +257,17 @@ nodes:
             out2 = r.try_next(0)
             self.assertEqual(out2.as_int(), 1 * 10000 + 3 * 100 + 1)
 
+            # String mode ("replace" / "merge") matches Graph.update_node_options ergonomics
+            v2 = r.update_options({"threshold": 0.2}, mode="replace")
+            self.assertEqual(v2, 2)
+            r.add_input(0, lmflow.Packet.from_float(0.6, 4))
+            r.process(4)
+            out3 = r.try_next(0)
+            self.assertEqual(out3.as_int(), 1 * 10000 + 1 * 100 + 2)
+
+            with self.assertRaises(ValueError):
+                r.update_options({"threshold": 0.2}, mode="bogus")
+
             r.end_run()
             r.shutdown()
 

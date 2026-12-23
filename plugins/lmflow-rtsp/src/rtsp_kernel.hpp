@@ -112,13 +112,12 @@ class RtspSourceKernel : public lmflow::Kernel {
     ts_tracker_.Reset(ts_mode_, now_us);
     deadline_us_ = now_us + io_timeout_ms_ * 1000LL;
     last_keepalive_us_ = now_us;
+    run_active_ = true;
 
     return lmflow::Status::Ok();
   }
 
   lmflow::Status OnOptionsUpdated(lmflow::Context& cc) override {
-    // Reject structural transport/endpoint edits that would require tearing down the
-    // active RTSP socket so the engine rolls back atomically with zero dropped frames.
     const char* raw_url = nullptr;
     if (cc.RequireOption("url", &raw_url) != LMFLOW_OK || !raw_url || !*raw_url) {
       return cc.Fail("RtspSource requires a non-empty string option 'url'");
@@ -128,16 +127,47 @@ class RtspSourceKernel : public lmflow::Kernel {
     if (!ParseRtspUrl(raw_url, &next_url, &parse_err)) {
       return cc.Fail(("RtspSource: " + parse_err).c_str());
     }
-    if (next_url.RequestUri() != sanitized_url_) {
-      return cc.Fail("RtspSource live update cannot change 'url' without reconnect");
-    }
     const std::string next_transport = ToLowerAscii(cc.OptionStr("transport", "tcp"));
-    if (next_transport != transport_) {
-      return cc.Fail("RtspSource live update cannot change 'transport' without reconnect");
+    if (next_transport != "tcp" && next_transport != "udp") {
+      return cc.Fail("RtspSource option 'transport' must be 'tcp' or 'udp'");
     }
     const std::string next_media = ToLowerAscii(cc.OptionStr("media_type", "video"));
-    if (next_media != media_type_) {
-      return cc.Fail("RtspSource live update cannot change 'media_type' without reconnect");
+    if (next_media != "video" && next_media != "audio") {
+      return cc.Fail("RtspSource option 'media_type' must be 'video' or 'audio'");
+    }
+    const std::string next_ts_mode_str = ToLowerAscii(cc.OptionStr("timestamp_mode", "rtp"));
+    MonotonicTimestampTracker::Mode next_ts_mode = MonotonicTimestampTracker::Mode::kRtp;
+    if (next_ts_mode_str == "rtp") {
+      next_ts_mode = MonotonicTimestampTracker::Mode::kRtp;
+    } else if (next_ts_mode_str == "wall") {
+      next_ts_mode = MonotonicTimestampTracker::Mode::kWall;
+    } else {
+      return cc.Fail("RtspSource option 'timestamp_mode' must be 'rtp' or 'wall'");
+    }
+    const std::string next_user_agent = cc.OptionStr("user_agent", "LMFlow-RtspSource/0.1");
+    if (next_user_agent.empty() || ContainsControlChars(next_user_agent)) {
+      return cc.Fail("RtspSource option 'user_agent' must be non-empty without control characters");
+    }
+
+    // While a run is active, reject structural endpoint/credential/transport/timestamp edits
+    // that would require tearing down the active RTSP session or breaking timestamp continuity.
+    // Between runs (after Graph::reset() and before BeginRun()), allow them so BeginRun connects
+    // to the updated endpoint cleanly.
+    if (run_active_) {
+      if (next_url.RequestUri() != sanitized_url_ ||
+          next_url.username != url_.username ||
+          next_url.password != url_.password) {
+        return cc.Fail("RtspSource live update cannot change 'url' or credentials without reconnect");
+      }
+      if (next_transport != transport_) {
+        return cc.Fail("RtspSource live update cannot change 'transport' without reconnect");
+      }
+      if (next_media != media_type_) {
+        return cc.Fail("RtspSource live update cannot change 'media_type' without reconnect");
+      }
+      if (next_ts_mode != ts_mode_) {
+        return cc.Fail("RtspSource live update cannot change 'timestamp_mode' mid-stream");
+      }
     }
 
     const int64_t next_reconnect_delay_ms = cc.OptionI64("reconnect_delay_ms", 1000);
@@ -165,16 +195,31 @@ class RtspSourceKernel : public lmflow::Kernel {
     }
     const bool next_depacketize = cc.OptionBool("depacketize", true);
 
+    if (!run_active_) {
+      url_ = std::move(next_url);
+      sanitized_url_ = url_.RequestUri();
+      transport_ = next_transport;
+      media_type_ = next_media;
+      ts_mode_ = next_ts_mode;
+    }
+    const int64_t prev_io_timeout_ms = io_timeout_ms_;
     reconnect_delay_ms_ = next_reconnect_delay_ms;
     max_retries_ = next_max_retries;
     io_timeout_ms_ = next_io_timeout_ms;
     poll_interval_ms_ = next_poll_interval_ms;
     max_frames_ = next_max_frames;
+    user_agent_ = next_user_agent;
     if (next_depacketize != depacketize_) {
       depacketize_ = next_depacketize;
-      assembler_.Configure(track_.codec, depacketize_, track_.h264_sprop_annexb);
+      if (state_ == State::kStreaming) {
+        assembler_.Configure(track_.codec, depacketize_, track_.h264_sprop_annexb);
+      }
     }
-    deadline_us_ = SteadyNowUs() + io_timeout_ms_ * 1000LL;
+    if (run_active_ && next_io_timeout_ms != prev_io_timeout_ms &&
+        state_ != State::kReconnectWait && state_ != State::kDone) {
+      const int64_t delta_us = (next_io_timeout_ms - prev_io_timeout_ms) * 1000LL;
+      deadline_us_ += delta_us;
+    }
     return lmflow::Status::Ok();
   }
 
@@ -352,6 +397,7 @@ class RtspSourceKernel : public lmflow::Kernel {
   }
 
   lmflow::Status EndRun(lmflow::Context&) override {
+    run_active_ = false;
     CloseTransport(/*send_teardown=*/true);
     ready_frames_.clear();
     stream_buf_.Clear();
@@ -359,6 +405,7 @@ class RtspSourceKernel : public lmflow::Kernel {
   }
 
   lmflow::Status Shutdown(lmflow::Context&) override {
+    run_active_ = false;
     CloseTransport(/*send_teardown=*/true);
     ready_frames_.clear();
     stream_buf_.Clear();
@@ -758,6 +805,7 @@ class RtspSourceKernel : public lmflow::Kernel {
   MonotonicTimestampTracker::Mode ts_mode_ = MonotonicTimestampTracker::Mode::kRtp;
   std::string user_agent_ = "LMFlow-RtspSource/0.1";
 
+  bool run_active_ = false;
   State state_ = State::kDone;
   HandshakeStep handshake_step_ = HandshakeStep::kOptions;
   RtspAuthState auth_;

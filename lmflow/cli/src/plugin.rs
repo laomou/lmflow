@@ -171,19 +171,26 @@ unsafe extern "C" fn register_kernel_hooks(
             set_plugin_error(c"kernel name for hooks is not valid UTF-8".as_ptr());
             return code::INVALID_ARG;
         };
+        if name.is_empty() {
+            set_plugin_error(c"kernel name for hooks must not be empty".as_ptr());
+            return code::INVALID_ARG;
+        }
         let min_size = std::mem::offset_of!(LMFlowKernelHooks, on_options_updated)
             + std::mem::size_of::<Option<lmflow::ffi::LMFlowOnOptionsUpdatedFn>>();
-        let declared = (*hooks).struct_size as usize;
+        // Read only struct_size first so a short/corrupt struct never reads out of bounds.
+        let declared = std::ptr::addr_of!((*hooks).struct_size).read() as usize;
         if declared < min_size {
             set_plugin_error(c"LMFlowKernelHooks.struct_size is too small".as_ptr());
             return code::ABI;
         }
+        let copy_len = declared.min(std::mem::size_of::<LMFlowKernelHooks>());
         let mut copied = LMFlowKernelHooks::default();
         std::ptr::copy_nonoverlapping(
             hooks as *const u8,
             &mut copied as *mut LMFlowKernelHooks as *mut u8,
-            declared.min(std::mem::size_of::<LMFlowKernelHooks>()),
+            copy_len,
         );
+        copied.struct_size = copy_len as u32;
         ACTIVE_STAGING.with(|slot| {
             let mut slot = slot.borrow_mut();
             let Some(staging) = slot.as_mut() else {

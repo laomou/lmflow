@@ -19,6 +19,9 @@ use crate::status::{Error, Result};
 use crate::timestamp::Timestamp;
 
 pub(crate) struct BlockRuntime {
+    /// Immutable stage names captured at compile time so host threads can inspect them
+    /// without touching `UnsafeCell<BlockState>`.
+    stage_names: Vec<String>,
     state: UnsafeCell<BlockState>,
 }
 
@@ -135,8 +138,13 @@ impl BlockRuntime {
             }
         }
 
+        let stage_names = stages
+            .iter()
+            .map(|stage| stage.context.node_name.clone())
+            .collect();
         Ok((
             Self {
+                stage_names,
                 state: UnsafeCell::new(BlockState {
                     stages,
                     initialize_outputs: Vec::new(),
@@ -146,6 +154,13 @@ impl BlockRuntime {
         ))
     }
 
+    /// Thread-safe read-only list of compiled stage names (`<block>/<stage>`).
+    pub(crate) fn stage_names(&self) -> &[String] {
+        &self.stage_names
+    }
+
+    /// Snapshot initial stage descriptors during `GraphInner::build` before the node
+    /// is shared across threads.
     pub(crate) fn stage_descriptors(&self) -> Vec<(String, serde_yaml::Value, Arc<Options>)> {
         self.with_state(|state| {
             state
@@ -205,12 +220,23 @@ impl BlockRuntime {
                 return Ok(());
             }
             stage.context.in_options_hook = true;
-            let status = unsafe {
+            stage.context.error_msg = None;
+            stage.context.output_failed = false;
+            let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                 stage
                     .kernel
                     .on_options_updated(&mut stage.context as *mut Context as *mut c_void)
+            })) {
+                Ok(rc) => rc,
+                Err(_) => {
+                    stage
+                        .context
+                        .set_error("kernel panicked inside on_options_updated");
+                    crate::status::code::PANIC
+                }
             };
             stage.context.in_options_hook = false;
+            stage.context.output_failed = false;
             stage.context.source_done = false;
             stage.context.source_yield = None;
             stage.context.continue_streaming = false;

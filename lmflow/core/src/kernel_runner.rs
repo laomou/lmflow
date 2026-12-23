@@ -141,16 +141,26 @@ impl KernelRunner {
         }
         let prev_opts = self.context.options.clone();
         let prev_ver = self.context.options_version;
+        self.context.clear_inputs();
+        self.context.input_ts = Timestamp::unset();
         self.context.options = candidate_opts;
         self.context.options_version = next_version;
         self.context.in_options_hook = true;
         self.context.error_msg = None;
         self.context.output_failed = false;
-        let status = unsafe {
+        let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             self.kernel
                 .on_options_updated(&mut self.context as *mut Context as *mut c_void)
+        })) {
+            Ok(rc) => rc,
+            Err(_) => {
+                self.context
+                    .set_error("kernel panicked inside on_options_updated");
+                crate::status::code::PANIC
+            }
         };
         self.context.in_options_hook = false;
+        self.context.output_failed = false;
         self.context.source_done = false;
         self.context.source_yield = None;
         self.context.continue_streaming = false;

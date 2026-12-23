@@ -283,13 +283,38 @@ impl NodeOptionsState {
                 due.append(&mut items);
             }
         }
+        self.ensure_monotonic_versions(&mut due);
         due
     }
 
     /// Drain only immediate updates (used during `start()` before `BeginRun` on an
     /// already-initialized node after `reset()`).
     pub(crate) fn drain_immediate(&mut self) -> Vec<PendingOptionUpdate> {
-        self.pending_immediate.drain(..).collect()
+        let mut due: Vec<PendingOptionUpdate> = self.pending_immediate.drain(..).collect();
+        self.ensure_monotonic_versions(&mut due);
+        due
+    }
+
+    /// Re-prepend unrun drained updates (e.g. when an invocation skips a bad input under
+    /// `on_error: skip`) so they run ahead of newer updates on the next valid invocation.
+    pub(crate) fn requeue_front(&mut self, updates: Vec<PendingOptionUpdate>) {
+        for upd in updates.into_iter().rev() {
+            self.pending_immediate.push_front(upd);
+        }
+    }
+
+    /// Ensure activated revisions are strictly monotonically increasing even when an
+    /// immediate or earlier-timestamp update activates ahead of a previously enqueued
+    /// future-timestamp update.
+    fn ensure_monotonic_versions(&mut self, due: &mut [PendingOptionUpdate]) {
+        let mut floor = self.active_version;
+        for upd in due {
+            if upd.target_version <= floor {
+                upd.target_version = self.next_version;
+                self.next_version = self.next_version.saturating_add(1);
+            }
+            floor = upd.target_version;
+        }
     }
 
     /// Apply due updates directly (when there is no `on_options_updated` hook).

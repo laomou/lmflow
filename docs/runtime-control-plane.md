@@ -90,7 +90,8 @@ binary-compatible without recompilation.
      with zero data races.
 6. **Multi-run persistence (`Graph::reset()`):**
    - Committed live options and `options_version` persist across `Graph::reset()`;
-     stale per-run scheduled queues and `last_claimed_ts` are cleared.
+     any unapplied pending updates (immediate or scheduled) and `last_claimed_ts`
+     from the ended run are cleared.
 
 ---
 

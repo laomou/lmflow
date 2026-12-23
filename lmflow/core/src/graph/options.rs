@@ -32,6 +32,13 @@ impl GraphInner {
         mode: OptionsUpdateMode,
         effective_ts: Option<Timestamp>,
     ) -> Result<u64> {
+        // Coordinate external host calls with start()/reset()/shutdown() without
+        // blocking reentrant updates from inside graph callbacks.
+        let _lifecycle = if runtime::is_graph_callback(self.shared.graph_id()) {
+            None
+        } else {
+            Some(self.try_registration("update_node_options")?)
+        };
         if self.instance_shutdown.load(Ordering::Acquire)
             || self.lifecycle_failed.load(Ordering::Acquire)
             || self.state() == State::Terminated
@@ -55,15 +62,10 @@ impl GraphInner {
             OptionTarget::Node(n) => {
                 let node = &self.nodes[n];
                 if let Some(block) = node.kernel.block_runtime() {
-                    let stages: Vec<String> = block
-                        .stage_descriptors()
-                        .into_iter()
-                        .map(|(name, _, _)| name)
-                        .collect();
                     return Err(Error::InvalidArg(format!(
                         "node `{}` is a block node; update one of its stage names instead: [{}]",
                         node.name,
-                        stages.join(", ")
+                        block.stage_names().join(", ")
                     )));
                 }
                 let mut sc = node.sched.lock().expect("scheduler lock poisoned");
@@ -165,7 +167,7 @@ impl GraphInner {
     }
 
     /// Release an unused exclusive `hook_active` gate when an invocation exits early
-    /// (cancellation, graph error, or input type-check failure before Process).
+    /// due to graph cancellation or a fatal graph error.
     pub(super) fn release_unrun_options_hook(&self, n: NodeId, slot: usize) {
         let node = &self.nodes[n];
         let ctx = unsafe { node.ctx_slot(slot) };
@@ -181,6 +183,33 @@ impl GraphInner {
             if node.max_in_flight > 1 {
                 self.schedule_node(n);
             }
+        }
+    }
+
+    /// Re-queue drained option updates when an invocation fails input validation before
+    /// `Process` (e.g. `on_error: skip`), so live updates are never silently dropped.
+    pub(super) fn requeue_unrun_options_hook(&self, n: NodeId, slot: usize) {
+        let node = &self.nodes[n];
+        let ctx = unsafe { node.ctx_slot(slot) };
+        let pending = std::mem::take(&mut ctx.pending_option_updates);
+        let block_pending = std::mem::take(&mut ctx.pending_block_option_updates);
+        let claimed = std::mem::take(&mut ctx.options_hook_claimed);
+        if pending.is_empty() && block_pending.is_empty() && !claimed {
+            return;
+        }
+        let mut sc = node.sched.lock().expect("scheduler lock poisoned");
+        if !pending.is_empty() {
+            sc.options.requeue_front(pending);
+        }
+        if !block_pending.is_empty() {
+            for (stage_idx, upd) in block_pending.into_iter().rev() {
+                if let Some(stage_opts) = sc.block_stage_options.get_mut(stage_idx) {
+                    stage_opts.pending_immediate.push_front(upd);
+                }
+            }
+        }
+        if claimed {
+            sc.options.hook_active = false;
         }
     }
 
@@ -253,12 +282,10 @@ impl GraphInner {
                 .collect();
             (sc.options.active.clone(), sc.options.active_version, stages)
         };
-        let route_gen = node.kernel.route_generation();
         for slot in 0..node.max_in_flight {
             let ctx = unsafe { node.ctx_slot(slot) };
             ctx.options = active_opts.clone();
             ctx.options_version = active_ver;
-            ctx.route_generation = route_gen.clone();
         }
         if let Some(block) = node.kernel.block_runtime() {
             for (idx, (opts, ver)) in stage_snapshots.into_iter().enumerate() {
@@ -303,6 +330,7 @@ impl GraphInner {
                 }
             };
             ctx.in_options_hook = false;
+            ctx.output_failed = false;
             ctx.source_done = false;
             ctx.source_yield = None;
             ctx.continue_streaming = false;
@@ -403,9 +431,14 @@ impl GraphInner {
                 }
                 Err(err) => {
                     rejected += 1;
+                    let stage_label = block
+                        .stage_names()
+                        .get(stage_idx)
+                        .map(String::as_str)
+                        .unwrap_or(node.name.as_str());
                     warnings.push(format!(
                         "node `{}`: live options update v{} rejected (rolled back to v{}): {}",
-                        node.name, upd.target_version, *cur_ver, err
+                        stage_label, upd.target_version, *cur_ver, err
                     ));
                 }
             }

@@ -138,7 +138,7 @@ add_executable(live_options_test live_options_test.cc)
 target_include_directories(live_options_test PRIVATE "${LMFLOW_SRC}/include")
 target_link_libraries(live_options_test PRIVATE lmflow::kernels ${CMAKE_DL_LIBS})
 add_dependencies(live_options_test flow_engine)
-if(NOT WIN32)
+if(NOT WIN32 AND NOT ANDROID)
   lmflow_add_plugin_tx_fixture(lmflow_plugin_live_options
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/plugin_live_options.cc")
   set_target_properties(live_options_test PROPERTIES ENABLE_EXPORTS TRUE)
