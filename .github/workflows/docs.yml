@@ -66,7 +66,7 @@ jobs:
       - name: 校验站点产物齐全
         # 宁可构建失败,也不要把半成品站点静默发布出去。
         run: |
-          for f in index.html style.css highlight.css plugins.json \
+          for f in index.html style.css highlight.css plugins.json install.sh install.ps1 \
                    cpp/index.html deep-dive/index.html design/index.html \
                    rust/index.html rust/lmflow/index.html \
                    python/index.html python/lmflow.html; do

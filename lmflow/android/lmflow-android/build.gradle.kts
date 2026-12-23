@@ -9,6 +9,7 @@ plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
     id("maven-publish")
+    id("signing")
 }
 
 // Resolve LMFlow version from root CMakeLists.txt unless overridden via -PlmflowVersion=...
@@ -94,6 +95,7 @@ android {
     publishing {
         singleVariant("release") {
             withSourcesJar()
+            withJavadocJar()
         }
     }
 }
@@ -164,9 +166,17 @@ afterEvaluate {
                             url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
                         }
                     }
+                    developers {
+                        developer {
+                            id.set("lmflow-ai")
+                            name.set("LMFlow Maintainers")
+                            url.set("https://github.com/lmflow-ai")
+                        }
+                    }
                     scm {
                         url.set("https://github.com/lmflow-ai/lmflow")
                         connection.set("scm:git:https://github.com/lmflow-ai/lmflow.git")
+                        developerConnection.set("scm:git:ssh://git@github.com:lmflow-ai/lmflow.git")
                     }
                 }
             }
@@ -176,6 +186,23 @@ afterEvaluate {
                 name = "localStaging"
                 url = uri(layout.buildDirectory.dir("maven-repo"))
             }
+        }
+    }
+
+    val signingKey = providers.gradleProperty("signingInMemoryKey").orNull
+        ?: System.getenv("SIGNING_KEY")
+    val signingPassword = providers.gradleProperty("signingInMemoryKeyPassword").orNull
+        ?: System.getenv("SIGNING_PASSWORD")
+    val signingKeyId = providers.gradleProperty("signingInMemoryKeyId").orNull
+        ?: System.getenv("SIGNING_KEY_ID")
+    if (!signingKey.isNullOrBlank()) {
+        signing {
+            if (!signingKeyId.isNullOrBlank()) {
+                useInMemoryPgpKeys(signingKeyId, signingKey, signingPassword ?: "")
+            } else {
+                useInMemoryPgpKeys(signingKey, signingPassword ?: "")
+            }
+            sign(publishing.publications["release"])
         }
     }
 }

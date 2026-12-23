@@ -146,9 +146,12 @@ Nodes hold **kernels**; edges carry queues of immutable, reference-counted, **ti
 
 <!-- tabs -->
 <!-- tab: CLI & Introspection -->
-Inspect every installed plugin's port contracts without reading C++ source, validate your graph offline, and profile bottlenecks in a single command:
+Install the prebuilt native CLI &amp; C/C++ SDK in one command (SHA-256 verified), then inspect plugins, validate graphs offline, and profile bottlenecks:
 
 ```bash
+# 0. One-line install (Linux x86_64/aarch64 & macOS arm64; Windows: irm https://lmflow-ai.github.io/lmflow/install.ps1 | iex)
+curl -fsSL https://lmflow-ai.github.io/lmflow/install.sh | sh
+
 # 1. Install prebuilt official plugins (SHA-256 + Plugin ABI v3 verified)
 lmflow plugin search
 lmflow plugin install lmflow-onnx

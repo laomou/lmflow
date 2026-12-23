@@ -90,7 +90,13 @@ All native numbers below are reproducible directly from this repository using [`
 
 ### 1. CLI & Introspection Loop (Zero-Source Discovery + Profiling)
 
-Download a prebuilt desktop archive from [GitHub Releases](https://github.com/lmflow-ai/lmflow/releases) (or build locally with `-DLMFLOW_BUILD_CLI=ON`):
+Install the prebuilt CLI & C/C++ SDK in one command (SHA-256 verified against [GitHub Releases](https://github.com/lmflow-ai/lmflow/releases); see [docs/installation.md](docs/installation.md) for Homebrew, Android/Maven Central, and Apple SwiftPM):
+
+```bash
+# Linux (x86_64 / aarch64) & macOS (arm64)
+curl -fsSL https://lmflow-ai.github.io/lmflow/install.sh | sh
+# Windows (x64 PowerShell): irm https://lmflow-ai.github.io/lmflow/install.ps1 | iex
+```
 
 ```bash
 # 1. Install prebuilt official plugins (SHA-256 + Plugin ABI v3 verified)
