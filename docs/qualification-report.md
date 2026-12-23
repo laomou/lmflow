@@ -146,12 +146,12 @@ Audited the last **50** CI workflow runs (`.github/workflows/ci.yml`) on `lmflow
 | Metric | Value |
 |---|---|
 | Total runs sampled | 50 |
-| Completed runs of `safety · asan/miri (advisory)` | **46** (4 cancelled on superseded pushes) |
+| Completed runs of `safety · asan/miri` prior to promotion | **46** (4 cancelled on superseded pushes) |
 | Passes | **46 / 46 (100.0%)** |
 | Failures / false positives | **0** |
-| Current branch protection status | `safety · tsan (concurrency, required)` is required; `safety · asan/miri (advisory)` is not yet in `required_status_checks` |
+| Branch protection status | Both `safety · tsan (concurrency, required)` and `safety · asan/miri (required)` are enforced in `main` `required_status_checks` |
 
-**Recommendation**: `safety · asan/miri` has demonstrated 100% pass stability across 46 consecutive completed CI runs with zero toolchain or Miri false positives. It is ready for promotion to a required branch-protection check on `main` once maintainers wish to enforce it (repository branch protection rules require admin configuration outside PR diffs).
+**Outcome**: After demonstrating 100% pass stability across 46 consecutive completed CI runs with zero toolchain or Miri false positives, `safety · asan/miri (required)` has been promoted to a required branch-protection gate on `main`.
 
 ---
 

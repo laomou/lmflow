@@ -13,7 +13,7 @@ concurrency:
 # CI is grouped into five categories (the job-name prefix is the category, so the
 # GitHub Actions page groups them):
 #   build          — header includability, full Rust build/test, external C++ host + symbol alignment
-#   safety         — TSan (required gate), ASan/Miri (advisory)
+#   safety         — TSan (required gate), ASan/Miri (required gate)
 #   bindings       — the Python extension really builds and runs
 #   cross-platform — Windows / Android / macOS / iOS, guarding platform-specific code
 #   integration    — optional OpenCV adapter + Python→C++ CV-kernel proof
@@ -273,11 +273,11 @@ jobs:
       - name: TSan 纯 Rust core
         run: RUSTFLAGS="-Zsanitizer=thread" timeout 1200 cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests
 
-  # ASan / Miri:辅助排查,暂不作门禁(build-std + C++ 侧易有误报,
-  # Miri 也不完整支持线程与跨 FFI 的真实函数指针)。失败仍会标记 job 失败,
-  # 只是不阻塞合并,避免 step 报错却显示绿色。
+  # ASan / Miri:硬门禁(连续 46/46 次 CI 零误报通过后由 advisory 晋升,见 docs/qualification-report.md §6)。
+  # ASan 跑纯 Rust core 全量 --lib --tests;Miri 跑 --lib 覆盖核心内存/FFI unsafe 路径
+  # (不涵盖外部 C++ 动态符号调用)。
   sanitizers-extra:
-    name: safety · asan/miri (advisory)
+    name: safety · asan/miri (required)
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: lmflow/core } }
     steps:
@@ -287,9 +287,9 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with: { cache-targets: "false" }
       - name: ASan core
-        run: RUSTFLAGS="-Zsanitizer=address" cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests
+        run: RUSTFLAGS="-Zsanitizer=address" timeout 1200 cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests
       - name: Miri(专查 FFI 里的 unsafe)
-        run: cargo +nightly miri test --lib
+        run: timeout 1200 cargo +nightly miri test --lib
 
   # ================================ bindings ================================
 
