@@ -10,6 +10,8 @@ internal object NativeBridge {
     external fun setLogCallback(callback: LogCallback?)
     external fun typeId(stableName: String): Long
     external fun typeName(typeId: Long): String
+    external fun loadPlugin(path: String)
+    external fun verifyPlugin(path: String): PluginInfo
 
     external fun packetFromI64(value: Long, timestamp: Long): Long
     external fun packetFromF64(value: Double, timestamp: Long): Long
@@ -42,6 +44,14 @@ internal object NativeBridge {
     external fun graphFree(handle: Long)
     external fun graphStart(handle: Long)
     external fun graphReset(handle: Long)
+    external fun graphUpdateNodeOptions(
+        handle: Long,
+        node: String,
+        optionsJson: String,
+        mode: Int,
+        effectiveTs: Long,
+    ): Long
+    external fun graphNodeOptions(handle: Long, node: String): NodeOptions
     external fun graphPause(handle: Long)
     external fun graphResume(handle: Long)
     external fun graphCancel(handle: Long)

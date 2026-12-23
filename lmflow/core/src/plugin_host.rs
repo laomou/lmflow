@@ -296,39 +296,67 @@ unsafe extern "C" fn register_type(
     }
 }
 
-fn validate_plugin_path(path: &Path) -> Result<PathBuf> {
-    if path.as_os_str().is_empty() {
-        return Err(Error::InvalidArg(
-            "kernel plugin path must not be empty".into(),
-        ));
-    }
+/// Splits an Android Bionic APK zip-entry path (`<archive.apk>!/<entry>`).
+#[cfg(any(target_os = "android", test))]
+fn split_android_apk_entry(raw: &str) -> Option<(&str, &str)> {
+    raw.split_once("!/")
+}
+
+fn validate_regular_file(path: &Path, kind: &str) -> Result<PathBuf> {
     let metadata = match fs::metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(Error::NotFound(format!(
-                "kernel plugin does not exist: {}",
+                "{kind} does not exist: {}",
                 path.display()
             )));
         }
         Err(error) => {
             return Err(Error::InvalidArg(format!(
-                "cannot access kernel plugin {}: {error}",
+                "cannot access {kind} {}: {error}",
                 path.display()
             )));
         }
     };
     if !metadata.is_file() {
         return Err(Error::InvalidArg(format!(
-            "kernel plugin path is not a regular file: {}",
+            "{kind} path is not a regular file: {}",
             path.display()
         )));
     }
     fs::canonicalize(path).map_err(|error| {
-        Error::InvalidArg(format!(
-            "cannot resolve kernel plugin {}: {error}",
-            path.display()
-        ))
+        Error::InvalidArg(format!("cannot resolve {kind} {}: {error}", path.display()))
     })
+}
+
+fn validate_plugin_path(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::InvalidArg(
+            "kernel plugin path must not be empty".into(),
+        ));
+    }
+    // On Android (extractNativeLibs="false", the default for 16 KB page-aligned APKs),
+    // Bionic dlopen() natively maps uncompressed libraries directly from APK archives via
+    // "<path/to/base.apk>!/lib/<abi>/lib<name>.so". Validate and canonicalize the enclosing
+    // archive file while preserving the zip entry suffix for dlopen and idempotent dedup.
+    #[cfg(target_os = "android")]
+    if let Some(raw) = path.to_str() {
+        if let Some((archive, entry)) = split_android_apk_entry(raw) {
+            if archive.is_empty() || entry.is_empty() || entry.starts_with('/') {
+                return Err(Error::InvalidArg(format!(
+                    "invalid Android APK plugin specifier: {}",
+                    path.display()
+                )));
+            }
+            let canonical_archive =
+                validate_regular_file(Path::new(archive), "kernel plugin archive")?;
+            return Ok(PathBuf::from(format!(
+                "{}!/{entry}",
+                canonical_archive.display()
+            )));
+        }
+    }
+    validate_regular_file(path, "kernel plugin")
 }
 
 struct ProbedPlugin {
@@ -1137,6 +1165,19 @@ mod tests {
         assert!(
             matches!(err, Error::NotFound(ref m) if m.contains("does not exist")),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn android_apk_entry_splitter_handles_zip_specifiers() {
+        assert_eq!(
+            split_android_apk_entry("/data/app/base.apk!/lib/arm64-v8a/libsmoke.so"),
+            Some(("/data/app/base.apk", "lib/arm64-v8a/libsmoke.so"))
+        );
+        assert_eq!(split_android_apk_entry("/data/app/libsmoke.so"), None);
+        assert_eq!(
+            split_android_apk_entry("!/lib/arm64-v8a/libsmoke.so"),
+            Some(("", "lib/arm64-v8a/libsmoke.so"))
         );
     }
 

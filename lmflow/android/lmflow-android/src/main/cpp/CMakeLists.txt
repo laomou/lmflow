@@ -35,6 +35,9 @@ target_link_options(lmflow PRIVATE
   "$<$<NOT:$<CONFIG:Debug>>:-Wl,--strip-debug>"
 )
 target_link_libraries(lmflow PRIVATE dl m)
+set_target_properties(lmflow PROPERTIES
+  LINK_DEPENDS "${LMFLOW_CORE_ARCHIVE};${LMFLOW_KERNELS_ARCHIVE};${CMAKE_CURRENT_SOURCE_DIR}/lmflow_exports.map"
+)
 
 # ---------------------------------------------------------------------------
 # 2. liblmflow_jni.so — Thin Kotlin JNI bridge linked dynamically against
@@ -51,3 +54,6 @@ target_link_options(lmflow_jni PRIVATE
   "$<$<NOT:$<CONFIG:Debug>>:-Wl,--strip-debug>"
 )
 target_link_libraries(lmflow_jni PRIVATE lmflow log)
+set_target_properties(lmflow_jni PROPERTIES
+  LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/lmflow_jni_exports.map"
+)

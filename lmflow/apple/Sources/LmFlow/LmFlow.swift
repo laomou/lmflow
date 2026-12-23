@@ -42,6 +42,35 @@ public enum LmFlow {
         return !lastError.hasPrefix("not found: kernel `\(name)` not registered")
     }
 
+    /// Dynamically loads and registers an out-of-tree Plugin ABI v3 kernel library at `path`.
+    ///
+    /// Registration is atomic and idempotent by canonical path; on failure the kernel and type
+    /// registries remain unchanged and `LmFlowError` carries the native diagnostic.
+    public static func loadPlugin(at path: String) throws {
+        let rc = path.withCString { lmflow_load_plugin($0) }
+        try LmFlowError.check(rc)
+    }
+
+    /// Dynamically loads and registers an out-of-tree Plugin ABI v3 kernel library at `url`.
+    public static func loadPlugin(at url: URL) throws {
+        try loadPlugin(at: url.path)
+    }
+
+    /// Verifies dynamic-link readiness and Plugin ABI v3 / Core ABI v6 compatibility for a
+    /// plugin library at `path` without invoking registration.
+    public static func verifyPlugin(at path: String) throws -> LmFlowPluginInfo {
+        var pluginAbi: UInt32 = 0
+        var coreAbi: UInt32 = 0
+        let rc = path.withCString { lmflow_verify_plugin($0, &pluginAbi, &coreAbi) }
+        try LmFlowError.check(rc)
+        return LmFlowPluginInfo(pluginAbiVersion: pluginAbi, coreAbiVersion: coreAbi)
+    }
+
+    /// Verifies dynamic-link readiness and ABI compatibility for a plugin library at `url`.
+    public static func verifyPlugin(at url: URL) throws -> LmFlowPluginInfo {
+        try verifyPlugin(at: url.path)
+    }
+
     /// Thread-local diagnostic message for the last failed C API call.
     public static var lastError: String {
         guard let ptr = lmflow_last_error() else { return "" }
@@ -151,6 +180,26 @@ public enum LmFlowDotView: Int32, Sendable, Equatable, Hashable {
         case .diagnostics: return LMFLOW_DOT_DIAGNOSTICS
         }
     }
+}
+
+/// Mode for live node options updates (LMFLOW_OPTIONS_*).
+public enum LmFlowOptionsUpdateMode: UInt32, Sendable, Equatable, Hashable {
+    /// RFC 7396 JSON Merge Patch (recursive object merge; null deletes keys).
+    case mergePatch = 0
+    /// Replace the entire node options object with the supplied JSON object.
+    case replace = 1
+}
+
+/// Snapshot of a node's currently active options JSON and monotonic revision.
+public struct LmFlowNodeOptions: Sendable, Equatable {
+    public let json: String
+    public let version: UInt64
+}
+
+/// ABI compatibility metadata returned by `LmFlow.verifyPlugin(at:)`.
+public struct LmFlowPluginInfo: Sendable, Equatable {
+    public let pluginAbiVersion: UInt32
+    public let coreAbiVersion: UInt32
 }
 
 /// Per-node runtime statistics snapshot from Graph.nodeStats().

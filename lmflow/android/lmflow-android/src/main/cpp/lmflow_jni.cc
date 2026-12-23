@@ -19,6 +19,10 @@ jclass g_exc_cls = nullptr;
 jmethodID g_exc_ctor = nullptr;
 jclass g_node_stats_cls = nullptr;
 jmethodID g_node_stats_ctor = nullptr;
+jclass g_node_options_cls = nullptr;
+jmethodID g_node_options_ctor = nullptr;
+jclass g_plugin_info_cls = nullptr;
+jmethodID g_plugin_info_ctor = nullptr;
 jclass g_buffer_data_cls = nullptr;
 jmethodID g_buffer_data_ctor = nullptr;
 jclass g_string_cls = nullptr;
@@ -275,6 +279,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
 
   g_exc_cls = load_global_class("dev/lmflow/LmFlowException");
   g_node_stats_cls = load_global_class("dev/lmflow/NodeStats");
+  g_node_options_cls = load_global_class("dev/lmflow/NodeOptions");
+  g_plugin_info_cls = load_global_class("dev/lmflow/PluginInfo");
   g_buffer_data_cls = load_global_class("dev/lmflow/BufferData");
   g_string_cls = load_global_class("java/lang/String");
   g_charset_cls = load_global_class("java/nio/charset/StandardCharsets");
@@ -283,8 +289,9 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
   g_bool_cls = load_global_class("java/lang/Boolean");
   jclass obs_cls = env->FindClass("dev/lmflow/PacketObserver");
   jclass log_cls = env->FindClass("dev/lmflow/LogCallback");
-  if (!g_exc_cls || !g_node_stats_cls || !g_buffer_data_cls || !g_string_cls ||
-      !g_charset_cls || !g_long_cls || !g_double_cls || !g_bool_cls || !obs_cls || !log_cls) {
+  if (!g_exc_cls || !g_node_stats_cls || !g_node_options_cls || !g_plugin_info_cls ||
+      !g_buffer_data_cls || !g_string_cls || !g_charset_cls || !g_long_cls || !g_double_cls ||
+      !g_bool_cls || !obs_cls || !log_cls) {
     return JNI_ERR;
   }
 
@@ -292,6 +299,9 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
   g_node_stats_ctor = env->GetMethodID(
       g_node_stats_cls, "<init>",
       "(Ljava/lang/String;Ljava/lang/String;ZJJJJJJJJJ)V");
+  g_node_options_ctor = env->GetMethodID(
+      g_node_options_cls, "<init>", "(Ljava/lang/String;J)V");
+  g_plugin_info_ctor = env->GetMethodID(g_plugin_info_cls, "<init>", "(II)V");
   g_buffer_data_ctor = env->GetMethodID(g_buffer_data_cls, "<init>", "([B[JI)V");
   g_string_utf8_ctor = env->GetMethodID(
       g_string_cls, "<init>", "([BLjava/nio/charset/Charset;)V");
@@ -309,7 +319,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
   env->DeleteLocalRef(obs_cls);
   env->DeleteLocalRef(log_cls);
 
-  if (!g_exc_ctor || !g_node_stats_ctor || !g_buffer_data_ctor || !g_string_utf8_ctor ||
+  if (!g_exc_ctor || !g_node_stats_ctor || !g_node_options_ctor || !g_plugin_info_ctor ||
+      !g_buffer_data_ctor || !g_string_utf8_ctor ||
       !g_utf8_charset || !g_long_value_of || !g_double_value_of || !g_bool_value_of ||
       !g_packet_observer_on_packet || !g_log_callback_on_log) {
     return JNI_ERR;
@@ -379,6 +390,31 @@ JNIEXPORT jlong JNICALL Java_dev_lmflow_NativeBridge_typeId(
 JNIEXPORT jstring JNICALL Java_dev_lmflow_NativeBridge_typeName(
     JNIEnv* env, jobject /*thiz*/, jlong type_id) {
   return CStrToJString(env, lmflow_type_name(static_cast<uint64_t>(type_id)));
+}
+
+JNIEXPORT void JNICALL Java_dev_lmflow_NativeBridge_loadPlugin(
+    JNIEnv* env, jobject /*thiz*/, jstring jpath) {
+  std::string path = JStringToUtf8(env, jpath);
+  LMFlowStatus st = lmflow_load_plugin(jpath != nullptr ? path.c_str() : nullptr);
+  if (st != LMFLOW_OK) {
+    ThrowLmFlowException(env, st, "loadPlugin failed");
+  }
+}
+
+JNIEXPORT jobject JNICALL Java_dev_lmflow_NativeBridge_verifyPlugin(
+    JNIEnv* env, jobject /*thiz*/, jstring jpath) {
+  std::string path = JStringToUtf8(env, jpath);
+  uint32_t plugin_abi = 0;
+  uint32_t core_abi = 0;
+  LMFlowStatus st = lmflow_verify_plugin(
+      jpath != nullptr ? path.c_str() : nullptr, &plugin_abi, &core_abi);
+  if (st != LMFLOW_OK) {
+    ThrowLmFlowException(env, st, "verifyPlugin failed");
+    return nullptr;
+  }
+  return env->NewObject(
+      g_plugin_info_cls, g_plugin_info_ctor,
+      static_cast<jint>(plugin_abi), static_cast<jint>(core_abi));
 }
 
 // ---- Packet ----
@@ -777,6 +813,54 @@ JNIEXPORT void JNICALL Java_dev_lmflow_NativeBridge_graphReset(
   JniGraphHolder* h = AsGraph(handle);
   LMFlowStatus st = h ? lmflow_graph_reset(h->graph) : LMFLOW_ERR_STATE;
   if (st != LMFLOW_OK) ThrowLmFlowException(env, st, "graph reset failed");
+}
+
+JNIEXPORT jlong JNICALL Java_dev_lmflow_NativeBridge_graphUpdateNodeOptions(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jstring jnode, jstring jjson,
+    jint mode, jlong effective_ts) {
+  JniGraphHolder* h = AsGraph(handle);
+  if (h == nullptr) {
+    ThrowLmFlowException(env, LMFLOW_ERR_STATE, "graph is closed");
+    return 0;
+  }
+  std::string node = JStringToUtf8(env, jnode);
+  std::string json = JStringToUtf8(env, jjson);
+  uint64_t version = 0;
+  LMFlowStatus st = lmflow_graph_update_node_options_ex(
+      h->graph,
+      jnode != nullptr ? node.c_str() : nullptr,
+      jjson != nullptr ? json.c_str() : nullptr,
+      static_cast<uint32_t>(mode),
+      static_cast<int64_t>(effective_ts),
+      &version);
+  if (st != LMFLOW_OK) {
+    ThrowLmFlowException(env, st, "updateNodeOptions failed");
+    return 0;
+  }
+  return static_cast<jlong>(version);
+}
+
+JNIEXPORT jobject JNICALL Java_dev_lmflow_NativeBridge_graphNodeOptions(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jstring jnode) {
+  JniGraphHolder* h = AsGraph(handle);
+  if (h == nullptr) {
+    ThrowLmFlowException(env, LMFLOW_ERR_STATE, "graph is closed");
+    return nullptr;
+  }
+  std::string node = JStringToUtf8(env, jnode);
+  const char* json_ptr = nullptr;
+  uint64_t version = 0;
+  LMFlowStatus st = lmflow_graph_node_options_json(
+      h->graph, jnode != nullptr ? node.c_str() : nullptr, &json_ptr, &version);
+  if (st != LMFLOW_OK) {
+    ThrowLmFlowException(env, st, "nodeOptions failed");
+    return nullptr;
+  }
+  jstring jjson = CStrToJString(env, json_ptr != nullptr ? json_ptr : "{}");
+  jobject obj = env->NewObject(
+      g_node_options_cls, g_node_options_ctor, jjson, static_cast<jlong>(version));
+  env->DeleteLocalRef(jjson);
+  return obj;
 }
 
 JNIEXPORT void JNICALL Java_dev_lmflow_NativeBridge_graphPause(

@@ -50,13 +50,22 @@ try graph.start()
 
 let input = try graph.input("x")
 try input.send(try Packet(int64: 7, timestamp: 1))
+
+// Zero-downtime live option update (merge-patch, replace, or scheduled effectiveTimestamp)
+try graph.updateNodeOptions("scale", optionsJSON: #"{"factor": 5}"#)
+try input.send(try Packet(int64: 7, timestamp: 2))
 input.closeInput()
 input.close()
 
 while let pkt = try poller.next() {
     print("output =", try pkt.int64Value())
 }
+print("active scale options =", try graph.nodeOptions("scale"))
 try graph.waitDone()
+
+// Dynamically verify & load a Plugin ABI v3 shared library (e.g. on macOS):
+// let info = try LmFlow.verifyPlugin(at: pluginURL)
+// try LmFlow.loadPlugin(at: pluginURL)
 ```
 
 ## C / Objective-C++ / Custom Kernels

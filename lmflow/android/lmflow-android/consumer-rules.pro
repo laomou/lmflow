@@ -9,5 +9,11 @@
 -keep class dev.lmflow.BufferData {
     public <init>(byte[], long[], int);
 }
+-keep class dev.lmflow.NodeOptions {
+    public <init>(java.lang.String, long);
+}
+-keep class dev.lmflow.PluginInfo {
+    public <init>(int, int);
+}
 -keep interface dev.lmflow.PacketObserver { *; }
 -keep interface dev.lmflow.LogCallback { *; }

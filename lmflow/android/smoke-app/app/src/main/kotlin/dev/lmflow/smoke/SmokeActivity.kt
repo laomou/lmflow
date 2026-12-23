@@ -9,7 +9,9 @@ import dev.lmflow.DotView
 import dev.lmflow.Graph
 import dev.lmflow.LmFlow
 import dev.lmflow.LmFlowException
+import dev.lmflow.OptionsUpdateMode
 import dev.lmflow.Packet
+import dev.lmflow.StatusCode
 import java.util.Collections
 
 class SmokeActivity : Activity() {
@@ -159,7 +161,178 @@ class SmokeActivity : Activity() {
         }
         check(gotExpectedError) { "Expected LmFlowException for missing kernel" }
 
-        val msg = "LMFLOW_SMOKE_RESULT: PASS abi=6 gpu_tid=$nativeGpuTid polled=$polled observed=$observed reset_ok=true"
+        // 5. Runtime Control Plane: live MERGE_PATCH, REPLACE, scheduled effectiveTs, and rollback
+        val liveOutputs = mutableListOf<Long>()
+        Graph.fromYaml(yaml).use { g ->
+            val initialScale = g.nodeOptions("scale")
+            check(initialScale.version == 0L && initialScale.json.contains("2")) {
+                "Unexpected initial scale options: $initialScale"
+            }
+            check(g.nodeOptionsJson("offset").contains("10")) {
+                "Unexpected initial offset JSON: ${g.nodeOptionsJson("offset")}"
+            }
+
+            g.addPoller("y").use { poller ->
+                g.start()
+                g.input("x").use { inp ->
+                    // ts=10: factor=2, offset=10 -> 1*2 + 10 = 12
+                    inp.send(Packet.fromLong(1L, 10L))
+                    val o1 = poller.next() ?: error("Missing live output 1")
+                    o1.use { liveOutputs.add(it.asLong()) }
+
+                    // Immediate MERGE_PATCH on scale + scheduled effectiveTs=30 on offset
+                    val v1 = g.updateNodeOptions("scale", """{"factor": 5}""")
+                    check(v1 == 1L) { "Expected scale version 1, got $v1" }
+                    val offV1 = g.updateNodeOptions(
+                        "offset",
+                        """{"offset": 100}""",
+                        OptionsUpdateMode.MERGE_PATCH,
+                        30L,
+                    )
+                    check(offV1 == 1L) { "Expected offset version 1, got $offV1" }
+
+                    // ts=20 (< 30): factor=5, offset=10 -> 2*5 + 10 = 20
+                    inp.send(Packet.fromLong(2L, 20L))
+                    val o2 = poller.next() ?: error("Missing live output 2")
+                    o2.use { liveOutputs.add(it.asLong()) }
+
+                    // ts=30 (>= 30): factor=5, offset=100 -> 3*5 + 100 = 115
+                    inp.send(Packet.fromLong(3L, 30L))
+                    val o3 = poller.next() ?: error("Missing live output 3")
+                    o3.use { liveOutputs.add(it.asLong()) }
+
+                    // REPLACE mode on scale: factor=10
+                    val v2 = g.updateNodeOptions("scale", """{"factor": 10}""", OptionsUpdateMode.REPLACE)
+                    check(v2 == 2L) { "Expected scale version 2, got $v2" }
+                    inp.send(Packet.fromLong(4L, 40L))
+                    val o4 = poller.next() ?: error("Missing live output 4")
+                    o4.use { liveOutputs.add(it.asLong()) }
+
+                    // Synchronous invalid JSON / unknown node must fail and preserve active options
+                    var invalidJsonRejected = false
+                    try {
+                        g.updateNodeOptions("scale", "{not-json")
+                    } catch (e: LmFlowException) {
+                        invalidJsonRejected = e.status == StatusCode.INVALID_ARG
+                    }
+                    check(invalidJsonRejected) { "Expected INVALID_ARG on malformed JSON" }
+
+                    var unknownNodeRejected = false
+                    try {
+                        g.nodeOptions("no_such_node")
+                    } catch (e: LmFlowException) {
+                        unknownNodeRejected = e.status == StatusCode.NOT_FOUND
+                    }
+                    check(unknownNodeRejected) { "Expected NOT_FOUND on unknown node" }
+
+                    val afterScale = g.nodeOptions("scale")
+                    check(afterScale.version == 2L && afterScale.json.contains("10")) {
+                        "Active scale options corrupted after invalid update: $afterScale"
+                    }
+                    val afterOffset = g.nodeOptions("offset")
+                    check(afterOffset.version == 1L && afterOffset.json.contains("100")) {
+                        "Active offset options mismatch: $afterOffset"
+                    }
+
+                    inp.closeInput()
+                }
+                check(poller.next() == null)
+                g.waitDone()
+            }
+        }
+        check(liveOutputs == listOf(12L, 20L, 115L, 140L)) { "Live outputs mismatch: $liveOutputs" }
+
+        // 5b. Kernel-rejected OnOptionsUpdated zero-downtime atomic rollback
+        val rollbackYaml = """
+            input_ports: ["x"]
+            output_ports: ["y"]
+            nodes:
+              - name: "offset"
+                kernel: "SmokeAddOffset"
+                input_ports: ["x"]
+                output_ports: ["y"]
+                options: { offset: 7 }
+        """.trimIndent()
+        Graph.fromYaml(rollbackYaml).use { g ->
+            g.addPoller("y").use { poller ->
+                g.start()
+                g.input("x").use { inp ->
+                    inp.send(Packet.fromLong(10L, 10L))
+                    poller.next()!!.use { check(it.asLong() == 17L) }
+
+                    // SmokeAddOffset rejects offset < 0; rollback preserves offset=7 without dropping frames
+                    val pendingVer = g.updateNodeOptions("offset", """{"offset": -5}""")
+                    check(pendingVer == 1L)
+                    inp.send(Packet.fromLong(10L, 20L))
+                    poller.next()!!.use { check(it.asLong() == 17L) { "ts=20 rollback got ${it.asLong()}" } }
+                    val rolledBack = g.nodeOptions("offset")
+                    check(rolledBack.version == 0L && rolledBack.json.contains("7") && !rolledBack.json.contains("-5")) {
+                        "Options did not roll back: $rolledBack"
+                    }
+                    inp.send(Packet.fromLong(10L, 30L))
+                    poller.next()!!.use { check(it.asLong() == 17L) { "ts=30 rollback got ${it.asLong()}" } }
+                    inp.closeInput()
+                }
+                check(poller.next() == null)
+                g.waitDone()
+            }
+        }
+
+        // 6. Unified Plugin Host: verifyPlugin & loadPlugin error handling + real DSO load
+        var emptyPluginRejected = false
+        try {
+            LmFlow.verifyPlugin("")
+        } catch (e: LmFlowException) {
+            emptyPluginRejected = e.status == StatusCode.INVALID_ARG && (e.message?.contains("empty") == true)
+        }
+        check(emptyPluginRejected) { "Expected INVALID_ARG for empty plugin path" }
+
+        var missingPluginRejected = false
+        try {
+            LmFlow.loadPlugin("/nonexistent/liblmflow_missing.so")
+        } catch (e: LmFlowException) {
+            missingPluginRejected = e.statusCode != 0 && (e.message?.contains("does not exist") == true)
+        }
+        check(missingPluginRejected) { "Expected error for missing plugin path" }
+
+        val pluginPath = LmFlow.resolvePluginPath(applicationInfo, "smoke_plugin")
+        val pluginInfo = LmFlow.verifyPlugin(pluginPath)
+        check(pluginInfo.pluginAbi == 3 && pluginInfo.coreAbi == 6) {
+            "Unexpected plugin ABI info: $pluginInfo"
+        }
+        LmFlow.loadPlugin(pluginPath)
+        // Idempotent second load by canonical path must succeed cleanly
+        LmFlow.loadPlugin(pluginPath)
+
+        val pluginYaml = """
+            input_ports: ["x"]
+            output_ports: ["y"]
+            nodes:
+              - name: "plug"
+                kernel: "SmokePluginDouble"
+                input_ports: ["x"]
+                output_ports: ["y"]
+                options: { multiplier: 2 }
+        """.trimIndent()
+        val pluginOutputs = mutableListOf<Long>()
+        Graph.fromYaml(pluginYaml).use { g ->
+            g.addPoller("y").use { poller ->
+                g.start()
+                g.input("x").use { inp ->
+                    inp.send(Packet.fromLong(21L, 10L))
+                    poller.next()!!.use { pluginOutputs.add(it.asLong()) }
+                    g.updateNodeOptions("plug", """{"multiplier": 3}""")
+                    inp.send(Packet.fromLong(21L, 20L))
+                    poller.next()!!.use { pluginOutputs.add(it.asLong()) }
+                    inp.closeInput()
+                }
+                check(poller.next() == null)
+                g.waitDone()
+            }
+        }
+        check(pluginOutputs == listOf(42L, 63L)) { "Plugin outputs mismatch: $pluginOutputs" }
+
+        val msg = "LMFLOW_SMOKE_RESULT: PASS abi=6 gpu_tid=$nativeGpuTid polled=$polled observed=$observed live=$liveOutputs plugin=$pluginOutputs reset_ok=true"
         Log.i(TAG, msg)
         return msg
     }
