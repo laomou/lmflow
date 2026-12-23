@@ -8,12 +8,14 @@ use crate::config::RouteConfig;
 use crate::context::{Context, Options};
 use crate::invocation;
 use crate::options_control::{
-    apply_options_update, parse_options_object_json, OptionsUpdateMode, PendingOptionUpdate,
+    apply_options_update, parse_options_object_json, NodeOptionsStatus, OptionsUpdateMode,
+    PendingOptionUpdate,
 };
 use crate::runtime;
 use crate::status::{Error, Result};
 use crate::timestamp::Timestamp;
 
+use super::node::OptionsHookCommit;
 use super::{GraphInner, NodeId, State};
 
 /// Target resolved from a node or block-stage name in `GraphInner::node_by_name`.
@@ -130,6 +132,60 @@ impl GraphInner {
         }
     }
 
+    pub(super) fn node_options_status(&self, node_name: &str) -> Result<NodeOptionsStatus> {
+        let target = *self.node_by_name.get(node_name).ok_or_else(|| {
+            let suggestion = crate::diagnostic::did_you_mean(
+                node_name,
+                self.node_by_name.keys().map(String::as_str),
+            );
+            Error::NotFound(format!(
+                "node `{node_name}` does not exist in graph{suggestion}"
+            ))
+        })?;
+        match target {
+            OptionTarget::Node(n) => {
+                let node = &self.nodes[n];
+                if let Some(block) = node.kernel.block_runtime() {
+                    return Err(Error::InvalidArg(format!(
+                        "node `{}` is a block node; query one of its stage names instead: [{}]",
+                        node.name,
+                        block.stage_names().join(", ")
+                    )));
+                }
+                let sc = node.sched.lock().expect("scheduler lock poisoned");
+                Ok(sc.active_node_options_status())
+            }
+            OptionTarget::BlockStage { node: n, stage } => {
+                let node = &self.nodes[n];
+                let sc = node.sched.lock().expect("scheduler lock poisoned");
+                sc.active_block_stage_options_status(stage)
+                    .ok_or_else(|| Error::NotFound(format!("block stage `{node_name}` not found")))
+            }
+        }
+    }
+
+    pub(super) fn block_stage_names(&self, node_name: &str) -> Option<Vec<String>> {
+        let OptionTarget::Node(n) = *self.node_by_name.get(node_name)? else {
+            return None;
+        };
+        let block = self.nodes[n].kernel.block_runtime()?;
+        Some(block.stage_names().to_vec())
+    }
+
+    pub(super) fn node_output_ports(&self, node_name: &str) -> Option<Vec<String>> {
+        let OptionTarget::Node(n) = *self.node_by_name.get(node_name)? else {
+            return None;
+        };
+        Some(self.nodes[n].out_ports.names().to_vec())
+    }
+
+    pub(super) fn is_route_node(&self, node_name: &str) -> bool {
+        matches!(
+            self.node_by_name.get(node_name),
+            Some(&OptionTarget::Node(n)) if self.nodes[n].kernel.is_route()
+        )
+    }
+
     /// Release an unused exclusive `hook_active` gate when an invocation exits early
     /// due to graph cancellation or a fatal graph error.
     pub(super) fn release_unrun_options_hook(&self, n: NodeId, slot: usize) {
@@ -241,6 +297,7 @@ impl GraphInner {
         let mut committed_ver = ctx.options_version;
         let mut applied = 0u64;
         let mut rejected = 0u64;
+        let mut last_rejection: Option<Option<(u64, String)>> = None;
         let mut warnings = Vec::new();
 
         for upd in pending {
@@ -261,9 +318,11 @@ impl GraphInner {
                     committed_opts = cand_opts;
                     committed_ver = upd.target_version;
                     applied += 1;
+                    last_rejection = Some(None);
                 }
                 Err(err) => {
                     rejected += 1;
+                    last_rejection = Some(Some((upd.target_version, err.to_string())));
                     warnings.push(format!(
                         "node `{}`: live options update v{} rejected by on_options_updated (rolled back to v{}): {}",
                         node.name, upd.target_version, committed_ver, err
@@ -285,7 +344,17 @@ impl GraphInner {
         node.sched
             .lock()
             .expect("scheduler lock poisoned")
-            .commit_node_options_hook(committed_raw, committed_opts, committed_ver, claimed_gate);
+            .commit_node_options_hook(
+                OptionsHookCommit {
+                    raw: committed_raw,
+                    opts: committed_opts,
+                    version: committed_ver,
+                    applied,
+                    rejected,
+                    last_rejection,
+                },
+                claimed_gate,
+            );
         for w in warnings {
             runtime::log_warn(&w);
         }
@@ -315,10 +384,10 @@ impl GraphInner {
         let mut warnings = Vec::new();
 
         for (stage_idx, upd) in pending {
-            let Some((cur_raw, cur_opts, cur_ver)) = stage_states.get_mut(stage_idx) else {
+            let Some(st) = stage_states.get_mut(stage_idx) else {
                 continue;
             };
-            let cand_raw = apply_options_update(cur_raw, &upd.patch, upd.mode);
+            let cand_raw = apply_options_update(&st.raw, &upd.patch, upd.mode);
             let cand_opts = Arc::new(Options::new(cand_raw.clone()));
             let res = if block.stage_has_options_hook(stage_idx) {
                 runtime::with_graph_callback(self.shared.graph_id(), || {
@@ -336,12 +405,16 @@ impl GraphInner {
             };
             match res {
                 Ok(()) => {
-                    *cur_raw = cand_raw;
-                    *cur_opts = cand_opts;
-                    *cur_ver = upd.target_version;
+                    st.raw = cand_raw;
+                    st.opts = cand_opts;
+                    st.version = upd.target_version;
+                    st.applied += 1;
+                    st.last_rejection = Some(None);
                     applied += 1;
                 }
                 Err(err) => {
+                    st.rejected += 1;
+                    st.last_rejection = Some(Some((upd.target_version, err.to_string())));
                     rejected += 1;
                     let stage_label = block
                         .stage_names()
@@ -350,7 +423,7 @@ impl GraphInner {
                         .unwrap_or(node.name.as_str());
                     warnings.push(format!(
                         "node `{}`: live options update v{} rejected (rolled back to v{}): {}",
-                        stage_label, upd.target_version, *cur_ver, err
+                        stage_label, upd.target_version, st.version, err
                     ));
                 }
             }

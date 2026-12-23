@@ -361,6 +361,29 @@ impl Edge {
 ///
 /// `max_in_flight == 1` 是自然特例:只有一个槽,序号恒连续,重排是恒等操作 ——
 /// 行为与串行路径一致。
+/// Committed outcome of running one node or block-stage `on_options_updated` batch.
+pub(super) struct OptionsHookCommit {
+    pub(super) raw: serde_yaml::Value,
+    pub(super) opts: Arc<crate::context::Options>,
+    pub(super) version: u64,
+    pub(super) applied: u64,
+    pub(super) rejected: u64,
+    pub(super) last_rejection: Option<Option<(u64, String)>>,
+}
+
+impl OptionsHookCommit {
+    fn apply_to(self, dst: &mut crate::options_control::NodeOptionsState) {
+        dst.active_raw = self.raw;
+        dst.active = self.opts;
+        dst.active_version = self.version;
+        dst.applied_updates = dst.applied_updates.saturating_add(self.applied);
+        dst.rejected_updates = dst.rejected_updates.saturating_add(self.rejected);
+        if let Some(rejection) = self.last_rejection {
+            dst.last_rejection = rejection;
+        }
+    }
+}
+
 pub(super) struct ActiveOptionsSnapshot {
     pub(super) active: Arc<crate::context::Options>,
     pub(super) active_version: u64,
@@ -1582,6 +1605,17 @@ impl NodeSched {
             .map(|st| (st.active.json().to_string(), st.active_version))
     }
 
+    pub(super) fn active_node_options_status(&self) -> crate::options_control::NodeOptionsStatus {
+        self.options.status()
+    }
+
+    pub(super) fn active_block_stage_options_status(
+        &self,
+        stage: usize,
+    ) -> Option<crate::options_control::NodeOptionsStatus> {
+        self.block_stage_options.get(stage).map(|st| st.status())
+    }
+
     pub(super) fn has_due_options(&self, inv_ts: Timestamp) -> (bool, bool) {
         let has_due_node = self.options.has_due_updates(inv_ts);
         let has_due_block = self
@@ -1713,36 +1747,32 @@ impl NodeSched {
 
     pub(super) fn commit_node_options_hook(
         &mut self,
-        raw: serde_yaml::Value,
-        opts: Arc<crate::context::Options>,
-        version: u64,
+        commit: OptionsHookCommit,
         release_gate: bool,
     ) {
-        self.options.active_raw = raw;
-        self.options.active = opts;
-        self.options.active_version = version;
+        commit.apply_to(&mut self.options);
         if release_gate {
             self.options.hook_active = false;
         }
     }
 
-    pub(super) fn snapshot_block_stage_options(
-        &self,
-    ) -> Vec<(serde_yaml::Value, Arc<crate::context::Options>, u64)> {
+    pub(super) fn snapshot_block_stage_options(&self) -> Vec<OptionsHookCommit> {
         self.block_stage_options
             .iter()
-            .map(|st| (st.active_raw.clone(), st.active.clone(), st.active_version))
+            .map(|st| OptionsHookCommit {
+                raw: st.active_raw.clone(),
+                opts: st.active.clone(),
+                version: st.active_version,
+                applied: 0,
+                rejected: 0,
+                last_rejection: None,
+            })
             .collect()
     }
 
-    pub(super) fn commit_block_stage_options(
-        &mut self,
-        stages: Vec<(serde_yaml::Value, Arc<crate::context::Options>, u64)>,
-    ) {
-        for (dst, (raw, opts, ver)) in self.block_stage_options.iter_mut().zip(stages) {
-            dst.active_raw = raw;
-            dst.active = opts;
-            dst.active_version = ver;
+    pub(super) fn commit_block_stage_options(&mut self, stages: Vec<OptionsHookCommit>) {
+        for (dst, commit) in self.block_stage_options.iter_mut().zip(stages) {
+            commit.apply_to(dst);
         }
     }
 

@@ -40,7 +40,7 @@ fn is_user_visible_kernel(name: &str) -> bool {
 }
 
 fn usage() -> &'static str {
-    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [--ui [addr]] [-- <key=value>...]\n       lmflow kernels [--json] [--contracts]\n       lmflow plugin <search|install|list|remove|verify> ...\n       lmflow --help | --version"
+    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [--ui [addr]] [--ui-control [--ui-control-token <token>]] [-- <key=value>...]\n       lmflow kernels [--json] [--contracts]\n       lmflow plugin <search|install|list|remove|verify> ...\n       lmflow --help | --version"
 }
 
 fn help() -> &'static str {
@@ -48,7 +48,7 @@ fn help() -> &'static str {
      Commands:\n  \
        check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n      \
            Parse, expand, and validate a graph without instantiating kernels or starting threads.\n  \
-       run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [--ui [addr]] [-- <key=value>...]\n      \
+       run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [--ui [addr]] [--ui-control [--ui-control-token <token>]] [-- <key=value>...]\n      \
            Build and run a self-contained graph. FileSource/FileSink read and write I64 lines.\n  \
        kernels [--json] [--contracts]\n      \
            List registered kernels and their implementation language.\n      \
@@ -57,15 +57,17 @@ fn help() -> &'static str {
        plugin <search|install|list|remove|verify> ...\n      \
            Discover, install (SHA-256 + ABI verified), list, remove, or verify out-of-tree plugins.\n\n\
      Options:\n  \
-       -h, --help         Show this help\n  \
-       -V, --version      Show the version\n  \
-       --json             Emit machine-readable JSON on stdout\n  \
-       --contracts        Include static port/side-packet contracts (kernels only)\n  \
-       --dot              Emit Graphviz DOT (check-config only)\n  \
-       --trace <path>     Write Chrome Trace JSON after execution (run only)\n  \
-       --diag-dot <path>  Write diagnostic Graphviz DOT after execution (run only)\n  \
-       --ui [addr]        Serve read-only live DAG & metrics inspector (default 127.0.0.1:8080, run only)\n  \
-       --                 Separate LMFlow options from task key=value parameters\n\n\
+       -h, --help                   Show this help\n  \
+       -V, --version                Show the version\n  \
+       --json                       Emit machine-readable JSON on stdout\n  \
+       --contracts                  Include static port/side-packet contracts (kernels only)\n  \
+       --dot                        Emit Graphviz DOT (check-config only)\n  \
+       --trace <path>               Write Chrome Trace JSON after execution (run only)\n  \
+       --diag-dot <path>            Write diagnostic Graphviz DOT after execution (run only)\n  \
+       --ui [addr]                  Serve read-only live DAG & metrics inspector (default 127.0.0.1:8080, run only)\n  \
+       --ui-control                 Opt-in live control panel for node options & route rules (loopback by default, run only)\n  \
+       --ui-control-token <token>   Require Bearer token for --ui-control (required on non-loopback; or LMFLOW_UI_CONTROL_TOKEN)\n  \
+       --                           Separate LMFlow options from task key=value parameters\n\n\
       Task parameters:\n  \
         YAML scalars may reference ${key}. A whole-value placeholder preserves the\n  \
         YAML scalar type of the parameter value; embedded placeholders insert raw text.\n  \
@@ -132,6 +134,8 @@ struct GraphArgs {
     trace_path: Option<PathBuf>,
     diag_dot_path: Option<PathBuf>,
     ui_addr: Option<String>,
+    ui_control: bool,
+    ui_control_token: Option<String>,
     params: BTreeMap<String, String>,
 }
 
@@ -207,6 +211,8 @@ fn parse_graph_args(
     let mut trace_path = None;
     let mut diag_dot_path = None;
     let mut ui_addr = None;
+    let mut ui_control = false;
+    let mut ui_control_token = None;
     let mut index = 0;
     while index < options.len() {
         let arg = &options[index];
@@ -263,6 +269,39 @@ fn parse_graph_args(
                 let value = &arg["--ui=".len()..];
                 set_ui_option(&mut ui_addr, value)?;
             }
+            "--ui-control" if mode == GraphCommandMode::Run => {
+                if ui_control {
+                    return Err(UsageError("duplicate option `--ui-control`".into()));
+                }
+                ui_control = true;
+            }
+            "--ui-control-token" if mode == GraphCommandMode::Run => {
+                if ui_control_token.is_some() {
+                    return Err(UsageError("duplicate option `--ui-control-token`".into()));
+                }
+                let value = options.get(index + 1).ok_or_else(|| {
+                    UsageError("missing <token> for option `--ui-control-token`".into())
+                })?;
+                if value.trim().is_empty() {
+                    return Err(UsageError(
+                        "option `--ui-control-token` requires a non-empty token".into(),
+                    ));
+                }
+                ui_control_token = Some(value.clone());
+                index += 1;
+            }
+            _ if mode == GraphCommandMode::Run && arg.starts_with("--ui-control-token=") => {
+                if ui_control_token.is_some() {
+                    return Err(UsageError("duplicate option `--ui-control-token`".into()));
+                }
+                let value = &arg["--ui-control-token=".len()..];
+                if value.trim().is_empty() {
+                    return Err(UsageError(
+                        "option `--ui-control-token` requires a non-empty token".into(),
+                    ));
+                }
+                ui_control_token = Some(value.to_string());
+            }
             _ if arg.starts_with('-') => {
                 return Err(UsageError(format!("unexpected option `{arg}`")));
             }
@@ -274,6 +313,14 @@ fn parse_graph_args(
     let path = path.ok_or_else(|| UsageError("missing <graph.yaml>".into()))?;
     if json_output && dot_output {
         return Err(UsageError("--json and --dot are mutually exclusive".into()));
+    }
+    if ui_control_token.is_some() && !ui_control {
+        return Err(UsageError(
+            "option `--ui-control-token` requires `--ui-control`".into(),
+        ));
+    }
+    if ui_control && ui_addr.is_none() {
+        ui_addr = Some(ui::DEFAULT_UI_ADDR.to_string());
     }
 
     let mut params = BTreeMap::new();
@@ -295,6 +342,8 @@ fn parse_graph_args(
         trace_path,
         diag_dot_path,
         ui_addr,
+        ui_control,
+        ui_control_token,
         params,
     })
 }
@@ -675,6 +724,8 @@ fn check_config(args: &[String]) -> ExitCode {
         trace_path: _,
         diag_dot_path: _,
         ui_addr: _,
+        ui_control: _,
+        ui_control_token: _,
         params,
     } = parsed;
 
@@ -872,12 +923,25 @@ fn run_graph_command(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let ui_control_token = if parsed.ui_control {
+        parsed.ui_control_token.or_else(|| {
+            env::var("LMFLOW_UI_CONTROL_TOKEN")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+    } else {
+        None
+    };
     run_graph(
         &parsed.path,
         parsed.json_output,
         parsed.trace_path.as_deref(),
         parsed.diag_dot_path.as_deref(),
         parsed.ui_addr.as_deref(),
+        ui::UiServerOptions {
+            control_enabled: parsed.ui_control,
+            control_token: ui_control_token,
+        },
         &parsed.params,
     )
 }
@@ -1035,6 +1099,7 @@ fn run_graph(
     trace_path: Option<&Path>,
     diag_dot_path: Option<&Path>,
     ui_addr: Option<&str>,
+    ui_options: ui::UiServerOptions,
     params: &BTreeMap<String, String>,
 ) -> ExitCode {
     install_log_sink();
@@ -1075,19 +1140,36 @@ fn run_graph(
         Err(error) => return report_error("run", Some(path), json_output, &error, 1),
     });
     let ui_server = match ui_addr {
-        Some(addr) => match ui::UiServer::start(Arc::clone(&graph), path, addr) {
-            Ok(server) => {
-                eprintln!("ui: listening on {} (read-only)", server.url());
-                if !server.is_loopback() {
-                    eprintln!(
-                        "ui: warning: bound to non-loopback address {}; inspector endpoints are unauthenticated read-only",
-                        server.local_addr()
-                    );
+        Some(addr) => {
+            match ui::UiServer::start_with_options(Arc::clone(&graph), path, addr, ui_options) {
+                Ok(server) => {
+                    if server.control_enabled() {
+                        let mode_label = if server.control_auth_required() {
+                            "live control enabled, bearer token required"
+                        } else {
+                            "live control enabled"
+                        };
+                        eprintln!("ui: listening on {} ({mode_label})", server.url());
+                        if !server.is_loopback() {
+                            eprintln!(
+                                "ui: warning: bound to non-loopback address {}; control endpoints require Bearer authentication",
+                                server.local_addr()
+                            );
+                        }
+                    } else {
+                        eprintln!("ui: listening on {} (read-only)", server.url());
+                        if !server.is_loopback() {
+                            eprintln!(
+                                "ui: warning: bound to non-loopback address {}; inspector endpoints are unauthenticated read-only",
+                                server.local_addr()
+                            );
+                        }
+                    }
+                    Some(server)
                 }
-                Some(server)
+                Err(error) => return report_error("run", Some(path), json_output, &error, 1),
             }
-            Err(error) => return report_error("run", Some(path), json_output, &error, 1),
-        },
+        }
         None => None,
     };
     let result = match graph.start() {
@@ -1367,6 +1449,14 @@ impl Kernel for FileSourceKernel {
         Ok(())
     }
 
+    fn on_options_updated(&mut self, cc: &mut KernelCtx) -> Result<()> {
+        let path = cc.option_str("path", "");
+        if path.is_empty() || Path::new(path) != self.path {
+            return Err(cc.fail("FileSource cannot change `path` while running"));
+        }
+        Ok(())
+    }
+
     fn begin_run(&mut self, cc: &mut KernelCtx) -> Result<()> {
         let file = File::open(&self.path)
             .map_err(|error| cc.fail(&format!("cannot open {}: {error}", self.path.display())))?;
@@ -1439,6 +1529,14 @@ impl Kernel for FileSinkKernel {
             return Err(cc.fail("FileSink requires a non-empty path option"));
         }
         self.path = PathBuf::from(path);
+        Ok(())
+    }
+
+    fn on_options_updated(&mut self, cc: &mut KernelCtx) -> Result<()> {
+        let path = cc.option_str("path", "");
+        if path.is_empty() || Path::new(path) != self.path {
+            return Err(cc.fail("FileSink cannot change `path` while running"));
+        }
         Ok(())
     }
 

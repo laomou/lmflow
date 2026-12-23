@@ -160,3 +160,52 @@ current_ver = graph.node_options_version("detect")
   `reconnect_delay_ms`, `max_retries`, `max_frames`, and `depacketize` without
   disconnecting the live RTSP session, while rejecting structural `url` / `transport`
   / `media_type` changes via atomic rollback.
+
+---
+
+## Opt-In Web Inspector Live Control Panel (`lmflow run --ui-control`)
+
+By default, `lmflow run --ui` starts a **strictly read-only** embedded inspector
+(all mutating HTTP methods return `405 Method Not Allowed` and control endpoints
+return `403 Forbidden`). Pass `--ui-control` to opt into the interactive live
+control panel in the same zero-CDN Web UI:
+
+```bash
+# Loopback-only live control (defaults bind address to 127.0.0.1:8080)
+lmflow run pipeline.yaml --ui 127.0.0.1:8080 --ui-control
+
+# Non-loopback bind requires a Bearer token (via flag or LMFLOW_UI_CONTROL_TOKEN)
+LMFLOW_UI_CONTROL_TOKEN="replace-with-random-secret" \
+  lmflow run pipeline.yaml --ui 0.0.0.0:8080 --ui-control
+```
+
+### Security Defaults
+
+- **Read-only by default:** `--ui-control` is strictly opt-in.
+- **Non-loopback fail-fast:** Binding `--ui-control` to any non-loopback
+  address without `--ui-control-token` / `LMFLOW_UI_CONTROL_TOKEN` fails at
+  startup before launching graph worker threads.
+- **Origin / DNS-rebinding guard:** `POST` requests carrying a cross-origin
+  `Origin` header (or an unauthenticated loopback `POST` with a mismatched
+  `Host`/`Origin` host) are rejected with `403 Forbidden`.
+- **Constant-time Bearer check:** When a token is configured, `GET` and `POST`
+  on `/api/nodes/<name>/options` require `Authorization: Bearer <token>`
+  (returning `401 Unauthorized` otherwise).
+
+### Control HTTP API
+
+- `GET /api/nodes/<name>/options` — returns the target node's active options
+  JSON, `version`, `pending_updates`, `applied_updates`, `rejected_updates`,
+  `last_rejected_version`, `last_rejection_error`, and `block_stages` /
+  `route` metadata. Block stages use URL-encoded `%2F`
+  (e.g. `/api/nodes/prep%2Fresize/options`).
+- `POST /api/nodes/<name>/options` — accepts
+  `{"options": { ... }, "mode": "merge_patch" | "replace", "effective_ts": <i64|null>, "wait_ms": <0..5000>}`.
+  - Synchronous validation failures (malformed JSON, invalid route config, unknown
+    node, stale `effective_ts`) return `400` / `404` / `409`.
+  - When `wait_ms` is positive (default `350` ms in the UI), the endpoint
+    short-polls until the worker thread applies or rolls back the update:
+    `200 OK` (`status: "applied"`), `202 Accepted` (`status: "pending"` for
+    future `effective_ts` or idle nodes), or `422 Unprocessable Entity`
+    (`status: "rolled_back"` with `last_rejection_error` populated from the
+    kernel's `OnOptionsUpdated` failure).

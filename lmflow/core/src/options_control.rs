@@ -129,6 +129,18 @@ pub(crate) struct PendingOptionUpdate {
     pub route_config: Option<RouteConfig>,
 }
 
+/// Detailed runtime control-plane status snapshot for a node or block stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeOptionsStatus {
+    pub json: String,
+    pub version: u64,
+    pub pending_updates: usize,
+    pub applied_updates: u64,
+    pub rejected_updates: u64,
+    pub last_rejected_version: Option<u64>,
+    pub last_rejection_error: Option<String>,
+}
+
 /// Per-node (or per-block-stage) runtime options control state.
 ///
 /// Guarded by the owning node's `sched` mutex (no extra lock level introduced).
@@ -142,6 +154,9 @@ pub(crate) struct NodeOptionsState {
     pub hook_active: bool,
     pub pending_immediate: VecDeque<PendingOptionUpdate>,
     pub pending_scheduled: BTreeMap<Timestamp, Vec<PendingOptionUpdate>>,
+    pub applied_updates: u64,
+    pub rejected_updates: u64,
+    pub last_rejection: Option<(u64, String)>,
 }
 
 impl NodeOptionsState {
@@ -155,6 +170,29 @@ impl NodeOptionsState {
             hook_active: false,
             pending_immediate: VecDeque::new(),
             pending_scheduled: BTreeMap::new(),
+            applied_updates: 0,
+            rejected_updates: 0,
+            last_rejection: None,
+        }
+    }
+
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending_immediate.len() + self.pending_scheduled.values().map(Vec::len).sum::<usize>()
+    }
+
+    pub(crate) fn status(&self) -> NodeOptionsStatus {
+        let (last_rejected_version, last_rejection_error) = match &self.last_rejection {
+            Some((ver, err)) => (Some(*ver), Some(err.clone())),
+            None => (None, None),
+        };
+        NodeOptionsStatus {
+            json: self.active.json().to_string(),
+            version: self.active_version,
+            pending_updates: self.pending_count(),
+            applied_updates: self.applied_updates,
+            rejected_updates: self.rejected_updates,
+            last_rejected_version,
+            last_rejection_error,
         }
     }
 
@@ -212,6 +250,8 @@ impl NodeOptionsState {
         self.active_raw = next_raw;
         self.active = next_opts.clone();
         self.active_version = version;
+        self.applied_updates = self.applied_updates.saturating_add(1);
+        self.last_rejection = None;
         (version, next_opts)
     }
 
@@ -334,6 +374,8 @@ impl NodeOptionsState {
         }
         if count > 0 {
             self.active = Arc::new(Options::new(self.active_raw.clone()));
+            self.applied_updates = self.applied_updates.saturating_add(count as u64);
+            self.last_rejection = None;
         }
         (count, last_route)
     }
@@ -344,6 +386,9 @@ impl NodeOptionsState {
         self.hook_active = false;
         self.pending_immediate.clear();
         self.pending_scheduled.clear();
+        self.applied_updates = 0;
+        self.rejected_updates = 0;
+        self.last_rejection = None;
     }
 
     fn validate_effective_ts(
