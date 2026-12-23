@@ -108,3 +108,22 @@ See [`docs/benchmarks/gpu-zero-copy.md`](benchmarks/gpu-zero-copy.md) for steady
 `LMFlowGpuBuffer` zero-copy vs CPU `LMFlowBuffer` bounce latency/bandwidth
 measurements on Qualcomm Adreno 840, ARM Mali-G610 / Mali-G625, and Linux Vulkan,
 plus reproduction instructions.
+
+## Python DLPack Interop (`__dlpack__` / `from_dlpack`)
+
+The Python binding implements the standard DLPack v0.8 / v1.0 protocol with zero
+external framework dependencies:
+
+- `Packet.__dlpack__()` & `Packet.__dlpack_device__()` export both CPU `LMFlowBuffer`
+  packets and host-accessible `LMFlowGpuBuffer` packets (calling
+  `lmflow_gpu_buffer_wait` without the GIL and `host_map`/`host_unmap` automatically).
+- `lmflow.from_dlpack(tensor, ts=...)` and `Packet.from_dlpack(tensor, ts=...)` adopt
+  any CPU/host-pinned DLPack producer (NumPy, PyTorch, JAX, CuPy host) zero-copy while
+  retaining the producer's DLPack deleter until the final packet reference drops.
+- `Packet.from_dlpack_gpu(tensor, ts=...)` adopts a contiguous host-accessible DLPack
+  tensor zero-copy as an `LMFlowGpuBuffer` custom packet, inspectable via
+  `pkt.is_gpu_buffer` and `pkt.gpu_buffer_info()`.
+- `Graph.send()` / `Input.send()` / `Context.emit()` also accept any object
+  implementing `__dlpack__()` directly.
+
+See [`lmflow/examples/python/dlpack_zero_copy.py`](../lmflow/examples/python/dlpack_zero_copy.py) for a complete runnable example.

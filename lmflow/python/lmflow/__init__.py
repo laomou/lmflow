@@ -128,6 +128,7 @@ __all__ = [
     "Graph",
     "KernelRunner",
     "Packet",
+    "from_dlpack",
     "Context",
     "Contract",
     "Input",
@@ -163,6 +164,7 @@ __all__ = [
 
 # 从原生扩展直接复用的类型
 Packet = _native.Packet
+from_dlpack = _native.from_dlpack
 Context = _native.Context
 Contract = _native.Contract
 Input = _native.Input
