@@ -14,6 +14,35 @@ else
 fi
 PREFIX="${LMFLOW_FFMPEG_PREFIX:-$DEFAULT_PREFIX}"
 WORK_DIR="${LMFLOW_FFMPEG_BUILD_DIR:-/tmp/lmflow-ffmpeg-build}"
+PREFIX_TARBALL="${LMFLOW_FFMPEG_PREFIX_TARBALL:-}"
+
+verify_prefix() {
+  local dir="$1"
+  [[ -f "$dir/lib/pkgconfig/libavcodec.pc" && -f "$dir/lib/pkgconfig/libavformat.pc" && -x "$dir/bin/ffmpeg" ]] || return 1
+  if [[ "$(uname -s)" == Darwin ]]; then
+    DYLD_LIBRARY_PATH="$dir/lib:${DYLD_LIBRARY_PATH:-}" "$dir/bin/ffmpeg" -hide_banner -encoders 2>/dev/null | grep -q 'libx264' || return 1
+    DYLD_LIBRARY_PATH="$dir/lib:${DYLD_LIBRARY_PATH:-}" "$dir/bin/ffmpeg" -hide_banner -decoders 2>/dev/null | grep -q ' mp3float ' || return 1
+  else
+    LD_LIBRARY_PATH="$dir/lib:${LD_LIBRARY_PATH:-}" "$dir/bin/ffmpeg" -hide_banner -encoders 2>/dev/null | grep -q 'libx264' || return 1
+    LD_LIBRARY_PATH="$dir/lib:${LD_LIBRARY_PATH:-}" "$dir/bin/ffmpeg" -hide_banner -decoders 2>/dev/null | grep -q ' mp3float ' || return 1
+  fi
+}
+
+if [[ "${LMFLOW_FFMPEG_FORCE_REBUILD:-0}" != "1" ]]; then
+  if verify_prefix "$PREFIX"; then
+    echo "Using cached FFmpeg wheel build dependencies in $PREFIX"
+    exit 0
+  fi
+  if [[ -n "$PREFIX_TARBALL" && -s "$PREFIX_TARBALL" ]]; then
+    mkdir -p "$PREFIX"
+    if tar -xzf "$PREFIX_TARBALL" -C "$PREFIX" && verify_prefix "$PREFIX"; then
+      echo "Restored cached FFmpeg wheel build dependencies from $PREFIX_TARBALL into $PREFIX"
+      exit 0
+    fi
+    echo "Cached FFmpeg tarball $PREFIX_TARBALL failed verification; rebuilding..." >&2
+    rm -rf "$PREFIX"/*
+  fi
+fi
 
 X264_REV=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
 X265_REV=aa7f602f7592eddb9d87749be7466da005b556ee
@@ -69,18 +98,34 @@ esac
 mkdir -p "$WORK_DIR" "$PREFIX"
 cd "$WORK_DIR"
 
-fetch() {
-  local url="$1"
+check_sha256() {
+  local expected_sha256="$1"
   local archive="$2"
-  local expected_sha256="$3"
-  if [[ ! -s "$archive" ]]; then
-    curl --fail --location --retry 3 --output "$archive" "$url"
-  fi
   if [[ "$OS" == Darwin ]]; then
     printf '%s  %s\n' "$expected_sha256" "$archive" | shasum -a 256 -c -
   else
     printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum -c -
   fi
+}
+
+fetch() {
+  local url="$1"
+  local archive="$2"
+  local expected_sha256="$3"
+  for attempt in 1 2; do
+    if [[ ! -s "$archive" ]]; then
+      curl --fail --location --retry 5 --retry-delay 3 --retry-all-errors --output "$archive" "$url"
+    fi
+    if check_sha256 "$expected_sha256" "$archive"; then
+      return 0
+    fi
+    if [[ "$attempt" -eq 1 ]]; then
+      echo "Checksum mismatch for $archive; deleting and re-downloading once..." >&2
+      rm -f "$archive"
+    else
+      return 1
+    fi
+  done
 }
 
 fetch "https://code.videolan.org/videolan/x264/-/archive/${X264_REV}/x264-${X264_REV}.tar.gz" \
@@ -217,5 +262,12 @@ fi
 # the audio kernels; the integer-only minimal build returned silent frames.
 "$PREFIX/bin/ffmpeg" -hide_banner -decoders 2>/dev/null | grep ' mp3float ' >/dev/null
 "$PREFIX/bin/ffmpeg" -hide_banner -demuxers 2>/dev/null | grep ' s16le ' >/dev/null
+
+if [[ -n "$PREFIX_TARBALL" ]]; then
+  mkdir -p "$(dirname "$PREFIX_TARBALL")"
+  tar -czf "${PREFIX_TARBALL}.tmp" -C "$PREFIX" .
+  mv -f "${PREFIX_TARBALL}.tmp" "$PREFIX_TARBALL"
+  echo "Saved FFmpeg prefix cache tarball to $PREFIX_TARBALL"
+fi
 
 echo "FFmpeg wheel build dependencies installed in $PREFIX"
