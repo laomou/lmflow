@@ -231,15 +231,17 @@ class Context {
   ~Context() { Destroy(); }
 
   static const std::shared_ptr<Context>& Shared() {
-    static const std::shared_ptr<Context> shared{new Context()};
+    static const std::shared_ptr<Context> shared{new Context(/*is_shared=*/true)};
     return shared;
   }
 
   /// Create an independent Vulkan Context (separate VkInstance/VkDevice).
   /// Useful for multi-device setups and cross-device external memory tests.
   static std::shared_ptr<Context> Create() {
-    return std::shared_ptr<Context>(new Context());
+    return std::shared_ptr<Context>(new Context(/*is_shared=*/false));
   }
+
+  bool is_shared() const { return is_shared_; }
 
   VkDevice device() const { return device_; }
   VkPhysicalDevice physical_device() const { return physical_; }
@@ -248,6 +250,17 @@ class Context {
   VkSemaphore timeline_semaphore() const { return timeline_; }
   bool supports_external_memory_fd() const { return supports_external_memory_fd_; }
   bool supports_external_memory_dma_buf() const { return supports_external_memory_dma_buf_; }
+  uint32_t exportable_external_memory_types() const { return exportable_external_memory_types_; }
+  uint32_t importable_external_memory_types() const { return importable_external_memory_types_; }
+  uint32_t dedicated_only_external_memory_types() const {
+    return dedicated_only_external_memory_types_;
+  }
+  bool external_memory_opaque_dmabuf_compatible() const {
+    return external_memory_opaque_dmabuf_compatible_;
+  }
+  bool supports_exportable_external_memory_fd() const {
+    return exportable_external_memory_types_ != 0;
+  }
 
   /// Lazily query the 16-byte VkPhysicalDeviceIDProperties::deviceUUID (Vulkan 1.1+ core).
   bool QueryDeviceUuid(uint8_t out_uuid[LMFLOW_GPU_UUID_SIZE]) const {
@@ -656,6 +669,83 @@ class Context {
     ReclaimUpTo(completed);
   }
 
+  /// Reclaim borrowed packet keep-alives whose GPU timeline work has finished.
+  /// Destroys expired keep-alives strictly OUTSIDE all Context mutexes so producer
+  /// vk::Image destructors can safely recycle buffers back into image_pool_.
+  void ReclaimBorrowed() const noexcept {
+    if (!device_ || !timeline_) return;
+    uint64_t completed = 0;
+    if (vkGetSemaphoreCounterValue(device_, timeline_, &completed) != VK_SUCCESS) return;
+    std::vector<std::shared_ptr<void>> to_drop;
+    {
+      std::lock_guard<std::mutex> guard(borrowed_mutex_);
+      if (borrowed_retired_.empty()) return;
+      size_t keep = 0;
+      for (size_t i = 0; i < borrowed_retired_.size(); ++i) {
+        if (borrowed_retired_[i].first <= completed) {
+          to_drop.push_back(std::move(borrowed_retired_[i].second));
+        } else {
+          if (keep != i) borrowed_retired_[keep] = std::move(borrowed_retired_[i]);
+          ++keep;
+        }
+      }
+      borrowed_retired_.resize(keep);
+    }
+    // to_drop destructs here with zero locks held.
+  }
+
+  /// Defer dropping a borrowed packet keep-alive until `retire_value` completes on GPU.
+  /// Never blocks CPU on Context::Shared(); on private Context::Create(), waits if still
+  /// in-flight so no shared_ptr<Context> cycle can outlive the caller's last handle.
+  void RetireBorrowed(uint64_t retire_value, std::shared_ptr<void> keep_alive) const noexcept {
+    if (!keep_alive) return;
+    uint64_t completed = 0;
+    if (retire_value == 0 ||
+        (device_ && timeline_ &&
+         vkGetSemaphoreCounterValue(device_, timeline_, &completed) == VK_SUCCESS &&
+         completed >= retire_value)) {
+      ReclaimBorrowed();
+      return;  // keep_alive drops here with zero locks held.
+    }
+    if (!is_shared_) {
+      if (device_ && timeline_) {
+        VkSemaphoreWaitInfo wait{};
+        wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        wait.semaphoreCount = 1;
+        wait.pSemaphores = &timeline_;
+        wait.pValues = &retire_value;
+        (void)vkWaitSemaphores(device_, &wait, UINT64_MAX);
+      }
+      ReclaimBorrowed();
+      return;
+    }
+    std::vector<std::shared_ptr<void>> to_drop;
+    try {
+      std::lock_guard<std::mutex> guard(borrowed_mutex_);
+      size_t keep = 0;
+      for (size_t i = 0; i < borrowed_retired_.size(); ++i) {
+        if (borrowed_retired_[i].first <= completed) {
+          to_drop.push_back(std::move(borrowed_retired_[i].second));
+        } else {
+          if (keep != i) borrowed_retired_[keep] = std::move(borrowed_retired_[i]);
+          ++keep;
+        }
+      }
+      borrowed_retired_.resize(keep);
+      borrowed_retired_.emplace_back(retire_value, std::move(keep_alive));
+    } catch (...) {
+      if (device_ && timeline_) {
+        VkSemaphoreWaitInfo wait{};
+        wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        wait.semaphoreCount = 1;
+        wait.pSemaphores = &timeline_;
+        wait.pValues = &retire_value;
+        (void)vkWaitSemaphores(device_, &wait, UINT64_MAX);
+      }
+    }
+    // to_drop (and keep_alive on fallback) destruct here with zero locks held.
+  }
+
   /// 阻塞到某个时间线值完成 —— 只在 Download(GPU→CPU 边界)使用。
   void WaitTimeline(uint64_t value) const {
     if (value == 0) return;
@@ -665,6 +755,7 @@ class Context {
     wait.pSemaphores = &timeline_;
     wait.pValues = &value;
     Check(vkWaitSemaphores(device_, &wait, UINT64_MAX), "vkWaitSemaphores");
+    ReclaimBorrowed();
   }
 
   struct Program {
@@ -989,6 +1080,14 @@ class Context {
   void Destroy() noexcept {
     if (device_) {
       vkDeviceWaitIdle(device_);
+      {
+        std::vector<std::shared_ptr<void>> to_drop;
+        {
+          std::lock_guard<std::mutex> guard(borrowed_mutex_);
+          for (auto& item : borrowed_retired_) to_drop.push_back(std::move(item.second));
+          borrowed_retired_.clear();
+        }
+      }
       (void)ClearProgramCacheLocked();
       ReclaimUpTo(UINT64_MAX);
       // ReclaimUpTo 刚把所有过期 buffer 归还了两个池;设备已 idle,这里把池清空销毁。
@@ -1034,7 +1133,7 @@ class Context {
     Context* context_;
   };
 
-  Context() {
+  explicit Context(bool is_shared = false) : is_shared_(is_shared) {
     ConstructionGuard guard(this);
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -1169,6 +1268,61 @@ class Context {
       if (get_memory_fd_khr_ != nullptr) {
         supports_external_memory_fd_ = true;
         supports_external_memory_dma_buf_ = has_ext_mem_dma_buf;
+
+        // Query actual physical-device buffer external memory capabilities (Vulkan 1.1+ core).
+        // Several mobile drivers (e.g., ARM Mali-G610 / Mali-G625) advertise
+        // VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf while supporting only
+        // DMA_BUF import (features=IMPORTABLE, OPAQUE_FD features=0), and Adreno 840 reports
+        // OPAQUE_FD and DMA_BUF as mutually incompatible handle types. Probing here prevents
+        // invalid handleType combinations in vkCreateBuffer and preserves cached UMA memory types.
+        const VkBufferUsageFlags probe_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                               VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        auto query_buf_ext = [&](VkExternalMemoryHandleTypeFlagBits handle_type) {
+          VkPhysicalDeviceExternalBufferInfo info{};
+          info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+          info.usage = probe_usage;
+          info.handleType = handle_type;
+          VkExternalBufferProperties props{};
+          props.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+          vkGetPhysicalDeviceExternalBufferProperties(physical_, &info, &props);
+          return props.externalMemoryProperties;
+        };
+
+        const VkExternalMemoryProperties opaque_props =
+            query_buf_ext(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
+        if (opaque_props.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) {
+          exportable_external_memory_types_ |= LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT;
+        }
+        if (opaque_props.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) {
+          importable_external_memory_types_ |= LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT;
+        }
+        if (opaque_props.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) {
+          dedicated_only_external_memory_types_ |= LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT;
+        }
+#ifdef VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME
+        if (has_ext_mem_dma_buf) {
+          const VkExternalMemoryProperties dma_props =
+              query_buf_ext(VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
+          if (dma_props.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) {
+            exportable_external_memory_types_ |= LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT;
+          }
+          if (dma_props.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) {
+            importable_external_memory_types_ |= LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT;
+          }
+          if (dma_props.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) {
+            dedicated_only_external_memory_types_ |= LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT;
+          }
+          if ((exportable_external_memory_types_ & LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT) &&
+              (exportable_external_memory_types_ & LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT) &&
+              (opaque_props.compatibleHandleTypes &
+               VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) &&
+              (dma_props.compatibleHandleTypes &
+               VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)) {
+            external_memory_opaque_dmabuf_compatible_ = true;
+          }
+        }
+#endif
       }
     }
 #endif
@@ -1271,9 +1425,14 @@ class Context {
   uint32_t queue_family_ = 0;
   VkPhysicalDeviceMemoryProperties memory_properties_{};
   VkPhysicalDeviceProperties properties_{};
+  bool is_shared_ = false;
   bool unified_memory_ = false;
   bool supports_external_memory_fd_ = false;
   bool supports_external_memory_dma_buf_ = false;
+  uint32_t exportable_external_memory_types_ = 0;
+  uint32_t importable_external_memory_types_ = 0;
+  uint32_t dedicated_only_external_memory_types_ = 0;
+  bool external_memory_opaque_dmabuf_compatible_ = false;
 #if !defined(_WIN32)
   PFN_vkGetMemoryFdKHR get_memory_fd_khr_ = nullptr;
 #endif
@@ -1300,6 +1459,8 @@ class Context {
     return {pool.allocations, pool.reuses, pool.slots.size(), pool.bytes};
   }
   std::mutex submit_mutex_;
+  mutable std::mutex borrowed_mutex_;
+  mutable std::vector<std::pair<uint64_t, std::shared_ptr<void>>> borrowed_retired_;
   mutable std::mutex cache_mutex_;
   /// 受 mapping_mutex_ 保护;与 submit_mutex_ 的锁序固定为 mapping_mutex_ -> mapped.mutex,
   /// 反向路径不存在,因此 DestroySlot 在 submit_mutex_ 内解除映射不会形成环。
@@ -1414,22 +1575,24 @@ class Image {
     // 落到下面第 ④ 档兜底(纯 device-local)。那种 buffer 归还池后 hv 为假、期望值为真,于是
     // 永远匹配不上,白占一个槽位直到被淘汰。只影响命中率不影响正确性 —— 真要修得把期望的
     // host 可见性从「挑类型」那段逻辑里透出来,而不是用设备属性近似。
-    const bool use_exportable = exportable && context->supports_external_memory_fd();
+    const uint32_t export_caps =
+        exportable ? context->exportable_external_memory_types() : 0;
+    const bool use_exportable = (export_caps != 0);
     uint32_t ext_handle_bits = 0;
 
-    // Try richest supported external handle mask first, degrading gracefully when
+    // Try richest driver-compatible exportable handle mask first, degrading gracefully when
     // e.g. VK_EXT_external_memory_dma_buf is advertised by lavapipe in a container
     // without /dev/udmabuf (where vkAllocateMemory returns VK_ERROR_OUT_OF_DEVICE_MEMORY).
     struct ExportCandidate {
       VkExternalMemoryHandleTypeFlags vk_types;
       uint32_t lmflow_bits;
     };
-    std::array<ExportCandidate, 3> candidates{};
+    std::array<ExportCandidate, 4> candidates{};
     size_t candidate_count = 0;
 #if !defined(_WIN32)
     if (use_exportable) {
 #ifdef VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME
-      if (context->supports_external_memory_dma_buf()) {
+      if (context->external_memory_opaque_dmabuf_compatible()) {
         candidates[candidate_count++] = {
             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
@@ -1437,14 +1600,25 @@ class Image {
         };
       }
 #endif
-      candidates[candidate_count++] = {
-          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-          LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT,
-      };
+      if (export_caps & LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT) {
+        candidates[candidate_count++] = {
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+            LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT,
+        };
+      }
+#ifdef VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME
+      if (export_caps & LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT) {
+        candidates[candidate_count++] = {
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+            LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT,
+        };
+      }
+#endif
     }
 #endif
     candidates[candidate_count++] = {0, 0};
 
+    context->ReclaimBorrowed();
     Context::BufferSlot slot;
     const bool from_pool = !use_exportable && [&] {
       std::lock_guard<std::mutex> guard(context->submit_mutex());
@@ -1472,8 +1646,15 @@ class Image {
           buffer_info.pNext = &ext_buf_info;
         }
 #endif
-        Check(vkCreateBuffer(context->device(), &buffer_info, nullptr, &slot.buffer),
-              "vkCreateBuffer");
+        const VkResult create_rc =
+            vkCreateBuffer(context->device(), &buffer_info, nullptr, &slot.buffer);
+        if (create_rc != VK_SUCCESS) {
+          slot.buffer = VK_NULL_HANDLE;
+          if (cand.vk_types != 0 && (ci + 1) < candidate_count) {
+            continue;
+          }
+          Check(create_rc, "vkCreateBuffer");
+        }
 
         VkMemoryRequirements requirements{};
         vkGetBufferMemoryRequirements(context->device(), slot.buffer, &requirements);
@@ -1516,9 +1697,15 @@ class Image {
         allocate.memoryTypeIndex = type_index;
 #if !defined(_WIN32)
         VkExportMemoryAllocateInfo export_info{};
+        VkMemoryDedicatedAllocateInfo dedicated_info{};
         if (cand.vk_types != 0) {
           export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
           export_info.handleTypes = cand.vk_types;
+          if (context->dedicated_only_external_memory_types() & cand.lmflow_bits) {
+            dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+            dedicated_info.buffer = slot.buffer;
+            export_info.pNext = &dedicated_info;
+          }
           allocate.pNext = &export_info;
         }
 #endif
@@ -1682,6 +1869,17 @@ class Image {
     import_info.handleType = vk_type;
     import_info.fd = fd;
 
+    const uint32_t req_lmflow_bit =
+        (vk_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+            ? LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT
+            : LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT;
+    VkMemoryDedicatedAllocateInfo dedicated_info{};
+    if ((context->dedicated_only_external_memory_types() & req_lmflow_bit) && offset == 0) {
+      dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+      dedicated_info.buffer = slot.buffer;
+      import_info.pNext = &dedicated_info;
+    }
+
     VkMemoryAllocateInfo alloc_info{};
     alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     alloc_info.pNext = &import_info;
@@ -1719,7 +1917,55 @@ class Image {
 #endif
   }
 
+  /// True zero-copy view over an existing VkBuffer owned by an immutable external
+  /// owner (e.g. an LMFlowGpuBuffer Packet) on the same VkDevice. Allocates no GPU
+  /// memory, records no copy command, and keeps `keep_alive` alive until any GPU
+  /// commands referencing this Image complete on the timeline.
+  static Image Borrow(const std::shared_ptr<Context>& context,
+                      std::shared_ptr<void> keep_alive, VkBuffer buffer, VkDeviceMemory memory,
+                      VkDeviceSize capacity, VkDeviceSize allocation_size, uint32_t type_index,
+                      uint32_t external_handle_types, uint64_t ready, int32_t dtype, int ndim,
+                      const int64_t* shape, bool host_visible, bool host_cached,
+                      bool host_coherent) {
+    if (!context || !keep_alive || buffer == VK_NULL_HANDLE) {
+      throw std::invalid_argument("flow/vk: Image::Borrow requires valid context, owner, buffer");
+    }
+    if (ndim <= 0 || ndim > kMaxNdim || shape == nullptr) {
+      throw std::invalid_argument("flow/vk: Image::Borrow invalid ndim/shape");
+    }
+    size_t count = 1;
+    for (int i = 0; i < ndim; ++i) {
+      if (shape[i] <= 0) throw std::invalid_argument("flow/vk: Image::Borrow shape must be positive");
+      count = detail::CheckedMultiply(count, static_cast<size_t>(shape[i]),
+                                      "Image element count");
+    }
+    const size_t bytes = detail::CheckedMultiply(count, DtypeSize(dtype), "Image byte size");
+    if (capacity < static_cast<VkDeviceSize>(bytes)) {
+      throw std::invalid_argument("flow/vk: Image::Borrow buffer capacity smaller than tensor size");
+    }
+    Image image;
+    image.context_ = context;
+    image.buffer_ = buffer;
+    image.memory_ = memory;
+    image.ready_ = ready;
+    image.dtype_ = dtype;
+    image.ndim_ = ndim;
+    for (int i = 0; i < ndim; ++i) image.shape_[i] = shape[i];
+    const bool allow_direct_map = !detail::ForceStagingForTest() && memory != VK_NULL_HANDLE;
+    image.host_visible_ = allow_direct_map && host_visible;
+    image.host_cached_ = image.host_visible_ && host_cached;
+    image.host_coherent_ = image.host_visible_ && host_coherent;
+    image.capacity_ = capacity;
+    image.allocation_size_ = allocation_size;
+    image.type_index_ = type_index;
+    image.external_handle_types_ = external_handle_types;
+    image.poolable_ = false;
+    image.borrowed_owner_ = std::move(keep_alive);
+    return image;
+  }
+
   bool valid() const { return buffer_ != VK_NULL_HANDLE; }
+  bool borrowed() const { return borrowed_owner_ != nullptr; }
   const std::shared_ptr<Context>& context() const { return context_; }
   VkBuffer buffer() const { return buffer_; }
   VkDeviceMemory memory() const { return memory_; }
@@ -1765,7 +2011,25 @@ class Image {
     if (!context_) return;
     try {
       if (buffer_ == VK_NULL_HANDLE) {
+        borrowed_owner_.reset();
         context_.reset();
+        return;
+      }
+      if (borrowed_owner_) {
+        uint64_t retire_val = ready_;
+        {
+          std::lock_guard<std::mutex> guard(context_->submit_mutex());
+          const uint64_t issued = context_->last_issued_locked();
+          if (issued > retire_val) retire_val = issued;
+        }
+        auto ctx = std::move(context_);
+        auto owner = std::move(borrowed_owner_);
+        buffer_ = VK_NULL_HANDLE;
+        memory_ = VK_NULL_HANDLE;
+        command_buffer_ = VK_NULL_HANDLE;
+        descriptor_set_ = VK_NULL_HANDLE;
+        descriptor_pool_ = VK_NULL_HANDLE;
+        ctx->RetireBorrowed(retire_val, std::move(owner));
         return;
       }
       // 不做主机等待:把资源登记到延迟回收表,由后续提交顺带回收。计算 buffer 走
@@ -1823,6 +2087,7 @@ class Image {
     type_index_ = other.type_index_;
     external_handle_types_ = other.external_handle_types_;
     poolable_ = other.poolable_;
+    borrowed_owner_ = std::move(other.borrowed_owner_);
     for (int i = 0; i < kMaxNdim; ++i) shape_[i] = other.shape_[i];
     other.buffer_ = VK_NULL_HANDLE;
     other.memory_ = VK_NULL_HANDLE;
@@ -1857,6 +2122,7 @@ class Image {
   uint32_t type_index_ = 0;
   uint32_t external_handle_types_ = 0;
   bool poolable_ = true;
+  std::shared_ptr<void> borrowed_owner_;
   int64_t shape_[kMaxNdim] = {0, 0, 0, 0};
 };
 
@@ -2540,7 +2806,7 @@ inline Packet ExportGpuBuffer(Packet image_packet,
     throw std::invalid_argument("flow/vk: ExportGpuBuffer needs a valid vk::Image packet");
   }
   if (ensure_exportable_fd && image->external_handle_types() == 0 &&
-      image->context()->supports_external_memory_fd()) {
+      image->context()->supports_exportable_external_memory_fd()) {
     Image exportable_copy = CopyOnDevice(*image, /*exportable=*/true);
     image_packet = Packet::Make<Image>(std::move(exportable_copy));
     image = image_packet.TryGet<Image>();
@@ -2668,7 +2934,11 @@ inline Image ImportGpuBuffer(const Packet& gpu_pkt,
     throw std::invalid_argument("flow/vk: ImportGpuBuffer requires tensor_shape or image W/H/C");
   }
 
-  // Fast path 1: same VkDevice -> GPU-side buffer copy with zero CPU stall.
+  // Fast path 1: same VkDevice.
+  // - When offset == 0 and !exportable: true zero-copy borrow of the underlying VkBuffer
+  //   with zero allocation, zero vkCmdCopyBuffer, and zero extra queue submit.
+  // - Otherwise (sub-range offset or caller explicitly requested exportable copy):
+  //   GPU-side vkCmdCopyBuffer waiting on the timeline semaphore (zero CPU copy).
   if (buf->handle_kind == LMFLOW_GPU_HANDLE_VK_BUFFER &&
       buf->handle.vk_buffer.device == static_cast<void*>(context->device()) &&
       buf->handle.vk_buffer.buffer != 0) {
@@ -2682,6 +2952,21 @@ inline Image ImportGpuBuffer(const Packet& gpu_pkt,
       if (wst != LMFLOW_OK) {
         throw std::runtime_error("flow/vk: ImportGpuBuffer sync wait failed");
       }
+    }
+    if (!exportable && buf->handle.vk_buffer.offset == 0) {
+      const bool host_visible = (buf->flags & LMFLOW_GPU_FLAG_HOST_VISIBLE) != 0;
+      const bool host_cached = (buf->flags & LMFLOW_GPU_FLAG_HOST_CACHED) != 0;
+      const bool host_coherent = (buf->flags & LMFLOW_GPU_FLAG_HOST_COHERENT) != 0;
+      auto keep_alive = std::make_shared<Packet>(gpu_pkt.Clone());
+      return Image::Borrow(
+          context, std::move(keep_alive),
+          reinterpret_cast<VkBuffer>(buf->handle.vk_buffer.buffer),
+          reinterpret_cast<VkDeviceMemory>(buf->handle.vk_buffer.memory),
+          static_cast<VkDeviceSize>(buf->handle.vk_buffer.size),
+          static_cast<VkDeviceSize>(buf->handle.vk_buffer.allocation_size),
+          buf->handle.vk_buffer.memory_type_index,
+          buf->handle.vk_buffer.external_handle_types,
+          wait_val, dtype, ndim, shape, host_visible, host_cached, host_coherent);
     }
     Image output = Image::Allocate(context, dtype, ndim, shape, exportable);
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -2726,14 +3011,24 @@ inline Image ImportGpuBuffer(const Packet& gpu_pkt,
           throw std::runtime_error("flow/vk: ImportGpuBuffer sync wait failed");
         }
         int fd = -1;
+        const uint32_t shared_types =
+            buf->handle.vk_buffer.external_handle_types &
+            context->importable_external_memory_types();
         const uint32_t req_type =
-            (buf->handle.vk_buffer.external_handle_types & LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT)
+            (shared_types & LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT)
                 ? LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT
-                : LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT;
-        if (lmflow::gpu::ExportMemoryFd(*buf, req_type, &fd) == LMFLOW_OK && fd >= 0) {
-          return Image::ImportExternalFd(context, fd, req_type,
-                                         buf->handle.vk_buffer.allocation_size,
-                                         buf->handle.vk_buffer.offset, dtype, ndim, shape);
+                : (shared_types & LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT)
+                      ? LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT
+                      : 0;
+        if (req_type != 0 &&
+            lmflow::gpu::ExportMemoryFd(*buf, req_type, &fd) == LMFLOW_OK && fd >= 0) {
+          try {
+            return Image::ImportExternalFd(context, fd, req_type,
+                                           buf->handle.vk_buffer.allocation_size,
+                                           buf->handle.vk_buffer.offset, dtype, ndim, shape);
+          } catch (...) {
+            // Fall through to host-map upload if cross-device external FD import is rejected.
+          }
         }
       }
     } else if (buf->handle_kind == LMFLOW_GPU_HANDLE_DMABUF &&

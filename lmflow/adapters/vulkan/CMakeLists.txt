@@ -231,6 +231,11 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_BENCHMARKS
   add_executable(lmflow_vulkan_chain_bench benchmarks/chain_bench.cc)
   target_link_libraries(lmflow_vulkan_chain_bench PRIVATE lmflow::vulkan_kernels lmflow::kernels)
   add_dependencies(lmflow_vulkan_chain_bench flow_engine)
+
+  # Steady-state LMFlowGpuBuffer zero-copy handoff vs CPU LMFlowBuffer bounce benchmark.
+  add_executable(lmflow_vulkan_gpu_buffer_bench benchmarks/gpu_buffer_bench.cc)
+  target_link_libraries(lmflow_vulkan_gpu_buffer_bench PRIVATE lmflow::vulkan_kernels lmflow::kernels)
+  add_dependencies(lmflow_vulkan_gpu_buffer_bench flow_engine)
 endif()
 
 if(LMFLOW_BUILD_VULKAN_ADAPTER AND CMAKE_SOURCE_DIR STREQUAL LMFLOW_ROOT)
