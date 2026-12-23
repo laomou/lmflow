@@ -106,6 +106,38 @@ class Graph private constructor(nativeHandle: Long) : AutoCloseable {
 
     fun start() = NativeBridge.graphStart(requireHandle())
     fun reset() = NativeBridge.graphReset(requireHandle())
+
+    /**
+     * Applies a live options update to [node] (or `"<block>/<stage>"` for an inline block stage)
+     * without tearing down or pausing the graph.
+     *
+     * Pass [effectiveTs] = [LmFlow.TS_UNSET] (default) to activate immediately on the next
+     * scheduled invocation, or a stream timestamp to activate deterministically for invocations
+     * with `input_timestamp >= effectiveTs`.
+     *
+     * @return the assigned monotonic options version for this update.
+     */
+    @JvmOverloads
+    fun updateNodeOptions(
+        node: String,
+        optionsJson: String,
+        mode: OptionsUpdateMode = OptionsUpdateMode.MERGE_PATCH,
+        effectiveTs: Long = LmFlow.TS_UNSET,
+    ): Long = NativeBridge.graphUpdateNodeOptions(
+        requireHandle(),
+        node,
+        optionsJson,
+        mode.rawValue,
+        effectiveTs,
+    )
+
+    /** Reads back [node]'s currently active options JSON and monotonic revision. */
+    fun nodeOptions(node: String): NodeOptions =
+        NativeBridge.graphNodeOptions(requireHandle(), node)
+
+    /** Reads back [node]'s currently active options JSON string. */
+    fun nodeOptionsJson(node: String): String =
+        NativeBridge.graphNodeOptions(requireHandle(), node).json
     fun pause() = NativeBridge.graphPause(requireHandle())
     fun resume() = NativeBridge.graphResume(requireHandle())
     fun cancel() = NativeBridge.graphCancel(requireHandle())

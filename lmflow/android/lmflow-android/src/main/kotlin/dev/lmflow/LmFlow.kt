@@ -1,5 +1,10 @@
 package dev.lmflow
 
+import android.content.pm.ApplicationInfo
+import android.os.Build
+import java.io.File
+import java.util.zip.ZipFile
+
 /** Status codes returned by the LMFlow Core C ABI v6. */
 enum class StatusCode(val code: Int) {
     OK(0),
@@ -97,6 +102,27 @@ enum class DotView(val rawValue: Int) {
     DIAGNOSTICS(2),
 }
 
+/** Mode for live node options updates, matching LMFLOW_OPTIONS_*. */
+enum class OptionsUpdateMode(val rawValue: Int) {
+    /** RFC 7396 JSON Merge Patch (recursive object merge; null deletes keys). */
+    MERGE_PATCH(0),
+
+    /** Replace the entire node options object with the supplied JSON object. */
+    REPLACE(1),
+}
+
+/** Snapshot of a node's currently active options JSON and monotonic revision. */
+data class NodeOptions(
+    val json: String,
+    val version: Long,
+)
+
+/** ABI compatibility metadata returned by [LmFlow.verifyPlugin]. */
+data class PluginInfo(
+    val pluginAbi: Int,
+    val coreAbi: Int,
+)
+
 /** Per-node execution statistics snapshot from lmflow_graph_node_stats. */
 data class NodeStats(
     val nodeName: String,
@@ -124,6 +150,9 @@ object LmFlow {
     const val TYPE_BUFFER: Long = 6L
     const val TYPE_HOST_OBJECT: Long = 7L
 
+    /** Sentinel timestamp matching LMFLOW_TS_UNSET (immediate activation / unset timestamp). */
+    const val TS_UNSET: Long = Long.MIN_VALUE
+
     /** Returns the Core C ABI version compiled into liblmflow.so (currently 6). */
     @JvmStatic
     fun abiVersion(): Int = NativeBridge.abiVersion()
@@ -149,4 +178,70 @@ object LmFlow {
     /** Resolves a human-readable type name for a built-in or registered custom type ID. */
     @JvmStatic
     fun typeName(typeId: Long): String = NativeBridge.typeName(typeId)
+
+    /**
+     * Dynamically loads and registers an out-of-tree Plugin ABI v3 kernel library at [path].
+     *
+     * Registration is atomic and idempotent by canonical path; on failure the kernel and type
+     * registries remain unchanged and [LmFlowException] carries the native diagnostic.
+     */
+    @JvmStatic
+    fun loadPlugin(path: String) = NativeBridge.loadPlugin(path)
+
+    /**
+     * Verifies dynamic-link readiness and Plugin ABI v3 / Core ABI v6 compatibility for a
+     * plugin library at [path] without invoking registration.
+     */
+    @JvmStatic
+    fun verifyPlugin(path: String): PluginInfo = NativeBridge.verifyPlugin(path)
+
+    /**
+     * Resolves a packaged Plugin ABI v3 library belonging to this Android application for use with
+     * [verifyPlugin] and [loadPlugin].
+     *
+     * Supports both extracted installs (`extractNativeLibs="true"`, resolving under
+     * [ApplicationInfo.nativeLibraryDir]) and modern 16 KB page-aligned uncompressed APK / App Bundle
+     * installs (`extractNativeLibs="false"`, resolving to a Bionic `<apk>!/lib/<abi>/<lib>.so`
+     * specifier across [ApplicationInfo.sourceDir] and [ApplicationInfo.splitSourceDirs]).
+     *
+     * @param applicationInfo Host application [ApplicationInfo] (e.g. `context.applicationInfo`).
+     * @param libraryName Short library name (e.g. `"my_plugin"`) or file name (`"libmy_plugin.so"`).
+     * @throws LmFlowException with [StatusCode.NOT_FOUND] if the library is not packaged for any
+     *   supported ABI of this device.
+     */
+    @JvmStatic
+    fun resolvePluginPath(applicationInfo: ApplicationInfo, libraryName: String): String {
+        val fileName = when {
+            libraryName.endsWith(".so") -> libraryName
+            libraryName.startsWith("lib") -> "$libraryName.so"
+            else -> "lib$libraryName.so"
+        }
+        val nativeDir = applicationInfo.nativeLibraryDir
+        if (!nativeDir.isNullOrEmpty()) {
+            val extracted = File(nativeDir, fileName)
+            if (extracted.isFile) {
+                return extracted.absolutePath
+            }
+        }
+        val apks = buildList {
+            if (!applicationInfo.sourceDir.isNullOrEmpty()) add(applicationInfo.sourceDir)
+            applicationInfo.splitSourceDirs?.forEach { if (!it.isNullOrEmpty()) add(it) }
+        }
+        for (apk in apks) {
+            val apkFile = File(apk)
+            if (!apkFile.isFile) continue
+            ZipFile(apkFile).use { zip ->
+                for (abi in Build.SUPPORTED_ABIS) {
+                    val entry = "lib/$abi/$fileName"
+                    if (zip.getEntry(entry) != null) {
+                        return "${apkFile.absolutePath}!/$entry"
+                    }
+                }
+            }
+        }
+        throw LmFlowException(
+            StatusCode.NOT_FOUND.code,
+            "not found: packaged kernel plugin '$fileName' not found in nativeLibraryDir or app APKs",
+        )
+    }
 }

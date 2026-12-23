@@ -184,8 +184,19 @@ with zipfile.ZipFile(aar) as z:
                         parts = line.split()
                         if len(parts) >= 8 and parts[4] in ("GLOBAL", "WEAK") and parts[5] == "DEFAULT" and parts[6] != "UND":
                             exported.append(parts[7].split("@")[0])
-                    if "lmflow_abi_version" not in exported or "lmflow_graph_init_from_yaml" not in exported:
-                        raise SystemExit(f"{rel}: missing core C ABI exports (found {len(exported)})")
+                    required_syms = (
+                        "lmflow_abi_version",
+                        "lmflow_graph_init_from_yaml",
+                        "lmflow_graph_update_node_options",
+                        "lmflow_graph_update_node_options_ex",
+                        "lmflow_graph_node_options_json",
+                        "lmflow_load_plugin",
+                        "lmflow_load_plugin_ex",
+                        "lmflow_verify_plugin",
+                    )
+                    missing_syms = [s for s in required_syms if s not in exported]
+                    if missing_syms:
+                        raise SystemExit(f"{rel}: missing core C ABI exports {missing_syms} (found {len(exported)})")
                     leaked = [s for s in exported if not s.startswith("lmflow_")]
                     if leaked:
                         raise SystemExit(f"{rel}: leaked non-lmflow symbols: {leaked[:15]}")

@@ -316,8 +316,9 @@ assemble_framework_slice() {
 
   local exported
   exported="$(nm -gU "$bin_path" | awk 'NF >= 3 {print $3}')"
-  echo "$exported" | grep -q '^_lmflow_abi_version$' || { echo "ERROR: _lmflow_abi_version missing in ${slice}" >&2; exit 1; }
-  echo "$exported" | grep -q '^_lmflow_graph_init_from_yaml$' || { echo "ERROR: _lmflow_graph_init_from_yaml missing in ${slice}" >&2; exit 1; }
+  for required_sym in     _lmflow_abi_version     _lmflow_graph_init_from_yaml     _lmflow_graph_update_node_options     _lmflow_graph_update_node_options_ex     _lmflow_graph_node_options_json     _lmflow_load_plugin     _lmflow_load_plugin_ex     _lmflow_verify_plugin; do
+    echo "$exported" | grep -q "^${required_sym}$" || { echo "ERROR: ${required_sym} missing in ${slice}" >&2; exit 1; }
+  done
   if echo "$exported" | grep -qv '^_lmflow_'; then
     echo "ERROR: Unexpected non-lmflow exported symbols in ${slice}:" >&2
     echo "$exported" | grep -v '^_lmflow_' | head -n 20 >&2

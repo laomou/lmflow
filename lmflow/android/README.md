@@ -53,7 +53,7 @@ import dev.lmflow.Graph
 import dev.lmflow.LmFlow
 import dev.lmflow.Packet
 
-LmFlow.installAndroidLogSink()
+LmFlow.installPlatformLogSink()
 
 val yaml = """
     input_ports: ["x"]
@@ -70,16 +70,26 @@ Graph.fromYaml(yaml).use { graph ->
     graph.addPoller("y").use { poller ->
         graph.start()
         graph.input("x").use { input ->
-            input.send(Packet.fromI64(7, timestampUs = 1))
+            input.send(Packet.fromLong(7L, timestamp = 1L))
+            // Zero-downtime live option update (merge-patch, replace, or scheduled effectiveTs)
+            graph.updateNodeOptions("scale", """{"factor": 5}""")
+            input.send(Packet.fromLong(7L, timestamp = 2L))
             input.closeInput() // signal EOF on stream (close() only frees the handle)
         }
         while (true) {
             val pkt = poller.next() ?: break
-            pkt.use { println("output = ${it.asI64()}") }
+            pkt.use { println("output = ${it.asLong()}") }
         }
+        println("active scale options = ${graph.nodeOptions("scale")}")
         graph.waitDone()
     }
 }
+
+// Dynamically verify & load a packaged Plugin ABI v3 library (supports both
+// extractNativeLibs=true and 16 KB uncompressed APK / split-APK installs):
+// val pluginPath = LmFlow.resolvePluginPath(applicationInfo, "my_plugin")
+// val info = LmFlow.verifyPlugin(pluginPath)
+// LmFlow.loadPlugin(pluginPath)
 ```
 
 ### 3. Add a custom C++ kernel via Prefab (optional)
@@ -96,7 +106,7 @@ target_compile_features(my_kernels PRIVATE cxx_std_17)
 target_link_libraries(my_kernels PRIVATE lmflow-android::lmflow)
 ```
 
-Include `"lmflow/flow.hpp"`, register your kernel with `LMFLOW_REGISTER_KERNEL(MyKernel)`, and call `System.loadLibrary("my_kernels")` after `LmFlow.ensureLoaded()` — the kernel is immediately usable from YAML graphs executed via `dev.lmflow.Graph`.
+Include `"lmflow/flow.hpp"`, register your kernel with `LMFLOW_REGISTER_KERNEL(MyKernel)`, and call `System.loadLibrary("my_kernels")` (or build a Plugin ABI v3 DSO with `"lmflow/plugin.hpp"` and call `LmFlow.loadPlugin(path)`) — the kernel is immediately usable from YAML graphs executed via `dev.lmflow.Graph`.
 
 See [`smoke-app/`](smoke-app) for a complete end-to-end consumer app verified on physical `arm64-v8a` hardware with both `ANDROID_STL=c++_shared` and `ANDROID_STL=c++_static`.
 

@@ -164,6 +164,56 @@ public final class Graph: @unchecked Sendable {
         try LmFlowError.check(lmflow_graph_reset(g), graphError: Self.extractGraphError(g))
     }
 
+    // MARK: - Runtime Control Plane (Live Options)
+
+    /// Applies a live options update to `node` (or `"<block>/<stage>"` for an inline block stage)
+    /// without tearing down or pausing the graph.
+    ///
+    /// - Parameters:
+    ///   - node: Target node name (or `"<block>/<stage>"`).
+    ///   - optionsJSON: JSON object string containing the merge patch or replacement options.
+    ///   - mode: `.mergePatch` (RFC 7396 merge patch, default) or `.replace`.
+    ///   - effectiveTimestamp: Optional deterministic activation boundary (`nil` applies immediately
+    ///     to the next scheduled invocation; non-nil activates on invocations with
+    ///     `input_timestamp >= effectiveTimestamp`).
+    /// - Returns: Assigned monotonic options version for this update.
+    @discardableResult
+    public func updateNodeOptions(
+        _ node: String,
+        optionsJSON: String,
+        mode: LmFlowOptionsUpdateMode = .mergePatch,
+        effectiveTimestamp: Int64? = nil
+    ) throws -> UInt64 {
+        let g = try requireHandle()
+        var version: UInt64 = 0
+        let ts = effectiveTimestamp ?? Int64.min // LMFLOW_TS_UNSET
+        let rc = node.withCString { cNode in
+            optionsJSON.withCString { cJSON in
+                lmflow_graph_update_node_options_ex(g, cNode, cJSON, mode.rawValue, ts, &version)
+            }
+        }
+        try LmFlowError.check(rc)
+        return version
+    }
+
+    /// Reads back a node's currently active options JSON and monotonic revision.
+    public func nodeOptions(_ node: String) throws -> LmFlowNodeOptions {
+        let g = try requireHandle()
+        var jsonPtr: UnsafePointer<CChar>? = nil
+        var version: UInt64 = 0
+        let rc = node.withCString { cNode in
+            lmflow_graph_node_options_json(g, cNode, &jsonPtr, &version)
+        }
+        try LmFlowError.check(rc)
+        let json = jsonPtr.map { String(cString: $0) } ?? "{}"
+        return LmFlowNodeOptions(json: json, version: version)
+    }
+
+    /// Reads back a node's currently active options JSON string.
+    public func nodeOptionsJSON(_ node: String) throws -> String {
+        try nodeOptions(node).json
+    }
+
     public func closeInput(_ port: String) throws {
         let g = try requireHandle()
         let rc = port.withCString { lmflow_graph_close_input(g, $0) }

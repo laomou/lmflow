@@ -13,8 +13,11 @@ class SmokeAddOffset final : public lmflow::Kernel {
   }
 
   lmflow::Status BeginRun(lmflow::Context& cc) override {
-    offset_ = cc.OptionI64("offset", 0);
-    return LMFLOW_OK;
+    return LoadOptions(cc);
+  }
+
+  lmflow::Status OnOptionsUpdated(lmflow::Context& cc) override {
+    return LoadOptions(cc);
   }
 
   lmflow::Status Process(lmflow::Context& cc) override {
@@ -28,6 +31,15 @@ class SmokeAddOffset final : public lmflow::Kernel {
   }
 
  private:
+  lmflow::Status LoadOptions(lmflow::Context& cc) {
+    const int64_t next = cc.OptionI64("offset", 0);
+    if (next < 0) {
+      return cc.Fail("offset must be >= 0");
+    }
+    offset_ = next;
+    return LMFLOW_OK;
+  }
+
   int64_t offset_ = 0;
 };
 
