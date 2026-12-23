@@ -412,19 +412,11 @@ impl GraphInner {
             self.notify_activity();
             return;
         }
-        let should_schedule = {
-            let mut s = node.sched.lock().expect("scheduler lock poisoned");
-            if let Some(wait) = &mut s.batch_wait {
-                if wait.generation == generation {
-                    wait.expired = true;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
+        let should_schedule = node
+            .sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .mark_batch_wait_expired(generation);
         if should_schedule
             && matches!(self.state(), State::Running | State::Draining)
             && !self.shared.is_cancelled()
@@ -440,20 +432,20 @@ impl GraphInner {
     /// 释放因暂停或终止而驻留在 `sched.continuing` 的槽位(在锁外 drop 输入包,遵守 R1)。
     pub(super) fn retire_continuing_slot(&self, n: NodeId) -> bool {
         let node = &self.nodes[n];
-        let slot = {
-            let mut s = node.sched.lock().expect("scheduler lock poisoned");
-            s.continuing.take()
-        };
-        let Some(slot) = slot else {
+        let Some(slot) = node
+            .sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .take_continuing_slot()
+        else {
             return false;
         };
         unsafe { node.ctx_slot(slot) }.clear_inputs();
         unsafe { node.ctx_slot(slot) }.discard_staging();
-        {
-            let mut s = node.sched.lock().expect("scheduler lock poisoned");
-            s.in_flight -= 1;
-            s.free_slots.push(slot);
-        }
+        node.sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .release_slot(slot);
         if self.mark_close_candidate(n) {
             self.dispatch_close_candidate(n);
         }
@@ -463,10 +455,10 @@ impl GraphInner {
     pub(super) fn cancel_all_batch_waits_and_continuations(&self) {
         for (i, node) in self.nodes.iter().enumerate() {
             node.batch_wake_gen.fetch_add(1, Ordering::AcqRel);
-            {
-                let mut s = node.sched.lock().expect("scheduler lock poisoned");
-                s.batch_wait = None;
-            }
+            node.sched
+                .lock()
+                .expect("scheduler lock poisoned")
+                .clear_batch_wait();
             self.retire_continuing_slot(i);
         }
     }
@@ -550,27 +542,18 @@ impl GraphInner {
         }
         let node = &self.nodes[n];
         let mut s = node.sched.lock().expect("scheduler lock poisoned");
-        if !s.opened || !s.run_active || s.close_started {
+        if !s.can_claim() {
             return ClaimOutcome::NotReady;
         }
-        if s.blocked_flush.is_some() {
-            return ClaimOutcome::NotReady; // 先把已完成调用的 staging 刷出去,再认领新输入
-        }
-        if s.options.hook_active {
-            return ClaimOutcome::NotReady; // exclusive on_options_updated hook in progress (R3)
-        }
         // 优先继续协作式流式续跑(`continue_streaming`):槽位与输入仍留在原 Context,
-        // `s.in_flight` 已保持为 1,只需分配新 seq 再次派发即可。
-        if let Some(slot) = s.continuing.take() {
-            let seq = s.next_seq;
-            s.next_seq += 1;
-            s.ready.push_back((slot, seq));
+        // `in_flight` 已保持为 1,只需分配新 seq 再次派发即可。
+        if s.claim_continuing().is_some() {
             self.in_flight.fetch_add(1, Ordering::SeqCst);
             return ClaimOutcome::Claimed {
                 cancel_batch_wake_gen: None,
             };
         }
-        if s.in_flight >= node.max_in_flight {
+        if !s.has_slot_capacity(node.max_in_flight) {
             return ClaimOutcome::NotReady; // 达容量上限;释放槽后由 finish→schedule_node 重扫
         }
         // sticky `require_initial`: 任一要求首包的 sticky 口为空时不能触发驱动口;
@@ -589,26 +572,17 @@ impl GraphInner {
                 return ClaimOutcome::NotReady;
             }
         }
-        if let Some(wait) = &mut s.batch_wait {
-            if Instant::now() >= wait.deadline {
-                wait.expired = true;
-            }
-        }
-        let flush_partial_batch = s.batch_wait.as_ref().is_some_and(|w| w.expired);
+        let flush_partial_batch = s.refresh_and_check_batch_expired(Instant::now());
         // 就绪判定(会短暂锁 input_queues / input_bounds,锁序 sched→queue/bound 一致)
         let ready = match node.readiness(flush_partial_batch) {
             super::node::ReadinessOutcome::Ready(ready) => ready,
             super::node::ReadinessOutcome::WaitForMore => {
                 if let InputPolicy::Batch { max_wait_ms, .. } = &node.policy {
-                    if *max_wait_ms > 0 && s.batch_wait.is_none() {
-                        let delay = std::time::Duration::from_millis(*max_wait_ms);
-                        let deadline = Instant::now() + delay;
-                        let generation = node.batch_wake_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                        s.batch_wait = Some(super::node::BatchWait {
-                            deadline,
-                            generation,
-                            expired: false,
-                        });
+                    if let Some((generation, delay)) = s
+                        .arm_batch_wait_if_idle(*max_wait_ms, || {
+                            node.batch_wake_gen.fetch_add(1, Ordering::AcqRel) + 1
+                        })
+                    {
                         return ClaimOutcome::ArmBatchWake { generation, delay };
                     }
                 }
@@ -619,81 +593,44 @@ impl GraphInner {
         let inv_ts = if let Some(plan) = &ready.batch {
             plan.last_ts
         } else if node.is_source() {
-            Timestamp(s.next_seq as i64)
+            Timestamp(s.next_seq() as i64)
         } else {
             ready.ts
         };
-        let has_due_node_opts = s.options.has_due_updates(inv_ts);
-        let has_due_block_opts = s
-            .block_stage_options
-            .iter()
-            .any(|stage| stage.has_due_updates(inv_ts));
-        if has_due_node_opts && node.kernel.has_options_hook() && s.in_flight > 0 {
+        let (has_due_node_opts, has_due_block_opts) = s.has_due_options(inv_ts);
+        if has_due_node_opts && node.kernel.has_options_hook() && s.has_in_flight() {
             // Wait for concurrent slots to drain before running on_options_updated exclusively (R3).
             return ClaimOutcome::NotReady;
         }
-        let cancel_batch_wake_gen = s.batch_wait.take().map(|wait| {
+        let cancel_batch_wake_gen = s.take_batch_wait_generation().inspect(|_| {
             node.batch_wake_gen.fetch_add(1, Ordering::AcqRel);
-            wait.generation
         });
         let ts = ready.ts;
-        let slot = s
-            .free_slots
-            .pop()
-            .expect("a free slot must exist when in_flight < max");
-        let seq = s.next_seq;
-        s.next_seq += 1;
-        s.in_flight += 1;
-        s.ready.push_back((slot, seq));
+        let (slot, seq) = s.allocate_slot();
         self.in_flight.fetch_add(1, Ordering::SeqCst);
 
         // 仍持 sched 锁弹入输入 —— 保证 readiness+pop 原子。该槽此刻独占(刚从 free 取出)。
         let ctx = unsafe { node.ctx_slot(slot) };
+        let transport = unsafe { node.slot_transport(slot) };
         ctx.reset();
-        s.options.note_claimed_ts(inv_ts);
-        if has_due_node_opts {
-            let due = s.options.drain_due(inv_ts);
-            if node.kernel.has_options_hook() {
-                ctx.options = s.options.active.clone();
-                ctx.options_version = s.options.active_version;
-                ctx.pending_option_updates = due;
-                ctx.options_hook_claimed = true;
-                s.options.hook_active = true;
-            } else {
-                let (applied, last_route) = s.options.apply_due_without_hook(due);
-                if applied > 0 {
-                    node.stats
-                        .options_updates_applied
-                        .fetch_add(applied as u64, Ordering::Relaxed);
-                }
-                ctx.options = s.options.active.clone();
-                ctx.options_version = s.options.active_version;
-                if let Some(cfg) = last_route {
-                    ctx.route_generation = node.kernel.swap_route_config(cfg);
-                } else if node.kernel.is_route() {
-                    ctx.route_generation = node.kernel.route_generation();
-                }
-            }
-        } else {
-            ctx.options = s.options.active.clone();
-            ctx.options_version = s.options.active_version;
-            if node.kernel.is_route() {
-                ctx.route_generation = node.kernel.route_generation();
-            }
+        transport.reset();
+        let (applied_without_hook, new_route) = s.claim_options_for_invocation(
+            inv_ts,
+            has_due_node_opts,
+            has_due_block_opts,
+            node.kernel.has_options_hook(),
+            ctx,
+            transport,
+        );
+        if applied_without_hook > 0 {
+            node.stats
+                .options_updates_applied
+                .fetch_add(applied_without_hook as u64, Ordering::Relaxed);
         }
-        if has_due_block_opts {
-            for (stage_idx, stage_opts) in s.block_stage_options.iter_mut().enumerate() {
-                stage_opts.note_claimed_ts(inv_ts);
-                if stage_opts.has_due_updates(inv_ts) {
-                    for upd in stage_opts.drain_due(inv_ts) {
-                        ctx.pending_block_option_updates.push((stage_idx, upd));
-                    }
-                }
-            }
-        } else if !s.block_stage_options.is_empty() {
-            for stage_opts in &mut s.block_stage_options {
-                stage_opts.note_claimed_ts(inv_ts);
-            }
+        if let Some(cfg) = new_route {
+            ctx.route_generation = node.kernel.swap_route_config(cfg);
+        } else if node.kernel.is_route() {
+            ctx.route_generation = node.kernel.route_generation();
         }
         let stats = self.basic_stats().then_some(&node.stats);
         // 批处理:按就绪期算好的计划,给每个驱动口整批弹包。各口取数可以不同
@@ -795,13 +732,10 @@ impl GraphInner {
                         },
                     );
                     if !submitted {
-                        let mut s = node.sched.lock().expect("scheduler lock poisoned");
-                        if s.batch_wait
-                            .as_ref()
-                            .is_some_and(|wait| wait.generation == generation)
-                        {
-                            s.batch_wait = None;
-                        }
+                        node.sched
+                            .lock()
+                            .expect("scheduler lock poisoned")
+                            .clear_batch_wait_if_gen(generation);
                     }
                     self.notify_activity();
                     break;
@@ -905,13 +839,11 @@ impl GraphInner {
     pub(super) fn run_node(&self, n: NodeId) {
         let node = &self.nodes[n];
         // 取出一个待执行的调用(认领时已把输入弹进对应槽)。
-        let inv = {
-            node.sched
-                .lock()
-                .expect("scheduler lock poisoned")
-                .ready
-                .pop_front()
-        };
+        let inv = node
+            .sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .pop_ready();
         let Some((slot, seq)) = inv else {
             // 认领与派任务 1:1,理论上不会为空;稳妥起见走一遍收尾。
             self.finish(n);
@@ -971,12 +903,12 @@ impl GraphInner {
                         node.sched
                             .lock()
                             .expect("scheduler lock poisoned")
-                            .source_reschedule = None;
+                            .set_source_reschedule(None);
                     } else if let Some(reschedule) = node.source.plan_reschedule(ctx.source_yield) {
                         node.sched
                             .lock()
                             .expect("scheduler lock poisoned")
-                            .source_reschedule = Some(reschedule);
+                            .set_source_reschedule(Some(reschedule));
                     }
                 } else if ctx.source_yield.is_some() && rc == 0 {
                     ctx.continue_streaming = false;
@@ -1084,28 +1016,12 @@ impl GraphInner {
         // 不必经 `pending_flush`。`max_in_flight == 1`(默认)时这条恒成立:同一时刻只有
         // 一次调用在飞,`seq` 必然等于 `next_flush_seq`。避免每次调用一次 BTreeMap
         // 插入 + 删除(perf 实测这对增删连带堆分配约占 5~6%)。
-        let mut first: Option<(usize, bool, bool)> = None;
-        let be_flusher = {
-            let mut s = node.sched.lock().expect("scheduler lock poisoned");
-            if !s.flushing
-                && s.blocked_flush.is_none()
-                && s.pending_flush.is_empty()
-                && seq == s.next_flush_seq
-            {
-                s.flushing = true;
-                first = Some((slot, ok, continuing));
-                true
-            } else {
-                s.pending_flush.insert(seq, (slot, ok, continuing));
-                if s.flushing {
-                    false
-                } else {
-                    s.flushing = true;
-                    true
-                }
-            }
-        };
-        if be_flusher {
+        let flusher_item = node
+            .sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .complete_invocation(seq, slot, ok, continuing);
+        if let Some(first) = flusher_item {
             self.drive_invocation_flushes(n, first);
         }
         self.finish(n);
@@ -1114,8 +1030,10 @@ impl GraphInner {
     pub(super) fn propagate_output_ingress(&self, n: NodeId, slot: usize) {
         let node = &self.nodes[n];
         let ctx = unsafe { node.ctx_slot(slot) };
-        let ingress = if ctx.continuation_step > 0 && ctx.stream_ingress_us != 0 {
-            ctx.stream_ingress_us
+        let transport = unsafe { node.slot_transport(slot) };
+        let cached_ingress = transport.stream_ingress_us();
+        let ingress = if ctx.continuation_step > 0 && cached_ingress != 0 {
+            cached_ingress
         } else {
             let mut min_ingress = ctx
                 .inputs
@@ -1146,7 +1064,7 @@ impl GraphInner {
             } else {
                 min_ingress
             };
-            ctx.stream_ingress_us = resolved;
+            transport.set_stream_ingress_us(resolved);
             resolved
         };
         for packets in &ctx.staging {
@@ -1174,16 +1092,14 @@ impl GraphInner {
             node.sched
                 .lock()
                 .expect("scheduler lock poisoned")
-                .source_reschedule = None;
+                .set_source_reschedule(None);
             return;
         }
-        let reschedule = {
-            let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-            if sched.in_flight != 0 || sched.blocked_flush.is_some() || sched.flushing {
-                return;
-            }
-            sched.source_reschedule.take()
-        };
+        let reschedule = node
+            .sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .take_source_reschedule_if_idle();
         let Some(reschedule) = reschedule else {
             return;
         };
@@ -1706,14 +1622,17 @@ output_ports: [out]
         inner.set_state(State::Running);
         {
             let mut sched = node.sched.lock().unwrap();
-            sched.opened = true;
-            sched.run_active = true;
+            sched.mark_opened();
+            sched.mark_run_active();
         }
         let reschedule = node
             .source
             .plan_reschedule(Some(Duration::from_secs(60)))
             .unwrap();
-        node.sched.lock().unwrap().source_reschedule = Some(reschedule);
+        node.sched
+            .lock()
+            .unwrap()
+            .set_source_reschedule(Some(reschedule));
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();

@@ -9,7 +9,6 @@ use std::ffi::c_char;
 use std::sync::Arc;
 
 use crate::kernel::{PortTable, RouteGeneration};
-use crate::options_control::PendingOptionUpdate;
 use crate::packet::Packet;
 use crate::runtime::{CStrArena, GraphShared};
 use crate::status::{Error, Result};
@@ -159,12 +158,6 @@ pub struct Context {
     pub options_version: u64,
     /// True while `on_options_updated` is executing on this Context (forbids emit/bounds).
     pub(crate) in_options_hook: bool,
-    /// Pending updates handed from `try_claim` to `run_node` for hook execution outside locks.
-    pub(crate) pending_option_updates: Vec<PendingOptionUpdate>,
-    /// True when this slot acquired the node's exclusive `hook_active` gate.
-    pub(crate) options_hook_claimed: bool,
-    /// Pending block-stage updates handed from `try_claim` to `run_node`.
-    pub(crate) pending_block_option_updates: Vec<(usize, PendingOptionUpdate)>,
     /// Timestamp-pinned route configuration snapshot for `type: route` nodes.
     pub(crate) route_generation: Option<Arc<RouteGeneration>>,
     pub side_packets: Arc<BTreeMap<String, Packet>>,
@@ -185,8 +178,6 @@ pub struct Context {
     pub continue_streaming: bool,
     /// 当前输入的流式续跑步数(首次调用为 0，每次续跑递增 1)。
     pub continuation_step: u64,
-    /// 流式续跑首步捕获的驱动输入 ingress 时间戳(微秒)，供后续每步统计端到端延迟。
-    pub stream_ingress_us: i64,
     names: CStrArena,
 }
 
@@ -215,9 +206,6 @@ impl Context {
             options,
             options_version: 0,
             in_options_hook: false,
-            pending_option_updates: Vec::new(),
-            options_hook_claimed: false,
-            pending_block_option_updates: Vec::new(),
             route_generation: None,
             side_packets,
             shared,
@@ -229,7 +217,6 @@ impl Context {
             source_yield: None,
             continue_streaming: false,
             continuation_step: 0,
-            stream_ingress_us: 0,
             names: CStrArena::default(),
         }
     }
@@ -253,16 +240,12 @@ impl Context {
         self.source_yield = None;
         self.continue_streaming = false;
         self.continuation_step = 0;
-        self.stream_ingress_us = 0;
         // 下面两项在正常流程里使用前会被重写(claim 时写 inputs_done、进 close 前写
         // termination_kind),故单次调用不清也不出错;但 `reset` 要能用于「彻底静态复位」
         // (图 reset 重跑),所以这里一并归位,不留任何上一轮残留。
         self.inputs_done.fill(false);
         self.termination_kind = crate::runtime::TERMINATION_NORMAL;
         self.in_options_hook = false;
-        self.pending_option_updates.clear();
-        self.options_hook_claimed = false;
-        self.pending_block_option_updates.clear();
         self.route_generation = None;
     }
 
@@ -270,7 +253,7 @@ impl Context {
         self.options_version
     }
 
-    /// 准备同一输入上的下一次流式续跑:保留 `inputs` / `input_batches` / `input_ts` / `stream_ingress_us`，
+    /// 准备同一输入上的下一次流式续跑:保留 `inputs` / `input_batches` / `input_ts`，
     /// 仅清空暂存与单步标志，并将 `continuation_step` 加 1。
     pub fn prepare_continuation(&mut self) {
         for s in &mut self.staging {

@@ -68,60 +68,33 @@ impl GraphInner {
                     )));
                 }
                 let mut sc = node.sched.lock().expect("scheduler lock poisoned");
-                if sc.shutdown || sc.close_started || sc.closed {
-                    return Err(Error::State(format!(
-                        "node `{}` has already closed or shut down",
-                        node.name
-                    )));
-                }
                 if node.kernel.is_route() {
                     let output_names: BTreeSet<String> =
                         node.out_ports.names().iter().cloned().collect();
-                    let version = sc.options.enqueue_route(
-                        &node.name,
-                        patch,
-                        mode,
-                        effective_ts,
-                        |yaml| {
+                    let (version, immediate_swap) =
+                        sc.enqueue_route_options(&node.name, patch, mode, effective_ts, |yaml| {
                             let cfg = RouteConfig::from_yaml_value(yaml)?;
                             cfg.validate_for_outputs("options", &node.name, &output_names)?;
                             Ok(cfg)
-                        },
-                    )?;
-                    if !sc.initialize_attempted && effective_ts.is_none() {
-                        let due = sc.options.drain_immediate();
-                        let (_, last_route) = sc.options.apply_due_without_hook(due);
-                        if let Some(cfg) = last_route {
-                            let _ = node.kernel.swap_route_config(cfg);
-                        }
+                        })?;
+                    if let Some(cfg) = immediate_swap {
+                        let _ = node.kernel.swap_route_config(cfg);
                     }
                     return Ok(version);
                 }
-                if !sc.initialize_attempted && effective_ts.is_none() {
-                    let (version, _) = sc.options.apply_uninitialized(patch, mode);
-                    return Ok(version);
-                }
-                sc.options
-                    .enqueue_regular(&node.name, patch, mode, effective_ts)
+                sc.enqueue_node_options(&node.name, patch, mode, effective_ts)
             }
             OptionTarget::BlockStage { node: n, stage } => {
                 let node = &self.nodes[n];
                 let mut sc = node.sched.lock().expect("scheduler lock poisoned");
-                if sc.shutdown || sc.close_started || sc.closed {
-                    return Err(Error::State(format!(
-                        "node `{}` has already closed or shut down",
-                        node.name
-                    )));
-                }
-                let init_attempted = sc.initialize_attempted;
-                let stage_opts = sc.block_stage_options.get_mut(stage).ok_or_else(|| {
-                    Error::NotFound(format!("block stage `{node_name}` not found"))
-                })?;
-                if !init_attempted && effective_ts.is_none() {
-                    let (version, _) = stage_opts.apply_uninitialized(patch, mode);
-                    return Ok(version);
-                }
-                stage_opts.enqueue_regular(node_name, patch, mode, effective_ts)
+                sc.enqueue_block_stage_options(
+                    &node.name,
+                    node_name,
+                    stage,
+                    patch,
+                    mode,
+                    effective_ts,
+                )
             }
         }
     }
@@ -146,21 +119,13 @@ impl GraphInner {
                     )));
                 }
                 let sc = node.sched.lock().expect("scheduler lock poisoned");
-                Ok((
-                    sc.options.active.json().to_string(),
-                    sc.options.active_version,
-                ))
+                Ok(sc.active_node_options_json())
             }
             OptionTarget::BlockStage { node: n, stage } => {
                 let node = &self.nodes[n];
                 let sc = node.sched.lock().expect("scheduler lock poisoned");
-                let stage_opts = sc.block_stage_options.get(stage).ok_or_else(|| {
-                    Error::NotFound(format!("block stage `{node_name}` not found"))
-                })?;
-                Ok((
-                    stage_opts.active.json().to_string(),
-                    stage_opts.active_version,
-                ))
+                sc.active_block_stage_options_json(stage)
+                    .ok_or_else(|| Error::NotFound(format!("block stage `{node_name}` not found")))
             }
         }
     }
@@ -169,16 +134,12 @@ impl GraphInner {
     /// due to graph cancellation or a fatal graph error.
     pub(super) fn release_unrun_options_hook(&self, n: NodeId, slot: usize) {
         let node = &self.nodes[n];
-        let ctx = unsafe { node.ctx_slot(slot) };
-        ctx.pending_option_updates.clear();
-        ctx.pending_block_option_updates.clear();
-        let claimed = std::mem::take(&mut ctx.options_hook_claimed);
+        let claimed = unsafe { node.slot_transport(slot) }.clear_option_hooks();
         if claimed {
             node.sched
                 .lock()
                 .expect("scheduler lock poisoned")
-                .options
-                .hook_active = false;
+                .release_options_hook_gate();
             if node.max_in_flight > 1 {
                 self.schedule_node(n);
             }
@@ -189,40 +150,27 @@ impl GraphInner {
     /// `Process` (e.g. `on_error: skip`), so live updates are never silently dropped.
     pub(super) fn requeue_unrun_options_hook(&self, n: NodeId, slot: usize) {
         let node = &self.nodes[n];
-        let ctx = unsafe { node.ctx_slot(slot) };
-        let pending = std::mem::take(&mut ctx.pending_option_updates);
-        let block_pending = std::mem::take(&mut ctx.pending_block_option_updates);
-        let claimed = std::mem::take(&mut ctx.options_hook_claimed);
+        let (pending, block_pending, claimed) =
+            unsafe { node.slot_transport(slot) }.take_option_hooks();
         if pending.is_empty() && block_pending.is_empty() && !claimed {
             return;
         }
-        let mut sc = node.sched.lock().expect("scheduler lock poisoned");
-        if !pending.is_empty() {
-            sc.options.requeue_front(pending);
-        }
-        if !block_pending.is_empty() {
-            for (stage_idx, upd) in block_pending.into_iter().rev() {
-                if let Some(stage_opts) = sc.block_stage_options.get_mut(stage_idx) {
-                    stage_opts.pending_immediate.push_front(upd);
-                }
-            }
-        }
-        if claimed {
-            sc.options.hook_active = false;
-        }
+        node.sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .requeue_unrun_options(pending, block_pending, claimed);
     }
 
     /// Run pending `on_options_updated` hooks on the worker thread with zero engine
     /// locks held (R1). Failing hooks roll back per update without dropping the frame.
     pub(super) fn apply_pending_options_for_run_node(&self, n: NodeId, slot: usize) {
         let node = &self.nodes[n];
+        let (pending, block_pending, claimed_gate) =
+            unsafe { node.slot_transport(slot) }.take_option_hooks();
         let ctx = unsafe { node.ctx_slot(slot) };
-        let pending = std::mem::take(&mut ctx.pending_option_updates);
-        let claimed_gate = std::mem::take(&mut ctx.options_hook_claimed);
         if !pending.is_empty() || claimed_gate {
             self.run_node_option_hooks(n, ctx, pending, claimed_gate);
         }
-        let block_pending = std::mem::take(&mut ctx.pending_block_option_updates);
         if !block_pending.is_empty() {
             self.run_block_option_hooks(n, ctx, block_pending);
         }
@@ -232,34 +180,21 @@ impl GraphInner {
     /// in `State::Initialized` (after `reset()`) right before `BeginRun`.
     pub(super) fn apply_pre_run_pending_options(&self, n: NodeId) {
         let node = &self.nodes[n];
-        let (pending, block_pending, route_due) = {
-            let mut sc = node.sched.lock().expect("scheduler lock poisoned");
-            let mut route_due = None;
-            let mut pending = Vec::new();
-            if sc.options.has_pending_immediate() {
-                let due = sc.options.drain_immediate();
-                if node.kernel.has_options_hook() {
-                    pending = due;
-                } else {
-                    let (applied, last_route) = sc.options.apply_due_without_hook(due);
-                    if applied > 0 {
-                        node.stats
-                            .options_updates_applied
-                            .fetch_add(applied as u64, Ordering::Relaxed);
-                    }
-                    route_due = last_route;
-                }
-            }
-            let mut block_pending = Vec::new();
-            for (stage_idx, stage_opts) in sc.block_stage_options.iter_mut().enumerate() {
-                if stage_opts.has_pending_immediate() {
-                    for upd in stage_opts.drain_immediate() {
-                        block_pending.push((stage_idx, upd));
-                    }
-                }
-            }
-            (pending, block_pending, route_due)
-        };
+        let super::node::PreRunOptionsDrain {
+            pending,
+            block_pending,
+            route_due,
+            applied_without_hook,
+        } = node
+            .sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .drain_pre_run_immediate_options(node.kernel.has_options_hook());
+        if applied_without_hook > 0 {
+            node.stats
+                .options_updates_applied
+                .fetch_add(applied_without_hook as u64, Ordering::Relaxed);
+        }
         if let Some(cfg) = route_due {
             let _ = node.kernel.swap_route_config(cfg);
         }
@@ -272,15 +207,15 @@ impl GraphInner {
             self.run_block_option_hooks(n, ctx0, block_pending);
         }
         // Sync committed options snapshot onto every slot before BeginRun.
-        let (active_opts, active_ver, stage_snapshots) = {
-            let sc = node.sched.lock().expect("scheduler lock poisoned");
-            let stages: Vec<(Arc<Options>, u64)> = sc
-                .block_stage_options
-                .iter()
-                .map(|st| (st.active.clone(), st.active_version))
-                .collect();
-            (sc.options.active.clone(), sc.options.active_version, stages)
-        };
+        let super::node::ActiveOptionsSnapshot {
+            active: active_opts,
+            active_version: active_ver,
+            stage_snapshots,
+        } = node
+            .sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .snapshot_active_options();
         for slot in 0..node.max_in_flight {
             let ctx = unsafe { node.ctx_slot(slot) };
             ctx.options = active_opts.clone();
@@ -347,15 +282,10 @@ impl GraphInner {
                 .options_updates_rejected
                 .fetch_add(rejected, Ordering::Relaxed);
         }
-        {
-            let mut sc = node.sched.lock().expect("scheduler lock poisoned");
-            sc.options.active_raw = committed_raw;
-            sc.options.active = committed_opts;
-            sc.options.active_version = committed_ver;
-            if claimed_gate {
-                sc.options.hook_active = false;
-            }
-        }
+        node.sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .commit_node_options_hook(committed_raw, committed_opts, committed_ver, claimed_gate);
         for w in warnings {
             runtime::log_warn(&w);
         }
@@ -375,13 +305,11 @@ impl GraphInner {
             return;
         };
         // Snapshot committed state for all stages once under sched lock.
-        let mut stage_states: Vec<(serde_yaml::Value, Arc<Options>, u64)> = {
-            let sc = node.sched.lock().expect("scheduler lock poisoned");
-            sc.block_stage_options
-                .iter()
-                .map(|st| (st.active_raw.clone(), st.active.clone(), st.active_version))
-                .collect()
-        };
+        let mut stage_states = node
+            .sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .snapshot_block_stage_options();
         let mut applied = 0u64;
         let mut rejected = 0u64;
         let mut warnings = Vec::new();
@@ -438,14 +366,10 @@ impl GraphInner {
                 .options_updates_rejected
                 .fetch_add(rejected, Ordering::Relaxed);
         }
-        {
-            let mut sc = node.sched.lock().expect("scheduler lock poisoned");
-            for (dst, (raw, opts, ver)) in sc.block_stage_options.iter_mut().zip(stage_states) {
-                dst.active_raw = raw;
-                dst.active = opts;
-                dst.active_version = ver;
-            }
-        }
+        node.sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .commit_block_stage_options(stage_states);
         for w in warnings {
             runtime::log_warn(&w);
         }

@@ -183,12 +183,16 @@ impl GraphInner {
         s.push_str("node              state        queued  processed  errors  avg_us  max_us\n");
         for i in 0..self.nodes.len() {
             let st = self.node_stats(i).expect("node exists");
-            let sched = self.nodes[i].sched.lock().expect("scheduler lock poisoned");
+            let (opened, closed) = self.nodes[i]
+                .sched
+                .lock()
+                .expect("scheduler lock poisoned")
+                .lifecycle_flags();
             let state = if st.running {
                 format!("RUNNING {}ms", st.running_for_us / 1000)
-            } else if sched.closed {
+            } else if closed {
                 "closed".to_string()
-            } else if sched.opened {
+            } else if opened {
                 "idle".to_string()
             } else {
                 "new".to_string()

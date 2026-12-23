@@ -219,7 +219,7 @@ impl GraphInner {
     /// Record a node's blocked flush while holding `node.sched`, enforcing the R2
     /// lock order (`node.sched` -> `blocked_flush_nodes`) at compile time.
     pub(super) fn set_blocked_flush(&self, n: NodeId, sched: &mut NodeSched, kind: BlockedFlush) {
-        sched.blocked_flush = Some(kind);
+        sched.set_blocked_flush_marker(kind);
         self.blocked_flush_nodes
             .lock()
             .expect("blocked flush lock poisoned")
@@ -228,7 +228,7 @@ impl GraphInner {
 
     /// Clear a node's blocked flush while holding `node.sched` (R2).
     pub(super) fn clear_blocked_flush(&self, n: NodeId, sched: &mut NodeSched) {
-        sched.blocked_flush = None;
+        sched.clear_blocked_flush_marker();
         self.blocked_flush_nodes
             .lock()
             .expect("blocked flush lock poisoned")
@@ -245,7 +245,7 @@ impl GraphInner {
         observed: u64,
     ) -> bool {
         self.set_blocked_flush(n, sched, kind);
-        let input_generation_changed = match sched.blocked_input_generation.take() {
+        let input_generation_changed = match sched.take_blocked_input_generation() {
             Some((consumer, port, generation)) => {
                 self.nodes[consumer].input_ports[port].capacity_generation() != generation
             }
@@ -257,7 +257,7 @@ impl GraphInner {
             self.clear_blocked_flush(n, sched);
             true
         } else {
-            sched.flushing = false;
+            sched.pause_flushing();
             false
         }
     }
@@ -273,22 +273,11 @@ impl GraphInner {
                 Some(value) => Some(value),
                 None => {
                     let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-                    if let Some(BlockedFlush::Invocation {
-                        slot,
-                        ok,
-                        continuing,
-                    }) = sched.blocked_flush.take()
-                    {
-                        Some((slot, ok, continuing))
-                    } else {
-                        let next = sched.next_flush_seq;
-                        match sched.pending_flush.remove(&next) {
-                            Some(value) => Some(value),
-                            None => {
-                                sched.flushing = false;
-                                self.clear_blocked_flush(n, &mut sched);
-                                None
-                            }
+                    match sched.next_flush_item() {
+                        Some(value) => Some(value),
+                        None => {
+                            self.clear_blocked_flush(n, &mut sched);
+                            None
                         }
                     }
                 }
@@ -335,16 +324,13 @@ impl GraphInner {
                 && !self.shared.has_error();
             if keep_continuing {
                 unsafe { node.ctx_slot(slot) }.prepare_continuation();
-                let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-                sched.next_flush_seq += 1;
-                sched.continuing = Some(slot);
             } else {
                 unsafe { node.ctx_slot(slot) }.clear_inputs();
-                let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-                sched.next_flush_seq += 1;
-                sched.in_flight -= 1;
-                sched.free_slots.push(slot);
             }
+            node.sched
+                .lock()
+                .expect("scheduler lock poisoned")
+                .finish_flushed_slot(slot, keep_continuing);
         }
     }
 
@@ -377,18 +363,11 @@ impl GraphInner {
             .copied()
             .collect();
         for node_id in blocked {
-            let blocked = {
-                let mut sched = self.nodes[node_id]
-                    .sched
-                    .lock()
-                    .expect("scheduler lock poisoned");
-                if sched.flushing || sched.blocked_flush.is_none() {
-                    None
-                } else {
-                    sched.flushing = true;
-                    sched.blocked_flush
-                }
-            };
+            let blocked = self.nodes[node_id]
+                .sched
+                .lock()
+                .expect("scheduler lock poisoned")
+                .claim_blocked_flush_for_resume();
             match blocked {
                 Some(BlockedFlush::Initialize) => {
                     self.resume_blocked_open(node_id);
@@ -438,9 +417,7 @@ impl GraphInner {
             {
                 let mut sched = node.sched.lock().expect("scheduler lock poisoned");
                 self.clear_blocked_flush(n, &mut sched);
-                sched.flushing = false;
-                sched.in_flight -= 1;
-                sched.free_slots.push(0);
+                sched.finish_blocked_open_slot0();
             }
             self.notify_activity();
             self.finish(n);
@@ -481,14 +458,17 @@ impl GraphInner {
             {
                 let mut sched = node.sched.lock().expect("scheduler lock poisoned");
                 self.clear_blocked_flush(n, &mut sched);
-                sched.flushing = false;
+                sched.finish_blocked_close();
             }
             // Same ordering as `maybe_close`: every output-close observer must finish
             // before `closed = true` can satisfy `all_nodes_closed()`.
             for &edge in &node.outputs {
                 self.close_edge(edge);
             }
-            node.sched.lock().expect("scheduler lock poisoned").closed = true;
+            node.sched
+                .lock()
+                .expect("scheduler lock poisoned")
+                .mark_closed();
             self.notify_activity();
             return CloseAdvance::Completed;
         }
@@ -650,7 +630,7 @@ impl GraphInner {
                             .sched
                             .lock()
                             .expect("scheduler lock poisoned")
-                            .blocked_input_generation = Some((consumer, port, generation));
+                            .record_blocked_input_generation(consumer, port, generation);
                         self.mark_input_queue_blocked(InputQueueBlockContext {
                             producer,
                             consumer,
@@ -913,7 +893,7 @@ mod blocked_flush_tests {
         stage_one(inner, b, 0, 3);
         {
             let mut sched = inner.nodes[b].sched.lock().unwrap();
-            sched.in_flight = 1;
+            sched.test_set_in_flight(1);
             inner.set_blocked_flush(
                 b,
                 &mut sched,
@@ -933,7 +913,7 @@ mod blocked_flush_tests {
         assert_eq!(inner.nodes[sink_x].input_ports[0].reserved(), 0);
         assert_eq!(inner.nodes[sink_y].input_ports[0].reserved(), 0);
         assert_eq!(inner.nodes[sink_z].input_ports[0].queue_len(), 1);
-        assert!(inner.nodes[b].sched.lock().unwrap().blocked_flush.is_none());
+        assert!(!inner.nodes[b].sched.lock().unwrap().is_blocked_flush());
         let queued = inner.nodes[sink_z].input_ports[0]
             .queue
             .lock()
@@ -986,10 +966,10 @@ mod blocked_flush_tests {
             inner.resume_blocked_flushes();
             {
                 let mut sched = inner.nodes[producer].sched.lock().unwrap();
-                sched.flushing = true;
+                sched.test_set_flushing(true);
                 assert!(inner.park_blocked_flush(producer, &mut sched, kind, observed));
-                assert!(sched.blocked_flush.is_none());
-                assert!(sched.flushing);
+                assert!(!sched.is_blocked_flush());
+                assert!(sched.is_flushing());
             }
             // No second dequeue is needed: the raced park retries immediately.
             assert!(inner.flush_staging(producer, 0).unwrap());
@@ -1083,11 +1063,11 @@ mod blocked_flush_tests {
                 // recursively retrying the reservation that just failed.
                 let (retry, blocked) = {
                     let mut sched = inner.nodes[a].sched.lock().unwrap();
-                    sched.flushing = true;
+                    sched.test_set_flushing(true);
                     let retry = inner.park_blocked_flush(a, &mut sched, kind, observed);
-                    let blocked = sched.blocked_flush.is_some();
+                    let blocked = sched.is_blocked_flush();
                     inner.clear_blocked_flush(a, &mut sched);
-                    sched.flushing = false;
+                    sched.pause_flushing();
                     (retry, blocked)
                 };
                 assert!(!retry);
@@ -1097,13 +1077,13 @@ mod blocked_flush_tests {
                 // the per-input epoch alone must make its raced park retry immediately.
                 let (retry, blocked, flushing) = {
                     let mut sched = inner.nodes[b].sched.lock().unwrap();
-                    sched.flushing = true;
+                    sched.test_set_flushing(true);
                     let retry = inner.park_blocked_flush(b, &mut sched, kind, observed);
-                    let blocked = sched.blocked_flush.is_some();
-                    let flushing = sched.flushing;
+                    let blocked = sched.is_blocked_flush();
+                    let flushing = sched.is_flushing();
                     if !retry {
                         inner.clear_blocked_flush(b, &mut sched);
-                        sched.flushing = false;
+                        sched.pause_flushing();
                     }
                     (retry, blocked, flushing)
                 };

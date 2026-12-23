@@ -193,10 +193,11 @@ impl GraphInner {
 
     fn dot_node_state(&self, node_id: usize) -> NodeRunState {
         let node = &self.nodes[node_id];
-        let (opened, closed) = {
-            let sched = node.sched.lock().expect("scheduler lock poisoned");
-            (sched.opened, sched.closed)
-        };
+        let (opened, closed) = node
+            .sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .lifecycle_flags();
         if node.stats.errors.load(Ordering::Relaxed) > 0 {
             NodeRunState::Error
         } else if node.stats.in_flight.load(Ordering::Relaxed) > 0 {
