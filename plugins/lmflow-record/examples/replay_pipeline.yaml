@@ -1,0 +1,20 @@
+nodes:
+  - name: replayer
+    kernel: PacketReplayer
+    output_ports: [lines]
+    options:
+      path: "${recording_path}"
+      pace: full_speed
+      port_map: name
+
+  - name: rerecord
+    kernel: PacketRecorder
+    input_ports: [lines]
+    options:
+      path: "${replayed_recording_path}"
+
+  - name: sink
+    kernel: FileSink
+    input_ports: [lines]
+    options:
+      path: "${output_path}"

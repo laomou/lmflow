@@ -3774,3 +3774,81 @@ output_ports: [out]
         lmflow_graph_free(graph);
     }
 }
+
+#[test]
+fn packet_from_custom_supports_metadata_clone_and_drop_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn drop_custom(ptr: *mut c_void) {
+        DROPS.fetch_add(1, Ordering::SeqCst);
+        if !ptr.is_null() {
+            drop(unsafe { Box::from_raw(ptr as *mut u64) });
+        }
+    }
+
+    DROPS.store(0, Ordering::SeqCst);
+    unsafe {
+        // Reject null payload.
+        let bad_null = lmflow_packet_from_custom(std::ptr::null_mut(), 100, 1, None);
+        assert!(bad_null.payload.is_null());
+        assert!(last_error().contains("payload must not be null"));
+
+        // Reject built-in type_id (< 16) and invoke drop_fn to prevent leaking caller ownership.
+        let p_builtin = Box::into_raw(Box::new(11u64)) as *mut c_void;
+        let bad_type = lmflow_packet_from_custom(p_builtin, type_id::I64, 1, Some(drop_custom));
+        assert!(bad_type.payload.is_null());
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+        assert!(last_error().contains("not a custom type (>= 16)"));
+
+        // Reject unregistered custom type_id and invoke drop_fn to prevent leaks.
+        let p_unreg = Box::into_raw(Box::new(22u64)) as *mut c_void;
+        let unreg_id = lmflow_type_id(c"lmflow.test.NeverRegisteredCustomFactory".as_ptr());
+        let bad_unreg = lmflow_packet_from_custom(p_unreg, unreg_id, 1, Some(drop_custom));
+        assert!(bad_unreg.payload.is_null());
+        assert_eq!(DROPS.load(Ordering::SeqCst), 2);
+
+        // Valid custom packet owns an Arc immediately, accepts metadata, clones cleanly,
+        // and runs drop_fn exactly once when the final handle is dropped.
+        let custom_name = c"lmflow.test.CustomPacketFactory";
+        let custom_id = lmflow_type_id(custom_name.as_ptr());
+        assert_eq!(
+            lmflow_register_type_descriptor(
+                custom_id,
+                custom_name.as_ptr(),
+                std::mem::size_of::<u64>(),
+                std::mem::align_of::<u64>(),
+            ),
+            0
+        );
+        let raw_val = Box::into_raw(Box::new(0xDEAD_BEEF_u64)) as *mut c_void;
+        let mut pkt = lmflow_packet_from_custom(raw_val, custom_id, 4242, Some(drop_custom));
+        assert!(!pkt.payload.is_null());
+        assert!(!pkt.owner.is_null());
+        assert_eq!(pkt.type_id, custom_id);
+        assert_eq!(pkt.timestamp, 4242);
+        assert_eq!(*(pkt.payload as *const u64), 0xDEAD_BEEF_u64);
+
+        assert_eq!(
+            lmflow_packet_set_metadata_i64(&mut pkt, c"seq".as_ptr(), 99),
+            0,
+            "{}",
+            last_error()
+        );
+        let mut cloned = lmflow_packet_clone(&pkt);
+        assert!(!cloned.owner.is_null());
+        assert_eq!(*(cloned.payload as *const u64), 0xDEAD_BEEF_u64);
+        let mut seq = 0i64;
+        assert!(lmflow_packet_metadata_i64(
+            &cloned,
+            c"seq".as_ptr(),
+            &mut seq
+        ));
+        assert_eq!(seq, 99);
+
+        lmflow_packet_drop(&mut pkt);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 2);
+        lmflow_packet_drop(&mut cloned);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 3);
+    }
+}

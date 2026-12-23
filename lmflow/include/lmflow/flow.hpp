@@ -242,6 +242,23 @@ class Packet {
     return p;
   }
 
+  /// Create an engine-owned custom-type packet that supports SetMetadata()/Clone()
+  /// immediately before Send()/Emit().
+  template <typename T>
+  static Packet MakeOwned(T value) {
+    if (RegisterType<T>() != LMFLOW_OK) {
+      throw std::logic_error(lmflow_last_error());
+    }
+    T* heap = new T(std::move(value));
+    LMFlowPacket raw = lmflow_packet_from_custom(
+        heap, TypeId<T>(), LMFLOW_TS_UNSET, [](void* q) { delete static_cast<T*>(q); });
+    if (!raw.owner) {
+      delete heap;
+      throw std::logic_error(lmflow_last_error());
+    }
+    return Adopt(raw);
+  }
+
   /* 借用引擎输入包(算子内使用),不获得所有权 */
   static Packet Borrow(LMFlowPacket raw) {
     Packet p;
@@ -281,6 +298,7 @@ class Packet {
 
   bool IsEmpty() const { return raw_.payload == nullptr; }
   uint64_t type_id() const { return raw_.type_id; }
+  const LMFlowPacket& Raw() const noexcept { return raw_; }
   int64_t Timestamp() const { return raw_.timestamp; }
   /// 设置时间戳。左值返回引用便于链式修改;右值返回值,便于
   /// `cc.Emit(0, Packet::Make<int>(v).At(ts))` 这样直接接到按值传参的接口。
