@@ -101,3 +101,10 @@ class MyGpuInfer : public lmflow::Kernel {
 };
 LMFLOW_REGISTER_GPU_BUFFER_TYPE()
 ```
+
+## Benchmarks & Real-Silicon Verification
+
+See [`docs/benchmarks/gpu-zero-copy.md`](benchmarks/gpu-zero-copy.md) for steady-state
+`LMFlowGpuBuffer` zero-copy vs CPU `LMFlowBuffer` bounce latency/bandwidth
+measurements on Qualcomm Adreno 840, ARM Mali-G610 / Mali-G625, and Linux Vulkan,
+plus reproduction instructions.

@@ -952,4 +952,6 @@ jobs:
           cmake --build /tmp/lmflow-vulkan-consumer-build
           /tmp/lmflow-vulkan-consumer-build/vulkan_sdk_smoke
       - name: 基准冒烟(不比性能,只看不崩)
-        run: ./build-vulkan/lmflow/adapters/vulkan/lmflow_vulkan_bench 0.02
+        run: |
+          ./build-vulkan/lmflow/adapters/vulkan/lmflow_vulkan_bench 0.02
+          ./build-vulkan/lmflow/adapters/vulkan/lmflow_vulkan_gpu_buffer_bench --warmup 1 --iters 2 --json

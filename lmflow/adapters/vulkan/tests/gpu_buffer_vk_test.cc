@@ -192,13 +192,14 @@ void TestCrossVkDeviceExternalFdZeroCopy() {
   Check(desc->handle_kind == LMFLOW_GPU_HANDLE_VK_BUFFER,
         "handle_kind is VK_BUFFER");
 
-  const bool has_ext_fd =
-      ctx_a->supports_external_memory_fd() && ctx_b->supports_external_memory_fd();
+  const uint32_t shared_ext_fd_types =
+      ctx_a->exportable_external_memory_types() & ctx_b->importable_external_memory_types();
+  const bool has_ext_fd = (shared_ext_fd_types != 0);
   if (has_ext_fd) {
     Check(desc->export_memory_fd != nullptr,
-          "export_memory_fd callback present when VK_KHR_external_memory_fd supported");
-    Check((desc->handle.vk_buffer.external_handle_types & LMFLOW_GPU_EXT_MEM_OPAQUE_FD_BIT) != 0,
-          "OPAQUE_FD external handle type advertised");
+          "export_memory_fd callback present when driver advertises exportable external memory FD");
+    Check((desc->handle.vk_buffer.external_handle_types & shared_ext_fd_types) != 0,
+          "compatible exportable external handle type advertised");
   }
 
   // Import into ctx_b (different VkDevice!): uses Image::ImportExternalFd zero-copy path.
@@ -218,9 +219,11 @@ void TestCrossVkDeviceExternalFdZeroCopy() {
           "cross-VkDevice value mismatch at index " + std::to_string(i));
   }
   std::printf(
-      "gpu_buffer_vk_test: cross-VkDevice zero-copy import passed (external_fd=%s, dmabuf=%s)\n",
+      "gpu_buffer_vk_test: cross-VkDevice zero-copy import passed "
+      "(external_fd=%s, dmabuf_export=%s, dmabuf_import=%s)\n",
       has_ext_fd ? "yes" : "no",
-      ctx_a->supports_external_memory_dma_buf() ? "yes" : "no");
+      (ctx_a->exportable_external_memory_types() & LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT) ? "yes" : "no",
+      (ctx_b->importable_external_memory_types() & LMFLOW_GPU_EXT_MEM_DMA_BUF_BIT) ? "yes" : "no");
 }
 
 }  // namespace
@@ -237,6 +240,41 @@ int main() {
 
   try {
     TestVkToTensorAndGpuBufferGraph();
+    {
+      // Verify same-VkDevice ImportGpuBuffer performs true zero-copy VkBuffer borrowing
+      // (zero allocation, zero vkCmdCopyBuffer, same VkBuffer handle, bit-exact data).
+      auto ctx = lmflow::vk::Context::Shared();
+      std::vector<float> src(64);
+      for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<float>(i) * 0.25f - 4.0f;
+      LMFlowBuffer view{};
+      view.data = src.data();
+      view.dtype = LMFLOW_DTYPE_F32;
+      view.ndim = 3;
+      view.shape[0] = 4;
+      view.shape[1] = 4;
+      view.shape[2] = 4;
+      view.strides[2] = sizeof(float);
+      view.strides[1] = 4 * sizeof(float);
+      view.strides[0] = 16 * sizeof(float);
+      lmflow::vk::Image uploaded = lmflow::vk::Upload(ctx, view);
+      const VkBuffer orig_buffer = uploaded.buffer();
+      lmflow::Packet gpu_pkt = lmflow::vk::ExportGpuBuffer(
+          lmflow::Packet::Make<lmflow::vk::Image>(std::move(uploaded)),
+          LMFLOW_GPU_FORMAT_TENSOR, LMFLOW_GPU_LAYOUT_NHWC);
+      lmflow::vk::Image imported = lmflow::vk::ImportGpuBuffer(gpu_pkt, ctx);
+      Check(imported.valid(), "same-device borrowed image valid");
+      Check(imported.borrowed(), "same-device ImportGpuBuffer uses zero-copy borrow");
+      Check(imported.buffer() == orig_buffer,
+            "same-device ImportGpuBuffer aliases original VkBuffer handle");
+      lmflow::Packet dl_pkt = lmflow::vk::Download(imported);
+      LMFlowBuffer dl_buf{};
+      Check(dl_pkt.AsBuffer(&dl_buf), "Download from borrowed image succeeded");
+      const auto* dst = static_cast<const float*>(dl_buf.data);
+      for (size_t i = 0; i < src.size(); ++i) {
+        Check(std::fabs(dst[i] - src[i]) < 1e-6f, "borrowed image value mismatch");
+      }
+      std::printf("gpu_buffer_vk_test: same-VkDevice zero-copy borrow passed\n");
+    }
     TestCrossVkDeviceExternalFdZeroCopy();
     std::printf("gpu_buffer_vk_test: ALL PASSED\n");
     return 0;
