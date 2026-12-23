@@ -285,6 +285,13 @@ def build(out_dir: Path) -> None:
     shutil.copyfile(plugins_src, out_dir / "plugins.json")
     print(f"  {plugins_src.relative_to(ROOT)} -> {(out_dir / 'plugins.json').relative_to(out_dir.parent)}")
 
+    for installer in ("install.sh", "install.ps1"):
+        inst_src = ROOT / "scripts" / installer
+        if not inst_src.exists():
+            raise SystemExit(f"build.py: missing installer script: {inst_src}")
+        shutil.copyfile(inst_src, out_dir / installer)
+        print(f"  {inst_src.relative_to(ROOT)} -> {(out_dir / installer).relative_to(out_dir.parent)}")
+
     for src, rel_out, title, active, lang, want_toc, page_class, description in PAGES:
         if not src.exists():
             raise SystemExit(f"build.py: missing source page: {src}")

@@ -35,12 +35,30 @@ fn is_plugin_file(path: &Path) -> bool {
     is_plugin_file_for_os(path, std::env::consts::OS)
 }
 
+fn executable_kernel_directories(executable: &Path) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    if let Some(parent) = executable.parent() {
+        directories.push(parent.join("kernels"));
+    }
+    // On macOS (and symlinked installs such as Homebrew's /opt/homebrew/bin/lmflow ->
+    // ../Cellar/lmflow/<ver>/libexec/bin/lmflow), current_exe() may return the symlink
+    // path rather than the resolved binary path. Check both so bundled kernels/ adjacent
+    // to the real executable are always discovered.
+    if let Ok(canonical) = fs::canonicalize(executable) {
+        if let Some(parent) = canonical.parent() {
+            let candidate = parent.join("kernels");
+            if !directories.iter().any(|existing| existing == &candidate) {
+                directories.push(candidate);
+            }
+        }
+    }
+    directories
+}
+
 fn plugin_directories() -> Vec<PathBuf> {
     let mut directories = Vec::new();
     if let Ok(executable) = std::env::current_exe() {
-        if let Some(parent) = executable.parent() {
-            directories.push(parent.join("kernels"));
-        }
+        directories.extend(executable_kernel_directories(&executable));
     }
     if let Some(value) = std::env::var_os("LMFLOW_KERNEL_PATH") {
         // Empty PATH components otherwise resolve to the current directory.
@@ -229,5 +247,33 @@ mod tests {
         ));
         assert!(!is_plugin_file_for_os(Path::new("lmflow_audio.a"), "linux"));
         assert!(!is_plugin_file_for_os(Path::new("README.md"), "linux"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_kernel_directories_follows_symlinks() {
+        use super::executable_kernel_directories;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nonce = std::process::id() as u64 * 1_000_033 + NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("lmflow-symlink-exe-test-{nonce}"));
+        let real_bin_dir = root.join("libexec").join("bin");
+        let link_bin_dir = root.join("bin");
+        fs::create_dir_all(&real_bin_dir).unwrap();
+        fs::create_dir_all(&link_bin_dir).unwrap();
+        let real_exe = real_bin_dir.join("lmflow");
+        let link_exe = link_bin_dir.join("lmflow");
+        fs::write(&real_exe, b"").unwrap();
+        symlink(&real_exe, &link_exe).unwrap();
+
+        let dirs = executable_kernel_directories(&link_exe);
+        let canonical_real_kernels = fs::canonicalize(&real_bin_dir).unwrap().join("kernels");
+        assert!(dirs.iter().any(|d| d == &link_bin_dir.join("kernels")));
+        assert!(dirs.iter().any(|d| d == &canonical_real_kernels));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

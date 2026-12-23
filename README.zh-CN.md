@@ -90,7 +90,13 @@ flowchart LR
 
 ### 1. CLI 自省与性能闭环（零源码查契约 + 一键剖析）
 
-从 [GitHub Releases](https://github.com/lmflow-ai/lmflow/releases) 下载对应平台的桌面归档（或本地开启 `-DLMFLOW_BUILD_CLI=ON` 构建）：
+一行命令安装预编译 CLI 与 C/C++ SDK（自动校验 [GitHub Releases](https://github.com/lmflow-ai/lmflow/releases) 的 `SHA256SUMS.txt`；Homebrew、Android/Maven Central 与 Apple SwiftPM 见 [docs/installation.md](docs/installation.md)）：
+
+```bash
+# Linux (x86_64 / aarch64) 与 macOS (arm64)
+curl -fsSL https://lmflow-ai.github.io/lmflow/install.sh | sh
+# Windows (x64 PowerShell): irm https://lmflow-ai.github.io/lmflow/install.ps1 | iex
+```
 
 ```bash
 # 1. 一键安装预编译官方插件（强制 SHA-256 与 Plugin ABI v3 校验）
