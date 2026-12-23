@@ -285,6 +285,9 @@ impl GraphInner {
                 output_types: contract.output_types.clone(),
                 kernel,
                 ctxs,
+                slot_transport: (0..mif)
+                    .map(|_| UnsafeCell::new(super::node::SlotTransport::default()))
+                    .collect(),
                 max_in_flight: mif,
                 sched: Mutex::new(NodeSched::new(mif, node_options_state, block_stage_options)),
                 close_ready: AtomicBool::new(false),

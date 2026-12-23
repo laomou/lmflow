@@ -139,45 +139,18 @@ impl KernelRunner {
             self.context.options_version = next_version;
             return Ok(next_version);
         }
-        let prev_opts = self.context.options.clone();
-        let prev_ver = self.context.options_version;
         self.context.clear_inputs();
         self.context.input_ts = Timestamp::unset();
-        self.context.options = candidate_opts;
-        self.context.options_version = next_version;
-        self.context.in_options_hook = true;
-        self.context.error_msg = None;
-        self.context.output_failed = false;
-        let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            self.kernel
-                .on_options_updated(&mut self.context as *mut Context as *mut c_void)
-        })) {
-            Ok(rc) => rc,
-            Err(_) => {
-                self.context
-                    .set_error("kernel panicked inside on_options_updated");
-                crate::status::code::PANIC
-            }
-        };
-        self.context.in_options_hook = false;
-        self.context.output_failed = false;
-        self.context.source_done = false;
-        self.context.source_yield = None;
-        self.context.continue_streaming = false;
-        self.context.discard_staging();
-        if status == 0 {
-            self.context.error_msg = None;
-            self.options_raw = candidate_raw;
-            self.options_version = next_version;
-            Ok(next_version)
-        } else {
-            let err = self.context.take_error(status);
-            self.context.options = prev_opts;
-            self.context.options_version = prev_ver;
-            Err(Error::Kernel(format!(
-                "kernel runner on_options_updated failed: {err}"
-            )))
-        }
+        crate::invocation::run_options_hook(
+            &mut self.context,
+            candidate_opts,
+            next_version,
+            |raw_ctx| unsafe { self.kernel.on_options_updated(raw_ctx) },
+        )
+        .map_err(|err| Error::Kernel(format!("kernel runner on_options_updated failed: {err}")))?;
+        self.options_raw = candidate_raw;
+        self.options_version = next_version;
+        Ok(next_version)
     }
 
     pub fn options_version(&self) -> u64 {

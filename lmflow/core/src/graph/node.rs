@@ -361,51 +361,134 @@ impl Edge {
 ///
 /// `max_in_flight == 1` 是自然特例:只有一个槽,序号恒连续,重排是恒等操作 ——
 /// 行为与串行路径一致。
+pub(super) struct ActiveOptionsSnapshot {
+    pub(super) active: Arc<crate::context::Options>,
+    pub(super) active_version: u64,
+    pub(super) stage_snapshots: Vec<(Arc<crate::context::Options>, u64)>,
+}
+
+pub(super) struct InitializePrep {
+    pub(super) initialized: bool,
+    pub(super) options: ActiveOptionsSnapshot,
+}
+
+pub(super) struct PreRunOptionsDrain {
+    pub(super) pending: Vec<crate::options_control::PendingOptionUpdate>,
+    pub(super) block_pending: Vec<(usize, crate::options_control::PendingOptionUpdate)>,
+    pub(super) route_due: Option<crate::config::RouteConfig>,
+    pub(super) applied_without_hook: usize,
+}
+
+/// Scheduler-owned per-slot transport metadata handed between `try_claim`,
+/// `run_node`, and `complete_invocation`. Stored outside `Context` in a
+/// sibling `UnsafeCell` pool governed by the exact same slot-ownership protocol
+/// so kernel contexts never carry internal scheduler plumbing or alias it.
+#[derive(Debug, Default)]
+pub(super) struct SlotTransport {
+    pending_option_updates: Vec<crate::options_control::PendingOptionUpdate>,
+    options_hook_claimed: bool,
+    pending_block_option_updates: Vec<(usize, crate::options_control::PendingOptionUpdate)>,
+    stream_ingress_us: i64,
+}
+
+impl SlotTransport {
+    pub(super) fn reset(&mut self) {
+        self.pending_option_updates.clear();
+        self.options_hook_claimed = false;
+        self.pending_block_option_updates.clear();
+        self.stream_ingress_us = 0;
+    }
+
+    pub(super) fn stage_node_option_hook(
+        &mut self,
+        updates: Vec<crate::options_control::PendingOptionUpdate>,
+    ) {
+        self.pending_option_updates = updates;
+        self.options_hook_claimed = true;
+    }
+
+    pub(super) fn push_block_option_update(
+        &mut self,
+        stage_idx: usize,
+        update: crate::options_control::PendingOptionUpdate,
+    ) {
+        self.pending_block_option_updates.push((stage_idx, update));
+    }
+
+    pub(super) fn clear_option_hooks(&mut self) -> bool {
+        self.pending_option_updates.clear();
+        self.pending_block_option_updates.clear();
+        std::mem::take(&mut self.options_hook_claimed)
+    }
+
+    pub(super) fn take_option_hooks(
+        &mut self,
+    ) -> (
+        Vec<crate::options_control::PendingOptionUpdate>,
+        Vec<(usize, crate::options_control::PendingOptionUpdate)>,
+        bool,
+    ) {
+        (
+            std::mem::take(&mut self.pending_option_updates),
+            std::mem::take(&mut self.pending_block_option_updates),
+            std::mem::take(&mut self.options_hook_claimed),
+        )
+    }
+
+    pub(super) fn stream_ingress_us(&self) -> i64 {
+        self.stream_ingress_us
+    }
+
+    pub(super) fn set_stream_ingress_us(&mut self, ingress_us: i64) {
+        self.stream_ingress_us = ingress_us;
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct NodeSched {
     /// Instance domain: Initialize completed successfully and Shutdown has not run.
-    pub(super) opened: bool,
+    opened: bool,
     /// Initialize was attempted. A failing callback still owes Shutdown.
-    pub(super) initialize_attempted: bool,
+    initialize_attempted: bool,
     /// Run domain: BeginRun completed and EndRun has not started.
-    pub(super) run_active: bool,
+    run_active: bool,
     /// 已「认领关流」—— 在锁下置位,保证并发时只有一个线程会调算子的 EndRun。
     /// 必须与 `closed` 分开:`closed` 表示 EndRun 已跑完,终止判定看它。
-    pub(super) close_started: bool,
+    close_started: bool,
     /// Final instance teardown has been attempted.
-    pub(super) shutdown: bool,
-    pub(super) closed: bool,
+    shutdown: bool,
+    closed: bool,
     /// 已认领但尚未刷新的调用数(= 占用中的槽数)。归零方可关闭。
-    pub(super) in_flight: usize,
+    in_flight: usize,
     /// 可用的 context 槽序号(初始 0..max_in_flight)。
-    pub(super) free_slots: Vec<usize>,
+    free_slots: Vec<usize>,
     /// 已认领、等待某个 worker 来执行的调用:(slot, seq)。
-    pub(super) ready: VecDeque<(usize, u64)>,
+    ready: VecDeque<(usize, u64)>,
     /// 取时间戳时分配的下一个序号。
-    pub(super) next_seq: u64,
+    next_seq: u64,
     /// 下一个可刷新的序号(保证下游时间戳单调)。
-    pub(super) next_flush_seq: u64,
+    next_flush_seq: u64,
     /// 完成但等待按序刷新的调用:seq -> (slot, 是否成功, 是否协作式流式续跑)。
-    pub(super) pending_flush: BTreeMap<u64, (usize, bool, bool)>,
+    pending_flush: BTreeMap<u64, (usize, bool, bool)>,
     /// 当前按序轮到、但因下游内部输入队列已满而暂缓刷新的槽。
-    pub(super) blocked_flush: Option<BlockedFlush>,
+    blocked_flush: Option<BlockedFlush>,
     /// 是否已有线程在做刷新 —— 保证刷新按序、串行(否则并发刷新会打乱下游顺序)。
-    pub(super) flushing: bool,
+    flushing: bool,
     /// The input port and capacity epoch captured by the most recent `Full`
     /// observation. `park_blocked_flush` consumes it to close the check-to-park
     /// race for rollback releases without waking the failing producer itself.
-    pub(super) blocked_input_generation: Option<(NodeId, usize, u64)>,
+    blocked_input_generation: Option<(NodeId, usize, u64)>,
     /// Source 本次调用刷新完成后，如何延迟唤醒。
-    pub(super) source_reschedule: Option<SourceReschedule>,
+    source_reschedule: Option<SourceReschedule>,
     /// 协作式流式续跑(`continue_streaming`):已刷完本步输出、等待重新认领执行下一步的槽。
     /// 槽保持占用(`in_flight == 1`),不归还 `free_slots`,以确保 `max_in_flight == 1` 串行与不提前关流。
-    pub(super) continuing: Option<usize>,
+    continuing: Option<usize>,
     /// `batch` 策略 `max_wait_ms > 0` 时,当前已挂起的超时部分批唤醒状态。
-    pub(super) batch_wait: Option<BatchWait>,
+    batch_wait: Option<BatchWait>,
     /// Zero-downtime runtime control plane state for this node.
-    pub(super) options: crate::options_control::NodeOptionsState,
+    options: crate::options_control::NodeOptionsState,
     /// Per-stage runtime control plane state when this node is a `type: block`.
-    pub(super) block_stage_options: Vec<crate::options_control::NodeOptionsState>,
+    block_stage_options: Vec<crate::options_control::NodeOptionsState>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1045,6 +1128,643 @@ impl NodeSched {
             block_stage_options,
         }
     }
+
+    // ---- Lifecycle transitions ----
+
+    pub(super) fn lifecycle_flags(&self) -> (bool, bool) {
+        (self.opened, self.closed)
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Snapshot initial options for `start()` and atomically mark
+    /// `initialize_attempted = true` when not yet opened, so concurrent/reentrant
+    /// `update_node_options` calls queue instead of mutating active options mid-Initialize.
+    pub(super) fn prepare_initialize(&mut self) -> InitializePrep {
+        let stage_snapshots = self
+            .block_stage_options
+            .iter()
+            .map(|st| (st.active.clone(), st.active_version))
+            .collect();
+        let initialized = self.opened;
+        if !initialized {
+            self.initialize_attempted = true;
+        }
+        InitializePrep {
+            initialized,
+            options: ActiveOptionsSnapshot {
+                active: self.options.active.clone(),
+                active_version: self.options.active_version,
+                stage_snapshots,
+            },
+        }
+    }
+
+    pub(super) fn mark_opened(&mut self) {
+        self.opened = true;
+    }
+
+    pub(super) fn mark_run_active(&mut self) {
+        self.run_active = true;
+    }
+
+    pub(super) fn mark_run_inactive(&mut self) {
+        self.run_active = false;
+    }
+
+    pub(super) fn mark_closed(&mut self) {
+        self.closed = true;
+    }
+
+    pub(super) fn begin_end_run_after_failed_start(&mut self) -> bool {
+        if !self.run_active || self.close_started || self.shutdown {
+            return false;
+        }
+        self.close_started = true;
+        self.run_active = false;
+        true
+    }
+
+    pub(super) fn begin_shutdown(&mut self) -> bool {
+        if self.shutdown || !self.initialize_attempted {
+            return false;
+        }
+        self.shutdown = true;
+        self.run_active = false;
+        true
+    }
+
+    pub(super) fn is_close_ready(&self) -> bool {
+        self.opened && self.run_active && !self.close_started && self.in_flight == 0
+    }
+
+    pub(super) fn is_quiescent_for_drain(&self) -> bool {
+        self.in_flight == 0 && !self.flushing && self.blocked_flush.is_none()
+    }
+
+    /// Atomically claim EndRun for this node when close preconditions hold.
+    /// Returns `Some(optional_batch_wait_gen_to_cancel)` on claim, `None` if not ready.
+    pub(super) fn try_claim_close(
+        &mut self,
+        force: bool,
+        inputs_drained: impl FnOnce() -> bool,
+    ) -> Option<Option<u64>> {
+        if self.close_started || self.in_flight != 0 || !self.opened || !self.run_active {
+            return None;
+        }
+        if !force && !inputs_drained() {
+            return None;
+        }
+        self.close_started = true;
+        Some(self.batch_wait.take().map(|wait| wait.generation))
+    }
+
+    /// Reset all run-scoped scheduler state while preserving instance-scoped
+    /// `opened` / `initialize_attempted` and committed live options.
+    pub(super) fn reset_for_new_run(&mut self, max_in_flight: usize) {
+        self.run_active = false;
+        self.close_started = false;
+        self.shutdown = false;
+        self.closed = false;
+        self.in_flight = 0;
+        self.free_slots = (0..max_in_flight).collect();
+        self.ready.clear();
+        self.next_seq = 0;
+        self.next_flush_seq = 0;
+        self.pending_flush.clear();
+        self.blocked_flush = None;
+        self.flushing = false;
+        self.blocked_input_generation = None;
+        self.source_reschedule = None;
+        self.continuing = None;
+        self.batch_wait = None;
+        self.options.reset_for_new_run();
+        for stage in &mut self.block_stage_options {
+            stage.reset_for_new_run();
+        }
+    }
+
+    // ---- Invocation claim, slot ownership, and ordered flush ----
+
+    pub(super) fn can_claim(&self) -> bool {
+        self.opened
+            && self.run_active
+            && !self.close_started
+            && self.blocked_flush.is_none()
+            && !self.options.hook_active
+    }
+
+    /// Re-claim a cooperative `continue_streaming` slot (keeping `in_flight` unchanged).
+    pub(super) fn claim_continuing(&mut self) -> Option<(usize, u64)> {
+        let slot = self.continuing.take()?;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.ready.push_back((slot, seq));
+        Some((slot, seq))
+    }
+
+    pub(super) fn has_slot_capacity(&self, max_in_flight: usize) -> bool {
+        self.in_flight < max_in_flight
+    }
+
+    pub(super) fn has_in_flight(&self) -> bool {
+        self.in_flight > 0
+    }
+
+    pub(super) fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    pub(super) fn allocate_slot(&mut self) -> (usize, u64) {
+        let slot = self
+            .free_slots
+            .pop()
+            .expect("a free slot must exist when in_flight < max");
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.in_flight += 1;
+        self.ready.push_back((slot, seq));
+        (slot, seq)
+    }
+
+    pub(super) fn pop_ready(&mut self) -> Option<(usize, u64)> {
+        self.ready.pop_front()
+    }
+
+    /// Reserve slot 0 for flushing pre-run (Initialize / BeginRun) staged outputs.
+    pub(super) fn reserve_slot0_for_pre_run(&mut self) {
+        self.free_slots.retain(|&slot| slot != 0);
+        self.in_flight += 1;
+    }
+
+    /// Roll back a pre-run slot-0 reservation when start is cancelled before Running.
+    pub(super) fn release_slot0_pre_run_if_blocked(&mut self) -> bool {
+        if !matches!(self.blocked_flush, Some(BlockedFlush::Initialize)) {
+            return false;
+        }
+        self.in_flight -= 1;
+        if !self.free_slots.contains(&0) {
+            self.free_slots.push(0);
+        }
+        true
+    }
+
+    /// Register a completed invocation for ordered flushing.
+    ///
+    /// Returns `None` when another thread is already flushing, `Some(Some(item))`
+    /// on the fast path (avoiding a `pending_flush` BTreeMap insert/remove), or
+    /// `Some(None)` when this thread became the flusher and should drain `pending_flush`.
+    pub(super) fn complete_invocation(
+        &mut self,
+        seq: u64,
+        slot: usize,
+        ok: bool,
+        continuing: bool,
+    ) -> Option<Option<(usize, bool, bool)>> {
+        if !self.flushing
+            && self.blocked_flush.is_none()
+            && self.pending_flush.is_empty()
+            && seq == self.next_flush_seq
+        {
+            self.flushing = true;
+            return Some(Some((slot, ok, continuing)));
+        }
+        self.pending_flush.insert(seq, (slot, ok, continuing));
+        if self.flushing {
+            None
+        } else {
+            self.flushing = true;
+            Some(None)
+        }
+    }
+
+    /// Fetch the next in-order invocation ready to flush, or release `flushing` when none.
+    pub(super) fn next_flush_item(&mut self) -> Option<(usize, bool, bool)> {
+        if let Some(BlockedFlush::Invocation {
+            slot,
+            ok,
+            continuing,
+        }) = self.blocked_flush.take()
+        {
+            return Some((slot, ok, continuing));
+        }
+        let next = self.next_flush_seq;
+        match self.pending_flush.remove(&next) {
+            Some(value) => Some(value),
+            None => {
+                self.flushing = false;
+                None
+            }
+        }
+    }
+
+    /// Advance `next_flush_seq` and either park `slot` in `continuing` or return it to `free_slots`.
+    pub(super) fn finish_flushed_slot(&mut self, slot: usize, keep_continuing: bool) {
+        self.next_flush_seq += 1;
+        if keep_continuing {
+            self.continuing = Some(slot);
+        } else {
+            self.in_flight -= 1;
+            self.free_slots.push(slot);
+        }
+    }
+
+    pub(super) fn take_continuing_slot(&mut self) -> Option<usize> {
+        self.continuing.take()
+    }
+
+    pub(super) fn release_slot(&mut self, slot: usize) {
+        debug_assert!(self.in_flight > 0);
+        self.in_flight -= 1;
+        self.free_slots.push(slot);
+    }
+
+    pub(super) fn finish_blocked_open_slot0(&mut self) {
+        self.flushing = false;
+        self.in_flight -= 1;
+        self.free_slots.push(0);
+    }
+
+    pub(super) fn finish_blocked_close(&mut self) {
+        self.flushing = false;
+    }
+
+    // ---- Blocked flush & backpressure generation ----
+
+    pub(super) fn set_blocked_flush_marker(&mut self, kind: BlockedFlush) {
+        self.blocked_flush = Some(kind);
+    }
+
+    pub(super) fn clear_blocked_flush_marker(&mut self) {
+        self.blocked_flush = None;
+    }
+
+    pub(super) fn pause_flushing(&mut self) {
+        self.flushing = false;
+    }
+
+    pub(super) fn claim_blocked_flush_for_resume(&mut self) -> Option<BlockedFlush> {
+        if self.flushing || self.blocked_flush.is_none() {
+            None
+        } else {
+            self.flushing = true;
+            self.blocked_flush
+        }
+    }
+
+    pub(super) fn record_blocked_input_generation(
+        &mut self,
+        consumer: NodeId,
+        port: usize,
+        generation: u64,
+    ) {
+        self.blocked_input_generation = Some((consumer, port, generation));
+    }
+
+    pub(super) fn take_blocked_input_generation(&mut self) -> Option<(NodeId, usize, u64)> {
+        self.blocked_input_generation.take()
+    }
+
+    // ---- Batch wait & source reschedule ----
+
+    pub(super) fn mark_batch_wait_expired(&mut self, generation: u64) -> bool {
+        if let Some(wait) = &mut self.batch_wait {
+            if wait.generation == generation {
+                wait.expired = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn refresh_and_check_batch_expired(&mut self, now: Instant) -> bool {
+        if let Some(wait) = &mut self.batch_wait {
+            if now >= wait.deadline {
+                wait.expired = true;
+            }
+            wait.expired
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn arm_batch_wait_if_idle(
+        &mut self,
+        max_wait_ms: u64,
+        next_gen: impl FnOnce() -> u64,
+    ) -> Option<(u64, std::time::Duration)> {
+        if max_wait_ms == 0 || self.batch_wait.is_some() {
+            return None;
+        }
+        let delay = std::time::Duration::from_millis(max_wait_ms);
+        let deadline = Instant::now() + delay;
+        let generation = next_gen();
+        self.batch_wait = Some(BatchWait {
+            deadline,
+            generation,
+            expired: false,
+        });
+        Some((generation, delay))
+    }
+
+    pub(super) fn take_batch_wait_generation(&mut self) -> Option<u64> {
+        self.batch_wait.take().map(|wait| wait.generation)
+    }
+
+    pub(super) fn clear_batch_wait_if_gen(&mut self, generation: u64) {
+        if self
+            .batch_wait
+            .as_ref()
+            .is_some_and(|wait| wait.generation == generation)
+        {
+            self.batch_wait = None;
+        }
+    }
+
+    pub(super) fn clear_batch_wait(&mut self) {
+        self.batch_wait = None;
+    }
+
+    pub(super) fn set_source_reschedule(&mut self, reschedule: Option<SourceReschedule>) {
+        self.source_reschedule = reschedule;
+    }
+
+    pub(super) fn take_source_reschedule_if_idle(&mut self) -> Option<SourceReschedule> {
+        if self.in_flight != 0 || self.blocked_flush.is_some() || self.flushing {
+            return None;
+        }
+        self.source_reschedule.take()
+    }
+
+    // ---- Live options control ----
+
+    fn ensure_options_mutable(&self, node_name: &str) -> Result<()> {
+        if self.shutdown || self.close_started || self.closed {
+            return Err(Error::State(format!(
+                "node `{node_name}` has already closed or shut down"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn enqueue_route_options(
+        &mut self,
+        node_name: &str,
+        patch: serde_yaml::Value,
+        mode: crate::options_control::OptionsUpdateMode,
+        effective_ts: Option<Timestamp>,
+        validate: impl Fn(&serde_yaml::Value) -> Result<crate::config::RouteConfig>,
+    ) -> Result<(u64, Option<crate::config::RouteConfig>)> {
+        self.ensure_options_mutable(node_name)?;
+        let version = self
+            .options
+            .enqueue_route(node_name, patch, mode, effective_ts, validate)?;
+        let immediate_swap = if !self.initialize_attempted && effective_ts.is_none() {
+            let due = self.options.drain_immediate();
+            let (_, last_route) = self.options.apply_due_without_hook(due);
+            last_route
+        } else {
+            None
+        };
+        Ok((version, immediate_swap))
+    }
+
+    pub(super) fn enqueue_node_options(
+        &mut self,
+        node_name: &str,
+        patch: serde_yaml::Value,
+        mode: crate::options_control::OptionsUpdateMode,
+        effective_ts: Option<Timestamp>,
+    ) -> Result<u64> {
+        self.ensure_options_mutable(node_name)?;
+        if !self.initialize_attempted && effective_ts.is_none() {
+            let (version, _) = self.options.apply_uninitialized(patch, mode);
+            return Ok(version);
+        }
+        self.options
+            .enqueue_regular(node_name, patch, mode, effective_ts)
+    }
+
+    pub(super) fn enqueue_block_stage_options(
+        &mut self,
+        node_name: &str,
+        stage_name: &str,
+        stage: usize,
+        patch: serde_yaml::Value,
+        mode: crate::options_control::OptionsUpdateMode,
+        effective_ts: Option<Timestamp>,
+    ) -> Result<u64> {
+        self.ensure_options_mutable(node_name)?;
+        let init_attempted = self.initialize_attempted;
+        let stage_opts = self
+            .block_stage_options
+            .get_mut(stage)
+            .ok_or_else(|| Error::NotFound(format!("block stage `{stage_name}` not found")))?;
+        if !init_attempted && effective_ts.is_none() {
+            let (version, _) = stage_opts.apply_uninitialized(patch, mode);
+            return Ok(version);
+        }
+        stage_opts.enqueue_regular(stage_name, patch, mode, effective_ts)
+    }
+
+    pub(super) fn active_node_options_json(&self) -> (String, u64) {
+        (
+            self.options.active.json().to_string(),
+            self.options.active_version,
+        )
+    }
+
+    pub(super) fn active_block_stage_options_json(&self, stage: usize) -> Option<(String, u64)> {
+        self.block_stage_options
+            .get(stage)
+            .map(|st| (st.active.json().to_string(), st.active_version))
+    }
+
+    pub(super) fn has_due_options(&self, inv_ts: Timestamp) -> (bool, bool) {
+        let has_due_node = self.options.has_due_updates(inv_ts);
+        let has_due_block = self
+            .block_stage_options
+            .iter()
+            .any(|stage| stage.has_due_updates(inv_ts));
+        (has_due_node, has_due_block)
+    }
+
+    /// Snapshot/drain due node & block options for a claimed invocation.
+    /// Returns `(applied_without_hook, optional_new_route_config)`.
+    pub(super) fn claim_options_for_invocation(
+        &mut self,
+        inv_ts: Timestamp,
+        has_due_node_opts: bool,
+        has_due_block_opts: bool,
+        has_node_options_hook: bool,
+        ctx: &mut Context,
+        transport: &mut SlotTransport,
+    ) -> (usize, Option<crate::config::RouteConfig>) {
+        self.options.note_claimed_ts(inv_ts);
+        let mut applied_without_hook = 0usize;
+        let mut new_route = None;
+        if has_due_node_opts {
+            let due = self.options.drain_due(inv_ts);
+            if has_node_options_hook {
+                ctx.options = self.options.active.clone();
+                ctx.options_version = self.options.active_version;
+                transport.stage_node_option_hook(due);
+                self.options.hook_active = true;
+            } else {
+                let (applied, last_route) = self.options.apply_due_without_hook(due);
+                applied_without_hook = applied;
+                new_route = last_route;
+                ctx.options = self.options.active.clone();
+                ctx.options_version = self.options.active_version;
+            }
+        } else {
+            ctx.options = self.options.active.clone();
+            ctx.options_version = self.options.active_version;
+        }
+        if has_due_block_opts {
+            for (stage_idx, stage_opts) in self.block_stage_options.iter_mut().enumerate() {
+                stage_opts.note_claimed_ts(inv_ts);
+                if stage_opts.has_due_updates(inv_ts) {
+                    for upd in stage_opts.drain_due(inv_ts) {
+                        transport.push_block_option_update(stage_idx, upd);
+                    }
+                }
+            }
+        } else if !self.block_stage_options.is_empty() {
+            for stage_opts in &mut self.block_stage_options {
+                stage_opts.note_claimed_ts(inv_ts);
+            }
+        }
+        (applied_without_hook, new_route)
+    }
+
+    pub(super) fn release_options_hook_gate(&mut self) {
+        self.options.hook_active = false;
+    }
+
+    pub(super) fn requeue_unrun_options(
+        &mut self,
+        pending: Vec<crate::options_control::PendingOptionUpdate>,
+        block_pending: Vec<(usize, crate::options_control::PendingOptionUpdate)>,
+        claimed: bool,
+    ) {
+        if !pending.is_empty() {
+            self.options.requeue_front(pending);
+        }
+        if !block_pending.is_empty() {
+            for (stage_idx, upd) in block_pending.into_iter().rev() {
+                if let Some(stage_opts) = self.block_stage_options.get_mut(stage_idx) {
+                    stage_opts.pending_immediate.push_front(upd);
+                }
+            }
+        }
+        if claimed {
+            self.options.hook_active = false;
+        }
+    }
+
+    pub(super) fn drain_pre_run_immediate_options(
+        &mut self,
+        has_node_hook: bool,
+    ) -> PreRunOptionsDrain {
+        let mut route_due = None;
+        let mut pending = Vec::new();
+        let mut applied_without_hook = 0usize;
+        if self.options.has_pending_immediate() {
+            let due = self.options.drain_immediate();
+            if has_node_hook {
+                pending = due;
+            } else {
+                let (applied, last_route) = self.options.apply_due_without_hook(due);
+                applied_without_hook = applied;
+                route_due = last_route;
+            }
+        }
+        let mut block_pending = Vec::new();
+        for (stage_idx, stage_opts) in self.block_stage_options.iter_mut().enumerate() {
+            if stage_opts.has_pending_immediate() {
+                for upd in stage_opts.drain_immediate() {
+                    block_pending.push((stage_idx, upd));
+                }
+            }
+        }
+        PreRunOptionsDrain {
+            pending,
+            block_pending,
+            route_due,
+            applied_without_hook,
+        }
+    }
+
+    pub(super) fn snapshot_active_options(&self) -> ActiveOptionsSnapshot {
+        let stage_snapshots = self
+            .block_stage_options
+            .iter()
+            .map(|st| (st.active.clone(), st.active_version))
+            .collect();
+        ActiveOptionsSnapshot {
+            active: self.options.active.clone(),
+            active_version: self.options.active_version,
+            stage_snapshots,
+        }
+    }
+
+    pub(super) fn commit_node_options_hook(
+        &mut self,
+        raw: serde_yaml::Value,
+        opts: Arc<crate::context::Options>,
+        version: u64,
+        release_gate: bool,
+    ) {
+        self.options.active_raw = raw;
+        self.options.active = opts;
+        self.options.active_version = version;
+        if release_gate {
+            self.options.hook_active = false;
+        }
+    }
+
+    pub(super) fn snapshot_block_stage_options(
+        &self,
+    ) -> Vec<(serde_yaml::Value, Arc<crate::context::Options>, u64)> {
+        self.block_stage_options
+            .iter()
+            .map(|st| (st.active_raw.clone(), st.active.clone(), st.active_version))
+            .collect()
+    }
+
+    pub(super) fn commit_block_stage_options(
+        &mut self,
+        stages: Vec<(serde_yaml::Value, Arc<crate::context::Options>, u64)>,
+    ) {
+        for (dst, (raw, opts, ver)) in self.block_stage_options.iter_mut().zip(stages) {
+            dst.active_raw = raw;
+            dst.active = opts;
+            dst.active_version = ver;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_blocked_flush(&self) -> bool {
+        self.blocked_flush.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_flushing(&self) -> bool {
+        self.flushing
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_set_flushing(&mut self, flushing: bool) {
+        self.flushing = flushing;
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_set_in_flight(&mut self, in_flight: usize) {
+        self.in_flight = in_flight;
+    }
 }
 
 /// 节点级运行统计。**全原子、无锁** —— 每包每节点都要更新,放 `Mutex` 里就是在热路径上
@@ -1167,6 +1887,9 @@ pub(super) struct Node {
     /// 池在 build 后不再增长,故元素地址稳定 —— 交给 C 侧的 `*mut Context` 在
     /// 调用期间始终有效。
     pub(super) ctxs: Vec<UnsafeCell<Context>>,
+    /// Per-slot scheduler-owned transport state (disjoint from `ctxs` so references
+    /// never alias kernel `*mut Context` pointers).
+    pub(super) slot_transport: Vec<UnsafeCell<SlotTransport>>,
     pub(super) max_in_flight: usize,
     pub(super) sched: Mutex<NodeSched>,
     /// 已满足关闭前置条件、等待 pump 推进。只在状态变化时置位,热路径不扫描全图。
@@ -1196,6 +1919,15 @@ impl Node {
     #[allow(clippy::mut_from_ref)]
     pub(super) unsafe fn ctx_slot(&self, slot: usize) -> &mut Context {
         &mut *self.ctxs[slot].get()
+    }
+
+    /// Borrow a slot's scheduler-owned transport metadata.
+    ///
+    /// # Safety
+    /// Same exclusive slot-ownership contract as [`Self::ctx_slot`].
+    #[allow(clippy::mut_from_ref)]
+    pub(super) unsafe fn slot_transport(&self, slot: usize) -> &mut SlotTransport {
+        &mut *self.slot_transport[slot].get()
     }
 
     pub(super) fn queue_len(&self, port: usize) -> usize {
@@ -1420,6 +2152,158 @@ pub(super) enum ReadinessOutcome {
     Ready(Ready),
     WaitForMore,
     NotReady,
+}
+
+#[cfg(test)]
+mod sched_tests {
+    use super::*;
+    use crate::context::Options;
+    use crate::options_control::{NodeOptionsState, OptionsUpdateMode};
+
+    fn make_sched(max_in_flight: usize) -> NodeSched {
+        let opts = NodeOptionsState::new(
+            serde_yaml::Value::Null,
+            Arc::new(Options::new(serde_yaml::Value::Null)),
+        );
+        NodeSched::new(max_in_flight, opts, Vec::new())
+    }
+
+    #[test]
+    fn node_sched_lifecycle_and_reset_preserve_instance_domain() {
+        let mut sched = make_sched(2);
+        assert_eq!(sched.lifecycle_flags(), (false, false));
+        assert!(!sched.can_claim());
+        assert!(!sched.begin_shutdown());
+
+        let prep = sched.prepare_initialize();
+        assert!(!prep.initialized);
+        assert_eq!(prep.options.active_version, 0);
+        assert!(prep.options.stage_snapshots.is_empty());
+
+        sched.mark_opened();
+        sched.mark_run_active();
+        assert!(sched.can_claim());
+        assert!(sched.is_close_ready());
+
+        // Allocate a slot -> cannot claim close while in_flight > 0.
+        let (slot, seq) = sched.allocate_slot();
+        assert_eq!(seq, 0);
+        assert!(!sched.is_close_ready());
+        assert!(sched.try_claim_close(true, || true).is_none());
+
+        // Fast-path flush completes and returns the slot.
+        assert_eq!(
+            sched.complete_invocation(seq, slot, true, false),
+            Some(Some((slot, true, false)))
+        );
+        sched.finish_flushed_slot(slot, false);
+        assert_eq!(sched.next_flush_item(), None);
+        assert!(sched.is_close_ready());
+
+        assert_eq!(sched.try_claim_close(false, || false), None);
+        assert_eq!(sched.try_claim_close(false, || true), Some(None));
+        assert!(!sched.can_claim());
+        sched.mark_run_inactive();
+        sched.mark_closed();
+        assert!(sched.is_closed());
+
+        // Reset preserves instance domain (opened + initialize_attempted) and resets run domain.
+        sched.reset_for_new_run(2);
+        assert_eq!(sched.lifecycle_flags(), (true, false));
+        assert!(!sched.is_closed());
+        assert!(sched.has_slot_capacity(2));
+        assert!(!sched.has_in_flight());
+        assert!(sched.begin_shutdown());
+        assert!(!sched.begin_shutdown());
+    }
+
+    #[test]
+    fn node_sched_ordered_flush_and_continuing_slot_protocol() {
+        let mut sched = make_sched(2);
+        sched.mark_opened();
+        sched.mark_run_active();
+
+        let (slot0, seq0) = sched.allocate_slot();
+        let (slot1, seq1) = sched.allocate_slot();
+        assert_eq!((seq0, seq1), (0, 1));
+        assert!(!sched.has_slot_capacity(2));
+
+        // Out-of-order completion of seq1 before seq0 becomes flusher but finds nothing due yet.
+        assert_eq!(
+            sched.complete_invocation(seq1, slot1, true, false),
+            Some(None)
+        );
+        assert_eq!(sched.next_flush_item(), None);
+
+        // Completing seq0 now drains both seq0 and seq1 in strict seq order.
+        assert_eq!(
+            sched.complete_invocation(seq0, slot0, true, true),
+            Some(None)
+        );
+        assert_eq!(sched.next_flush_item(), Some((slot0, true, true)));
+        sched.finish_flushed_slot(slot0, true); // parked in continuing
+        assert_eq!(sched.next_flush_item(), Some((slot1, true, false)));
+        sched.finish_flushed_slot(slot1, false);
+        assert_eq!(sched.next_flush_item(), None);
+
+        // Continuing slot re-claims without increasing in_flight.
+        assert!(sched.has_in_flight());
+        assert_eq!(sched.claim_continuing(), Some((slot0, 2)));
+        assert_eq!(sched.pop_ready(), Some((slot0, 0)));
+        assert_eq!(sched.pop_ready(), Some((slot1, 1)));
+        assert_eq!(sched.pop_ready(), Some((slot0, 2)));
+    }
+
+    #[test]
+    fn node_sched_options_rejects_after_close_and_tracks_uninitialized_updates() {
+        let mut sched = make_sched(1);
+        let patch: serde_yaml::Value = serde_yaml::from_str("gain: 2").unwrap();
+        let ver = sched
+            .enqueue_node_options("n", patch, OptionsUpdateMode::MergePatch, None)
+            .unwrap();
+        assert_eq!(ver, 1);
+        let (json, active_ver) = sched.active_node_options_json();
+        assert_eq!(active_ver, 1);
+        assert!(json.contains(r#""gain":2"#));
+
+        // After prepare_initialize, updates queue instead of mutating active immediately.
+        let _ = sched.prepare_initialize();
+        let patch2: serde_yaml::Value = serde_yaml::from_str("gain: 3").unwrap();
+        let ver2 = sched
+            .enqueue_node_options("n", patch2, OptionsUpdateMode::MergePatch, None)
+            .unwrap();
+        assert_eq!(ver2, 2);
+        assert_eq!(sched.active_node_options_json().1, 1);
+        assert_eq!(sched.has_due_options(Timestamp(0)), (true, false));
+
+        // Once closed, further option updates return Error::State.
+        sched.mark_closed();
+        let err = sched
+            .enqueue_node_options(
+                "n",
+                serde_yaml::Value::Null,
+                OptionsUpdateMode::MergePatch,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::State(_)));
+    }
+
+    #[test]
+    fn slot_transport_round_trips_hooks_and_ingress() {
+        let mut t = SlotTransport::default();
+        assert_eq!(t.stream_ingress_us(), 0);
+        t.set_stream_ingress_us(42_000);
+        assert_eq!(t.stream_ingress_us(), 42_000);
+        t.stage_node_option_hook(Vec::new());
+        let (pending, block_pending, claimed) = t.take_option_hooks();
+        assert!(pending.is_empty());
+        assert!(block_pending.is_empty());
+        assert!(claimed);
+        assert!(!t.clear_option_hooks());
+        t.reset();
+        assert_eq!(t.stream_ingress_us(), 0);
+    }
 }
 
 #[cfg(test)]

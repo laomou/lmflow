@@ -71,16 +71,11 @@ impl GraphInner {
     /// including the callback that returned an error.
     pub(super) fn end_run_after_failed_start(&self, n: NodeId) {
         let node = &self.nodes[n];
-        let should_end = {
-            let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-            if !sched.run_active || sched.close_started || sched.shutdown {
-                false
-            } else {
-                sched.close_started = true;
-                sched.run_active = false;
-                true
-            }
-        };
+        let should_end = node
+            .sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .begin_end_run_after_failed_start();
         if !should_end {
             return;
         }
@@ -106,16 +101,11 @@ impl GraphInner {
     /// Final teardown for one instance. The attempted flag includes a failing Initialize callback.
     pub(super) fn shutdown_node(&self, n: NodeId) {
         let node = &self.nodes[n];
-        let should_shutdown = {
-            let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-            if sched.shutdown || !sched.initialize_attempted {
-                false
-            } else {
-                sched.shutdown = true;
-                sched.run_active = false;
-                true
-            }
-        };
+        let should_shutdown = node
+            .sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .begin_shutdown();
         if !should_shutdown {
             return;
         }
@@ -189,11 +179,7 @@ impl GraphInner {
         }
         let ready = {
             let sched = node.sched.lock().expect("scheduler lock poisoned");
-            sched.opened
-                && sched.run_active
-                && !sched.close_started
-                && sched.in_flight == 0
-                && (force || node.all_inputs_closed_and_drained())
+            sched.is_close_ready() && (force || node.all_inputs_closed_and_drained())
         };
         if !ready || node.close_ready.load(Ordering::Acquire) {
             return false;
@@ -243,7 +229,7 @@ impl GraphInner {
                 return false;
             }
             let sched = node.sched.lock().expect("scheduler lock poisoned");
-            if sched.in_flight != 0 || sched.flushing || sched.blocked_flush.is_some() {
+            if !sched.is_quiescent_for_drain() {
                 return false;
             }
             if node.driving_ports().any(|port| node.queue_len(port) != 0) {
@@ -270,16 +256,12 @@ impl GraphInner {
         // in_flight != 0 表示还有并行调用在跑或等待刷新 —— 必须全部落地才能关。
         let cancel_batch_gen = {
             let mut s = node.sched.lock().expect("scheduler lock poisoned");
-            if s.close_started || s.in_flight != 0 || !s.opened || !s.run_active {
+            let Some(wait_gen) = s.try_claim_close(force, || node.all_inputs_closed_and_drained())
+            else {
                 return CloseAdvance::NotReady;
-            }
-            if !force && !node.all_inputs_closed_and_drained() {
-                return CloseAdvance::NotReady;
-            }
-            s.close_started = true;
-            s.batch_wait.take().map(|wait| {
+            };
+            wait_gen.inspect(|_| {
                 node.batch_wake_gen.fetch_add(1, Ordering::AcqRel);
-                wait.generation
             })
         };
         if let Some(generation) = cancel_batch_gen {
@@ -341,7 +323,7 @@ impl GraphInner {
         node.sched
             .lock()
             .expect("scheduler lock poisoned")
-            .run_active = false;
+            .mark_run_inactive();
         if let Err(error) = self.finish_callback(n, 0, rc) {
             self.shared.record_cleanup(
                 crate::lifecycle::CleanupPhase::EndRun,
@@ -381,7 +363,10 @@ impl GraphInner {
         for &e in &node.outputs {
             self.close_edge(e);
         }
-        node.sched.lock().expect("scheduler lock poisoned").closed = true;
+        node.sched
+            .lock()
+            .expect("scheduler lock poisoned")
+            .mark_closed();
         self.notify_activity();
         CloseAdvance::Completed
     }
@@ -541,7 +526,7 @@ impl GraphInner {
     pub(super) fn all_nodes_closed(&self) -> bool {
         self.nodes
             .iter()
-            .all(|n| n.sched.lock().expect("scheduler lock poisoned").closed)
+            .all(|n| n.sched.lock().expect("scheduler lock poisoned").is_closed())
     }
 
     /// 距 deadline 还剩多久;`None` 表示已超时。无 deadline 时返回一个固定的
@@ -635,27 +620,19 @@ impl GraphInner {
         let mut pre_run_outputs: Vec<Option<PreRunOutput>> =
             (0..self.nodes.len()).map(|_| None).collect();
         for (i, node) in self.nodes.iter().enumerate() {
-            let (initialized, active_opts, active_ver, stage_snapshots) = {
-                let mut sc = node.sched.lock().expect("scheduler lock poisoned");
-                let stages: Vec<(Arc<crate::context::Options>, u64)> = sc
-                    .block_stage_options
-                    .iter()
-                    .map(|st| (st.active.clone(), st.active_version))
-                    .collect();
-                let opened = sc.opened;
-                if !opened {
-                    // Mark initialize_attempted atomically with the options snapshot so any
-                    // concurrent/reentrant update_node_options queues rather than mutating
-                    // active options behind Initialize's back.
-                    sc.initialize_attempted = true;
-                }
-                (
-                    opened,
-                    sc.options.active.clone(),
-                    sc.options.active_version,
-                    stages,
-                )
-            };
+            let super::node::InitializePrep {
+                initialized,
+                options:
+                    super::node::ActiveOptionsSnapshot {
+                        active: active_opts,
+                        active_version: active_ver,
+                        stage_snapshots,
+                    },
+            } = node
+                .sched
+                .lock()
+                .expect("scheduler lock poisoned")
+                .prepare_initialize();
             for slot in 0..node.max_in_flight {
                 // 安全性:尚未开始调度,所有槽空闲,可独占写入。
                 let ctx = unsafe { node.ctx_slot(slot) };
@@ -677,7 +654,10 @@ impl GraphInner {
             }
             let rc = self.call_kernel(i, 0, KernelPhase::Initialize);
             if rc == 0 {
-                node.sched.lock().expect("scheduler lock poisoned").opened = true;
+                node.sched
+                    .lock()
+                    .expect("scheduler lock poisoned")
+                    .mark_opened();
                 self.side_packets_frozen.store(true, Ordering::Release);
             }
             if let Err(error) = self.finish_callback(i, 0, rc) {
@@ -707,7 +687,7 @@ impl GraphInner {
             node.sched
                 .lock()
                 .expect("scheduler lock poisoned")
-                .run_active = true;
+                .mark_run_active();
             let rc = self.call_kernel(i, 0, KernelPhase::BeginRun);
             if let Err(error) = self.finish_callback(i, 0, rc) {
                 let error = self.fail_start(error);
@@ -767,8 +747,7 @@ impl GraphInner {
             ctx.next_bounds = bounds;
             pre_run_indices.push(i);
             let mut sched = self.nodes[i].sched.lock().expect("scheduler lock poisoned");
-            sched.free_slots.retain(|&slot| slot != 0);
-            sched.in_flight += 1;
+            sched.reserve_slot0_for_pre_run();
             self.set_blocked_flush(i, &mut sched, BlockedFlush::Initialize);
         }
 
@@ -793,12 +772,8 @@ impl GraphInner {
                 let node = &self.nodes[i];
                 unsafe { node.ctx_slot(0) }.discard_staging();
                 let mut sched = node.sched.lock().expect("scheduler lock poisoned");
-                if matches!(sched.blocked_flush, Some(BlockedFlush::Initialize)) {
+                if sched.release_slot0_pre_run_if_blocked() {
                     self.clear_blocked_flush(i, &mut sched);
-                    sched.in_flight -= 1;
-                    if !sched.free_slots.contains(&0) {
-                        sched.free_slots.push(0);
-                    }
                 }
             }
             for i in 0..self.nodes.len() {
@@ -942,26 +917,10 @@ impl GraphInner {
 
         // 4. 逐 Node 复位。
         for node in &self.nodes {
-            // sched 整体重建(一把覆盖 next_seq / free_slots / ready / pending_flush 等全部
-            // 运行态,不会漏),再单独把 opened 置回 true —— **保留 open 是 reset 的价值**。
-            {
-                let mut sc = node.sched.lock().expect("scheduler lock poisoned");
-                let opened = sc.opened;
-                let initialize_attempted = sc.initialize_attempted;
-                let dummy_opts = crate::options_control::NodeOptionsState::new(
-                    serde_yaml::Value::Null,
-                    sc.options.active.clone(),
-                );
-                let mut options = std::mem::replace(&mut sc.options, dummy_opts);
-                options.reset_for_new_run();
-                let mut block_stage_options = std::mem::take(&mut sc.block_stage_options);
-                for st in &mut block_stage_options {
-                    st.reset_for_new_run();
-                }
-                *sc = NodeSched::new(node.max_in_flight, options, block_stage_options);
-                sc.opened = opened;
-                sc.initialize_attempted = initialize_attempted;
-            }
+            node.sched
+                .lock()
+                .expect("scheduler lock poisoned")
+                .reset_for_new_run(node.max_in_flight);
             node.close_ready.store(false, Ordering::Release);
             node.stats.reset();
             node.kernel.reset_stats();
@@ -973,6 +932,7 @@ impl GraphInner {
             // 逐槽复位 Context:此刻 in_flight==0,与 start/Drop 同为「独占相」,无并发。
             for slot in 0..node.ctxs.len() {
                 unsafe { node.ctx_slot(slot) }.reset();
+                unsafe { node.slot_transport(slot) }.reset();
             }
         }
 
@@ -1102,7 +1062,7 @@ impl GraphInner {
                             .sched
                             .lock()
                             .expect("scheduler lock poisoned")
-                            .closed
+                            .is_closed()
                     })
                     .map(|n| self.nodes[n].name.as_str())
                     .collect();

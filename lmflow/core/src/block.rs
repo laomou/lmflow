@@ -210,49 +210,25 @@ impl BlockRuntime {
             let Some(stage) = state.stages.get_mut(index) else {
                 return Err(Error::NotFound(format!("block stage {index} out of range")));
             };
-            let prev_opts = stage.context.options.clone();
-            let prev_ver = stage.context.options_version;
             prepare(stage, outer);
             stage.context.input_ts = input_ts;
-            stage.context.options = candidate;
-            stage.context.options_version = target_version;
             if !stage.kernel.has_options_hook() {
+                stage.context.options = candidate;
+                stage.context.options_version = target_version;
                 return Ok(());
             }
-            stage.context.in_options_hook = true;
-            stage.context.error_msg = None;
-            stage.context.output_failed = false;
-            let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                stage
-                    .kernel
-                    .on_options_updated(&mut stage.context as *mut Context as *mut c_void)
-            })) {
-                Ok(rc) => rc,
-                Err(_) => {
-                    stage
-                        .context
-                        .set_error("kernel panicked inside on_options_updated");
-                    crate::status::code::PANIC
-                }
-            };
-            stage.context.in_options_hook = false;
-            stage.context.output_failed = false;
-            stage.context.source_done = false;
-            stage.context.source_yield = None;
-            stage.context.continue_streaming = false;
-            stage.context.discard_staging();
-            if status == 0 {
-                stage.context.error_msg = None;
-                Ok(())
-            } else {
-                let err = stage.context.take_error(status);
-                stage.context.options = prev_opts;
-                stage.context.options_version = prev_ver;
-                Err(Error::Kernel(format!(
+            crate::invocation::run_options_hook(
+                &mut stage.context,
+                candidate,
+                target_version,
+                |raw_ctx| unsafe { stage.kernel.on_options_updated(raw_ctx) },
+            )
+            .map_err(|err| {
+                Error::Kernel(format!(
                     "block stage `{}`: on_options_updated failed: {err}",
                     stage.context.node_name
-                )))
-            }
+                ))
+            })
         })
     }
 

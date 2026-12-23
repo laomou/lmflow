@@ -5,9 +5,13 @@
 //! Validation borrows existing buffers; failure discards staging without losing
 //! its capacity, and successful output is not cloned or published here.
 
-use crate::context::Context;
+use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
+
+use crate::context::{Context, Options};
 use crate::kernel::Contract;
-use crate::status::{Error, Result};
+use crate::status::{code, Error, Result};
 
 pub(crate) fn validate_contract(origin: &str, contract: &Contract) -> Result<()> {
     for (which, types) in [
@@ -170,4 +174,154 @@ pub(crate) fn finish_deferring_discarded(
         ctx.take_staging(discarded);
     }
     result
+}
+
+/// Run a kernel's `on_options_updated` hook transactionally against `ctx`.
+///
+/// Snapshots `ctx.options` and `ctx.options_version`, installs `candidate` and
+/// `target_version`, executes `invoke` under `catch_unwind` with
+/// `in_options_hook = true`, resets transient/source/staging state on exit, and
+/// rolls `ctx.options` and `ctx.options_version` back on non-zero status or
+/// panic.
+pub(crate) fn run_options_hook<F>(
+    ctx: &mut Context,
+    candidate: Arc<Options>,
+    target_version: u64,
+    invoke: F,
+) -> Result<()>
+where
+    F: FnOnce(*mut c_void) -> i32,
+{
+    let prev_opts = ctx.options.clone();
+    let prev_ver = ctx.options_version;
+    ctx.options = candidate;
+    ctx.options_version = target_version;
+    ctx.in_options_hook = true;
+    ctx.error_msg = None;
+    ctx.output_failed = false;
+    let status = match catch_unwind(AssertUnwindSafe(|| {
+        invoke(ctx as *mut Context as *mut c_void)
+    })) {
+        Ok(rc) => rc,
+        Err(_) => {
+            ctx.set_error("kernel panicked inside on_options_updated");
+            code::PANIC
+        }
+    };
+    ctx.in_options_hook = false;
+    ctx.output_failed = false;
+    ctx.source_done = false;
+    ctx.source_yield = None;
+    ctx.continue_streaming = false;
+    ctx.discard_staging();
+    if status == 0 {
+        ctx.error_msg = None;
+        Ok(())
+    } else {
+        let err = ctx.take_error(status);
+        ctx.options = prev_opts;
+        ctx.options_version = prev_ver;
+        Err(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::config::GraphConfig;
+    use crate::kernel::PortTable;
+    use crate::packet::Packet;
+    use crate::runtime::GraphShared;
+    use crate::timestamp::Timestamp;
+
+    fn test_context(initial_yaml: &str) -> Context {
+        let value: serde_yaml::Value = serde_yaml::from_str(initial_yaml).unwrap();
+        let mut ctx = Context::new(
+            "test_node".into(),
+            "TestKernel".into(),
+            Arc::new(PortTable::build(&[], "test input").unwrap()),
+            Arc::new(PortTable::build(&["out".into()], "test output").unwrap()),
+            Arc::new(Options::new(value)),
+            Arc::new(BTreeMap::new()),
+            Arc::new(GraphShared::new(GraphConfig::default())),
+        );
+        ctx.options_version = 1;
+        ctx
+    }
+
+    #[test]
+    fn options_hook_commits_and_clears_transient_flags() {
+        let mut ctx = test_context("gain: 1.0");
+        let cand = Arc::new(Options::new(serde_yaml::from_str("gain: 2.5").unwrap()));
+
+        let res = run_options_hook(&mut ctx, cand, 2, |raw| {
+            let c = unsafe { &mut *(raw as *mut Context) };
+            assert!(c.in_options_hook);
+            assert_eq!(c.options_version, 2);
+            assert_eq!(c.options.f64("gain"), Some(2.5));
+            // Emitting or setting timestamp bounds inside the hook must fail.
+            assert!(c.emit(0, Packet::from_i64(7).at(Timestamp(1))).is_err());
+            assert!(c.set_next_bound(0, Timestamp(2)).is_err());
+            // Flags mutated by C ABI or a misbehaving hook must be cleared on exit.
+            c.output_failed = true;
+            c.source_done = true;
+            c.source_yield = Some(std::time::Duration::from_millis(5));
+            c.continue_streaming = true;
+            c.set_error("transient warning ignored on OK");
+            0
+        });
+
+        assert!(res.is_ok());
+        assert!(!ctx.in_options_hook);
+        assert!(!ctx.output_failed);
+        assert!(!ctx.source_done);
+        assert!(ctx.source_yield.is_none());
+        assert!(!ctx.continue_streaming);
+        assert!(ctx.error_msg.is_none());
+        assert_eq!(ctx.options_version, 2);
+        assert_eq!(ctx.options.f64("gain"), Some(2.5));
+    }
+
+    #[test]
+    fn options_hook_error_rolls_back_options_and_version() {
+        let mut ctx = test_context("gain: 1.0");
+        let cand = Arc::new(Options::new(serde_yaml::from_str("gain: -5.0").unwrap()));
+
+        let err = run_options_hook(&mut ctx, cand, 3, |raw| {
+            let c = unsafe { &mut *(raw as *mut Context) };
+            c.set_error("gain must be non-negative");
+            c.source_done = true;
+            code::INVALID_ARG
+        })
+        .unwrap_err();
+
+        assert!(err.to_string().contains("gain must be non-negative"));
+        assert!(!ctx.in_options_hook);
+        assert!(!ctx.output_failed);
+        assert!(!ctx.source_done);
+        assert_eq!(ctx.options_version, 1);
+        assert_eq!(ctx.options.f64("gain"), Some(1.0));
+    }
+
+    #[test]
+    fn options_hook_panic_is_caught_and_rolls_back() {
+        let mut ctx = test_context("gain: 1.0");
+        let cand = Arc::new(Options::new(serde_yaml::from_str("gain: 9.0").unwrap()));
+
+        let err = run_options_hook(&mut ctx, cand, 4, |_raw| {
+            panic!("simulated hook panic");
+        })
+        .unwrap_err();
+
+        assert!(matches!(err, Error::Kernel(_)));
+        assert!(err
+            .to_string()
+            .contains("panicked inside on_options_updated"));
+        assert!(!ctx.in_options_hook);
+        assert!(!ctx.output_failed);
+        assert_eq!(ctx.options_version, 1);
+        assert_eq!(ctx.options.f64("gain"), Some(1.0));
+    }
 }
