@@ -1,0 +1,40 @@
+# Dual real-time preview + audio loopback demo (zero external models required).
+nodes:
+  - name: camera
+    kernel: SyntheticVideoSource
+    output_ports: [video_frame]
+    options:
+      width: 320
+      height: 180
+      fps: 15.0
+      max_frames: ${max_frames}
+      realtime_pace: ${realtime_pace}
+
+  - name: preview
+    kernel: MjpegHttpSink
+    input_ports: [video_frame]
+    options:
+      bind: "127.0.0.1"
+      port: ${mjpeg_port}
+      quality: 80
+      title: "LMFlow Real-Time Video Preview"
+      snapshot_path: ${snapshot_path}
+
+  - name: mic
+    kernel: AudioCaptureSource
+    output_ports: [mic_pcm]
+    options:
+      backend: synthetic
+      sample_rate: 16000
+      channels: 1
+      chunk_ms: 50
+      max_chunks: ${max_audio_chunks}
+      realtime_pace: ${realtime_pace}
+
+  - name: speaker
+    kernel: AudioPlaybackSink
+    input_ports: [mic_pcm]
+    options:
+      backend: ${audio_backend}
+      output_wav: ${output_wav}
+      volume: 0.9

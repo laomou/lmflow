@@ -1043,3 +1043,143 @@ output_ports: [out]
     graph.close_all_inputs();
     graph.wait_done().unwrap();
 }
+
+static BARGE_IN_GATE: OnceLock<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)> =
+    OnceLock::new();
+
+fn barge_in_gate() -> &'static (std::sync::Mutex<(bool, bool)>, std::sync::Condvar) {
+    BARGE_IN_GATE.get_or_init(|| {
+        (
+            std::sync::Mutex::new((false, false)),
+            std::sync::Condvar::new(),
+        )
+    })
+}
+
+#[derive(Default)]
+struct BargeInStreamer {
+    cancel_gen: i64,
+    cancelled_mid_stream: bool,
+    remaining_chunks: usize,
+    next_ts: i64,
+}
+
+impl Kernel for BargeInStreamer {
+    fn initialize(&mut self, cc: &mut KernelCtx) -> Result<()> {
+        self.cancel_gen = cc.option_i64("cancel_generation", 0);
+        Ok(())
+    }
+    fn on_options_updated(&mut self, cc: &mut KernelCtx) -> Result<()> {
+        let next_gen = cc.option_i64("cancel_generation", self.cancel_gen);
+        if next_gen != self.cancel_gen {
+            self.cancel_gen = next_gen;
+            self.cancelled_mid_stream = true;
+            self.remaining_chunks = 0;
+        }
+        Ok(())
+    }
+    fn process(&mut self, cc: &mut KernelCtx) -> Result<()> {
+        if cc.continuation_step() == 0 {
+            let count = cc.input(0).and_then(|p| p.as_i64()).unwrap_or(0).max(0) as usize;
+            self.remaining_chunks = count;
+            self.cancelled_mid_stream = false;
+            self.next_ts = cc.input_timestamp().0.max(self.next_ts);
+        }
+        if self.cancelled_mid_stream || self.remaining_chunks == 0 {
+            // Aborted mid-stream via live option update: finish this utterance cleanly.
+            return Ok(());
+        }
+        let step = cc.continuation_step() as i64;
+        let ts = Timestamp(self.next_ts);
+        self.next_ts += 1;
+        self.remaining_chunks -= 1;
+        cc.emit(0, Packet::from_i64(step * 100 + self.cancel_gen).at(ts))?;
+        if step == 0 && self.cancel_gen == 0 {
+            // Synchronize deterministically with the test thread so the barge-in
+            // live option update is queued strictly while step 0 is in progress
+            // and before step 1 is claimed via continue_streaming().
+            let (lock, cv) = barge_in_gate();
+            let mut st = lock.lock().unwrap();
+            st.0 = true;
+            cv.notify_all();
+            while !st.1 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+        if self.remaining_chunks > 0 {
+            cc.continue_streaming();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn live_options_deliver_barge_in_during_continue_streaming() {
+    static REG: OnceLock<()> = OnceLock::new();
+    REG.get_or_init(|| {
+        let _ = register_kernel::<BargeInStreamer>("TestBargeInStreamer");
+    });
+    {
+        let (lock, _) = barge_in_gate();
+        *lock.lock().unwrap() = (false, false);
+    }
+
+    let graph = Graph::from_yaml(
+        r#"
+nodes:
+  - name: tts
+    kernel: TestBargeInStreamer
+    input_ports: [in]
+    output_ports: [out]
+    options:
+      cancel_generation: 0
+input_ports: [in]
+output_ports: [out]
+"#,
+    )
+    .unwrap();
+    let poller = graph.add_poller("out").unwrap();
+    graph.start().unwrap();
+    let input = graph.input("in").unwrap();
+
+    // Start a long 100-chunk utterance at ts=1000.
+    input
+        .send(Packet::from_i64(100).at(Timestamp(1000)))
+        .unwrap();
+
+    // Wait until step 0 is mid-flight, queue live barge-in, then release step 0.
+    {
+        let (lock, cv) = barge_in_gate();
+        let mut st = lock.lock().unwrap();
+        while !st.0 {
+            st = cv.wait(st).unwrap();
+        }
+        let ver = graph
+            .update_node_options("tts", r#"{"cancel_generation": 1}"#)
+            .unwrap();
+        assert_eq!(ver, 1);
+        st.1 = true;
+        cv.notify_all();
+    }
+
+    // Send a new short 2-chunk utterance at ts=2000 right after barge-in.
+    input.send(Packet::from_i64(2).at(Timestamp(2000))).unwrap();
+    graph.close_all_inputs();
+
+    let mut emitted_gen0 = Vec::new();
+    let mut emitted_gen1 = Vec::new();
+    while let Some(pkt) = poller.next() {
+        let val = pkt.as_i64().unwrap();
+        if val % 100 == 0 {
+            emitted_gen0.push((pkt.timestamp().0, val));
+        } else {
+            emitted_gen1.push((pkt.timestamp().0, val));
+        }
+    }
+    graph.wait_done().unwrap();
+
+    // Barge-in must fire on step 1 BEFORE emitting chunk 1: strictly 1 chunk from gen 0!
+    assert_eq!(emitted_gen0, vec![(1000, 0)]);
+    // And the subsequent utterance runs cleanly under cancel_generation=1.
+    assert_eq!(emitted_gen1, vec![(2000, 1), (2001, 101)]);
+}

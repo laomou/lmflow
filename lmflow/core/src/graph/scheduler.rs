@@ -547,7 +547,31 @@ impl GraphInner {
         }
         // 优先继续协作式流式续跑(`continue_streaming`):槽位与输入仍留在原 Context,
         // `in_flight` 已保持为 1,只需分配新 seq 再次派发即可。
-        if s.claim_continuing().is_some() {
+        // 同时认领本步前已到期的实时配置更新(例如流式 TTS/LLM 的 barge-in 打断):
+        // `continue_streaming` 要求 `max_in_flight == 1`,本槽独占,可直接安全挂载。
+        if let Some((slot, _seq)) = s.claim_continuing() {
+            let ctx = unsafe { node.ctx_slot(slot) };
+            let transport = unsafe { node.slot_transport(slot) };
+            let inv_ts = ctx.input_ts;
+            let (has_due_node_opts, has_due_block_opts) = s.has_due_options(inv_ts);
+            if has_due_node_opts || has_due_block_opts {
+                let (applied_without_hook, new_route) = s.claim_options_for_invocation(
+                    inv_ts,
+                    has_due_node_opts,
+                    has_due_block_opts,
+                    node.kernel.has_options_hook(),
+                    ctx,
+                    transport,
+                );
+                if applied_without_hook > 0 {
+                    node.stats
+                        .options_updates_applied
+                        .fetch_add(applied_without_hook as u64, Ordering::Relaxed);
+                }
+                if let Some(cfg) = new_route {
+                    ctx.route_generation = node.kernel.swap_route_config(cfg);
+                }
+            }
             self.in_flight.fetch_add(1, Ordering::SeqCst);
             return ClaimOutcome::Claimed {
                 cancel_batch_wake_gen: None,
@@ -872,9 +896,10 @@ impl GraphInner {
                 (self.on_node_error(n, slot, e), false)
             }
             Ok(()) => {
-                if first_step {
-                    self.apply_pending_options_for_run_node(n, slot);
-                }
+                // Deliver pending live option hooks both on the initial step and
+                // between cooperative `continue_streaming()` steps (e.g. voice
+                // barge-in interruption mid-utterance). No-op when nothing is staged.
+                self.apply_pending_options_for_run_node(n, slot);
                 let rc = self.call_kernel(n, slot, KernelPhase::Process);
                 let ctx = unsafe { node.ctx_slot(slot) };
                 if node.is_source() {

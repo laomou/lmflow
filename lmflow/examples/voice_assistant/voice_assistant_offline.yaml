@@ -1,0 +1,76 @@
+# Zero-Model Offline Demo of the "See + Speak + Live Control Plane" Loop.
+# Runs end-to-end with NO model downloads using:
+#   - SyntheticVideoSource + MjpegHttpSink + AudioPlaybackSink (lmflow-realtime-sinks)
+#   - TextStreamSource + TtsSynthesize(backend: builtin) (lmflow-tts)
+#
+# Launch with Web Inspector + live control panel:
+#   LMFLOW_KERNEL_PATH=/path/to/realtime-sinks:/path/to/lmflow-tts \
+#     lmflow run lmflow/examples/voice_assistant/voice_assistant_offline.yaml \
+#       --ui 127.0.0.1:8080 --ui-control -- \
+#       mjpeg_port=8081 output_wav=/tmp/voice_demo.wav \
+#       audio_backend=wav max_frames=300 realtime_pace=true \
+#       prompt_text="Welcome to LMFlow. Every plugin stays isolated behind Plugin ABI v3. Try triggering live barge-in while I speak!"
+
+executors:
+  - name: io_pool
+    type: ThreadPoolExecutor
+    num_threads: 3
+  - name: tts_pool
+    type: ThreadPoolExecutor
+    num_threads: 1
+
+nodes:
+  - name: camera
+    kernel: SyntheticVideoSource
+    executor: io_pool
+    output_ports: [scene_frame]
+    options:
+      width: 320
+      height: 180
+      fps: 15.0
+      max_frames: ${max_frames}
+      realtime_pace: ${realtime_pace}
+
+  - name: preview
+    kernel: MjpegHttpSink
+    executor: io_pool
+    input_ports: [scene_frame]
+    options:
+      bind: "127.0.0.1"
+      port: ${mjpeg_port}
+      quality: 80
+      title: "LMFlow Offline Multimodal Preview"
+      snapshot_path: ${snapshot_path}
+
+  - name: transcript_source
+    kernel: TextStreamSource
+    executor: io_pool
+    output_ports: [reply_tokens]
+    options:
+      text: ${prompt_text}
+      words_per_token: 2
+      token_interval_ms: ${token_interval_ms}
+
+  - name: tts
+    kernel: TtsSynthesize
+    executor: tts_pool
+    input_ports: [reply_tokens]
+    output_ports: [tts_pcm]
+    options:
+      backend: synth
+      sample_rate: 16000
+      speed: 1.0
+      min_clause_chars: 14
+      chunk_ms: 40
+      cancel_generation: 0
+
+  - name: speaker
+    kernel: AudioPlaybackSink
+    executor: io_pool
+    input_ports: [tts_pcm]
+    options:
+      backend: ${audio_backend}
+      output_wav: ${output_wav}
+      volume: 0.9
+      mute: false
+      cancel_generation: 0
