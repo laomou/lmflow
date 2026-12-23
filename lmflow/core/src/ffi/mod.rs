@@ -189,6 +189,7 @@ mod kernel;
 mod kernel_runner;
 mod mat;
 mod packet;
+mod plugin;
 
 pub use context::*;
 pub use graph::*;
@@ -196,3 +197,4 @@ pub use kernel::*;
 pub use kernel_runner::*;
 pub use mat::*;
 pub use packet::*;
+pub use plugin::*;

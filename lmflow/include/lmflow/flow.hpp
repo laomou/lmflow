@@ -1230,6 +1230,11 @@ struct KernelRegistration {
   explicit KernelRegistration(const char* name) { static_cast<void>(RegisterKernel<T>(name)); }
 };
 
+/// Load an out-of-tree Plugin ABI v3 / Core ABI v6 shared library atomically.
+/// Idempotent by canonical path; error details are available via lmflow_last_error().
+inline Status load_plugin(const char* path) { return Status(lmflow_load_plugin(path)); }
+inline Status load_plugin(const std::string& path) { return load_plugin(path.c_str()); }
+
 }  // namespace lmflow
 
 /*
