@@ -235,7 +235,7 @@ final class LmFlowTests: XCTestCase {
         XCTAssertThrowsError(
             try graph.updateNodeOptions("scale", optionsJSON: #"{"factor": 99}"#, effectiveTimestamp: 10)
         ) { err in
-            XCTAssertEqual((err as? LmFlowError)?.status, .invalidArg)
+            XCTAssertEqual((err as? LmFlowError)?.status, .state)
         }
         XCTAssertEqual(try graph.nodeOptions("scale"), snap2)
 
