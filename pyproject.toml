@@ -30,6 +30,7 @@ classifiers = [
     "Topic :: Scientific/Engineering",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
 ]
 
 [project.urls]
@@ -98,6 +99,7 @@ test-command = "python -m unittest discover -s {project}/lmflow/python/tests -v"
 # 固定 manylinux_2_28(glibc 2.28):比 2014(glibc 2.17)更稳当地跑 Rust 工具链,
 # 仍兼容 2019 年以后的绝大多数发行版。
 manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
 before-all = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal && bash .github/scripts/build_ffmpeg_for_wheels.sh"
 environment = { PATH = "$HOME/.cargo/bin:$PATH", PKG_CONFIG_PATH = "/opt/lmflow-ffmpeg/lib/pkgconfig:$PKG_CONFIG_PATH" }
 # Exercise the success path against the build prefix only in wheel tests.
@@ -108,3 +110,9 @@ test-environment = { LD_LIBRARY_PATH = "/opt/lmflow-ffmpeg/lib", LMFLOW_FFMPEG_L
 before-all = "bash .github/scripts/build_ffmpeg_for_wheels.sh && (rustup --version || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal)"
 environment = { PATH = "$HOME/.cargo/bin:$PATH", MACOSX_DEPLOYMENT_TARGET = "11.0", PKG_CONFIG_PATH = "$HOME/.lmflow-ffmpeg/lib/pkgconfig:$PKG_CONFIG_PATH" }
 test-environment = { DYLD_LIBRARY_PATH = "$HOME/.lmflow-ffmpeg/lib", LMFLOW_FFMPEG_LIBRARY_DIR = "$HOME/.lmflow-ffmpeg/lib" }
+
+[tool.cibuildwheel.windows]
+# Windows release builds pass LMFLOW_FFMPEG_ROOT (for compiling the optional
+# runtime-loaded media plugins) and LMFLOW_FFMPEG_LIBRARY_DIR (for wheel tests)
+# via workflow env; no FFmpeg DLLs are redistributed in the wheel.
+environment-pass = ["LMFLOW_FFMPEG_ROOT", "LMFLOW_FFMPEG_LIBRARY_DIR"]
