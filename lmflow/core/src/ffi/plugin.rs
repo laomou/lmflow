@@ -99,3 +99,31 @@ pub unsafe extern "C" fn lmflow_verify_plugin(
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::last_error;
+
+    #[test]
+    fn c_abi_plugin_entry_points_validate_null_empty_and_unknown_flags() {
+        let rc = unsafe { lmflow_load_plugin(std::ptr::null()) };
+        assert_eq!(rc, code::INVALID_ARG);
+        assert!(last_error::take().contains("must not be empty"));
+
+        let rc = unsafe { lmflow_load_plugin(c"".as_ptr()) };
+        assert_eq!(rc, code::INVALID_ARG);
+        assert!(last_error::take().contains("must not be empty"));
+
+        let rc = unsafe { lmflow_load_plugin_ex(c"/nonexistent".as_ptr(), 0x8000) };
+        assert_eq!(rc, code::INVALID_ARG);
+        assert!(last_error::take().contains("unknown lmflow_load_plugin_ex flags"));
+
+        let mut plugin_abi = 99u32;
+        let mut core_abi = 99u32;
+        let rc = unsafe { lmflow_verify_plugin(std::ptr::null(), &mut plugin_abi, &mut core_abi) };
+        assert_eq!(rc, code::INVALID_ARG);
+        assert_eq!(plugin_abi, 99);
+        assert_eq!(core_abi, 99);
+    }
+}
