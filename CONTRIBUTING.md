@@ -105,7 +105,7 @@ python -m compileall -q lmflow/python
 
 ### 5. Sanitizers & Miri (Rust Core, Nightly)
 
-TSan on pure-Rust core is a **required CI gate**:
+TSan and ASan/Miri on pure-Rust core are **required CI gates**:
 
 ```bash
 cd lmflow/core
@@ -113,11 +113,11 @@ cd lmflow/core
 RUSTFLAGS="-Zsanitizer=thread" cargo +nightly test -Zbuild-std \
   --target x86_64-unknown-linux-gnu --lib --tests
 
-# AddressSanitizer (advisory in CI)
+# AddressSanitizer (required in CI)
 RUSTFLAGS="-Zsanitizer=address" cargo +nightly test -Zbuild-std \
   --target x86_64-unknown-linux-gnu --lib --tests
 
-# Miri on FFI/unsafe unit tests (advisory in CI)
+# Miri on FFI/unsafe unit tests (required in CI)
 cargo +nightly miri test --lib
 ```
 

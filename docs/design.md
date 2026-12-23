@@ -1603,7 +1603,7 @@ lm-flow/                          仓库根
   > 自己从未被测过。现已补上,实测数据见 §13.4。
 - **CI**(`.github/workflows/ci.yml`):headers(纯 C/C++ `-Werror`)、rust(fmt/clippy `-D warnings`/test/示例输出比对)、
   **external-host**(header 声明与 `.a` 导出符号对齐 + 编译运行外部 C++ 宿主)、
-  **tsan**(硬门禁)、sanitizers-extra(ASan/Miri,暂不门禁)、python(真编扩展 + 跑测 + 示例输出比对)。
+  **tsan**(硬门禁)、**sanitizers-extra**(ASan/Miri,硬门禁)、python(真编扩展 + 跑测 + 示例输出比对)。
 - 跨平台矩阵(见 §14)尚未加入。
 
 ### 13.2 实现阶段真实抓到的缺陷
@@ -1857,7 +1857,8 @@ C 回调代码(含所在动态模块)与 `user` 存储必须保持有效到图�
   避免 Rust 的 `/defaultlib:msvcrt` 与 CMake Debug 默认 `/MDd` 混用。
 - **TSan 在 windows-msvc 上不可用**(仅 Linux/macOS)。并发安全仍由 Linux TSan 硬门禁
   负责;Windows job 验证平台编译、链接、运行和绑定,但不宣称提供等价的竞态检测。
-- **Miri 跑不动**:FFI 里大量 `extern "C"` 与外部 C++ 符号,Miri 无法执行,故只作 advisory
-  (`continue-on-error`),不是门禁。ASan 同样是 advisory(build-std + C++ 侧易误报)。
+- **ASan / Miri 边界与门禁**:纯 Rust core 全量 `--lib --tests`(ASan)与 `--lib` 单元测试(Miri)
+  经连续 46/46 次 CI 稳定零误报验证后已升为必选门禁 `safety · asan/miri (required)`
+  (见 `docs/qualification-report.md` §6);需跨真实外部 C++ 动态符号的 FFI 路径仍由原生 CMake/ASan+UBSan 测试覆盖。
 - **`pool4` 类多线程基准在本机噪声达 ±13~25%**,不能用于归因单次改动(见
   `benches/dispatch.rs` 文件头;那里也记了本机系统调用被放大约 5 倍这件事)。
