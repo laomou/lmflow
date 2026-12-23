@@ -6,11 +6,12 @@ else is optional convenience layered on top of it:
 
 | Header | Purpose | Part of the ABI? |
 |---|---|---|
-| [`flow.h`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/flow.h) | Core ABI v6 — graphs, packets, kernels, contexts. Pure C, includable from C and C++. | **Yes — frozen for 0.5.x–0.8.x** |
-| [`plugin.h`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/plugin.h) | Plugin ABI v3 — versioned entrypoint for runtime-loadable shared-library plugins. | **Yes — frozen for 0.5.x–0.8.x** |
+| [`flow.h`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/flow.h) | Core ABI v6 — graphs, packets, kernels, contexts, live options, and unified plugin loading. Pure C, includable from C and C++. | **Yes — frozen for 0.5.x–0.11.x** |
+| [`plugin.h`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/plugin.h) | Plugin ABI v3 — versioned entrypoint for runtime-loadable shared-library plugins. | **Yes — frozen for 0.5.x–0.11.x** |
 | [`flow.hpp`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/flow.hpp) | Header-only C++ sugar for writing hosts and kernels: `lmflow::Graph`, `Kernel`, `Packet`, `Context`, `Contract`, `KernelRunner`. Zero runtime overhead — built on `flow.h`. | No |
 | [`plugin.hpp`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/plugin.hpp) | Header-only C++ helper macros (`LMFLOW_DEFINE_PLUGIN`) for Plugin ABI v3 shared libraries. | No |
 | [`mat.hpp`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/mat.hpp) | Header-only RAII for the Rust-native `Mat`: typed views, direct buffer writes, clone/CoW and `Packet` conversion through `LMFlowMat`. | No |
+| [`gpu_buffer.h`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/gpu_buffer.h) / [`gpu_buffer.hpp`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/gpu_buffer.hpp) | Cross-plugin zero-copy GPU tensor contract (`lmflow.gpu.Buffer`: `VkBuffer`, `DMA-BUF`, `AHardwareBuffer`, `IOSurface`, `cl_mem`). | Additive contract |
 | [`opencv.hpp`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/adapters/opencv/include/lmflow/opencv.hpp) | Optional OpenCV adapter: `LMFlowBuffer` ↔ `cv::Mat` interop. | No |
 | [`flow_platform_log.hpp`](https://github.com/lmflow-ai/lmflow/blob/main/lmflow/include/lmflow/flow_platform_log.hpp) | Bridge engine logs to logcat / os_log / HiLog in one call. | No |
 
@@ -19,12 +20,12 @@ do not have to hand-write function-pointer vtables.
 
 ## Getting the library
 
-Each tagged release ships a per-platform SDK tarball — Linux x86_64 / aarch64, macOS arm64,
-iOS arm64, Android arm64:
+Each tagged release ships per-platform SDK archives — Linux x86_64 / aarch64, macOS arm64,
+Windows x64, iOS arm64, Android arm64 (plus Android Prefab AAR and Apple `CLmFlow.xcframework`):
 
 ```text
 lmflow-v0.9.0-linux-x86_64/
-├── include/lmflow/   flow.h · flow.hpp · mat.hpp · flow_platform_log.hpp
+├── include/lmflow/   flow.h · flow.hpp · plugin.h · plugin.hpp · mat.hpp · gpu_buffer.{h,hpp} · flow_platform_log.hpp
 └── lib/              liblmflow_core.a · liblmflow_kernels.a · liblmflow.so
 ```
 

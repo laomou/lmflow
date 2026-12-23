@@ -32,7 +32,7 @@
   </div>
   <div class="metric-card">
     <div class="metric-value">ABI v6 / v3</div>
-    <div class="metric-label">Frozen Across 0.5.x–0.8.x</div>
+    <div class="metric-label">Frozen Across 0.5.x–0.11.x</div>
     <div class="metric-note">Additive-only binary contract &middot; TSan-gated concurrency</div>
   </div>
 </section>
@@ -88,7 +88,7 @@ Nodes hold **kernels**; edges carry queues of immutable, reference-counted, **ti
 
     <rect x="617" y="204" width="183" height="48" rx="9" fill="var(--accent-2-soft)" stroke="var(--accent-2)" stroke-width="1.3"/>
     <text x="708" y="225" text-anchor="middle" fill="var(--fg)" font-size="13" font-weight="700" font-family="system-ui, sans-serif">Out-of-Tree Plugins</text>
-    <text x="708" y="242" text-anchor="middle" fill="var(--accent-2)" font-size="11.5" font-family="ui-monospace, monospace">ONNX &middot; FFmpeg &middot; Custom</text>
+    <text x="708" y="242" text-anchor="middle" fill="var(--accent-2)" font-size="11.5" font-family="ui-monospace, monospace">ONNX &middot; NCNN &middot; Llama &middot; TTS</text>
   </svg>
 </div>
 
@@ -103,12 +103,12 @@ Nodes hold **kernels**; edges carry queues of immutable, reference-counted, **ti
   <a href="cpp/">
     <span class="card-badge">Core ABI v6</span>
     <strong>C / C++ &amp; Plugin Guide</strong>
-    <span><code>flow.h</code>, header-only <code>flow.hpp</code> &amp; <code>mat.hpp</code>, <code>lmflow_add_plugin()</code>, OpenCV/Vulkan adapters, and mobile embedding.</span>
+    <span><code>flow.h</code>, header-only <code>flow.hpp</code> / <code>mat.hpp</code> / <code>gpu_buffer.hpp</code>, unified <code>lmflow_load_plugin()</code>, OpenCV/Vulkan adapters, and mobile Prefab AAR / XCFramework.</span>
   </a>
   <a href="python/">
     <span class="card-badge">pylmflow</span>
     <strong>Python API</strong>
-    <span>Graphs, <code>@lmflow.kernel</code>, <code>lmflow.load_plugin()</code>, async event streams, and optional FFmpeg 7.x media kernels.</span>
+    <span>Graphs, <code>@lmflow.kernel</code>, DLPack v0.8/v1.0 zero-copy interop, live <code>update_node_options()</code>, async event streams, and optional FFmpeg 7.x media kernels.</span>
   </a>
   <a href="deep-dive/">
     <span class="card-badge">Architecture</span>
@@ -133,7 +133,12 @@ Nodes hold **kernels**; edges carry queues of immutable, reference-counted, **ti
   <a href="https://github.com/lmflow-ai/lmflow-llama">
     <span class="card-badge">LLM &amp; VLM</span>
     <strong>lmflow-llama Plugin</strong>
-    <span><code>llama.cpp</code> GGUF text LLM + <code>mtmd</code> VLM with cooperative low-TTFT token streaming, <code>PromptTemplate</code>, and the single-YAML See + Hear + Think demo.</span>
+    <span><code>llama.cpp</code> GGUF text LLM + <code>mtmd</code> VLM with <code>LMFlowGpuBuffer</code> zero-copy input, cooperative low-TTFT token streaming, and <code>PromptTemplate</code>.</span>
+  </a>
+  <a href="https://github.com/lmflow-ai/lmflow-tts">
+    <span class="card-badge">Streaming TTS</span>
+    <strong>lmflow-tts Plugin</strong>
+    <span><code>sherpa-onnx</code> neural TTS (Kokoro / Piper VITS / Matcha) + offline synth with cooperative PCM streaming and live barge-in, powering the single-YAML See + Hear + Think + Speak demo.</span>
   </a>
   <a href="https://github.com/lmflow-ai/lmflow-plugin-template">
     <span class="card-badge">Template Repo</span>
@@ -162,13 +167,13 @@ lmflow kernels --json --contracts
 # 3. Validate YAML, contracts, and task parameters without starting threads
 lmflow check-config pipeline.yaml --json -- threads=2 queue_size=16
 
-# 4. Execute natively with live --ui inspector + Perfetto --trace + --diag-dot heatmap
+# 4. Execute natively with live --ui inspector (or opt-in --ui-control) + Perfetto --trace + --diag-dot heatmap
 lmflow run pipeline.yaml --ui 127.0.0.1:8080 --json --trace trace.json --diag-dot diag.dot -- \
   threads=2 queue_size=16
 ```
 
 <!-- tab: Python -->
-Install prebuilt wheels (Linux manylinux &amp; macOS arm64; optional FFmpeg 7.x plugins included):
+Install prebuilt wheels (Linux x86_64/aarch64, macOS arm64 &amp; Windows x64; optional FFmpeg 7.x plugins &amp; DLPack zero-copy included):
 
 ```bash
 pip install pylmflow
@@ -328,9 +333,14 @@ class ScaleKernel : public lmflow::Kernel {
     <span>Node-level <code>on_error: skip</code> keeps long-running pipelines alive past bad frames while advancing watermarks; unsupported config fails loudly at build time.</span>
   </div>
   <div class="feature-card">
-    <span class="card-badge">Observability</span>
-    <strong>CLI &amp; Agent Introspection</strong>
-    <span><code>lmflow kernels --json --contracts</code>, Perfetto <code>--trace</code>, latency/backpressure <code>--diag-dot</code>, watchdog timers, and built-in Agent Skills (<code>lmflow</code> &amp; <code>lmflow-dev</code>).</span>
+    <span class="card-badge">Observability &amp; Live Control</span>
+    <strong>Zero-Downtime Tuning &amp; Replay</strong>
+    <span><code>lmflow run --ui-control</code> live option/route updates with atomic rollback, mid-stream barge-in, <code>lmflow-record</code> deterministic capture/replay, Perfetto <code>--trace</code>, and Agent Skills.</span>
+  </div>
+  <div class="feature-card">
+    <span class="card-badge">Zero-Copy</span>
+    <strong>Cross-Plugin GPU &amp; DLPack</strong>
+    <span><code>LMFlowGpuBuffer</code> (<code>VkBuffer</code> / <code>DMA-BUF</code> / <code>AHardwareBuffer</code> / <code>IOSurface</code> / <code>cl_mem</code>) cuts end-to-end GPU pipeline latency up to 56.9%, plus Python DLPack v0.8/v1.0 for PyTorch, JAX &amp; CuPy.</span>
   </div>
 </div>
 
@@ -339,4 +349,5 @@ class ScaleKernel : public lmflow::Kernel {
 - [Rust API Reference](rust/) &middot; [docs.rs/lmflow](https://docs.rs/lmflow) (published crate)
 - [C / C++ &amp; Plugin Guide](cpp/) &middot; [Python API Reference](python/)
 - [Engineering Deep Dive](deep-dive/) &middot; [Authoritative Design Document (中文)](design/)
+- [Installation Channels](https://github.com/lmflow-ai/lmflow/blob/main/docs/installation.md) &middot; [Runtime Control Plane](https://github.com/lmflow-ai/lmflow/blob/main/docs/runtime-control-plane.md) &middot; [GPU Zero-Copy Benchmarks](https://github.com/lmflow-ai/lmflow/blob/main/docs/benchmarks/gpu-zero-copy.md) &middot; [Voice Assistant Demo](https://github.com/lmflow-ai/lmflow/blob/main/docs/demos/voice-assistant.md)
 - [Source on GitHub](https://github.com/lmflow-ai/lmflow) &middot; [Roadmap](https://github.com/lmflow-ai/lmflow/blob/main/ROADMAP.md) &middot; [Platform Support Tiers](https://github.com/lmflow-ai/lmflow/blob/main/docs/support-tiers.md)
