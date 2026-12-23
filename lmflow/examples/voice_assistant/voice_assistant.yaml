@@ -1,0 +1,155 @@
+# Flagship Single-YAML Multimodal Demo: "See + Hear + Think + Speak"
+#
+# Combines 4 independent LMFlow plugins in ONE declarative graph:
+#   - See:   RtspSource (lmflow-rtsp) -> MjpegHttpSink (lmflow-realtime-sinks)
+#            + sticky latest frame into LlamaGenerate (lmflow-llama VLM)
+#   - Hear:  AudioCaptureSource (lmflow-realtime-sinks) -> AudioVadGate
+#            -> WhisperTranscribe (lmflow-whisper)
+#   - Think: LlamaGenerate (lmflow-llama, streaming token-by-token)
+#   - Speak: TtsSynthesize (lmflow-tts, sentence-streaming Kokoro/Piper)
+#            -> AudioPlaybackSink (lmflow-realtime-sinks, native speaker)
+#
+# Launch with live control plane (Web Inspector + HTTP barge-in API):
+#   lmflow run lmflow/examples/voice_assistant/voice_assistant.yaml \
+#     --ui 127.0.0.1:8080 --ui-control -- \
+#     rtsp_url=rtsp://127.0.0.1:8554/cam \
+#     whisper_model=models/voice_assistant/ggml-base.en.bin \
+#     vlm_model=models/voice_assistant/SmolVLM2-500M-Video-Instruct-Q8_0.gguf \
+#     vlm_mmproj=models/voice_assistant/mmproj-SmolVLM2-500M-Video-Instruct-f16.gguf \
+#     tts_backend=sherpa_onnx \
+#     tts_model=models/voice_assistant/vits-piper-en_US-lessac-medium/en_US-lessac-medium.onnx \
+#     tts_tokens=models/voice_assistant/vits-piper-en_US-lessac-medium/tokens.txt \
+#     tts_data_dir=models/voice_assistant/vits-piper-en_US-lessac-medium/espeak-ng-data
+#
+# Trigger live barge-in mid-utterance without restarting:
+#   ./lmflow/examples/voice_assistant/barge_in.sh
+
+executors:
+  - name: io_pool
+    type: ThreadPoolExecutor
+    num_threads: 4
+  - name: asr_pool
+    type: ThreadPoolExecutor
+    num_threads: 2
+  - name: vlm_pool
+    type: ThreadPoolExecutor
+    num_threads: 1
+  - name: tts_pool
+    type: ThreadPoolExecutor
+    num_threads: 1
+
+nodes:
+  # ---- SEE: RTSP camera -> browser MJPEG preview + VLM sticky visual context ----
+  - name: camera
+    kernel: RtspSource
+    executor: io_pool
+    output_ports: [scene_frame]
+    options:
+      url: ${rtsp_url}
+      max_fps: 10.0
+      reconnect_delay_ms: 1000
+
+  - name: preview
+    kernel: MjpegHttpSink
+    executor: io_pool
+    input_ports: [scene_frame]
+    input_queues:
+      - port: scene_frame
+        capacity: 2
+        overflow: drop_oldest
+    options:
+      bind: "127.0.0.1"
+      port: 8081
+      quality: 80
+      title: "LMFlow Voice Assistant — Live Camera"
+
+  # ---- HEAR: Live microphone -> VAD segmentation -> Whisper ASR ----
+  - name: mic
+    kernel: AudioCaptureSource
+    executor: io_pool
+    output_ports: [mic_pcm]
+    options:
+      backend: auto
+      sample_rate: 16000
+      channels: 1
+      chunk_ms: 50
+      realtime_pace: true
+
+  - name: vad
+    kernel: AudioVadGate
+    executor: asr_pool
+    input_ports: [mic_pcm]
+    output_ports: [speech_segment]
+    on_error: skip
+    options:
+      vad_backend: energy
+      mode: gate
+      energy_threshold: 0.015
+      min_speech_ms: 250
+      min_silence_ms: 350
+      speech_pad_ms: 150
+
+  - name: whisper
+    kernel: WhisperTranscribe
+    executor: asr_pool
+    input_ports: [speech_segment]
+    output_ports: [user_text]
+    on_error: skip
+    options:
+      model_path: ${whisper_model}
+      language: en
+      n_threads: 4
+      output_format: text
+
+  # ---- THINK: Multimodal VLM (sticky latest camera frame + live transcript) ----
+  - name: vlm
+    kernel: LlamaGenerate
+    executor: vlm_pool
+    input_ports: [user_text, scene_frame]
+    output_ports: [reply_tokens]
+    sticky_inputs:
+      - port: scene_frame
+        require_initial: false
+    input_queues:
+      - port: scene_frame
+        capacity: 1
+        overflow: drop_oldest
+    options:
+      model_path: ${vlm_model}
+      mmproj_path: ${vlm_mmproj}
+      system_prompt: "You are a concise, real-time multimodal voice assistant. Answer in 1-2 short spoken sentences."
+      use_chat_template: true
+      stream_mode: token
+      max_tokens: 96
+      n_ctx: 2048
+      n_batch: 512
+      n_threads: 4
+      n_gpu_layers: -1
+      temperature: 0.2
+
+  # ---- SPEAK: Clause-streaming Neural TTS -> Hardware Audio Output ----
+  - name: tts
+    kernel: TtsSynthesize
+    executor: tts_pool
+    input_ports: [reply_tokens]
+    output_ports: [tts_pcm]
+    options:
+      backend: ${tts_backend}
+      vits_model: ${tts_model}
+      vits_tokens: ${tts_tokens}
+      vits_data_dir: ${tts_data_dir}
+      speaker_id: 0
+      speed: 1.05
+      min_clause_chars: 16
+      chunk_ms: 40
+      cancel_generation: 0
+
+  - name: speaker
+    kernel: AudioPlaybackSink
+    executor: io_pool
+    input_ports: [tts_pcm]
+    options:
+      backend: auto
+      volume: 1.0
+      mute: false
+      cancel_generation: 0
