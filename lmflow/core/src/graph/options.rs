@@ -1,18 +1,17 @@
 //! Live runtime control plane for graph nodes (zero-downtime option updates).
 
 use std::collections::BTreeSet;
-use std::ffi::c_void;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::config::RouteConfig;
 use crate::context::{Context, Options};
+use crate::invocation;
 use crate::options_control::{
     apply_options_update, parse_options_object_json, OptionsUpdateMode, PendingOptionUpdate,
 };
 use crate::runtime;
-use crate::status::{code, Error, Result};
+use crate::status::{Error, Result};
 use crate::timestamp::Timestamp;
 
 use super::{GraphInner, NodeId, State};
@@ -312,44 +311,29 @@ impl GraphInner {
         for upd in pending {
             let cand_raw = apply_options_update(&committed_raw, &upd.patch, upd.mode);
             let cand_opts = Arc::new(Options::new(cand_raw.clone()));
-            ctx.options = cand_opts.clone();
-            ctx.options_version = upd.target_version;
-            ctx.in_options_hook = true;
-            ctx.error_msg = None;
-            ctx.output_failed = false;
-            let rc = match catch_unwind(AssertUnwindSafe(|| unsafe {
-                runtime::with_graph_callback(self.shared.graph_id(), || {
-                    node.kernel
-                        .on_options_updated(ctx as *mut Context as *mut c_void)
-                })
-            })) {
-                Ok(rc) => rc,
-                Err(_) => {
-                    ctx.set_error("kernel panicked inside on_options_updated");
-                    code::PANIC
+            match invocation::run_options_hook(
+                ctx,
+                cand_opts.clone(),
+                upd.target_version,
+                |raw_ctx| unsafe {
+                    runtime::with_graph_callback(self.shared.graph_id(), || {
+                        node.kernel.on_options_updated(raw_ctx)
+                    })
+                },
+            ) {
+                Ok(()) => {
+                    committed_raw = cand_raw;
+                    committed_opts = cand_opts;
+                    committed_ver = upd.target_version;
+                    applied += 1;
                 }
-            };
-            ctx.in_options_hook = false;
-            ctx.output_failed = false;
-            ctx.source_done = false;
-            ctx.source_yield = None;
-            ctx.continue_streaming = false;
-            ctx.discard_staging();
-            if rc == 0 {
-                ctx.error_msg = None;
-                committed_raw = cand_raw;
-                committed_opts = cand_opts;
-                committed_ver = upd.target_version;
-                applied += 1;
-            } else {
-                let err = ctx.take_error(rc);
-                ctx.options = committed_opts.clone();
-                ctx.options_version = committed_ver;
-                rejected += 1;
-                warnings.push(format!(
-                    "node `{}`: live options update v{} rejected by on_options_updated (rolled back to v{}): {}",
-                    node.name, upd.target_version, committed_ver, err
-                ));
+                Err(err) => {
+                    rejected += 1;
+                    warnings.push(format!(
+                        "node `{}`: live options update v{} rejected by on_options_updated (rolled back to v{}): {}",
+                        node.name, upd.target_version, committed_ver, err
+                    ));
+                }
             }
         }
 
