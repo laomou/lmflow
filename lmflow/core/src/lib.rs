@@ -111,6 +111,7 @@ pub mod mat;
 pub mod metadata;
 pub mod options_control;
 pub mod packet;
+pub mod plugin_host;
 mod route;
 pub mod runtime;
 pub mod status;
@@ -134,5 +135,9 @@ pub use mat::{Mat, MatElement, MatView, MatViewMut, Roi};
 pub use metadata::{Metadata, MetadataPredicate, MetadataValue};
 pub use options_control::OptionsUpdateMode;
 pub use packet::{AlignedBytes, BufferData, Builtin, InteropType, Packet};
+pub use plugin_host::{
+    load_plugin, load_plugin_batch, verify_plugin, LoadPluginOptions, PluginAbiInfo,
+    PLUGIN_ABI_VERSION,
+};
 pub use status::{Error, Result};
 pub use timestamp::Timestamp;

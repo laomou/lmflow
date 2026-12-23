@@ -219,6 +219,23 @@ lmflow.load_plugin("/path/to/libmy_plugin.so")  # .dylib on macOS, .dll on Windo
   names raise `RuntimeError` and leave core registries unchanged. Loaded DSO handles remain
   resident for the process lifetime.
 
+## Loading out-of-tree plugins in C, C++, and Rust
+
+CLI, Python, and C/C++/Rust SDK hosts all share the same core loader (`lmflow::plugin_host`):
+
+- **C ABI (`lmflow/flow.h`):**
+  - `lmflow_load_plugin(const char *path)` — load a single Plugin ABI v3 / Core ABI v6 shared
+    library atomically with canonical-path idempotence and process-lifetime DSO retention.
+  - `lmflow_load_plugin_ex(const char *path, uint32_t flags)` — same as `lmflow_load_plugin`,
+    accepting `LMFLOW_LOAD_PLUGIN_DEFAULT` (`0`) or `LMFLOW_LOAD_PLUGIN_USE_DEFAULT_SEARCH`
+    (`1`, Windows standard DLL search order).
+  - `lmflow_verify_plugin(const char *path, uint32_t *plugin_abi_out, uint32_t *core_abi_out)`
+    — probe dynamic-link readiness and Plugin/Core ABI compatibility without calling
+    `lmflow_kernel_plugin_register`.
+- **C++17 (`lmflow/flow.hpp`):** `lmflow::load_plugin(path)` wraps `lmflow_load_plugin`.
+- **Rust (`lmflow` crate):** `lmflow::verify_plugin`, `lmflow::load_plugin`,
+  `lmflow::load_plugin_with_options`, and `lmflow::load_plugin_batch`.
+
 ## Out-of-tree plugin ecosystem & starter template
 
 Heavy domain or ML inference backends live out of tree as Plugin ABI v3 shared libraries so

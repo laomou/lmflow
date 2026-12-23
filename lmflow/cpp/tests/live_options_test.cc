@@ -12,12 +12,6 @@
 #include <thread>
 #include <vector>
 
-#if defined(_WIN32)
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
-
 namespace {
 
 void Require(bool cond, const std::string& msg) {
@@ -348,76 +342,17 @@ output_ports: [alert, archive]
   std::cout << "[PASS] Android YOLOv8n-shaped live ROI + threshold + route pipeline (120/120 frames, 0 drops)\n";
 }
 
-struct PluginStaging {
-  std::vector<std::string> kernel_names;
-  std::vector<LMFlowKernelRegistration> kernels;
-  std::vector<std::string> hook_names;
-  std::vector<LMFlowKernelHooksRegistration> hooks;
-  std::vector<LMFlowKernelHooks> hook_storage;
-};
-thread_local PluginStaging* g_staging = nullptr;
-
-LMFlowStatus StageKernel(const char* name, const LMFlowKernelVTable* vt,
-                         void* factory, LMFlowKernelLanguage lang) {
-  if (!g_staging || !name || !vt) return LMFLOW_ERR_INVALID_ARG;
-  g_staging->kernel_names.emplace_back(name);
-  g_staging->kernels.push_back({nullptr, vt, factory, static_cast<uint32_t>(lang)});
-  return LMFLOW_OK;
-}
-LMFlowStatus StageType(uint64_t, const char*, size_t, size_t) { return LMFLOW_OK; }
-LMFlowStatus StageHooks(const char* name, const LMFlowKernelHooks* hooks) {
-  if (!g_staging || !name || !hooks) return LMFLOW_ERR_INVALID_ARG;
-  g_staging->hook_names.emplace_back(name);
-  g_staging->hook_storage.push_back(*hooks);
-  g_staging->hooks.push_back({nullptr, nullptr});
-  return LMFLOW_OK;
-}
-void StageErr(const char*) {}
-
 void TestPluginDsoLiveOptions(const std::string& dso_path) {
-#if defined(_WIN32)
-  HMODULE handle = LoadLibraryA(dso_path.c_str());
-  Require(handle != nullptr, "LoadLibraryA failed");
-  auto reg_fn = reinterpret_cast<LMFlowStatus (*)(const LMFlowKernelPluginApi*)>(
-      GetProcAddress(handle, "lmflow_kernel_plugin_register"));
-#else
-  void* handle = dlopen(dso_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (handle == nullptr) {
-    const char* err = dlerror();
-    throw std::runtime_error(std::string("dlopen failed: ") + (err ? err : "unknown"));
-  }
-  auto reg_fn = reinterpret_cast<LMFlowStatus (*)(const LMFlowKernelPluginApi*)>(
-      dlsym(handle, "lmflow_kernel_plugin_register"));
-#endif
-  Require(reg_fn != nullptr, "missing lmflow_kernel_plugin_register");
-
-  PluginStaging staging;
-  g_staging = &staging;
-  LMFlowKernelPluginApi api{};
-  api.struct_size = sizeof(api);
-  api.abi_version = LMFLOW_KERNEL_PLUGIN_ABI_VERSION;
-  api.register_kernel = StageKernel;
-  api.register_type = StageType;
-  api.set_error = StageErr;
-  api.core_abi_version = &lmflow_abi_version;
-  api.register_kernel_hooks = StageHooks;
-  Require(reg_fn(&api) == LMFLOW_OK, "plugin register callback failed");
-  g_staging = nullptr;
-
-  Require(staging.kernels.size() == 1 && staging.hooks.size() == 1,
-          "expected 1 kernel + 1 hook from plugin_live_options");
-  for (size_t i = 0; i < staging.kernels.size(); ++i) {
-    staging.kernels[i].name = staging.kernel_names[i].c_str();
-  }
-  for (size_t i = 0; i < staging.hooks.size(); ++i) {
-    staging.hooks[i].name = staging.hook_names[i].c_str();
-    staging.hooks[i].hooks = &staging.hook_storage[i];
-  }
-  Require(lmflow_register_plugin_batch_with_hooks(
-              staging.kernels.data(), staging.kernels.size(),
-              nullptr, 0,
-              staging.hooks.data(), staging.hooks.size()) == LMFLOW_OK,
-          "lmflow_register_plugin_batch_with_hooks failed");
+  uint32_t plugin_abi = 0;
+  uint32_t core_abi = 0;
+  Require(lmflow_verify_plugin(dso_path.c_str(), &plugin_abi, &core_abi) == LMFLOW_OK,
+          std::string("lmflow_verify_plugin failed: ") + lmflow_last_error());
+  Require(plugin_abi == LMFLOW_KERNEL_PLUGIN_ABI_VERSION && core_abi == LMFLOW_ABI_VERSION,
+          "unexpected verified ABI versions from lmflow_verify_plugin");
+  Require(lmflow::load_plugin(dso_path).ok(),
+          std::string("lmflow::load_plugin failed: ") + lmflow_last_error());
+  Require(lmflow::load_plugin(dso_path).ok(),
+          std::string("idempotent lmflow::load_plugin failed: ") + lmflow_last_error());
 
   const char* yaml = R"YAML(
 nodes:

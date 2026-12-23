@@ -507,6 +507,22 @@ LMFlowStatus lmflow_register_plugin_batch_with_hooks(
     const LMFlowTypeRegistration* types, size_t type_count,
     const LMFlowKernelHooksRegistration* hooks, size_t hooks_count);
 
+/* ---------- 动态算子插件加载(Plugin ABI v3 / Core ABI v6)----------
+ * 统一宿主侧动态插件加载:ABI 校验、事务暂存、原子发布、按规范路径幂等去重、
+ * POSIX 核心符号 RTLD_GLOBAL 提升以及 DSO 进程生命周期常驻。失败时注册表不变,
+ * 诊断信息写入 lmflow_last_error()。 */
+#define LMFLOW_LOAD_PLUGIN_DEFAULT 0u
+/* Windows only: use standard LoadLibraryW search order instead of
+ * LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS. Ignored on POSIX. */
+#define LMFLOW_LOAD_PLUGIN_USE_DEFAULT_SEARCH 1u
+
+LMFlowStatus lmflow_load_plugin(const char* path);
+LMFlowStatus lmflow_load_plugin_ex(const char* path, uint32_t flags);
+/* Probe dynamic-link readiness and Plugin ABI v3 / Core ABI v6 compatibility without invoking
+ * lmflow_kernel_plugin_register. Out pointers are optional (may be NULL) and written on OK. */
+LMFlowStatus lmflow_verify_plugin(
+    const char* path, uint32_t* plugin_abi_out, uint32_t* core_abi_out);
+
 /* ---------- Contract:在 get_contract 里声明端口类型约束 ----------
  * 端口的数量与名字来自 YAML,故此处可查询后再逐个声明。
  * 下标越界、非法/未注册 type_id、空或重复 side packet 名，以及回调异常都会使建图失败，
