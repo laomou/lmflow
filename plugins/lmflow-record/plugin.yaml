@@ -1,0 +1,38 @@
+schema_version: 1
+name: lmflow-record
+version: 0.1.0
+license: Apache-2.0
+abi:
+  core_abi_version: 6
+  plugin_abi_version: 3
+  min_lmflow_version: "0.9.0"
+library_target: lmflow_record_plugin
+kernels:
+  - name: PacketRecorder
+    summary: Record one or more packet streams (built-in scalars, buffers, strings, bytes, custom structs, and packet metadata) into a versioned CRC32-verified .lmrec file.
+    inputs:
+      - { index: 0, type: Any, optional: false, variadic: true }
+    outputs: []
+    options:
+      - { name: path, type: string, description: "Output .lmrec recording file path." }
+      - { name: flush_each, type: bool, default: false, description: "Flush the output stream after every recorded packet." }
+      - { name: allow_custom_types, type: bool, default: true, description: "Serialize registered custom packet types (>= 16) as raw ABI-verified bytes." }
+      - { name: port_names, type: string_array, default: [], description: "Optional explicit port names overriding graph input port names." }
+    metadata_emitted: []
+    counters: [packets_recorded, bytes_written]
+  - name: PacketReplayer
+    summary: Deterministically replay multi-port .lmrec recordings with exact original timestamps, metadata, and payloads at full speed or wall-clock-paced realtime.
+    inputs: []
+    outputs:
+      - { index: 0, type: Any, optional: false, variadic: true }
+    options:
+      - { name: path, type: string, description: "Input .lmrec recording file path." }
+      - { name: pace, type: string, default: "full_speed", description: "Replay pacing mode: full_speed or realtime." }
+      - { name: speed, type: float, default: 1.0, description: "Playback speed multiplier when pace=realtime (> 0)." }
+      - { name: port_map, type: string, default: "name_or_index", description: "Port matching policy: name_or_index, name, or index." }
+      - { name: start_ts, type: int, description: "Optional inclusive lower timestamp bound for window slicing." }
+      - { name: end_ts, type: int, description: "Optional inclusive upper timestamp bound for window slicing." }
+      - { name: verify_crc, type: bool, default: true, description: "Verify per-record CRC32 checksums while reading." }
+      - { name: allow_truncated, type: bool, default: false, description: "Allow recovering valid prefix records if the EOS1 trailer is missing." }
+    metadata_emitted: []
+    counters: [packets_replayed, bytes_read]

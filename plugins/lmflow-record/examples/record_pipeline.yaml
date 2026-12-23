@@ -1,0 +1,13 @@
+nodes:
+  - name: src
+    kernel: FileSource
+    output_ports: [lines]
+    options:
+      path: "${input_path}"
+
+  - name: recorder
+    kernel: PacketRecorder
+    input_ports: [lines]
+    options:
+      path: "${recording_path}"
+      flush_each: true

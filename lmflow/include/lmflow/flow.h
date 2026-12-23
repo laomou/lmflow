@@ -207,6 +207,13 @@ LMFlowPacket lmflow_packet_from_f64(double value, int64_t ts);
 LMFlowPacket lmflow_packet_from_bool(bool value, int64_t ts);
 LMFlowPacket lmflow_packet_from_str(const char* utf8, int64_t ts);
 
+/* 接管已注册自定义类型 (>= 16) 的外部对象并返回引擎持有的 Packet (owner != NULL),
+ * 可直接调用 lmflow_packet_set_metadata_* / lmflow_packet_clone / lmflow_packet_drop。
+ * payload、drop_fn 均须非 NULL 且 type_id 须已通过 lmflow_register_type_descriptor 注册;
+ * 校验失败时**不**调用 drop_fn(所有权仍归调用方),返回空 Packet 并设置 lmflow_last_error()。 */
+LMFlowPacket lmflow_packet_from_custom(void* payload, uint64_t type_id, int64_t ts,
+                                       void (*drop_fn)(void* payload));
+
 /* 读取内建类型;type_id 不符或空包返回 false。pkt 与全部输出指针必须非 NULL:
  * as_bytes 还要求 data/len 均非 NULL。任一指针为 NULL 时返回 false、设置
  * lmflow_last_error(),且不修改任何输出。返回的指针在包存活期间有效。 */

@@ -465,6 +465,42 @@ fn own_builtin(b: Builtin, ts: i64) -> LMFlowPacket {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn lmflow_packet_from_custom(
+    payload: *mut c_void,
+    type_id: u64,
+    ts: i64,
+    drop_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> LMFlowPacket {
+    guard_val(LMFlowPacket::default(), || {
+        if payload.is_null() {
+            last_error::set("lmflow_packet_from_custom: payload must not be null");
+            return LMFlowPacket::default();
+        }
+        if drop_fn.is_none() {
+            last_error::set("lmflow_packet_from_custom: drop_fn must not be null");
+            return LMFlowPacket::default();
+        }
+        if type_id < 16 {
+            if let Some(f) = drop_fn {
+                f(payload);
+            }
+            last_error::set(&format!(
+                "lmflow_packet_from_custom: type_id {type_id} is not a custom type (>= 16)"
+            ));
+            return LMFlowPacket::default();
+        }
+        if let Err(err) = packet::validate_type_id(type_id) {
+            if let Some(f) = drop_fn {
+                f(payload);
+            }
+            last_error::set(&err.to_string());
+            return LMFlowPacket::default();
+        }
+        own_packet(Packet::from_foreign(payload, type_id, drop_fn).at(Timestamp(ts)))
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn lmflow_packet_from_bytes(
     data: *const c_void,
     len: usize,
