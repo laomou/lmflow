@@ -1,21 +1,39 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-22T00:00:00Z",
+  "generated_at": "2026-12-23T08:51:08Z",
   "core_abi": 6,
   "plugin_abi": 3,
   "plugins": [
     {
       "name": "lmflow-onnx",
       "repo": "lmflow-ai/lmflow-onnx",
-      "description": "ONNX Runtime vision detection and inference plugin (Plugin ABI v3)",
+      "description": "ONNX Runtime vision detection and inference plugin (Plugin ABI v3, LMFlowGpuBuffer zero-copy)",
       "license": "Apache-2.0",
-      "latest": "v0.6.0",
+      "latest": "v0.7.0",
       "kernels": [
         "OnnxDetect",
         "OnnxDrawBoxes",
         "OnnxJsonSink"
       ],
       "releases": {
+        "v0.7.0": {
+          "core_abi": 6,
+          "plugin_abi": 3,
+          "targets": {
+            "linux-x86_64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-onnx/releases/download/v0.7.0/lmflow-onnx-v0.7.0-linux-x86_64.tar.gz",
+              "sha256": "fefe96ce8c5b4580a3d357a63e16e6a7c480b624a15ace19b0767e9b86f7aea9",
+              "size_bytes": 6136189
+            },
+            "macos-arm64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-onnx/releases/download/v0.7.0/lmflow-onnx-v0.7.0-macos-arm64.tar.gz",
+              "sha256": "4e7f9e515cbb59229557dbbc437a1b290d5206105237ba6b37aa6e755f9f3aa3",
+              "size_bytes": 6897159
+            }
+          }
+        },
         "v0.6.0": {
           "core_abi": 6,
           "plugin_abi": 3,
@@ -39,15 +57,39 @@
     {
       "name": "lmflow-ncnn",
       "repo": "lmflow-ai/lmflow-ncnn",
-      "description": "Lightweight Tencent NCNN edge and mobile inference plugin (CPU + Vulkan)",
+      "description": "Lightweight Tencent NCNN edge and mobile inference plugin (CPU + Vulkan, LMFlowGpuBuffer zero-copy)",
       "license": "Apache-2.0",
-      "latest": "v0.1.0",
+      "latest": "v0.2.0",
       "kernels": [
         "NcnnInfer",
         "SyntheticTensorSource",
         "TopKClassify"
       ],
       "releases": {
+        "v0.2.0": {
+          "core_abi": 6,
+          "plugin_abi": 3,
+          "targets": {
+            "android-arm64": {
+              "kind": "static_lib",
+              "url": "https://github.com/lmflow-ai/lmflow-ncnn/releases/download/v0.2.0/lmflow-ncnn-v0.2.0-android-arm64.tar.gz",
+              "sha256": "ca722e49e0b0f20bf2abfc0245de8bde5e3d3d4fd73194441fa1a8ac01d97baa",
+              "size_bytes": 165693
+            },
+            "linux-x86_64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-ncnn/releases/download/v0.2.0/lmflow-ncnn-v0.2.0-linux-x86_64.tar.gz",
+              "sha256": "f00eaf84599ba736f5d85ee4c235911c5c57380e3b60f46e0da5c48784e29b4d",
+              "size_bytes": 11493950
+            },
+            "macos-arm64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-ncnn/releases/download/v0.2.0/lmflow-ncnn-v0.2.0-macos-arm64.tar.gz",
+              "sha256": "2eec05fd3d80b5b0a58e1a369dcb7530b634860fb3ddf382a11f6478fee6fa70",
+              "size_bytes": 6049491
+            }
+          }
+        },
         "v0.1.0": {
           "core_abi": 6,
           "plugin_abi": 3,
@@ -128,9 +170,9 @@
     {
       "name": "lmflow-llama",
       "repo": "lmflow-ai/lmflow-llama",
-      "description": "Streaming GGUF LLM and multimodal VLM inference plugin wrapping llama.cpp",
+      "description": "Streaming GGUF LLM and multimodal VLM inference plugin wrapping llama.cpp (libmtmd + LMFlowGpuBuffer)",
       "license": "Apache-2.0",
-      "latest": "v0.1.0",
+      "latest": "v0.2.0",
       "kernels": [
         "LlamaGenerate",
         "PromptTemplate",
@@ -138,6 +180,30 @@
         "TextStreamSink"
       ],
       "releases": {
+        "v0.2.0": {
+          "core_abi": 6,
+          "plugin_abi": 3,
+          "targets": {
+            "android-arm64": {
+              "kind": "static_lib",
+              "url": "https://github.com/lmflow-ai/lmflow-llama/releases/download/v0.2.0/lmflow-llama-v0.2.0-android-arm64.tar.gz",
+              "sha256": "9582521cbd1b8eae64766700ca5fa87eb265357ae8e114609902978c926bb826",
+              "size_bytes": 29904709
+            },
+            "linux-x86_64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-llama/releases/download/v0.2.0/lmflow-llama-v0.2.0-linux-x86_64.tar.gz",
+              "sha256": "9143fecf440fa2bb6651542b32a0699685e9546d9700a2c8faa5a7003257a5af",
+              "size_bytes": 4212307
+            },
+            "macos-arm64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-llama/releases/download/v0.2.0/lmflow-llama-v0.2.0-macos-arm64.tar.gz",
+              "sha256": "98315faf8f50f48c3d12074a9ee0b410482f9c29db1824e21995a22931891af5",
+              "size_bytes": 4518218
+            }
+          }
+        },
         "v0.1.0": {
           "core_abi": 6,
           "plugin_abi": 3,
@@ -159,6 +225,44 @@
               "url": "https://github.com/lmflow-ai/lmflow-llama/releases/download/v0.1.0/lmflow-llama-v0.1.0-android-arm64.tar.gz",
               "sha256": "f395cffd0811a1fea634a260eb6c8b34d366d5474438c54ff18f0aaa1c3fe6c6",
               "size_bytes": 29851788
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "lmflow-tts",
+      "repo": "lmflow-ai/lmflow-tts",
+      "description": "Streaming neural text-to-speech plugin (sherpa-onnx Kokoro/Piper/Matcha + live barge-in)",
+      "license": "Apache-2.0",
+      "latest": "v0.1.1",
+      "kernels": [
+        "TtsSynthesize",
+        "TextStreamSource",
+        "WavAudioSink"
+      ],
+      "releases": {
+        "v0.1.1": {
+          "core_abi": 6,
+          "plugin_abi": 3,
+          "targets": {
+            "linux-aarch64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-tts/releases/download/v0.1.1/lmflow-tts-v0.1.1-linux-aarch64.tar.gz",
+              "sha256": "913c1b4b498282d388ec46a301890a90fb8ee2df9da34fa05070a324c280fc6b",
+              "size_bytes": 14073753
+            },
+            "linux-x86_64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-tts/releases/download/v0.1.1/lmflow-tts-v0.1.1-linux-x86_64.tar.gz",
+              "sha256": "c994db4faab81cf81c8d90c632d6fd76fea182772c718fd8e39bfb8b0db082ff",
+              "size_bytes": 11419802
+            },
+            "macos-arm64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-tts/releases/download/v0.1.1/lmflow-tts-v0.1.1-macos-arm64.tar.gz",
+              "sha256": "d29d056c75c28d9841fa7b87df38dbb50e58c58f28f9cf92dee0e88fb3f78e2e",
+              "size_bytes": 10314205
             }
           }
         }
