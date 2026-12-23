@@ -30,6 +30,9 @@ Runtime Control Plane, Cross-Plugin GPU Zero-Copy & First-Class Mobile SDK relea
 - **Unified C/C++ Core Dynamic Plugin Loader (#599):**
   - Consolidated Plugin ABI v3 / Core ABI v6 verification, TLS staging, atomic batch registration, and process-lifetime DSO hosting into Rust core (`lmflow/core/src/plugin_host.rs`) with zero new crate dependencies.
   - Added additive public C/C++ APIs (`lmflow_load_plugin`, `lmflow_load_plugin_ex`, `lmflow_verify_plugin`, `lmflow::LoadPlugin`, `lmflow::VerifyPlugin`) shared by CLI, Python, C++ SDK hosts, Android JNI, and Apple Swift.
+- **Web Inspector Opt-In Live Control Panel (`lmflow run --ui-control`) (#602, #611):**
+  - Added opt-in live node/block-stage options editing and route rule toggling directly in the zero-CDN embedded Web Inspector UI (`GET/POST /api/nodes/<name>/options`, Form / Route Builder / Raw JSON views, async kernel rollback diagnostics).
+  - Enforced fail-closed security defaults: strict loopback-only `Origin` / DNS-rebinding guard, mandatory Bearer token (`--ui-control-token` / `LMFLOW_UI_CONTROL_TOKEN`) on non-loopback bind addresses, and constant-time token comparison.
 - **Official Plugin Catalog Updates (#595):**
   - Indexed `lmflow-ai/lmflow-llama` and `lmflow-ai/lmflow-whisper` (`v0.7.1`) in `docs/web/plugins.json`.
 
