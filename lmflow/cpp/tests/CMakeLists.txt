@@ -392,8 +392,20 @@ if(_lmflow_build_cli_ffmpeg_plugins)
   add_dependencies(ffmpeg_graph_test flow_engine)
   add_test(NAME ffmpeg_graph_test COMMAND ffmpeg_graph_test)
   set_tests_properties(ffmpeg_graph_test PROPERTIES LABELS "ffmpeg")
+
+  add_executable(ffmpeg_fuzz_corpus_test ffmpeg_fuzz_corpus_test.cc)
+  target_include_directories(ffmpeg_fuzz_corpus_test PRIVATE
+    "${LMFLOW_SRC}/include" "${LMFLOW_SRC}/cpp/kernels")
+  target_sources(ffmpeg_fuzz_corpus_test PRIVATE
+    ${_ffmpeg_test_sources}
+    "${LMFLOW_SRC}/cpp/kernels/gpu_buffer_host.cc"
+    "${LMFLOW_SRC}/cpp/abi_assert.cc")
+  target_link_libraries(ffmpeg_fuzz_corpus_test PRIVATE lmflow::core lmflow_ffmpeg_libs)
+  add_dependencies(ffmpeg_fuzz_corpus_test flow_engine)
+  add_test(NAME ffmpeg_fuzz_corpus_test COMMAND ffmpeg_fuzz_corpus_test)
+  set_tests_properties(ffmpeg_fuzz_corpus_test PROPERTIES LABELS "ffmpeg;fuzz")
   if(WIN32 AND LMFLOW_FFMPEG_BIN_DIR AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
-    set_tests_properties(ffmpeg_graph_test PROPERTIES
+    set_tests_properties(ffmpeg_graph_test ffmpeg_fuzz_corpus_test PROPERTIES
       ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${LMFLOW_FFMPEG_BIN_DIR}")
   endif()
 

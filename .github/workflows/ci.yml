@@ -542,9 +542,9 @@ jobs:
             -DLMFLOW_BUILD_FFMPEG_PLUGINS=ON `
             "-DLMFLOW_FFMPEG_ROOT=$ffmpegRoot"
           cmake --build build-windows-ffmpeg --config Release --parallel `
-            --target lmflow_cli lmflow_cpp_plugin lmflow_audio_plugin lmflow_video_plugin ffmpeg_graph_test
+            --target lmflow_cli lmflow_cpp_plugin lmflow_audio_plugin lmflow_video_plugin ffmpeg_graph_test ffmpeg_fuzz_corpus_test
           ctest --test-dir build-windows-ffmpeg -C Release `
-            -R "ffmpeg_(graph_test|plugin_fixture|plugin_video_fixture|plugin_cli)" `
+            -R "ffmpeg_(graph_test|fuzz_corpus_test|plugin_fixture|plugin_video_fixture|plugin_cli)" `
             --output-on-failure
 
       - name: Windows Python wheel FFmpeg 运行时插件验证 (缺失降级 + 存在端到端)
@@ -905,6 +905,7 @@ jobs:
             -DLMFLOW_BUILD_SHARED_LIBS=OFF \
             -DLMFLOW_BUILD_TESTS=ON -DLMFLOW_BUILD_BENCHMARKS=ON \
             -DLMFLOW_BUILD_OPENCL_ADAPTER=ON
+          set -o pipefail
           cmake --build build-opencl --parallel
           ctest --test-dir build-opencl -R "^lmflow_opencl_" --output-on-failure \
             | tee /tmp/lmflow-opencl-pocl.log
@@ -964,7 +965,7 @@ jobs:
             ctest --test-dir build-vulkan -R "^lmflow_vulkan_" --output-on-failure \
             > /tmp/lmflow-vulkan-no-device.log 2>&1
           cat /tmp/lmflow-vulkan-no-device.log
-          test "$(grep -c "\*\*\*Skipped" /tmp/lmflow-vulkan-no-device.log)" -eq 10
+          test "$(grep -c "\*\*\*Skipped" /tmp/lmflow-vulkan-no-device.log)" -eq 11
       - name: 已安装 Vulkan component 可消费
         run: |
           cmake -S lmflow/adapters/vulkan/tests/consumer -B /tmp/lmflow-vulkan-consumer-build \

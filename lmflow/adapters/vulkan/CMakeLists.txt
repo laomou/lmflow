@@ -51,6 +51,9 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
   target_link_libraries(lmflow_vulkan_test PRIVATE lmflow::vulkan)
   add_dependencies(lmflow_vulkan_test flow_engine)
   add_test(NAME lmflow_vulkan_test COMMAND lmflow_vulkan_test)
+  add_test(NAME lmflow_vulkan_test_staging COMMAND lmflow_vulkan_test)
+  set_tests_properties(lmflow_vulkan_test_staging PROPERTIES
+    ENVIRONMENT "LMFLOW_VK_FORCE_STAGING=1")
 
   # buffer 池的行为:稳态零新分配(池化的收益指标本身)、池满时的淘汰策略、以及两个上限。
   # 数值测试覆盖不到这些 —— 把池改成永不命中或把淘汰写反,resize 照样全绿。
@@ -78,6 +81,7 @@ if(LMFLOW_BUILD_VULKAN_ADAPTER AND LMFLOW_BUILD_TESTS
   # Optional GPU hardware absence is a real CTest skip, not a passing test.
   set_tests_properties(
     lmflow_vulkan_test
+    lmflow_vulkan_test_staging
     lmflow_vulkan_pool_test
     lmflow_vulkan_resize_test
     lmflow_vulkan_resize_test_staging

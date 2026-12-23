@@ -476,14 +476,17 @@ int main() {
     CHECK(context->program_cache_stats().programs == 1);
   }
 
-  // 5) 统一内存路径被真正走到(ARM 与软件实现都是如此);独显则应走 staging。
+  // 5) 统一内存路径被真正走到(ARM 与软件实现都是如此);独显以及
+  //    LMFLOW_VK_FORCE_STAGING=1 强制 staging 模式则应走 device-only staging。
   {
     const std::shared_ptr<lmflow::vk::Context>& context = lmflow::vk::Context::Shared();
     const int64_t shape[1] = {kCount};
     lmflow::vk::Image image =
         lmflow::vk::Image::Allocate(context, LMFLOW_DTYPE_F32, 1, shape);
     CHECK(image.valid());
-    CHECK(image.host_visible() == context->unified_memory());
+    const bool expect_host_visible =
+        context->unified_memory() && !lmflow::vk::detail::ForceStagingForTest();
+    CHECK(image.host_visible() == expect_host_visible);
     CHECK(image.byte_size() == static_cast<size_t>(kCount) * sizeof(float));
   }
 
