@@ -1,5 +1,5 @@
 # 打 tag(v*)时产出两条发布线:
-#   1. 原生 SDK —— 头文件 + 各平台编译好的库(.a/.so/.dylib),挂到 GitHub Release。
+#   1. 原生 SDK —— 头文件 + 各平台编译好的库(.a/.so/.dylib/.lib/.dll),挂到 GitHub Release。
 #      这是 C/C++/移动端宿主的主产物(include flow.h + 链 liblmflow)。
 #   2. Python wheel —— 发布到 PyPI(pip install pylmflow)。**只发预编 wheel,不发 sdist**:
 #      装不到匹配平台的 wheel 时 pip 直接失败,而不是在用户机上编译源码。
@@ -18,30 +18,90 @@ on:
 
 jobs:
   wheels:
-    name: wheels ${{ matrix.os }}
+    name: wheels ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]   # macos-15=arm64;Intel-Mac(x86_64)wheel 不再单出(macos-13 runner 常年排队)
+        include:
+          - { name: linux-x86_64,   os: ubuntu-latest,    arch: x86_64 }
+          - { name: linux-aarch64,  os: ubuntu-24.04-arm, arch: aarch64 }
+          - { name: macos-arm64,    os: macos-15,         arch: arm64 }
+          - { name: windows-x86_64, os: windows-latest,   arch: AMD64 }
     steps:
       - uses: actions/checkout@v7
         with: { submodules: recursive }   # third_party/pybind11:wheel 构建要用
       # Linux 的 Rust 在 manylinux 容器内由 cibuildwheel 的 before-all 装;
-      # macOS 直接在 runner 上装,给主机侧也备一份(host 工具没用到但无害)。
+      # macOS 与 Windows 直接在宿主机 runner 上装。
       - uses: dtolnay/rust-toolchain@stable
+      - name: 缓存 Windows FFmpeg 7.1.1 共享开发包
+        if: runner.os == 'Windows'
+        id: cache-win-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ffmpeg-7.1.1-shared
+          key: win64-ffmpeg-7.1.1-gyan-shared-v1
+      - name: 下载并解压 Windows FFmpeg 7.1.1 共享开发包
+        if: runner.os == 'Windows' && steps.cache-win-ffmpeg.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = "$env:RUNNER_TEMP\ffmpeg-7.1.1-full_build-shared.zip"
+          $dest = "$env:RUNNER_TEMP\ffmpeg-7.1.1-shared"
+          Invoke-WebRequest -Uri "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-full_build-shared.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Remove-Item -Force $zip
+      - name: 导出 Windows FFmpeg 路径供 cibuildwheel 构建与测试
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ffBase = "$env:RUNNER_TEMP\ffmpeg-7.1.1-shared"
+          $ffmpegRoot = if (Test-Path "$ffBase\include\libavformat\avformat.h") {
+            $ffBase
+          } else {
+            (Get-ChildItem $ffBase -Directory | Select-Object -First 1).FullName
+          }
+          $ffmpegBin = "$ffmpegRoot\bin"
+          if (-not (Test-Path "$ffmpegBin\avutil-59.dll")) {
+            throw "FFmpeg 7.x avutil-59.dll not found under $ffmpegBin"
+          }
+          "LMFLOW_FFMPEG_ROOT=$ffmpegRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LMFLOW_FFMPEG_LIBRARY_DIR=$ffmpegBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: 构建 wheel(cibuildwheel:含 Rust 引擎 + pybind11 扩展)
         # 钉在 3.4.1:这是最后一个能构建 cp38 的 cibuildwheel(4.0 起移除了 cp38,
         # 因为 3.8 已 EOL)。本包最低支持 Python 3.8,故不能升到 4.x。
         # 3.4.1 覆盖 cp38–cp314,远超 pyproject 里 build 列表钉死的 cp38–cp312。
         uses: pypa/cibuildwheel@v3.4.1
+        env:
+          CIBW_ARCHS: ${{ matrix.arch }}
         # 配置在 pyproject.toml 的 [tool.cibuildwheel];scikit-build-core 调根 CMake。
+      - name: 验证 wheel 内容与 FFmpeg 零打包隔离
+        shell: python
+        run: |
+          import glob, os, re, sys, zipfile
+          wheels = sorted(glob.glob("wheelhouse/*.whl"))
+          assert wheels, "no wheels produced in wheelhouse/"
+          is_win = sys.platform.startswith("win")
+          for whl in wheels:
+              with zipfile.ZipFile(whl) as zf:
+                  names = zf.namelist()
+              print(f"{os.path.basename(whl)}: {len(names)} entries")
+              bundled_ff = [n for n in names if re.search(r"(?i)(?:^|/)(?:lib)?(avutil|avcodec|avformat|avdevice|swresample|swscale)", n)]
+              assert not bundled_ff, f"{whl} unexpectedly bundled FFmpeg binaries: {bundled_ff}"
+              if is_win:
+                  assert any(n.endswith("lmflow/kernels/lmflow_ffmpeg_audio_plugin.dll") for n in names), f"missing audio plugin in {whl}"
+                  assert any(n.endswith("lmflow/kernels/lmflow_ffmpeg_video_plugin.dll") for n in names), f"missing video plugin in {whl}"
+                  assert any(n.endswith("lmflow/lmflow_core.dll") for n in names), f"missing lmflow_core.dll in {whl}"
+              else:
+                  assert any("lmflow_ffmpeg_audio_plugin" in n for n in names), f"missing audio plugin in {whl}"
+                  assert any("lmflow_ffmpeg_video_plugin" in n for n in names), f"missing video plugin in {whl}"
       - uses: actions/upload-artifact@v7
         with:
-          name: wheels-${{ matrix.os }}
+          name: wheels-${{ matrix.name }}
           path: ./wheelhouse/*.whl
 
-  # 原生 SDK:头文件 + 编译好的库(.a 静态 / .so|.dylib 动态)。
+  # 原生 SDK:头文件 + 编译好的库(.a/.lib 静态 / .so|.dylib|.dll 动态)。
   # 这才是 C/C++/移动端宿主真正要的产物 —— 直接 include flow.h、链 liblmflow。
   native:
     name: native ${{ matrix.name }}
@@ -50,19 +110,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x86_64, plugins: "OFF",  os: ubuntu-latest, target: x86_64-unknown-linux-gnu, shared: "ON", cli: "ON", smoke: "ON" }
-          - { name: linux-x86_64-ffmpeg, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, apt: pkg-config libavformat-dev libavcodec-dev libavutil-dev libavdevice-dev libswresample-dev libswscale-dev, shared: "ON", cli: "ON", plugins: "ON", smoke: "ON" }
-          - { name: linux-aarch64, plugins: "OFF", os: ubuntu-latest, target: aarch64-unknown-linux-gnu, apt: gcc-aarch64-linux-gnu g++-aarch64-linux-gnu, shared: "ON", cli: "ON", smoke: "OFF" }
-          - { name: macos-arm64, plugins: "OFF",   os: macos-15,  target: aarch64-apple-darwin, shared: "ON", cli: "ON", smoke: "ON" }
-          - { name: macos-arm64-ffmpeg, os: macos-15, target: aarch64-apple-darwin, shared: "ON", cli: "ON", plugins: "ON", smoke: "ON" }
-          - { name: ios-arm64, plugins: "OFF",     os: macos-15,  target: aarch64-apple-ios, ios: true, shared: "OFF", cli: "OFF", smoke: "OFF" }
-          - { name: android-arm64, plugins: "OFF", os: ubuntu-latest, target: aarch64-linux-android, ndk: true, shared: "OFF", cli: "OFF", smoke: "OFF" }
+          - { name: linux-x86_64,          plugins: "OFF", os: ubuntu-latest,    target: x86_64-unknown-linux-gnu,  shared: "ON",  cli: "ON",  smoke: "ON" }
+          - { name: linux-x86_64-ffmpeg,   plugins: "ON",  os: ubuntu-latest,    target: x86_64-unknown-linux-gnu,  apt: pkg-config libavformat-dev libavcodec-dev libavutil-dev libavdevice-dev libswresample-dev libswscale-dev, shared: "ON", cli: "ON", smoke: "ON" }
+          - { name: linux-aarch64,         plugins: "OFF", os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, shared: "ON",  cli: "ON",  smoke: "ON" }
+          - { name: linux-aarch64-ffmpeg,  plugins: "ON",  os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, apt: pkg-config libavformat-dev libavcodec-dev libavutil-dev libavdevice-dev libswresample-dev libswscale-dev, shared: "ON", cli: "ON", smoke: "ON" }
+          - { name: macos-arm64,           plugins: "OFF", os: macos-15,         target: aarch64-apple-darwin,      shared: "ON",  cli: "ON",  smoke: "ON" }
+          - { name: macos-arm64-ffmpeg,    plugins: "ON",  os: macos-15,         target: aarch64-apple-darwin,      shared: "ON",  cli: "ON",  smoke: "ON" }
+          - { name: windows-x86_64,        plugins: "OFF", os: windows-latest,   target: x86_64-pc-windows-msvc,    shared: "ON",  cli: "ON",  smoke: "ON" }
+          - { name: windows-x86_64-ffmpeg, plugins: "ON",  os: windows-latest,   target: x86_64-pc-windows-msvc,    shared: "ON",  cli: "ON",  smoke: "ON" }
+          - { name: ios-arm64,             plugins: "OFF", os: macos-15,         target: aarch64-apple-ios,         ios: true, shared: "OFF", cli: "OFF", smoke: "OFF" }
+          - { name: android-arm64,         plugins: "OFF", os: ubuntu-latest,    target: aarch64-linux-android,     ndk: true, shared: "OFF", cli: "OFF", smoke: "OFF" }
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: "${{ matrix.target }}" }
       - uses: ./.github/actions/rust-cache
-      - name: 交叉工具链(按需)
+      - name: 交叉/媒体依赖(Linux)
         if: matrix.apt && runner.os == 'Linux'
         uses: ./.github/actions/cache-apt-pkgs
         with:
@@ -71,19 +134,33 @@ jobs:
       - name: FFmpeg(macOS)
         if: matrix.plugins == 'ON' && runner.os == 'macOS'
         run: brew install ffmpeg pkg-config
-      - name: 环境(linux-aarch64 链接器 / Android NDK)
+      - name: 缓存 Windows FFmpeg 7.1.1 共享开发包
+        if: matrix.plugins == 'ON' && runner.os == 'Windows'
+        id: cache-win-native-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ffmpeg-7.1.1-shared
+          key: win64-ffmpeg-7.1.1-gyan-shared-v1
+      - name: 下载并解压 Windows FFmpeg 7.1.1 共享开发包
+        if: matrix.plugins == 'ON' && runner.os == 'Windows' && steps.cache-win-native-ffmpeg.outputs.cache-hit != 'true'
+        shell: pwsh
         run: |
-          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-          fi
-          if [ "${{ matrix.ndk }}" = "true" ]; then
-            TOOL="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-            echo "CC_aarch64_linux_android=$TOOL/aarch64-linux-android21-clang" >> $GITHUB_ENV
-            echo "CXX_aarch64_linux_android=$TOOL/aarch64-linux-android21-clang++" >> $GITHUB_ENV
-            echo "AR_aarch64_linux_android=$TOOL/llvm-ar" >> $GITHUB_ENV
-            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOL/aarch64-linux-android21-clang" >> $GITHUB_ENV
-          fi
-      - name: 配置并构建原生 SDK
+          $ErrorActionPreference = 'Stop'
+          $zip = "$env:RUNNER_TEMP\ffmpeg-7.1.1-full_build-shared.zip"
+          $dest = "$env:RUNNER_TEMP\ffmpeg-7.1.1-shared"
+          Invoke-WebRequest -Uri "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-full_build-shared.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Remove-Item -Force $zip
+      - name: 环境(Android NDK)
+        if: matrix.ndk == true
+        run: |
+          TOOL="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CC_aarch64_linux_android=$TOOL/aarch64-linux-android21-clang" >> $GITHUB_ENV
+          echo "CXX_aarch64_linux_android=$TOOL/aarch64-linux-android21-clang++" >> $GITHUB_ENV
+          echo "AR_aarch64_linux_android=$TOOL/llvm-ar" >> $GITHUB_ENV
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOL/aarch64-linux-android21-clang" >> $GITHUB_ENV
+      - name: 配置并构建原生 SDK(Unix)
+        if: runner.os != 'Windows'
         run: |
           ARGS=(
             -S .
@@ -95,9 +172,6 @@ jobs:
             -DLMFLOW_BUILD_SHARED_LIBS=${{ matrix.shared }}
             -DLMFLOW_RUST_TARGET=${{ matrix.target }}
           )
-          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-            ARGS+=(-DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++)
-          fi
           if [ "${{ matrix.ndk }}" = "true" ]; then
             ARGS+=(
               -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake"
@@ -105,7 +179,7 @@ jobs:
               -DANDROID_PLATFORM=android-21
             )
           fi
-          if [ "${{ matrix.name }}" = "macos-arm64" ]; then
+          if [ "${{ matrix.name }}" = "macos-arm64" ] || [ "${{ matrix.name }}" = "macos-arm64-ffmpeg" ]; then
             export MACOSX_DEPLOYMENT_TARGET=13.0
             ARGS+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0)
           fi
@@ -122,13 +196,51 @@ jobs:
           cmake --build build-native --config Release --parallel
           cmake --install build-native --config Release --prefix sdk
 
-      - name: 记录 FFmpeg ABI 要求
-        if: matrix.plugins == 'ON'
+      - name: 配置并构建原生 SDK(Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $cmakeArgs = @(
+            '-S', '.',
+            '-B', 'build-native',
+            '-A', 'x64',
+            '-DLMFLOW_BUILD_TESTS=OFF',
+            '-DLMFLOW_BUILD_CLI=${{ matrix.cli }}',
+            '-DLMFLOW_BUILD_FFMPEG_PLUGINS=${{ matrix.plugins }}',
+            '-DLMFLOW_BUILD_SHARED_LIBS=${{ matrix.shared }}'
+          )
+          if ('${{ matrix.plugins }}' -eq 'ON') {
+            $ffBase = "$env:RUNNER_TEMP\ffmpeg-7.1.1-shared"
+            $ffmpegRoot = if (Test-Path "$ffBase\include\libavformat\avformat.h") {
+              $ffBase
+            } else {
+              (Get-ChildItem $ffBase -Directory | Select-Object -First 1).FullName
+            }
+            if (-not (Test-Path "$ffmpegRoot\include\libavformat\avformat.h")) {
+              throw "FFmpeg headers not found under $ffBase"
+            }
+            "LMFLOW_WIN_FFMPEG_ROOT=$ffmpegRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            $cmakeArgs += "-DLMFLOW_FFMPEG_ROOT=$ffmpegRoot"
+          }
+          cmake @cmakeArgs
+          cmake --build build-native --config Release --parallel
+          cmake --install build-native --config Release --prefix sdk
+
+      - name: 记录 FFmpeg ABI 要求(Unix)
+        if: matrix.plugins == 'ON' && runner.os != 'Windows'
         run: bash .github/scripts/write_ffmpeg_abi_manifest.sh sdk
 
-      - name: 验证 CLI 与插件包
-        # aarch64 SDK 在 x86_64 runner 上交叉编译,不能在宿主机执行;只校验归档内容。
-        if: matrix.cli == 'ON' && matrix.smoke == 'ON'
+      - name: 记录 FFmpeg ABI 要求(Windows)
+        if: matrix.plugins == 'ON' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .github/scripts/write_ffmpeg_abi_manifest.ps1 -SdkDir sdk -FfmpegRoot "$env:LMFLOW_WIN_FFMPEG_ROOT"
+
+      - name: 验证 CLI 与插件包(Unix)
+        if: matrix.cli == 'ON' && matrix.smoke == 'ON' && runner.os != 'Windows'
         run: |
           sdk/bin/lmflow --version
           # C++ operators are supplied by the adjacent plugin pack, not linked into the CLI.
@@ -152,7 +264,48 @@ jobs:
           else
             ! printf '%s\n' "$KERNELS_JSON" | grep -q '"name":"AudioCapture"'
           fi
-      - name: 打包 SDK
+
+      - name: 验证 CLI 与插件包(Windows)
+        if: matrix.cli == 'ON' && matrix.smoke == 'ON' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $savedPath = $env:PATH
+          try {
+            if ('${{ matrix.plugins }}' -eq 'ON') {
+              $env:PATH = "$env:LMFLOW_WIN_FFMPEG_ROOT\bin;$savedPath"
+            }
+            & sdk\bin\lmflow.exe --version
+            if (-not (Test-Path sdk\bin\kernels)) { throw "missing sdk\bin\kernels" }
+            Move-Item sdk\bin\kernels sdk\kernels.saved
+            $baseJson = (& sdk\bin\lmflow.exe kernels --json) | ConvertFrom-Json
+            $baseNames = @($baseJson.kernels | ForEach-Object { $_.name })
+            if ($baseNames -notcontains 'FileSource' -or $baseNames -notcontains 'FileSink') {
+              throw "missing built-in FileSource/FileSink"
+            }
+            if ($baseNames -contains 'ScaleKernel' -or $baseNames -contains 'AudioCapture') {
+              throw "unexpected C++ plugin kernel without kernels dir"
+            }
+            Move-Item sdk\kernels.saved sdk\bin\kernels
+            $fullJson = (& sdk\bin\lmflow.exe kernels --json) | ConvertFrom-Json
+            $fullNames = @($fullJson.kernels | ForEach-Object { $_.name })
+            foreach ($k in @('ScaleKernel', 'ImageSequenceRead', 'ImageSequenceWrite', 'ImageToAscii')) {
+              if ($fullNames -notcontains $k) { throw "missing bundled kernel $k" }
+            }
+            if ('${{ matrix.plugins }}' -eq 'ON') {
+              foreach ($k in @('AudioCapture', 'AudioFileRead', 'AudioFileWrite', 'AudioDecode', 'AudioEncode', 'VideoCapture', 'VideoFileRead', 'VideoFileWrite', 'VideoDecode', 'VideoEncode', 'MediaMux')) {
+                if ($fullNames -notcontains $k) { throw "missing FFmpeg kernel $k" }
+              }
+            } else {
+              if ($fullNames -contains 'AudioCapture') { throw "unexpected AudioCapture in non-ffmpeg SDK" }
+            }
+          } finally {
+            $env:PATH = $savedPath
+          }
+
+      - name: 打包 SDK(Unix)
+        if: runner.os != 'Windows'
         run: |
           VER="${{ github.ref_name }}"
           VER="${VER//\//-}"
@@ -178,10 +331,60 @@ jobs:
           fi
           tar czf "$PKG.tar.gz" "$PKG"
           ls -l "$PKG.tar.gz"
+
+      - name: 打包 SDK(Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ver = ('${{ github.ref_name }}' -replace '/', '-')
+          $pkg = "lmflow-$ver-${{ matrix.name }}"
+          Move-Item sdk $pkg
+          Copy-Item LICENSE, README.md $pkg\
+          $required = @(
+            "$pkg\include\lmflow\flow.h",
+            "$pkg\include\lmflow\gpu_buffer.h",
+            "$pkg\lib\lmflow_core_static.lib",
+            "$pkg\lib\lmflow_kernels.lib",
+            "$pkg\lib\lmflow.lib",
+            "$pkg\lib\lmflow_core.lib",
+            "$pkg\lib\lmflow_cli.lib",
+            "$pkg\bin\lmflow.dll",
+            "$pkg\bin\lmflow_core.dll",
+            "$pkg\bin\lmflow.exe",
+            "$pkg\bin\kernels\lmflow_cpp_plugin.dll"
+          )
+          if ('${{ matrix.plugins }}' -eq 'ON') {
+            $required += @(
+              "$pkg\FFMPEG-ABI.txt",
+              "$pkg\bin\kernels\lmflow_audio_plugin.dll",
+              "$pkg\bin\kernels\lmflow_video_plugin.dll"
+            )
+          } else {
+            if (Test-Path "$pkg\FFMPEG-ABI.txt") { throw "unexpected FFMPEG-ABI.txt in base SDK" }
+          }
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) { throw "missing expected Windows SDK file: $f" }
+          }
+          python -c "
+          import os, sys, zipfile
+          pkg = sys.argv[1]
+          with zipfile.ZipFile(pkg + '.zip', 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+              for root, _, files in os.walk(pkg):
+                  for name in sorted(files):
+                      full = os.path.join(root, name)
+                      arc = os.path.relpath(full, '.').replace(os.sep, '/')
+                      zf.write(full, arc)
+          " $pkg
+          Get-Item "$pkg.zip" | Format-List Name, Length
+
       - uses: actions/upload-artifact@v7
         with:
           name: sdk-${{ matrix.name }}
-          path: "*.tar.gz"
+          path: |
+            *.tar.gz
+            *.zip
 
   # Android Prefab AAR + Maven 仓库包（复用 native job 产出的 android-arm64 静态 SDK）
   android-aar:

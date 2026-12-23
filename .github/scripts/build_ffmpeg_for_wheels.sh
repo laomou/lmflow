@@ -25,6 +25,7 @@ LAME_SHA256=ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e
 FFMPEG_SHA256=733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1
 
 OS="$(uname -s)"
+ARCH="$(uname -m)"
 # manylinux may leave these unset; keep an empty baseline for -fPIC below.
 export CFLAGS="${CFLAGS:-}"
 export CXXFLAGS="${CXXFLAGS:-}"
@@ -33,14 +34,20 @@ case "$OS" in
   Linux)
     JOBS="${LMFLOW_FFMPEG_JOBS:-$(nproc)}"
     if command -v dnf >/dev/null 2>&1; then
-      dnf install -y --setopt=install_weak_deps=False \
-        alsa-lib-devel gcc gcc-c++ make nasm patch perl pkgconf-pkg-config tar xz
+      DNF_PKGS=(alsa-lib-devel gcc gcc-c++ make patch perl pkgconf-pkg-config tar xz)
+      if [[ "$ARCH" == x86_64 || "$ARCH" == i?86 ]]; then
+        DNF_PKGS+=(nasm)
+      fi
+      dnf install -y --setopt=install_weak_deps=False "${DNF_PKGS[@]}"
     else
       SUDO=""
       if [[ "$EUID" -ne 0 ]]; then SUDO="sudo"; fi
+      APT_PKGS=(libasound2-dev build-essential make patch perl pkg-config tar xz-utils curl)
+      if [[ "$ARCH" == x86_64 || "$ARCH" == i?86 ]]; then
+        APT_PKGS+=(nasm)
+      fi
       $SUDO apt-get update
-      $SUDO apt-get install -y \
-        libasound2-dev build-essential make nasm patch perl pkg-config tar xz-utils curl
+      $SUDO apt-get install -y "${APT_PKGS[@]}"
     fi
     ;;
   Darwin)
@@ -107,9 +114,9 @@ perl -0pi -e \
   's/if\(POLICY CMP0025\)\n.*?endif\(\)\n//s; s/if\(POLICY CMP0054\)\n.*?endif\(\)\n//s; s/cmake_minimum_required \(VERSION 2\.8\.8\)/cmake_minimum_required (VERSION 3.5)/' \
   "$X265_DIR/source/CMakeLists.txt"
 X265_ASSEMBLY=ON
-if [[ "$OS" == Darwin && "$(uname -m)" == arm64 ]]; then
-  # x265 3.5 emits references to ARM NEON primitives that its Apple Silicon
-  # build does not include in the static archive. Use portable C++ for wheels.
+if [[ "$ARCH" == arm64 || "$ARCH" == aarch64 ]]; then
+  # x265 3.6 ARM64 assembly fails to link/compile cleanly across Apple Silicon
+  # and manylinux GCC toolchains. Use portable C++ for the temporary wheel prefix.
   X265_ASSEMBLY=OFF
 fi
 cmake -S "$X265_DIR/source" -B x265-build \
