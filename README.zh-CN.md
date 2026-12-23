@@ -200,7 +200,7 @@ cd ../.. && cmake -B build && cmake --build build && ctest --test-dir build
 
 ### 4. C++ 算子与独立仓库插件（预编译 SDK + CMake）
 
-直接消费已发布的 `lmflow-v0.8.0-<platform>.tar.gz` 归档：
+直接消费已发布的 `lmflow-v0.9.0-<platform>.tar.gz` 归档：
 
 ```cmake
 find_package(lmflow REQUIRED)
@@ -264,7 +264,7 @@ lmflow --help | --version
 每个 tag 的 [GitHub Release](https://github.com/lmflow-ai/lmflow/releases) 发布各平台预编译归档（`linux-x86_64`、`linux-aarch64`、`macos-arm64`、`ios-arm64`、`android-arm64`，以及桌面版 `linux-x86_64-ffmpeg` 与 `macos-arm64-ffmpeg`）：
 
 ```text
-lmflow-v0.8.0-linux-x86_64/
+lmflow-v0.9.0-linux-x86_64/
 ├── bin/lmflow          可执行 CLI（桌面归档）
 ├── bin/kernels/        liblmflow_cpp_plugin + 可选 FFmpeg 音视频插件
 ├── FFMPEG-ABI.txt      原生 FFmpeg 运行时 ABI 主版本清单（FFmpeg 变体）

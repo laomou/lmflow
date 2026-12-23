@@ -10,11 +10,37 @@ to each GitHub Release.
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-23
+
+Runtime Control Plane, Cross-Plugin GPU Zero-Copy & First-Class Mobile SDK release built on **Core ABI v6** (`LMFLOW_ABI_VERSION == 6`) and **Plugin ABI v3** (`LMFLOW_KERNEL_PLUGIN_ABI_VERSION == 3`) with **zero ABI breaking changes** relative to `v0.5.0`–`v0.8.0`. All new control-plane, dynamic plugin loader, and GPU buffer interfaces are strictly additive; existing plugins compiled against `v0.5.x`–`v0.8.x` headers load unmodified into `v0.9.0` CLI, Python, C/C++, Android, and Apple hosts.
+
 ### Added
 
-- **First-Class Mobile SDK Packaging — Android Prefab AAR & Apple XCFramework (#586):**
-  - **Android Prefab AAR + Kotlin SDK (`lmflow/android`, `scripts/build_android_aar.sh`):** Publishes `io.github.lmflow-ai:lmflow-android` (`arm64-v8a`, minSdk 24) bundling Kotlin bindings (`dev.lmflow.{LmFlow,Graph,Packet,Input,Poller,BufferData}`), 26 built-in C++ kernels, consumer ProGuard/R8 rules, and STL-agnostic Prefab C/C++ headers + `liblmflow.so` (`stl: "none"`, pure-C `lmflow_*` export map, 16 KB page-aligned for Android 15+). Verified end-to-end with a 1-line Prefab consumer app (`lmflow/android/smoke-app`) in both `ANDROID_STL=c++_shared` and `c++_static` modes on physical `arm64-v8a` hardware and in CI.
-  - **Apple `CLmFlow.xcframework` + SwiftPM (`lmflow/apple`, `scripts/build_apple_xcframework.sh`):** Packages `ios-arm64`, `ios-arm64-simulator`, and `macos-arm64` dynamic frameworks (`_lmflow_*` exported symbol hygiene, `PrivacyInfo.xcprivacy`, full C/C++ headers) with an idiomatic Swift wrapper (`import LmFlow`), `XCTest` suite, and release-ready SwiftPM bundle wired into CI and GitHub Releases.
+- **Cross-Plugin Zero-Copy `LMFlowGpuBuffer` ABI Contract (#594):**
+  - Added header-only C/C++ GPU handle interchange contract (`lmflow/gpu_buffer.h`, `lmflow/gpu_buffer.hpp`, `lmflow.gpu.Buffer` custom packet type) supporting Vulkan `VkImage`/`VkBuffer`, Android `AHardwareBuffer`, Linux DMA-BUF, Apple `IOSurface`/`CVPixelBuffer`, OpenCL `cl_mem`, CUDA device pointers, and host-mapped UMA buffers with explicit synchronization (`sync_fd`, Vulkan timeline semaphores, and host-map sync callbacks).
+  - Added zero-copy `VulkanAdapter` ↔ `LMFlowGpuBuffer` bridges, OpenCL adapter bridges, hardware-accelerated `VideoDecodeHw` FFmpeg plugin kernel, and Android CameraX `AHardwareBuffer` zero-copy path.
+  - Documented the cross-plugin GPU zero-copy ownership and sync contract in `docs/gpu-buffer-contract.md`.
+- **Zero-Downtime Runtime Control Plane (Live Node Options) (#597):**
+  - Added live per-node and `type: block` stage option updates (`Graph::update_node_options`, `Graph::node_options_json`, `OptionsUpdateMode::MergePatch | Replace`, and timestamp-aligned `effective_ts` scheduling) across Rust core, Core ABI v6 (`lmflow_graph_update_node_options`, `lmflow_graph_update_node_options_ex`, `lmflow_graph_node_options_json`), C++ `flow.hpp`, `KernelRunner`, and Python (`Graph.update_node_options`, `Graph.node_options`, `KernelCtx.on_options_updated`).
+  - Extended `LMFlowKernelPluginApi` strictly additively (appending `register_kernel_hooks` at offset 40, preserving v3 base compatibility) and introduced `LMFlowKernelHooks::on_options_updated` with transactional rollback on kernel rejection, monotonic option versions, and zero dropped frames.
+  - Added live options support to built-in C++ kernels (`Scale`, `Clamp`, `Crop`, `Threshold`, `Gain`, `ColorConvert`), `type: route` nodes, Android CameraX demo, and `plugins/lmflow-rtsp`. Documented in `docs/runtime-control-plane.md`.
+- **First-Class Mobile SDK Packaging & ABI Parity — Android Prefab AAR & Apple XCFramework (#586, #596, #600):**
+  - **Android Prefab AAR + Kotlin SDK (`lmflow/android`, `scripts/build_android_aar.sh`):** Publishes `io.github.lmflow-ai:lmflow-android` (`arm64-v8a`, minSdk 24) bundling Kotlin bindings (`dev.lmflow.{LmFlow,Graph,Packet,Input,Poller,BufferData,OptionsUpdateMode,NodeOptions,PluginInfo}`), 26 built-in C++ kernels, live options (`Graph.updateNodeOptions`, `Graph.nodeOptions`), dynamic Plugin ABI v3 loading (`LmFlow.loadPlugin`, `LmFlow.verifyPlugin`, `LmFlow.resolvePluginPath` including Bionic `base.apk!/lib/<abi>/lib*.so` for `extractNativeLibs=false` 16 KB APKs), consumer ProGuard/R8 rules, and STL-agnostic Prefab C/C++ headers + `liblmflow.so` (`stl: "none"`, pure-C `lmflow_*` export map, 16 KB aligned). Verified end-to-end on physical `arm64-v8a` hardware in both `c++_shared` and `c++_static` modes.
+  - **Apple `CLmFlow.xcframework` + SwiftPM (`lmflow/apple`, `scripts/build_apple_xcframework.sh`):** Packages `ios-arm64`, `ios-arm64-simulator`, and `macos-arm64` dynamic frameworks (`_lmflow_*` exported symbol hygiene, `PrivacyInfo.xcprivacy`, full C/C++ headers incl. `gpu_buffer.hpp`) with an idiomatic Swift wrapper (`import LmFlow`, incl. `Graph.updateNodeOptions`, `Graph.nodeOptions`, `LmFlow.loadPlugin`, `LmFlow.verifyPlugin`), `XCTest` suite, and release-ready SwiftPM bundle.
+- **Unified C/C++ Core Dynamic Plugin Loader (#599):**
+  - Consolidated Plugin ABI v3 / Core ABI v6 verification, TLS staging, atomic batch registration, and process-lifetime DSO hosting into Rust core (`lmflow/core/src/plugin_host.rs`) with zero new crate dependencies.
+  - Added additive public C/C++ APIs (`lmflow_load_plugin`, `lmflow_load_plugin_ex`, `lmflow_verify_plugin`, `lmflow::LoadPlugin`, `lmflow::VerifyPlugin`) shared by CLI, Python, C++ SDK hosts, Android JNI, and Apple Swift.
+- **Official Plugin Catalog Updates (#595):**
+  - Indexed `lmflow-ai/lmflow-llama` and `lmflow-ai/lmflow-whisper` (`v0.7.1`) in `docs/web/plugins.json`.
+
+### Changed
+
+- **Core Internal Architecture Deepening (#598):**
+  - Extracted shared transactional `on_options_updated` hook helper in `lmflow/core/src/invocation.rs`, encapsulated `NodeSched` state transitions in `lmflow/core/src/graph/node.rs`, and modularized `RouteRuntime` and `ContractProbe` out of `lmflow/core/src/kernel.rs`.
+- **CI & Release macOS Runner Reliability:**
+  - Pinned macOS CI and release jobs to `macos-15` across `.github/workflows/ci.yml` and `.github/workflows/release.yml` to avoid runner capacity timeouts on `macos-latest`.
+- **Licensing Alignment (#593):**
+  - Aligned repository `LICENSE` formatting with `lmflow-llama`.
 
 ## [0.8.0] — 2026-12-22
 
@@ -901,7 +927,8 @@ cross-compilation to Android / iOS / HarmonyOS.
 Note: the `v0.1.0` git tag and its GitHub Release were removed after publication; the
 crates.io and PyPI artifacts remain available.
 
-[Unreleased]: https://github.com/lmflow-ai/lmflow/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/lmflow-ai/lmflow/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/lmflow-ai/lmflow/releases/tag/v0.9.0
 [0.8.0]: https://github.com/lmflow-ai/lmflow/releases/tag/v0.8.0
 [0.7.0]: https://github.com/lmflow-ai/lmflow/releases/tag/v0.7.0
 [0.5.1]: https://github.com/laomou/lmflow/releases/tag/v0.5.1

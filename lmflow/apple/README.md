@@ -12,7 +12,7 @@ Add `CLmFlow-<tag>.xcframework.zip` and its SHA-256 checksum from `SHA256SUMS.tx
 // Package.swift
 .binaryTarget(
     name: "CLmFlow",
-    url: "https://github.com/lmflow-ai/lmflow/releases/download/v0.8.0/CLmFlow-v0.8.0.xcframework.zip",
+    url: "https://github.com/lmflow-ai/lmflow/releases/download/v0.9.0/CLmFlow-v0.9.0.xcframework.zip",
     checksum: "<sha256>"
 )
 ```
