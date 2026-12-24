@@ -324,7 +324,7 @@ lmflow/
 │   ├── cpp/                   26 个官方 C++ 算子 · ABI 断言 · 测试
 │   ├── python/                pybind11 绑定 + `lmflow` 包 + DLPack + .pyi 类型存根
 │   ├── benchmarks/            原生 C ABI、Python/NumPy 与可重复采样基准框架
-│   └── examples/              cli/ · cpp/ · rust/ · python/ · ffmpeg/ · voice_assistant/ · android/ · ios/ · harmonyos/
+│   └── examples/              cli/ · cpp/ · rust/ · python/ · ffmpeg/ · rtsp/ · voice_assistant/ · android/ · ios/ · harmonyos/
 ├── plugins/                   仓库内 SDK 插件 — lmflow-record · lmflow-realtime-sinks · lmflow-rtsp · lmflow-jsonl · lmflow-image
 ├── .agents/skills/            内置 Agent Skill：`lmflow`（编排与剖析）与 `lmflow-dev`（算子/插件开发）
 ├── cmake/                     engine.cmake · install-sdk.cmake · lmflowConfig.cmake.in

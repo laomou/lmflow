@@ -1,18 +1,25 @@
 # Flagship Single-YAML Multimodal Demo: "See + Hear + Think + Speak"
 #
-# Combines 4 independent LMFlow plugins in ONE declarative graph:
-#   - See:   RtspSource (lmflow-rtsp) -> MjpegHttpSink (lmflow-realtime-sinks)
-#            + sticky latest frame into LlamaGenerate (lmflow-llama VLM)
-#   - Hear:  AudioCaptureSource (lmflow-realtime-sinks) -> AudioVadGate
+# Combines independent LMFlow plugins in ONE declarative graph:
+#   - See:   RtspSource (plugins/lmflow-rtsp) -> VideoDecode (FFmpeg h264)
+#            -> MjpegHttpSink (plugins/lmflow-realtime-sinks)
+#            + sticky latest RGB frame into LlamaGenerate (lmflow-llama VLM)
+#   - Hear:  AudioCaptureSource (plugins/lmflow-realtime-sinks) -> AudioVadGate
 #            -> WhisperTranscribe (lmflow-whisper)
 #   - Think: LlamaGenerate (lmflow-llama, streaming token-by-token)
 #   - Speak: TtsSynthesize (lmflow-tts, sentence-streaming Kokoro/Piper)
-#            -> AudioPlaybackSink (lmflow-realtime-sinks, native speaker)
+#            -> AudioPlaybackSink (plugins/lmflow-realtime-sinks, native speaker)
 #
-# Launch with live control plane (Web Inspector + HTTP barge-in API):
+# Recommended launch (auto-starts bundled mock RTSP camera when --rtsp-url is omitted):
+#   python3 lmflow/examples/voice_assistant/run_demo.py --mode full
+#
+# Or launch directly with the CLI:
 #   lmflow run lmflow/examples/voice_assistant/voice_assistant.yaml \
 #     --ui 127.0.0.1:8080 --ui-control -- \
 #     rtsp_url=rtsp://127.0.0.1:8554/cam \
+#     mjpeg_port=8081 \
+#     mic_backend=native mic_wav="" \
+#     audio_backend=auto \
 #     whisper_model=models/voice_assistant/ggml-base.en.bin \
 #     vlm_model=models/voice_assistant/SmolVLM2-500M-Video-Instruct-Q8_0.gguf \
 #     vlm_mmproj=models/voice_assistant/mmproj-SmolVLM2-500M-Video-Instruct-f16.gguf \
@@ -39,41 +46,55 @@ executors:
     num_threads: 1
 
 nodes:
-  # ---- SEE: RTSP camera -> browser MJPEG preview + VLM sticky visual context ----
+  # ---- SEE: RTSP H.264 camera -> VideoDecode RGB8 -> browser preview + VLM sticky context ----
   - name: camera
     kernel: RtspSource
     executor: io_pool
-    output_ports: [scene_frame]
+    output_ports: [camera_h264]
     options:
       url: ${rtsp_url}
-      max_fps: 10.0
+      transport: tcp
+      depacketize: true
+      io_timeout_ms: 2000
       reconnect_delay_ms: 1000
+      max_retries: -1
+
+  - name: decode
+    kernel: VideoDecode
+    executor: io_pool
+    input_ports: [camera_h264]
+    output_ports: [scene_frame]
+    on_error: skip
+    options:
+      format: h264
 
   - name: preview
     kernel: MjpegHttpSink
     executor: io_pool
     input_ports: [scene_frame]
-    input_queues:
-      - port: scene_frame
-        capacity: 2
-        overflow: drop_oldest
+    input_policy:
+      type: fixed_size
+      capacity: 2
     options:
       bind: "127.0.0.1"
-      port: 8081
+      port: ${mjpeg_port}
       quality: 80
       title: "LMFlow Voice Assistant — Live Camera"
 
-  # ---- HEAR: Live microphone -> VAD segmentation -> Whisper ASR ----
+  # ---- HEAR: Microphone / WAV / synthetic audio -> VAD segmentation -> Whisper ASR ----
   - name: mic
     kernel: AudioCaptureSource
     executor: io_pool
     output_ports: [mic_pcm]
     options:
-      backend: auto
+      backend: ${mic_backend}
+      input_wav: ${mic_wav}
       sample_rate: 16000
       channels: 1
       chunk_ms: 50
       realtime_pace: true
+      gain: 1.0
+      mute: false
 
   - name: vad
     kernel: AudioVadGate
@@ -110,10 +131,6 @@ nodes:
     sticky_inputs:
       - port: scene_frame
         require_initial: false
-    input_queues:
-      - port: scene_frame
-        capacity: 1
-        overflow: drop_oldest
     options:
       model_path: ${vlm_model}
       mmproj_path: ${vlm_mmproj}
@@ -149,7 +166,7 @@ nodes:
     executor: io_pool
     input_ports: [tts_pcm]
     options:
-      backend: auto
+      backend: ${audio_backend}
       volume: 1.0
       mute: false
       cancel_generation: 0

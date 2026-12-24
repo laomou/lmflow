@@ -1,0 +1,34 @@
+# Deterministic Offline Replay of a Recorded RTSP .lmrec Capture.
+#
+# Replays a .lmrec archive produced by rtsp_record.yaml with zero camera hardware.
+# Pass pace=realtime or pace=full_speed.
+nodes:
+  - name: player
+    kernel: PacketReplayer
+    output_ports: [camera_h264]
+    options:
+      path: ${record_path}
+      pace: ${pace}
+      speed: 1.0
+      verify_crc: true
+
+  - name: decode
+    kernel: VideoDecode
+    input_ports: [camera_h264]
+    output_ports: [scene_frame]
+    on_error: skip
+    options:
+      format: h264
+
+  - name: preview
+    kernel: MjpegHttpSink
+    input_ports: [scene_frame]
+    input_policy:
+      type: fixed_size
+      capacity: 2
+    options:
+      bind: "127.0.0.1"
+      port: ${mjpeg_port}
+      quality: 80
+      title: "LMFlow Recorded RTSP Replay"
+      snapshot_path: ${snapshot_path}

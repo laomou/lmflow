@@ -1,0 +1,23 @@
+# Deterministic RTSP Stream Recording (.lmrec).
+#
+# Captures raw H.264 Annex-B packets and exact microsecond timestamps from
+# RtspSource into an indexed .lmrec file for offline deterministic replay.
+nodes:
+  - name: camera
+    kernel: RtspSource
+    output_ports: [camera_h264]
+    options:
+      url: ${rtsp_url}
+      transport: tcp
+      depacketize: true
+      io_timeout_ms: 2000
+      reconnect_delay_ms: 500
+      max_retries: 3
+      max_frames: ${max_frames}
+
+  - name: recorder
+    kernel: PacketRecorder
+    input_ports: [camera_h264]
+    options:
+      path: ${record_path}
+      flush_each: true

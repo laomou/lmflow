@@ -240,6 +240,13 @@ jobs:
             echo "::endgroup::"
           done
           test "$found" -eq 1 || { echo "no in-repo plugins found under plugins/"; exit 1; }
+      - name: 验证 RTSP 与语音助手开箱示例 (check-config + --smoke)
+        run: |
+          set -euo pipefail
+          PLUGIN_PATH="/tmp/ex-plugin-lmflow-rtsp:/tmp/ex-plugin-lmflow-realtime-sinks:/tmp/ex-plugin-lmflow-record"
+          LMFLOW_KERNEL_PATH="$PLUGIN_PATH" /tmp/sdk/bin/lmflow check-config             lmflow/examples/voice_assistant/voice_assistant.yaml --             rtsp_url=rtsp://127.0.0.1:8554/cam mjpeg_port=8081 mic_backend=native mic_wav="" audio_backend=auto             whisper_model=m/w.bin vlm_model=m/v.gguf vlm_mmproj=m/mm.gguf             tts_backend=sherpa_onnx tts_model=m/t.onnx tts_tokens=m/tok.txt tts_data_dir=m/data
+          python3 lmflow/examples/rtsp/run_demo.py             --lmflow /tmp/sdk/bin/lmflow --plugin-dir /tmp/ex-plugin-lmflow-rtsp --mode ingest --smoke
+          python3 lmflow/examples/voice_assistant/run_demo.py             --lmflow /tmp/sdk/bin/lmflow --plugin-dir /tmp/ex-plugin-lmflow-realtime-sinks --mode quickstart --smoke
       - name: 动态完整库(core-only)
         run: |
           cmake -B build-shared -DCMAKE_BUILD_TYPE=Release \
@@ -961,6 +968,15 @@ jobs:
             jq -e --arg kernel "$kernel" 'any(.kernels[]; .name == $kernel)' \
               /tmp/lmflow-plugin-kernels.json > /dev/null
           done
+      - name: 验证 RTSP H.264 解码预览与录播闭环 (VideoDecode + MjpegHttpSink + PacketRecorder)
+        run: |
+          set -euo pipefail
+          for p in lmflow-rtsp lmflow-realtime-sinks lmflow-record; do
+            cmake -S "plugins/$p" -B "/tmp/ex-ff-$p"               -DCMAKE_BUILD_TYPE=Release               -DCMAKE_PREFIX_PATH=/tmp/lmflow-ffmpeg-plugin-sdk
+            cmake --build "/tmp/ex-ff-$p" --parallel
+          done
+          python3 lmflow/examples/rtsp/run_demo.py             --lmflow /tmp/lmflow-ffmpeg-plugin-sdk/bin/lmflow             --plugin-dir /tmp/ex-ff-lmflow-rtsp             --plugin-dir /tmp/ex-ff-lmflow-realtime-sinks             --plugin-dir /tmp/ex-ff-lmflow-record             --mode preview --static-only --smoke
+          python3 lmflow/examples/rtsp/run_demo.py             --lmflow /tmp/lmflow-ffmpeg-plugin-sdk/bin/lmflow             --plugin-dir /tmp/ex-ff-lmflow-rtsp             --plugin-dir /tmp/ex-ff-lmflow-realtime-sinks             --plugin-dir /tmp/ex-ff-lmflow-record             --mode record-replay --static-only --smoke
 
   # ================================ integration (OpenCL) ================================
 
