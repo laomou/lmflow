@@ -472,7 +472,8 @@ jobs:
   apple-xcframework:
     name: mobile apple-xcframework
     needs: [native]
-    runs-on: macos-15
+    # Packaging is cross-compilation only; scheduled macOS CI runs SwiftPM tests on arm64.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -499,7 +500,8 @@ jobs:
             --ios-sdk-dir "$IOS_SDK" \
             --macos-sdk-dir "$MACOS_SDK" \
             --out-dir dist/apple \
-            --install-package-xcframework
+            --install-package-xcframework \
+            --skip-swift-test
       - uses: actions/upload-artifact@v7
         with:
           name: mobile-apple
