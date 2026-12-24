@@ -3,6 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/lmflow.svg?logo=rust)](https://crates.io/crates/lmflow)
 [![docs.rs](https://docs.rs/lmflow/badge.svg)](https://docs.rs/lmflow)
 [![ci](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml)
+[![macos-ci](https://github.com/lmflow-ai/lmflow/actions/workflows/macos-ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow/actions/workflows/macos-ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/lmflow-ai/lmflow/blob/main/LICENSE)
 
 A **real-time multimodal and AI dataflow-graph compute engine**: a **pure-Rust** scheduler behind a frozen **Core ABI v6** and versioned **Plugin ABI v3**. Computation is described as a directed graph — nodes are **kernels**, and immutable reference-counted **timestamped packets** flow along the edges.

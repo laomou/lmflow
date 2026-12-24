@@ -47,7 +47,7 @@ CTest runs:
 1. `jsonl_kernel_test` — `lmflow::KernelRunner` and end-to-end `LMFlowGraph` tests for parsing, RFC 3629 UTF-8 validation, strict monotonic timestamps, `on_error` fail/skip policy, EOF, `reset()` semantics, sink framing/JSON validation/flushing/truncation, counters, and option/type errors.
 2. `jsonl_cli_smoke` — verifies `lmflow kernels --json --contracts`, runs the sample graph with `check-config` and `run`, and checks output bytes, counters, trace, and diagnostic files.
 
-The CLI smoke test is added when the SDK provides `lmflow::cli` and Python 3 is available. In repository CI, root `.github/workflows/ci.yml` automatically builds and runs CTest for every `plugins/*/` plugin on both Linux and macOS against the freshly installed SDK.
+The CLI smoke test is added when the SDK provides `lmflow::cli` and Python 3 is available. In repository CI, root `.github/workflows/ci.yml` builds and runs CTest for every `plugins/*/` plugin on Linux; the scheduled `.github/workflows/macos-ci.yml` performs the equivalent macOS verification against the freshly installed SDK.
 
 ## Run the sample graph
 
