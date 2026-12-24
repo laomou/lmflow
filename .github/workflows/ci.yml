@@ -215,6 +215,14 @@ jobs:
           /tmp/ex-harmonyos-camerax/lmflow_harmonyos_vision_bench \
             --yaml lmflow/examples/harmonyos/camerax_vision/entry/src/main/resources/rawfile/vision_pipeline.yaml \
             --test
+          cmake -S lmflow/examples/ios/avfoundation_vision/Core -B /tmp/ex-ios-vision \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLMFLOW_SDK_DIR=/tmp/sdk \
+            -DLMFLOW_BUILD_NATIVE_BENCH=ON
+          cmake --build /tmp/ex-ios-vision --parallel
+          /tmp/ex-ios-vision/lmflow_ios_vision_bench \
+            --yaml lmflow/examples/ios/avfoundation_vision/Resources/vision_pipeline.yaml \
+            --test
       - name: 构建并验证仓内插件(plugins/*)
         run: |
           set -euo pipefail
@@ -774,6 +782,69 @@ jobs:
             --macos-sdk-dir /tmp/lmflow-macos-sdk \
             --out-dir /tmp/dist-apple \
             --install-package-xcframework
+      - name: 验证 iOS AVFoundation 视觉示例 (macOS 原生基准 + iOS arm64 C++ 交叉编译 + SwiftUI 类型检查)
+        working-directory: .
+        run: |
+          set -euo pipefail
+          # 1. Native macOS C++ core tests & synthetic benchmark
+          cmake -S lmflow/examples/ios/avfoundation_vision/Core -B /tmp/lmflow-ios-demo-macos \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLMFLOW_SDK_DIR=/tmp/lmflow-macos-sdk \
+            -DLMFLOW_BUILD_NATIVE_BENCH=ON
+          cmake --build /tmp/lmflow-ios-demo-macos --parallel
+          /tmp/lmflow-ios-demo-macos/lmflow_ios_vision_bench \
+            --yaml lmflow/examples/ios/avfoundation_vision/Resources/vision_pipeline.yaml \
+            --test
+
+          # 2. Real ios-arm64 C++ cross-compilation of the demo core against /tmp/lmflow-ios-sdk
+          cmake -S lmflow/examples/ios/avfoundation_vision/Core -B /tmp/lmflow-ios-demo-arm64 \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLMFLOW_SDK_DIR=/tmp/lmflow-ios-sdk \
+            -DLMFLOW_BUILD_NATIVE_BENCH=OFF
+          cmake --build /tmp/lmflow-ios-demo-arm64 --parallel
+
+          # 3. Type-check all SwiftUI + AVFoundation app sources against both iOS Simulator and iOS Device slices
+          SIM_SLICE="$(find lmflow/apple/CLmFlow.xcframework -maxdepth 1 -type d -name 'ios-*simulator' | head -n1)"
+          IOS_SLICE="lmflow/apple/CLmFlow.xcframework/ios-arm64"
+          mkdir -p /tmp/ios-demo-swiftmod-sim /tmp/ios-demo-swiftmod-ios
+
+          xcrun --sdk iphonesimulator swiftc \
+            -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+            -target arm64-apple-ios15.0-simulator \
+            -F "$SIM_SLICE" \
+            -parse-as-library -emit-module -module-name LmFlow \
+            lmflow/apple/Sources/LmFlow/*.swift \
+            -o /tmp/ios-demo-swiftmod-sim/LmFlow.swiftmodule
+
+          xcrun --sdk iphonesimulator swiftc \
+            -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+            -target arm64-apple-ios15.0-simulator \
+            -F "$SIM_SLICE" \
+            -I /tmp/ios-demo-swiftmod-sim \
+            -I lmflow/examples/ios/avfoundation_vision/Core \
+            -Xcc -fmodule-map-file=lmflow/examples/ios/avfoundation_vision/Core/module.modulemap \
+            -typecheck -parse-as-library \
+            lmflow/examples/ios/avfoundation_vision/App/*.swift
+
+          xcrun --sdk iphoneos swiftc \
+            -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -target arm64-apple-ios15.0 \
+            -F "$IOS_SLICE" \
+            -parse-as-library -emit-module -module-name LmFlow \
+            lmflow/apple/Sources/LmFlow/*.swift \
+            -o /tmp/ios-demo-swiftmod-ios/LmFlow.swiftmodule
+
+          xcrun --sdk iphoneos swiftc \
+            -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -target arm64-apple-ios15.0 \
+            -F "$IOS_SLICE" \
+            -I /tmp/ios-demo-swiftmod-ios \
+            -I lmflow/examples/ios/avfoundation_vision/Core \
+            -Xcc -fmodule-map-file=lmflow/examples/ios/avfoundation_vision/Core/module.modulemap \
+            -typecheck -parse-as-library \
+            lmflow/examples/ios/avfoundation_vision/App/*.swift
 
   python-ffmpeg-macos:
     name: bindings · macOS FFmpeg runtime isolation

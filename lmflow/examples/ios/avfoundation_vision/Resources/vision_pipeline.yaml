@@ -1,0 +1,68 @@
+# LMFlow real-time iOS AVFoundation + CoreVideo vision graph
+#
+# Pipeline:
+#   camera_frame — U8 image buffer adopted zero-copy from CVPixelBuffer:
+#                  * 2D [H, W] U8 Y-plane from kCVPixelFormatType_420YpCbCr8BiPlanarFullRange (default)
+#                  * 3D [H, W, 4] U8 from kCVPixelFormatType_32BGRA (color passthrough / BGRA analysis)
+#                  Arbitrary CoreVideo row padding (CVPixelBufferGetBytesPerRow*) is preserved
+#                  natively via LMFlowBuffer.strides without per-frame repack copies.
+#     -> preprocess (ResizeKernel from CLmFlow.xcframework -> 320x240, live-resizable)
+#     -> analyze    (CameraVisionKernel: Sobel edges, temporal motion, thermal colormap,
+#                    luma grayscale, or BGRA/luma passthrough -> metrics_json + overlay_rgba)
+#
+# Backpressure contract:
+#   - max_queue_size: 2       soft warning watermark
+#   - max_queued_packets: 4   hard ingress watermark -> lmflow_input_try_send returns WOULD_BLOCK
+#                             so the AVFoundation sample buffer queue never stalls
+#   - input_policy fixed_size(2) on each node drops stale frames instead of building latency
+#   - output pollers use capacity=1 + LMFLOW_POLLER_LATEST (never block engine workers)
+#   - buffer_pool_max_bytes: 8 MiB reuses output RGBA overlay buffers across frames
+#
+# Zero-downtime live control (lmflow_graph_update_node_options MERGE_PATCH):
+#   - "analyze" node options: mode (edges|motion|thermal|luma|passthrough), edge_threshold,
+#                             motion_threshold, overlay_alpha, contrast, input_format (bgra|rgba)
+#   - "preprocess" node options: width, height
+
+executors:
+  - name: vision_pool
+    type: ThreadPoolExecutor
+    num_threads: 2
+
+max_queue_size: 2
+max_queued_packets: 4
+buffer_pool_max_bytes: 8388608
+stats: full
+
+nodes:
+  - name: preprocess
+    kernel: ResizeKernel
+    executor: vision_pool
+    input_ports: [camera_frame]
+    output_ports: [resized_frame]
+    input_policy:
+      type: fixed_size
+      capacity: 2
+    options:
+      width: 320
+      height: 240
+      interpolation: nearest
+
+  - name: analyze
+    kernel: CameraVisionKernel
+    executor: vision_pool
+    input_ports: [resized_frame]
+    output_ports: [metrics_json, overlay_rgba]
+    input_policy:
+      type: fixed_size
+      capacity: 2
+    on_error: skip
+    options:
+      mode: edges
+      edge_threshold: 48
+      motion_threshold: 22
+      overlay_alpha: 190
+      contrast: 1.0
+      input_format: bgra
+
+input_ports: [camera_frame]
+output_ports: [metrics_json, overlay_rgba]
