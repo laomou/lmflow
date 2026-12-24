@@ -87,11 +87,14 @@ jobs:
         uses: pypa/cibuildwheel@v3.4.1
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
-          LMFLOW_FFMPEG_PREFIX_TARBALL: /project/.cache/lmflow-ffmpeg-manylinux.tar.gz
+          LMFLOW_FFMPEG_PREFIX_TARBALL: ${{ runner.os == 'Linux' && '/project/.cache/lmflow-ffmpeg-manylinux.tar.gz' || '' }}
         # 配置在 pyproject.toml 的 [tool.cibuildwheel];scikit-build-core 调根 CMake。
       - name: 验证 wheel 内容与 FFmpeg 零打包隔离
-        shell: python
+        shell: bash
         run: |
+          PY=python3
+          command -v "$PY" >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY'
           import glob, os, re, sys, zipfile
           wheels = sorted(glob.glob("wheelhouse/*.whl"))
           assert wheels, "no wheels produced in wheelhouse/"
@@ -109,6 +112,7 @@ jobs:
               else:
                   assert any("lmflow_ffmpeg_audio_plugin" in n for n in names), f"missing audio plugin in {whl}"
                   assert any("lmflow_ffmpeg_video_plugin" in n for n in names), f"missing video plugin in {whl}"
+          PY
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.name }}
@@ -131,7 +135,8 @@ jobs:
           - { name: macos-arm64-ffmpeg,    plugins: "ON",  os: macos-15,         target: aarch64-apple-darwin,      shared: "ON",  cli: "ON",  smoke: "ON" }
           - { name: windows-x86_64,        plugins: "OFF", os: windows-latest,   target: x86_64-pc-windows-msvc,    shared: "ON",  cli: "ON",  smoke: "ON" }
           - { name: windows-x86_64-ffmpeg, plugins: "ON",  os: windows-latest,   target: x86_64-pc-windows-msvc,    shared: "ON",  cli: "ON",  smoke: "ON" }
-          - { name: ios-arm64,             plugins: "OFF", os: macos-15,         target: aarch64-apple-ios,         ios: true, shared: "OFF", cli: "OFF", smoke: "OFF" }
+          # iOS is cross-compiled only; use the Intel pool to avoid arm64-runner contention.
+          - { name: ios-arm64,             plugins: "OFF", os: macos-15-intel,  target: aarch64-apple-ios,         ios: true, shared: "OFF", cli: "OFF", smoke: "OFF" }
           - { name: android-arm64,         plugins: "OFF", os: ubuntu-latest,    target: aarch64-linux-android,     ndk: true, shared: "OFF", cli: "OFF", smoke: "OFF" }
     steps:
       - uses: actions/checkout@v7
@@ -293,8 +298,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $savedPath = $env:PATH
+          $savedFfmpegDir = $env:LMFLOW_FFMPEG_LIBRARY_DIR
           try {
             if ('${{ matrix.plugins }}' -eq 'ON') {
+              $env:LMFLOW_FFMPEG_LIBRARY_DIR = "$env:LMFLOW_WIN_FFMPEG_ROOT\bin"
               $env:PATH = "$env:LMFLOW_WIN_FFMPEG_ROOT\bin;$savedPath"
             }
             & sdk\bin\lmflow.exe --version
@@ -323,6 +330,11 @@ jobs:
             }
           } finally {
             $env:PATH = $savedPath
+            if ($null -eq $savedFfmpegDir) {
+              Remove-Item Env:LMFLOW_FFMPEG_LIBRARY_DIR -ErrorAction SilentlyContinue
+            } else {
+              $env:LMFLOW_FFMPEG_LIBRARY_DIR = $savedFfmpegDir
+            }
           }
 
       - name: 打包 SDK(Unix)
@@ -374,13 +386,13 @@ jobs:
             "$pkg\bin\lmflow.dll",
             "$pkg\bin\lmflow_core.dll",
             "$pkg\bin\lmflow.exe",
-            "$pkg\bin\kernels\lmflow_cpp_plugin.dll"
+            "$pkg\bin\kernels\liblmflow_cpp_plugin.dll"
           )
           if ('${{ matrix.plugins }}' -eq 'ON') {
             $required += @(
               "$pkg\FFMPEG-ABI.txt",
-              "$pkg\bin\kernels\lmflow_audio_plugin.dll",
-              "$pkg\bin\kernels\lmflow_video_plugin.dll"
+              "$pkg\bin\kernels\liblmflow_audio_plugin.dll",
+              "$pkg\bin\kernels\liblmflow_video_plugin.dll"
             )
           } else {
             if (Test-Path "$pkg\FFMPEG-ABI.txt") { throw "unexpected FFMPEG-ABI.txt in base SDK" }

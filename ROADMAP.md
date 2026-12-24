@@ -39,34 +39,15 @@ To maintain high reliability with a lean core team and give contributors clear o
 
 ---
 
-## Active Milestones (`v0.10.0` – `v0.11.0`)
+## Active Pre-`v1.0.0` Track
 
 Live progress is tracked in [GitHub Milestones](https://github.com/lmflow-ai/lmflow/milestones).
 
-### Milestone 7: [v0.10.0 — Live Control UI, End-to-End GPU Zero-Copy & Full-Platform Distribution](https://github.com/lmflow-ai/lmflow/milestone/7) *(Feature Complete on `main`, Awaiting Release Cut)*
-
-- **Completed on `main`:**
-  - **Opt-in live control panel (`lmflow run --ui-control`)** ([#602](https://github.com/lmflow-ai/lmflow/issues/602), [#611](https://github.com/lmflow-ai/lmflow/pull/611)): keeps `--ui` strictly read-only (`405`) by default; adds loopback-scoped `--ui-control` (with optional `--ui-control-token`) exposing `GET/POST /api/nodes/<name>/options` and an embedded node/route editor with atomic rollback diagnostics.
-  - **End-to-end `LMFlowGpuBuffer` zero-copy loop & real-silicon benchmarks** ([#603](https://github.com/lmflow-ai/lmflow/issues/603), [#613](https://github.com/lmflow-ai/lmflow/pull/613), `lmflow-llama#1`): true zero-copy Vulkan `Image::Borrow` handoff, `LMFlowGpuBuffer` VLM (`mtmd`) input in `lmflow-llama`, and reproducible real-silicon GPU benchmarks in [`docs/benchmarks/gpu-zero-copy.md`](docs/benchmarks/gpu-zero-copy.md).
-  - **One-line installation channels** ([#605](https://github.com/lmflow-ai/lmflow/issues/605), [#615](https://github.com/lmflow-ai/lmflow/pull/615)): SHA-256 verified `install.sh` / `install.ps1`, Homebrew tap workflow, Android Maven Central publishing pipeline, tag-pinned SwiftPM references, and symlink-safe plugin discovery ([`docs/installation.md`](docs/installation.md)).
-  - **Core `linux-aarch64` & `windows-x64` release pipelines + 5 companion plugins** ([#604](https://github.com/lmflow-ai/lmflow/issues/604), [#614](https://github.com/lmflow-ai/lmflow/pull/614)): native `manylinux_2_28_aarch64` & `win_amd64` PyPI wheels and prebuilt `windows-x86_64` / `windows-x86_64-ffmpeg` SDK zips wired in `release.yml`; all 5 official companion plugins (`lmflow-onnx v0.7.1`, `lmflow-ncnn v0.2.1`, `lmflow-whisper v0.7.2`, `lmflow-llama v0.2.1`, `lmflow-tts v0.1.2`) published with `linux-x86_64`, `linux-aarch64`, `macos-arm64`, and `windows-x86_64` bundles in `docs/web/plugins.json`.
-- **Remaining for `v0.10.0` release cut:**
-  - Tag `v0.10.0` on `lmflow-ai/lmflow` to publish prebuilt `linux-aarch64` / `win_amd64` wheels and `windows-x86_64` SDK zips ([#604](https://github.com/lmflow-ai/lmflow/issues/604)).
-
-### Milestone 8: [v0.11.0 — Full-Duplex Multimodal (TTS), Deterministic Replay & Python DLPack](https://github.com/lmflow-ai/lmflow/milestone/8) *(Feature Complete on `main`)*
-
-- **Completed on `main`:**
-  - **Streaming TTS (`lmflow-tts`), real-time output sinks & "See + Hear + Think + Speak"** ([#606](https://github.com/lmflow-ai/lmflow/issues/606), [#618](https://github.com/lmflow-ai/lmflow/pull/618), [`lmflow-tts v0.1.1`](https://github.com/lmflow-ai/lmflow-tts)): mid-stream barge-in in `lmflow-core`, `plugins/lmflow-realtime-sinks`, out-of-tree `lmflow-tts` plugin (indexed in `plugins.json`), and the single-YAML full-duplex voice+vision assistant ([`docs/demos/voice-assistant.md`](docs/demos/voice-assistant.md)).
-  - **Deterministic multi-port packet record & offline replay (`lmflow-record`)** ([#607](https://github.com/lmflow-ai/lmflow/issues/607), [#617](https://github.com/lmflow-ai/lmflow/pull/617)): `LMREC01` format, `PacketRecorder`/`PacketReplayer`, `lmflow_packet_from_custom`, and `lmflow-record-diff` golden diff harness.
-  - **Python DLPack (`__dlpack__`) zero-copy interop** ([#608](https://github.com/lmflow-ai/lmflow/issues/608), [#616](https://github.com/lmflow-ai/lmflow/pull/616)): zero-copy DLPack v0.8/v1.0 `__dlpack__` / `__dlpack_device__` / `from_dlpack` / `from_dlpack_gpu` bridge for PyTorch, JAX, and CuPy with zero extra build dependencies.
-
-### Ongoing Pre-`v1.0.0` Qualification Gate
-
-- **Production qualification, fuzz corpus & cross-framework benchmarks** ([#534](https://github.com/lmflow-ai/lmflow/issues/534)): YAML/RTSP/FFmpeg malformed fuzz corpus, noise-calibrated multi-platform benchmark campaign, sanitizer gate review, and physical GPU/camera/mobile hardware qualification closing out the pre-`v1.0.0` checklist.
+- **Production qualification & hardware soak gate** ([#534](https://github.com/lmflow-ai/lmflow/issues/534)): physical 4-GPU qualification, YAML/FFmpeg malformed fuzz corpora, calibrated benchmark gating, and required ASan/Miri + TSan gates are in place ([`docs/qualification-report.md`](docs/qualification-report.md)); remaining pre-`v1.0.0` hardware items cover physical Apple/HarmonyOS camera soak and native audio/video capture soak across V4L2/CoreAudio/WASAPI/AVFoundation.
 
 ---
 
-## Completed Milestones (`v0.5.0` – `v0.9.0`)
+## Completed Milestones (`v0.5.0` – `v0.10.0`)
 
 - **Milestone 1 — [v0.5.0: Stable Core & ABI v6 Baseline](https://github.com/lmflow-ai/lmflow/milestone/1)** *(Completed)*: Locked Core ABI v6 / Plugin ABI v3, closed audit trackers (#237/#238/#276), added contributor foundations (#523), and published `v0.5.0` across crates.io, PyPI, and GitHub Releases (#524).
 - **Milestone 2 — [v0.5.1: Agent & CLI Introspection Loop](https://github.com/lmflow-ai/lmflow/milestone/2)** *(Completed)*: Shipped CLI `--trace` / `--diag-dot` (#525), static contract probing via `lmflow kernels --json --contracts` (#526), and dual agent skills `lmflow` + `lmflow-dev` (#527).
@@ -74,6 +55,7 @@ Live progress is tracked in [GitHub Milestones](https://github.com/lmflow-ai/lmf
 - **Milestone 4 — [v0.6.x – v0.7.0: Community Launch, Domain Plugins & Mobile Verification](https://github.com/lmflow-ai/lmflow/milestone/4)** *(Completed)*: Launched zero-dependency docs portal & engineering deep dive (#530), shipped in-repo `lmflow-jsonl` / `lmflow-image` / `lmflow-rtsp`, OpenCL kernels, Windows FFmpeg MSVC support, Prometheus metrics, Docker/systemd deployment, out-of-tree `lmflow-ai/lmflow-whisper` & `lmflow-ai/lmflow-ncnn`, and CI + physical-device Android `arm64-v8a` verification (CameraX, YOLOv8n 30 FPS Vulkan/CPU APK, Mali Vulkan/OpenCL, Whisper).
 - **Milestone 5 — [v0.8.0: Multimodal Runtime & Zero-Friction Ecosystem](https://github.com/lmflow-ai/lmflow/milestone/5)** *(Completed)*: Shipped Core Scheduler v2 (`sticky_inputs`, deadline-bounded `batch(max_wait_ms)`, cooperative `continue_streaming`, #579/#589), prebuilt official plugins + static `plugins.json` catalog (#580), CLI plugin manager `lmflow plugin` (#581/#590), read-only live Web Inspector `lmflow run --ui` (#582/#591), out-of-tree `lmflow-ai/lmflow-llama` + "See + Hear + Think" multimodal demo (#583), and Android `arm64-v8a` Tier 1 graduation (#584/#588).
 - **Milestone 6 — [v0.9.0: Zero-Copy GPU, Mobile SDK, Control Plane & Unified Plugin Host](https://github.com/lmflow-ai/lmflow/milestone/6)** *(Completed)*: Shipped cross-plugin `LMFlowGpuBuffer` zero-copy contract + `VideoDecodeHw` (#585/#594), first-class Android Prefab AAR & Apple `CLmFlow.xcframework` (#586/#596), zero-downtime live control plane (#587/#597), core deepening & unified `plugin_host` (#598/#599), mobile SDK live-options/plugin API parity (#600/#610), `v0.9.0` publish across GitHub Releases, PyPI, and crates.io (#601/#612), and companion plugin registry update indexing `onnx`/`ncnn`/`whisper`/`llama`/`tts` (#620).
+- **Milestones 7 & 8 — [v0.10.0: Live Control UI, GPU Zero-Copy, Full-Platform Distribution, Multimodal Runtime, Replay & DLPack](https://github.com/lmflow-ai/lmflow/milestone/7)** *(Completed — shipped together in `v0.10.0`)*: Shipped opt-in `--ui-control` (#602/#611), Vulkan `Image::Borrow` zero-copy & real-silicon GPU benchmarks (#603/#613), `linux-aarch64` & `windows-x64` wheels/SDKs + 5 companion plugins across 4 platforms (#604/#614/#623), SHA-256 installers + `homebrew-tap` + `lmflow-apple` (#605/#615/#630), Python DLPack v0.8/v1.0 (#608/#616), deterministic `lmflow-record` replay/diff (#607/#617), mid-stream barge-in + `lmflow-realtime-sinks` + `lmflow-tts` + out-of-the-box Voice Assistant & RTSP starter kits (#606/#618/#632), iOS AVFoundation & HarmonyOS CameraKit real-time vision demos (#625/#627/#631), 4-GPU qualification + fuzz corpora (#622), and required ASan/Miri CI gate (#624).
 
 ---
 

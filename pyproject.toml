@@ -6,7 +6,7 @@ build-backend = "scikit_build_core.build"
 # 发布名(PyPI)是 pylmflow;导入名仍是 lmflow(pip install pylmflow → import lmflow)。
 # lm-flow 因去分隔符后与已存在的 lmflow 撞名被 PyPI 拒,故用 pylmflow。
 name = "pylmflow"
-version = "0.9.0"
+version = "0.10.0"
 description = "Real-time multimodal & AI dataflow-graph engine (pure-Rust core, C ABI v6, C++/Python/DLPack kernels)"
 readme = "README.md"
 requires-python = ">=3.8"

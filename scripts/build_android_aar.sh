@@ -7,7 +7,7 @@
 #   - maven-repo/                          (Unpacked local Maven repository)
 #
 # Usage:
-#   ./scripts/build_android_aar.sh [--version 0.9.0] [--sdk-dir /path/to/android-arm64] [--out-dir dist/android]
+#   ./scripts/build_android_aar.sh [--version 0.10.0] [--sdk-dir /path/to/android-arm64] [--out-dir dist/android]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,7 +36,7 @@ done
 
 if [[ -z "${VERSION}" ]]; then
   VERSION="$(sed -nE "s/^project\(lmflow VERSION ([0-9]+\.[0-9]+\.[0-9]+[^ )]*).*/\1/p" "${REPO_ROOT}/CMakeLists.txt" | head -n1)"
-  VERSION="${VERSION:-0.9.0}"
+  VERSION="${VERSION:-0.10.0}"
 fi
 VERSION="${VERSION#v}"
 

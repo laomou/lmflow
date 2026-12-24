@@ -36,7 +36,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]  # docs/web -> docs -> repo root
 
 REPO_URL = "https://github.com/lmflow-ai/lmflow"
-SITE_VERSION = "v0.9.0"
+SITE_VERSION = "v0.10.0"
 
 # markdown2 扩展: 围栏代码块(带 pygments 高亮)、表格、标题锚点、目录。
 # code-friendly 关掉 `_` 的强调语义 —— 这是代码密集文档的必需项(`snake_case`

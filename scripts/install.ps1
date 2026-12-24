@@ -6,7 +6,7 @@
   irm https://lmflow-ai.github.io/lmflow/install.ps1 | iex
 
 .EXAMPLE
-  & ([scriptblock]::Create((irm https://lmflow-ai.github.io/lmflow/install.ps1))) -Version v0.9.0 -WithFfmpeg -AddToPath
+  & ([scriptblock]::Create((irm https://lmflow-ai.github.io/lmflow/install.ps1))) -Version v0.10.0 -WithFfmpeg -AddToPath
 #>
 [CmdletBinding()]
 param(

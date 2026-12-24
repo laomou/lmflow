@@ -239,7 +239,7 @@ cd ../.. && cmake -B build && cmake --build build && ctest --test-dir build
 
 ### 4. C++ Kernel & Out-of-Tree Plugin (Prebuilt SDK + CMake)
 
-Consume any released `lmflow-v0.9.0-<platform>.tar.gz` archive with standard CMake:
+Consume any released `lmflow-v0.10.0-<platform>.tar.gz` archive with standard CMake:
 
 ```cmake
 find_package(lmflow REQUIRED)
@@ -303,7 +303,7 @@ lmflow --help | --version
 Each tagged [GitHub Release](https://github.com/lmflow-ai/lmflow/releases) ships per-platform archives (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `windows-x86_64`, `ios-arm64`, `android-arm64`, plus `-ffmpeg` desktop variants, Android Prefab AAR, and Apple `CLmFlow.xcframework`):
 
 ```text
-lmflow-v0.9.0-linux-x86_64/
+lmflow-v0.10.0-linux-x86_64/
 ├── bin/lmflow          executable CLI (desktop archives)
 ├── bin/kernels/        liblmflow_cpp_plugin + optional FFmpeg media plugins
 ├── FFMPEG-ABI.txt      exact native FFmpeg runtime ABI majors (FFmpeg variants)

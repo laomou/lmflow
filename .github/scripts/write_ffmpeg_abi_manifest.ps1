@@ -15,8 +15,8 @@ if (-not (Test-Path $pluginDir)) {
 }
 
 $plugins = @(
-  (Join-Path $pluginDir "lmflow_audio_plugin.dll"),
-  (Join-Path $pluginDir "lmflow_video_plugin.dll")
+  (Join-Path $pluginDir "liblmflow_audio_plugin.dll"),
+  (Join-Path $pluginDir "liblmflow_video_plugin.dll")
 )
 foreach ($p in $plugins) {
   if (-not (Test-Path $p)) {
@@ -90,6 +90,7 @@ foreach ($plugin in $plugins) {
 $lines.Add("")
 $lines.Add("Install runtime libraries with these exact ABI majors; FFmpeg >= 5.1 is only")
 $lines.Add("the build-time minimum and does not guarantee runtime compatibility.")
+$lines.Add("On Windows, set LMFLOW_FFMPEG_LIBRARY_DIR to the FFmpeg bin directory (or place the runtime DLLs beside lmflow.exe).")
 $lines.Add("Python wheels use a separate runtime loader and are not covered by this manifest.")
 
 $manifest = Join-Path $SdkDir "FFMPEG-ABI.txt"

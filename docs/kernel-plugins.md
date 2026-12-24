@@ -69,19 +69,19 @@ The loader requires plugin ABI 3 and core ABI 6. Every plugin must export `lmflo
 
 A present `create` callback must return a non-NULL instance pointer. Returning NULL reports construction failure and is rejected before any lifecycle callback or `destroy`; stateless kernels must set `create` to NULL. Core ABI 6 makes this allocation contract explicit. Plugins built for core ABI 5 must be rebuilt against the v6 headers and host; they are rejected during loading rather than interpreted through a compatibility adapter. Plugins that used a present `create` returning NULL as a stateless shortcut must set `create` to NULL. The bundled C++ helper and Python adapter already treat NULL as construction failure.
 
-### ABI Stability Commitment (0.5.x–0.9.x)
+### ABI Stability Commitment (0.5.x–0.10.x)
 
-Starting with **v0.5.0** and explicitly preserved through **v0.9.0** and the **`0.9.x`** line,
+Starting with **v0.5.0** and explicitly preserved through **v0.10.0** and the **`0.10.x`** line,
 **Core ABI v6** (`LMFLOW_ABI_VERSION == 6` in `lmflow/flow.h`) and **Plugin ABI v3**
 (`LMFLOW_KERNEL_PLUGIN_ABI_VERSION == 3` in `lmflow/plugin.h`) remain **frozen as additive-only
 binary interfaces**:
 
 - No existing C struct layout, enum discriminant, vtable slot, exported symbol signature, or
-  lifecycle/ownership contract changed across `v0.5.0`, `v0.5.1`, `v0.7.0`, `v0.8.0`, and `v0.9.0`, and
-  none will change across `0.9.x`.
-- Out-of-tree plugins compiled against `v0.5.0`, `v0.5.1`, `v0.7.0`, or `v0.8.0` headers remain
-  binary-compatible with `v0.9.x` CLI, Python, C/C++, Android, and Apple hosts without recompilation.
-- New capabilities across `0.5.x`–`0.9.x` (sticky inputs, deadline-bounded batching, additive
+  lifecycle/ownership contract changed across `v0.5.0`, `v0.5.1`, `v0.7.0`, `v0.8.0`, `v0.9.0`, and `v0.10.0`, and
+  none will change across `0.10.x`.
+- Out-of-tree plugins compiled against `v0.5.0`–`v0.9.0` headers remain
+  binary-compatible with `v0.10.x` CLI, Python, C/C++, Android, and Apple hosts without recompilation.
+- New capabilities across `0.5.x`–`0.10.x` (sticky inputs, deadline-bounded batching, additive
   `lmflow_ctx_request_continue` streaming continuation, zero-downtime live options control plane
   via `LMFlowKernelHooks` / `LMFlowKernelPluginApi::register_kernel_hooks`, `lmflow plugin` CLI,
   live `--ui` inspector, Prometheus stats export, OpenCL kernels, Windows FFmpeg runtime loading,
@@ -331,8 +331,10 @@ unresolved for the host to supply:
 On Linux, a plugin compiled with a different C++ standard library ABI from the host is not safe.
 On Windows, the CLI loads an absolute plugin path with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
 LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`: private dependencies are searched beside that plugin, while the
-working directory and raw `PATH` entries are not added. Keep each plugin and its own dependencies in
-an explicitly trusted installation directory. Before loading, the CLI also rejects a plugin set whose
+working directory and raw `PATH` entries are not added. When `LMFLOW_FFMPEG_LIBRARY_DIR` is set to
+one or more explicit absolute directories, the CLI registers them via `AddDllDirectory` so native
+FFmpeg plugins resolve external FFmpeg DLLs without searching `PATH` or the working directory. Keep
+each plugin and its own dependencies in an explicitly trusted installation directory. Before loading, the CLI also rejects a plugin set whose
 directories contain different DLL files with the same basename, because Windows can otherwise bind
 both plugins to the first same-named module already loaded. Rename private dependencies or move the
 plugins into separate processes when they need incompatible same-named DLLs.

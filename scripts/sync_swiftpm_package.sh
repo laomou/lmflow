@@ -3,8 +3,8 @@
 # CLmFlow-<tag>.xcframework.zip + SHA-256 checksum (suitable for lmflow-ai/lmflow-apple).
 #
 # Usage:
-#   ./scripts/sync_swiftpm_package.sh --version v0.9.0 --checksum <sha256> --out-dir /path/to/lmflow-apple
-#   ./scripts/sync_swiftpm_package.sh --version v0.9.0 --checksums-file SHA256SUMS.txt --out-dir /path/to/lmflow-apple
+#   ./scripts/sync_swiftpm_package.sh --version v0.10.0 --checksum <sha256> --out-dir /path/to/lmflow-apple
+#   ./scripts/sync_swiftpm_package.sh --version v0.10.0 --checksums-file SHA256SUMS.txt --out-dir /path/to/lmflow-apple
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

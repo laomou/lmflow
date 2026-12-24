@@ -10,22 +10,33 @@ to each GitHub Release.
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-24
+
+Full-Platform Distribution, Live Control UI, End-to-End GPU Zero-Copy, Full-Duplex Multimodal Runtime, Python DLPack, Deterministic Replay & Out-of-the-Box Mobile / RTSP / Voice Demos built on **Core ABI v6** (`LMFLOW_ABI_VERSION == 6`) and **Plugin ABI v3** (`LMFLOW_KERNEL_PLUGIN_ABI_VERSION == 3`) with **zero ABI breaking changes** relative to `v0.5.0`–`v0.9.0`.
+
 ### Added
 
-- **Vulkan Zero-Copy `Image::Borrow` & Real-Silicon GPU Benchmarks (#613):**
+- **Opt-In Live Control Panel (`lmflow run --ui-control`) (#611, closes #602):**
+  - Keeps `--ui` strictly read-only (`405`) by default and adds loopback-scoped `--ui-control` (with optional `--ui-control-token`) exposing `GET/POST /api/nodes/<name>/options` plus an embedded node/route live options editor with atomic rollback diagnostics.
+- **Vulkan Zero-Copy `Image::Borrow` & Real-Silicon GPU Benchmarks (#613, closes #603):**
   - Implemented true zero-copy `VulkanAdapter` `Image::Borrow` external-memory import with real-silicon probing and repeatable GPU zero-copy benchmarks (`docs/benchmarks/gpu-zero-copy.md`, up to 56.9% end-to-end latency reduction).
-- **Linux `aarch64` & Windows `x64` Prebuilt Distribution (#614, #620, #623):**
-  - Extended `release.yml` to build and publish `linux-aarch64` and `windows-x86_64` Python wheels and native SDK archives alongside `linux-x86_64` and `macos-arm64`.
+- **Linux `aarch64` & Windows `x64` Prebuilt Distribution (#614, #620, #623, closes #604):**
+  - Extended `release.yml` to build and publish `linux-aarch64` (`manylinux_2_28_aarch64`) and `windows-x86_64` (`win_amd64`) Python wheels and prebuilt native SDK archives alongside `linux-x86_64` and `macos-arm64`.
   - Indexed all 5 official companion plugins (`lmflow-onnx`, `lmflow-ncnn`, `lmflow-whisper`, `lmflow-llama`, `lmflow-tts`) in `docs/web/plugins.json` with 4-platform prebuilt binaries (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `windows-x86_64`).
-- **One-Line Installers & Distribution Tooling (#615):**
-  - Added SHA-256 verified installers (`scripts/install.sh`, `scripts/install.ps1`, published on GitHub Pages), symlinked CLI plugin discovery, and maintainer packaging tooling for Homebrew, SwiftPM, and Maven Central (`docs/installation.md`).
-- **Python Zero-Copy DLPack v0.8 / v1.0 Interop (#616):**
+- **One-Line Installers & Official Distribution Channels (#615, #630, closes #605):**
+  - Added SHA-256 verified installers (`scripts/install.sh`, `scripts/install.ps1`, published on GitHub Pages), symlinked CLI plugin discovery, and published official [`lmflow-ai/homebrew-tap`](https://github.com/lmflow-ai/homebrew-tap) and [`lmflow-ai/lmflow-apple`](https://github.com/lmflow-ai/lmflow-apple) distribution repositories (`docs/installation.md`).
+- **Python Zero-Copy DLPack v0.8 / v1.0 Interop (#616, closes #608):**
   - Added zero-copy `__dlpack__` / `__dlpack_device__` and `Buffer.from_dlpack()` interoperability for `LMFlowBuffer` and `LMFlowGpuBuffer` across PyTorch, JAX, CuPy, and NumPy.
-- **Deterministic Recording, Replay & Golden Diffs (#617):**
+- **Deterministic Recording, Replay & Golden Diffs (#617, closes #607):**
   - Added `plugins/lmflow-record` (`PacketRecorder`, `PacketReplayer`, `lmflow-record-diff`) and additive `lmflow_packet_from_custom` C ABI support for reproducible offline pipeline verification.
-- **Mid-Stream Barge-In, Realtime Sinks & Flagship Voice Assistant Demo (#618):**
+- **Mid-Stream Barge-In, Realtime Sinks & Flagship Voice Assistant Demo (#618, #632, closes #606):**
   - Added cooperative mid-stream barge-in support in the Rust core scheduler so live option updates interrupt active `continue_streaming()` generations cleanly with zero graph restart.
-  - Added `plugins/lmflow-realtime-sinks` and the flagship single-YAML **See + Hear + Think + Speak** multimodal voice assistant demo (`lmflow/examples/voice_assistant`, `docs/demos/voice-assistant.md`).
+  - Added `plugins/lmflow-realtime-sinks`, the flagship single-YAML **See + Hear + Think + Speak** multimodal voice assistant demo (`lmflow/examples/voice_assistant`, `docs/demos/voice-assistant.md`), a zero-model Tier-1 quickstart graph (`voice_assistant_quickstart.yaml`), and `run_demo.py` preflight/launcher helpers.
+- **Out-of-the-Box RTSP Starter Kit (#632):**
+  - Added `lmflow/examples/rtsp` featuring a zero-dependency RFC 2326/3550/6184 H.264 mock RTSP server (`mock_rtsp_server.py`, with an embedded valid H.264 Annex-B IDR fallback), ingest/decode-preview/record/replay YAML pipelines, a live control CLI helper (`live_control.py`), and `run_demo.py --check/--smoke`.
+- **iOS AVFoundation Real-Time Vision Demo & Zero-Copy Swift `Packet(adoptingBuffer:)` (#631):**
+  - Added additive zero-copy `Packet(adoptingBuffer:dtype:shape:strides:readOnly:timestamp:onRelease:)` in `lmflow/apple` backed by `lmflow_packet_adopt_buffer`.
+  - Added a self-contained iOS AVFoundation + CoreVideo + SwiftUI real-time vision demo (`lmflow/examples/ios/avfoundation_vision`) with strided zero-copy luma/BGRA ingestion, bounded backpressure, live `ResizeKernel` / mode updates, and Linux + macOS/iOS CI verification.
 - **HarmonyOS CameraKit Real-Time Vision Demo (#627, closes #625):**
   - Added self-contained DevEco Stage-model demo (`lmflow/examples/harmonyos/camerax_vision`) with native C++ CameraKit + `OH_ImageReceiverNative` zero-copy `LMFlowBuffer` ingestion, bounded backpressure, NAPI bridge, ArkTS UI, and host synthetic test suite.
 - **4-GPU Hardware Qualification, Fuzz Corpora & Calibrated Benchmark Gating (#622, Refs #534):**
@@ -37,7 +48,7 @@ to each GitHub Release.
 - **Isolated Apple CI Capacity:** Moved macOS/iOS native and FFmpeg checks from PR CI into `.github/workflows/macos-ci.yml`, triggered on `main` pushes, nightly, and manual dispatch so scarce shared Apple runners no longer block otherwise-green Linux/Windows PRs. Release packaging jobs remain unchanged.
 - **Required Safety Gate (#624):** Promoted `safety · asan/miri (required)` to a required CI branch-protection gate on `main` alongside TSan.
 - **CI Caching (#619):** Added GitHub Actions caching for FFmpeg 7.x build prefixes, Gradle dependencies, Homebrew downloads, and `docs.yml`.
-- **License, Package Metadata, Documentation Portal & Skills Polish:** Replaced the root `LICENSE` notice header with the full canonical Apache-2.0 text for clean GitHub license detection; updated `pyproject.toml` description/keywords and `lmflow/core/README.md`; expanded the GitHub Pages portal (`docs/web/build.py`) to render Install, Plugins, Control Plane, GPU Zero-Copy, Voice Assistant, and Hardware Qualification guides directly; removed unpublished tap/mirror 404 install commands from `docs/installation.md`; updated `.agents/skills/` through `v0.9.0`–`v0.11.0`.
+- **License, Package Metadata, Documentation Portal & Skills Polish (#628, #629):** Replaced the root `LICENSE` notice header with the full canonical Apache-2.0 text for clean GitHub license detection; updated `pyproject.toml` description/keywords and `lmflow/core/README.md`; expanded the GitHub Pages portal (`docs/web/build.py`) to render Install, Plugins, Control Plane, GPU Zero-Copy, Voice Assistant, and Hardware Qualification guides directly; focused documentation positioning on LMFlow's target domains; updated `.agents/skills/` through `v0.10.0`.
 
 ## [0.9.0] — 2026-12-23
 
@@ -959,7 +970,8 @@ cross-compilation to Android / iOS / HarmonyOS.
 Note: the `v0.1.0` git tag and its GitHub Release were removed after publication; the
 crates.io and PyPI artifacts remain available.
 
-[Unreleased]: https://github.com/lmflow-ai/lmflow/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/lmflow-ai/lmflow/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/lmflow-ai/lmflow/releases/tag/v0.10.0
 [0.9.0]: https://github.com/lmflow-ai/lmflow/releases/tag/v0.9.0
 [0.8.0]: https://github.com/lmflow-ai/lmflow/releases/tag/v0.8.0
 [0.7.0]: https://github.com/lmflow-ai/lmflow/releases/tag/v0.7.0
