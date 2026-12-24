@@ -1,0 +1,25 @@
+# Out-of-the-Box Pure-Socket RTSP Ingest Pipeline (Zero FFmpeg required).
+#
+# Requires only: plugins/lmflow-rtsp (RtspSource) + built-in SinkKernel.
+#
+# Launch directly against the bundled mock server or any IP camera:
+#   lmflow run lmflow/examples/rtsp/rtsp_ingest.yaml \
+#     --ui 127.0.0.1:8080 --ui-control -- \
+#     rtsp_url=rtsp://127.0.0.1:8554/cam max_frames=60
+nodes:
+  - name: camera
+    kernel: RtspSource
+    output_ports: [h264_au]
+    options:
+      url: ${rtsp_url}
+      transport: tcp
+      depacketize: true
+      io_timeout_ms: 2000
+      poll_interval_ms: 5
+      reconnect_delay_ms: 500
+      max_retries: 5
+      max_frames: ${max_frames}
+
+  - name: sink
+    kernel: SinkKernel
+    input_ports: [h264_au]

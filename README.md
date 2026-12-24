@@ -351,7 +351,7 @@ lmflow/
 │   ├── cpp/                   26 bundled C++ kernels · ABI checks · tests
 │   ├── python/                pybind11 extension + `lmflow` package + DLPack + .pyi stubs
 │   ├── benchmarks/            Native C ABI, Python/NumPy, and repeatable benchmark runners
-│   └── examples/              cli/ · cpp/ · rust/ · python/ · ffmpeg/ · voice_assistant/ · android/ · ios/ · harmonyos/
+│   └── examples/              cli/ · cpp/ · rust/ · python/ · ffmpeg/ · rtsp/ · voice_assistant/ · android/ · ios/ · harmonyos/
 ├── plugins/                   In-repo SDK plugins — lmflow-record · lmflow-realtime-sinks · lmflow-rtsp · lmflow-jsonl · lmflow-image
 ├── .agents/skills/            Agent skills: `lmflow` (YAML/CLI/profiling) & `lmflow-dev` (kernel/plugin authoring)
 ├── cmake/                     engine.cmake · install-sdk.cmake · lmflowConfig.cmake.in

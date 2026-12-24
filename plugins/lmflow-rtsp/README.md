@@ -23,6 +23,15 @@ cmake --build build-rtsp --parallel
 ctest --test-dir build-rtsp --output-on-failure
 ```
 
+## Out-of-the-Box Starter Kit (Mock H.264 Server + Live Preview + Record/Replay)
+
+For a zero-camera, runnable end-to-end starter kit (bundled RFC 6184 H.264 RTSP server, `VideoDecode -> MjpegHttpSink` browser preview, `.lmrec` record/replay, and live `--ui-control` helper), see [`lmflow/examples/rtsp/`](../../lmflow/examples/rtsp/README.md):
+
+```bash
+python3 lmflow/examples/rtsp/run_demo.py --check
+python3 lmflow/examples/rtsp/run_demo.py --mode preview
+```
+
 ## Run the Sample Pipeline with Diagnostics
 
 ```bash

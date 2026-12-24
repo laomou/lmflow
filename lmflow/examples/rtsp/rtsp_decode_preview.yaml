@@ -1,0 +1,52 @@
+# Out-of-the-Box RTSP -> H.264 Decode -> Live Browser MJPEG Preview Pipeline.
+#
+# Combines:
+#   - RtspSource (plugins/lmflow-rtsp): pure-socket RFC 2326/3550/6184 H.264 ingest
+#   - VideoDecode (LMFlow FFmpeg video plugin): Annex-B H.264 -> RGB8 Buffer
+#   - MjpegHttpSink (plugins/lmflow-realtime-sinks): live browser MJPEG stream + snapshot
+#
+# Live control plane (--ui-control) supports tuning:
+#   - camera:  reconnect_delay_ms, max_retries, io_timeout_ms, poll_interval_ms, max_frames, depacketize
+#   - preview: quality (1..100), max_fps, paused (true/false)
+executors:
+  - name: io_pool
+    type: ThreadPoolExecutor
+    num_threads: 3
+
+nodes:
+  - name: camera
+    kernel: RtspSource
+    executor: io_pool
+    output_ports: [camera_h264]
+    options:
+      url: ${rtsp_url}
+      transport: tcp
+      depacketize: true
+      io_timeout_ms: 2000
+      poll_interval_ms: 5
+      reconnect_delay_ms: 500
+      max_retries: -1
+      max_frames: ${max_frames}
+
+  - name: decode
+    kernel: VideoDecode
+    executor: io_pool
+    input_ports: [camera_h264]
+    output_ports: [scene_frame]
+    on_error: skip
+    options:
+      format: h264
+
+  - name: preview
+    kernel: MjpegHttpSink
+    executor: io_pool
+    input_ports: [scene_frame]
+    input_policy:
+      type: fixed_size
+      capacity: 2
+    options:
+      bind: "127.0.0.1"
+      port: ${mjpeg_port}
+      quality: 80
+      title: "LMFlow Live RTSP Preview"
+      snapshot_path: ${snapshot_path}
