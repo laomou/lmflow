@@ -70,8 +70,7 @@ def render_formula(
     on_arm do
       url "{base}/{larm_asset}"
       sha256 "{linux_aarch64_sha}"
-    end
-"""
+    end"""
 
     ffmpeg_dep = '  depends_on "ffmpeg"\n' if ffmpeg else ""
     ffmpeg_test = (
@@ -103,7 +102,8 @@ class {class_name} < Formula
     on_intel do
       url "{base}/{lx64_asset}"
       sha256 "{linux_x86_64_sha}"
-    end{linux_arm_block}  end
+    end{linux_arm_block}
+  end
 
   def install
     # Keep bin/, lib/, and include/ together under libexec so @loader_path/../lib,

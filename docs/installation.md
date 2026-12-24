@@ -42,17 +42,24 @@ With options:
 
 Both installers verify the downloaded archive against the release's `SHA256SUMS.txt` before extraction and install a self-contained SDK usable directly with CMake (`-DCMAKE_PREFIX_PATH=$HOME/.lmflow`).
 
-## 3. Homebrew (macOS `arm64` & Linux — Self-Hosted / Planned Tap)
+## 3. Homebrew (macOS `arm64` & Linux)
 
-> **Status:** The official `lmflow-ai/homebrew-tap` repository is not yet published. On macOS `arm64` and Linux, use the SHA-256 verified [one-line installer](#2-one-line-native-cli--cc-sdk-installer) above today, or generate a local Homebrew formula directly from any GitHub Release's `SHA256SUMS.txt` (see [`packaging/homebrew/README.md`](../packaging/homebrew/README.md)):
+Install from the official [`lmflow-ai/homebrew-tap`](https://github.com/lmflow-ai/homebrew-tap) repository (supports macOS `arm64`, Linux `x86_64`, and Linux `aarch64`):
 
 ```bash
-python3 scripts/generate_homebrew_formula.py \
-  --version v0.9.0 \
-  --checksums SHA256SUMS.txt \
-  --out ./lmflow.rb
-brew install --formula ./lmflow.rb
+brew tap lmflow-ai/tap
+brew install lmflow
+# Or with FFmpeg media kernel plugins (VideoDecode / AudioDecode / MediaCapture):
+brew install lmflow-ffmpeg
 ```
+
+CMake consumers can point directly at the Homebrew-installed C/C++ SDK:
+
+```bash
+cmake -S . -B build -DCMAKE_PREFIX_PATH="$(brew --prefix lmflow)/libexec"
+```
+
+See [`packaging/homebrew/README.md`](../packaging/homebrew/README.md) for maintainer formula regeneration.
 
 ## 4. Rust Engine Crate
 
@@ -81,18 +88,18 @@ Native C/C++ code can immediately `find_package(lmflow-android REQUIRED CONFIG)`
 
 ## 6. Apple SDK (`CLmFlow.xcframework` / SwiftPM)
 
-Reference `CLmFlow-<tag>.xcframework.zip` directly from [GitHub Releases](https://github.com/lmflow-ai/lmflow/releases) with its SHA-256 checksum from `SHA256SUMS.txt`, or use the release-ready `Package.swift` bundled inside `lmflow-<tag>-apple-swiftpm.zip`:
+Add the official [`lmflow-ai/lmflow-apple`](https://github.com/lmflow-ai/lmflow-apple) SwiftPM package directly in `Package.swift` or Xcode (**File → Add Package Dependencies…**):
 
 ```swift
 // Package.swift
-.binaryTarget(
-    name: "CLmFlow",
-    url: "https://github.com/lmflow-ai/lmflow/releases/download/v0.9.0/CLmFlow-v0.9.0.xcframework.zip",
-    checksum: "<sha256-from-SHA256SUMS.txt>"
-)
+dependencies: [
+    .package(url: "https://github.com/lmflow-ai/lmflow-apple.git", from: "0.9.0"),
+]
 ```
 
-See [`lmflow/apple/README.md`](../lmflow/apple/README.md) for local macOS XCFramework builds and Swift usage examples. *(A standalone `lmflow-ai/lmflow-apple` SwiftPM mirror repo is planned and automated via `scripts/sync_swiftpm_package.sh` below.)*
+It bundles the idiomatic Swift wrapper (`import LmFlow`) and fetches the SHA-256 verified `CLmFlow.xcframework` (`ios-arm64`, `ios-arm64-simulator`, `macos-arm64`, plus `PrivacyInfo.xcprivacy` and C/C++ headers) from [GitHub Releases](https://github.com/lmflow-ai/lmflow/releases).
+
+See [`lmflow/apple/README.md`](../lmflow/apple/README.md) for Swift usage examples, direct `.binaryTarget` integration, and local macOS XCFramework builds.
 
 ## 7. Out-of-Tree AI & Media Plugins
 

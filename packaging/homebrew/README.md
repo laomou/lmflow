@@ -2,15 +2,15 @@
 
 This directory documents how Homebrew formulas are generated from official LMFlow GitHub Releases.
 
-> **Status:** The hosted `lmflow-ai/homebrew-tap` repository is not yet published. Until it goes live, generate a local formula with `scripts/generate_homebrew_formula.py` below (or install via `curl -fsSL https://lmflow-ai.github.io/lmflow/install.sh | sh`).
+Official tap repository: [`lmflow-ai/homebrew-tap`](https://github.com/lmflow-ai/homebrew-tap).
 
-## Local Formula Installation
+## Installation
 
 ```bash
-# Generate from a release's SHA256SUMS.txt, then install locally:
-brew install --formula ./Formula/lmflow.rb
-# Or with FFmpeg 7.x media kernel plugins:
-brew install --formula ./Formula/lmflow-ffmpeg.rb
+brew tap lmflow-ai/tap
+brew install lmflow
+# Or with FFmpeg media kernel plugins (mutually exclusive with lmflow):
+brew install lmflow-ffmpeg
 ```
 
 CMake consumers can point directly at the Homebrew-installed SDK:

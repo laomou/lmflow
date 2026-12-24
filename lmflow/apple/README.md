@@ -4,9 +4,20 @@ First-class Apple packaging for LMFlow covering **iOS (`arm64`)**, **iOS Simulat
 
 ## Quick Start (Swift Package Manager)
 
-### Option 1: From a GitHub Release
+### Option 1: Swift Package Manager (Recommended)
 
-Add `CLmFlow-<tag>.xcframework.zip` and its SHA-256 checksum from `SHA256SUMS.txt` (or use the release-ready `Package.swift` bundled inside `lmflow-<tag>-apple-swiftpm.zip`):
+Add the official [`lmflow-ai/lmflow-apple`](https://github.com/lmflow-ai/lmflow-apple) package in `Package.swift` or Xcode (**File → Add Package Dependencies…**):
+
+```swift
+// Package.swift
+dependencies: [
+    .package(url: "https://github.com/lmflow-ai/lmflow-apple.git", from: "0.9.0"),
+]
+```
+
+### Option 2: Direct `.binaryTarget` from GitHub Releases
+
+Alternatively, reference `CLmFlow-<tag>.xcframework.zip` directly with its SHA-256 checksum from `SHA256SUMS.txt` (or use the `Package.swift` bundled inside `lmflow-<tag>-apple-swiftpm.zip`):
 
 ```swift
 // Package.swift
@@ -17,7 +28,7 @@ Add `CLmFlow-<tag>.xcframework.zip` and its SHA-256 checksum from `SHA256SUMS.tx
 )
 ```
 
-### Option 2: Build Locally on macOS
+### Option 3: Build Locally on macOS
 
 ```bash
 # Prerequisites: Xcode 15+, Rust toolchain with iOS/macOS targets, CMake
