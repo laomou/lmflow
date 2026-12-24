@@ -87,7 +87,7 @@ jobs:
         uses: pypa/cibuildwheel@v3.4.1
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
-          LMFLOW_FFMPEG_PREFIX_TARBALL: /project/.cache/lmflow-ffmpeg-manylinux.tar.gz
+          LMFLOW_FFMPEG_PREFIX_TARBALL: ${{ runner.os == 'Linux' && '/project/.cache/lmflow-ffmpeg-manylinux.tar.gz' || '' }}
         # 配置在 pyproject.toml 的 [tool.cibuildwheel];scikit-build-core 调根 CMake。
       - name: 验证 wheel 内容与 FFmpeg 零打包隔离
         shell: bash
