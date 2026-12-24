@@ -114,7 +114,7 @@ fetch() {
   local expected_sha256="$3"
   for attempt in 1 2; do
     if [[ ! -s "$archive" ]]; then
-      curl --fail --location --retry 5 --retry-delay 3 --retry-all-errors --output "$archive" "$url"
+      curl --fail --location --retry 5 --retry-delay 3 --output "$archive" "$url"
     fi
     if check_sha256 "$expected_sha256" "$archive"; then
       return 0

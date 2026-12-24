@@ -15,8 +15,8 @@ if (-not (Test-Path $pluginDir)) {
 }
 
 $plugins = @(
-  (Join-Path $pluginDir "lmflow_audio_plugin.dll"),
-  (Join-Path $pluginDir "lmflow_video_plugin.dll")
+  (Join-Path $pluginDir "liblmflow_audio_plugin.dll"),
+  (Join-Path $pluginDir "liblmflow_video_plugin.dll")
 )
 foreach ($p in $plugins) {
   if (-not (Test-Path $p)) {

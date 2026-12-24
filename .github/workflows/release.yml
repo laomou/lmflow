@@ -90,8 +90,11 @@ jobs:
           LMFLOW_FFMPEG_PREFIX_TARBALL: /project/.cache/lmflow-ffmpeg-manylinux.tar.gz
         # 配置在 pyproject.toml 的 [tool.cibuildwheel];scikit-build-core 调根 CMake。
       - name: 验证 wheel 内容与 FFmpeg 零打包隔离
-        shell: python
+        shell: bash
         run: |
+          PY=python3
+          command -v "$PY" >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY'
           import glob, os, re, sys, zipfile
           wheels = sorted(glob.glob("wheelhouse/*.whl"))
           assert wheels, "no wheels produced in wheelhouse/"
@@ -109,6 +112,7 @@ jobs:
               else:
                   assert any("lmflow_ffmpeg_audio_plugin" in n for n in names), f"missing audio plugin in {whl}"
                   assert any("lmflow_ffmpeg_video_plugin" in n for n in names), f"missing video plugin in {whl}"
+          PY
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.name }}
@@ -374,13 +378,13 @@ jobs:
             "$pkg\bin\lmflow.dll",
             "$pkg\bin\lmflow_core.dll",
             "$pkg\bin\lmflow.exe",
-            "$pkg\bin\kernels\lmflow_cpp_plugin.dll"
+            "$pkg\bin\kernels\liblmflow_cpp_plugin.dll"
           )
           if ('${{ matrix.plugins }}' -eq 'ON') {
             $required += @(
               "$pkg\FFMPEG-ABI.txt",
-              "$pkg\bin\kernels\lmflow_audio_plugin.dll",
-              "$pkg\bin\kernels\lmflow_video_plugin.dll"
+              "$pkg\bin\kernels\liblmflow_audio_plugin.dll",
+              "$pkg\bin\kernels\liblmflow_video_plugin.dll"
             )
           } else {
             if (Test-Path "$pkg\FFMPEG-ABI.txt") { throw "unexpected FFMPEG-ABI.txt in base SDK" }
