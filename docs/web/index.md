@@ -1,5 +1,5 @@
 <section class="hero">
-  <div class="hero-eyebrow">v0.9.0 &middot; Core ABI v6 &middot; Plugin ABI v3 &middot; Zero Bazel</div>
+  <div class="hero-eyebrow">v0.9.0 &middot; Core ABI v6 &middot; Plugin ABI v3 &middot; Pure-Rust Core</div>
   <h1>Real-time multimodal &amp; AI dataflow graphs, <span class="accent-text">built in Rust.</span></h1>
   <p class="hero-lead">
     <strong>lmflow</strong> is a single-process, multi-threaded dataflow-graph compute engine behind a frozen
@@ -113,7 +113,7 @@ Nodes hold **kernels**; edges carry queues of immutable, reference-counted, **ti
   <a href="deep-dive/">
     <span class="card-badge">Architecture</span>
     <strong>Engineering Deep Dive</strong>
-    <span>Why Rust + C ABI v6 without Bazel, concurrency hardening under TSan/Miri, and full benchmark methodology.</span>
+    <span>Pure-Rust scheduler behind Core ABI v6, concurrency hardening under TSan/ASan/Miri, and full benchmark methodology.</span>
   </a>
   <a href="https://github.com/lmflow-ai/lmflow-onnx">
     <span class="card-badge">Flagship Demo</span>
@@ -309,15 +309,15 @@ class ScaleKernel : public lmflow::Kernel {
 | **Linux x86_64** (`ubuntu-latest`) | 709.4 FPS &middot; 5.57 ms p95 &middot; 60.4 MiB RSS | **2,333.3 FPS** &middot; **0.32 ms p95** &middot; **39.6 MiB RSS** | **3.29&times; FPS**, 17.4&times; lower p95, 34% less RSS |
 | **macOS arm64** (`macos-15`) | 642.9 FPS &middot; 14.74 ms p95 &middot; 48.4 MiB RSS | **1,181.4 FPS** &middot; **0.48 ms p95** &middot; **21.2 MiB RSS** | **1.84&times; FPS**, 30.7&times; lower p95, 56% less RSS |
 
-## When to Choose LMFlow
+## Where LMFlow Fits
 
-| Dimension | **LMFlow** | MediaPipe | GStreamer | Pure Python (`threading`) |
-|---|---|---|---|---|
-| **Build system** | Cargo / CMake / prebuilt SDKs (**no Bazel / Protobuf**) | Bazel + Protobuf monorepo | Meson / CGLib plugin ecosystem | `pip` only |
-| **Cross-language kernels** | Rust, C++, Python &amp; out-of-tree plugins on one C ABI v6 | C++ core; Python wrappers | C / Rust plugins; Python via GI | Python (GIL-bound) |
-| **Python &rarr; Native migration** | Prototype in Python, deploy **exact same YAML** on native CLI | Rewrite / repackage calculators | Separate bindings &amp; pipeline glue | Must rewrite pipeline in C++/Rust |
-| **Contract &amp; profiling loop** | Static `GetContract` probing (`--contracts`), `--trace`, `--diag-dot` | Graph validation + tracer | `GST_DEBUG` / dot dumps | Ad-hoc logging &amp; manual timers |
-| **Best fit** | Edge / on-device multimodal &amp; AI pipelines needing low tail latency | Teams already standardized on Google Bazel / MediaPipe Tasks | Broadcast, RTSP/WebRTC streaming &amp; hardware codec muxing | Quick scripts or single-model batch jobs |
+| Target Domain | What LMFlow Provides |
+|---|---|
+| **Real-time edge &amp; on-device vision** | Camera / RTSP ingest, preprocessing, ONNX &amp; NCNN detection, confidence routing (`type: route`), and cross-plugin `LMFlowGpuBuffer` zero-copy across desktop, Android, iOS, and HarmonyOS |
+| **Streaming audio &amp; voice AI** | VAD gating, `whisper.cpp` streaming ASR, cooperative token-streaming LLM/VLM (`llama.cpp`), streaming neural TTS (`sherpa-onnx`), and mid-stream barge-in in one YAML graph |
+| **Python prototype &rarr; native production** | Mix `@lmflow.kernel` + NumPy/DLPack zero-copy with native C++ plugins during development, then run the **exact same YAML** natively via the 2.6 MB CLI or C++/Rust host |
+| **Deterministic embedded execution** | Single-process Rust scheduler with bounded backpressure, `on_error: skip` fault isolation, zero-downtime live option updates, and built-in `--contracts` / `--trace` / `--diag-dot` / replay tooling |
+| **Lightweight native packaging** | Standard Cargo, CMake `find_package(lmflow)`, prebuilt SDK tarballs, Android Prefab AAR, and Apple XCFramework built on frozen Core ABI v6 &amp; Plugin ABI v3 |
 
 ## Core Engine Capabilities
 

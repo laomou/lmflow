@@ -1,12 +1,10 @@
-# Why We Built a Bazel-Free Multimodal Dataflow Engine in Rust Behind a Stable C ABI
+# Designing a Real-Time Multimodal Dataflow Engine in Rust Behind a Stable C ABI
 
-Real-time media and AI inference pipelines have an awkward tooling gap.
+Real-time media and AI inference pipelines combine demanding constraints: camera or audio decode, GPU/CPU preprocessing, multiple model runtimes, strict tail-latency budgets, bounded memory under backpressure, and teams spanning Python research and C++/Rust/mobile deployment.
 
-If you stay in pure Python, you can assemble a prototype in an afternoon — until camera decoding, image preprocessing, ONNX/TensorRT inference, and visualization collide with the GIL, unpredictable tail latencies, and redundant memory copies. If you move to **MediaPipe**, you get a battle-tested graph execution model, but your team inherits Bazel, Protobuf schemas, and a heavyweight C++ monorepo build that is painful to embed inside a Rust service, a plain CMake app, or a slim edge device. If you reach for **GStreamer**, you get unmatched media transport plumbing, yet typed AI contracts, cross-language Python/Rust/C++ kernels, and declarative latency/backpressure profiling feel bolted on rather than native.
+**LMFlow** is designed specifically for this domain: a single-process, multi-threaded **dataflow-graph compute engine** written in pure Rust, exposed behind a frozen **C ABI (Core ABI v6)** and a versioned **Plugin ABI (v3)**, packaged for standard Cargo, CMake, Python, Android, and Apple toolchains.
 
-**LMFlow** is our answer to that gap: a single-process, multi-threaded **dataflow-graph compute engine** written in pure Rust, exposed behind a single frozen **C ABI (Core ABI v6)** and a versioned **Plugin ABI (v3)**, with **zero Bazel and zero Protobuf**.
-
-The goal is simple: **prototype a multimodal pipeline in Python, then deploy the exact same YAML graph natively via the `lmflow` CLI, C++, or Rust — with zero Python runtime on the target device.**
+The core workflow is straightforward: **prototype a multimodal pipeline in Python, then deploy the exact same YAML graph natively via the `lmflow` CLI, C++, or Rust — with zero Python runtime on the target device.**
 
 ---
 
@@ -150,7 +148,7 @@ In `v0.5.1`, LMFlow turns that into a single closed-loop CLI workflow — equall
 ## 6. Explicit Non-Goals & Building Your First Plugin in 5 Minutes
 
 LMFlow intentionally stays focused:
-- **Not a distributed cluster scheduler** — LMFlow is a single-process embedded engine; use Ray/Dask/Kafka for cross-machine orchestration.
+- **Focused on single-process embedded execution** — LMFlow targets low-latency in-process pipelines on edge devices, mobile apps, and local servers rather than distributed cluster orchestration.
 - **Not a kitchen-sink ML monorepo** — Core ABI v6 and Plugin ABI v3 are frozen (additive-only) across `0.5.x` so external plugins build cleanly against prebuilt SDK tarballs.
 - **Honest platform tiers** — Linux x86_64/aarch64 and macOS arm64 are Tier 1; Windows MSVC, OpenCL, and Android/iOS/HarmonyOS stay CI-green as Tier 2 with clear `help wanted` milestones (see [`docs/support-tiers.md`](support-tiers.md)).
 

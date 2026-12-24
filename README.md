@@ -8,7 +8,7 @@
 [![ci](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-A **Bazel-free real-time multimodal and AI dataflow-graph engine** written in Rust behind a frozen **C ABI (Core ABI v6)** and versioned **Plugin ABI (v3)**. Prototype pipelines in Python, load out-of-tree C++/ONNX/FFmpeg plugins at runtime, and deploy the **exact same YAML graph** natively via the standalone CLI, C++, or Rust — with **zero Python runtime on the target device**.
+A **real-time multimodal and AI dataflow-graph engine** written in Rust behind a frozen **C ABI (Core ABI v6)** and versioned **Plugin ABI (v3)**. Prototype pipelines in Python, load out-of-tree C++/ONNX/FFmpeg plugins at runtime, and deploy the **exact same YAML graph** natively via the standalone CLI, C++, or Rust — with **zero Python runtime on the target device**.
 
 📖 **Documentation**: <https://lmflow-ai.github.io/lmflow/> — [Rust](https://lmflow-ai.github.io/lmflow/rust/) · [C / C++](https://lmflow-ai.github.io/lmflow/cpp/) · [Python](https://lmflow-ai.github.io/lmflow/python/) · [Deep Dive](docs/launch-deep-dive.md) ([中文](docs/launch-deep-dive.zh-CN.md)) · [Design (中文)](https://lmflow-ai.github.io/lmflow/design/)
 
@@ -60,16 +60,15 @@ In-repo domain plugins under [`plugins/`](plugins/) (built cleanly against an in
 
 ---
 
-## When to Choose LMFlow
+## Where LMFlow Fits
 
-| Dimension | **LMFlow** | MediaPipe | GStreamer | Pure Python (`threading`) |
-|---|---|---|---|---|
-| **Build & packaging** | Cargo / CMake / prebuilt SDKs (**zero Bazel / Protobuf**) | Bazel + Protobuf monorepo | Meson / GLib plugin stack | `pip` only |
-| **Cross-language kernels** | Rust, C++, Python & out-of-tree plugins on one frozen C ABI v6 | C++ calculators; Python wrappers | C / Rust plugins; Python via GI | Python (GIL-bound) |
-| **Python → Native path** | Prototype in Python, deploy **exact same YAML** via native CLI | Rewrite / repackage calculators | Separate bindings & glue | Rewrite pipeline in C++/Rust |
-| **Introspection & profiling** | Static `--contracts` probing, Perfetto `--trace`, `--diag-dot` heatmap | Graph validation + tracer | `GST_DEBUG` / DOT dumps | Ad-hoc logging & timers |
-| **Footprint** | **2.6 MB** stripped CLI · **3.7 MB** stripped `liblmflow_core.so` | Heavy runtime + protobuf deps | Modular C libraries | Full Python interpreter + libs |
-| **Best fit** | Edge / on-device multimodal & AI graphs needing low tail latency & clean CMake/Cargo embedding | Teams already standardized on Google Bazel / MediaPipe Tasks | Broadcast, RTSP/WebRTC streaming & hardware codec muxing | Quick scripts or single-model batch jobs |
+| Target Domain | What LMFlow Provides |
+|---|---|
+| **Real-time edge & on-device vision** | Camera / RTSP ingest, preprocessing, ONNX / NCNN detection, confidence routing (`type: route`), and cross-plugin `LMFlowGpuBuffer` zero-copy on desktop, Android, iOS, and HarmonyOS |
+| **Streaming audio & multimodal voice AI** | Silero/energy VAD gating, `whisper.cpp` streaming ASR, cooperative token-streaming LLM/VLM (`llama.cpp`), streaming neural TTS (`sherpa-onnx`), and mid-stream barge-in in one YAML graph |
+| **Python prototype → native production** | Mix `@lmflow.kernel` + NumPy/DLPack zero-copy with native C++ plugins during development, then run the **exact same YAML** on the **2.6 MB** native CLI or C++/Rust host |
+| **Deterministic embedded execution** | Single-process multi-threaded Rust scheduler with bounded backpressure, `on_error: skip` fault isolation, zero-downtime live option updates, and `--contracts` / `--trace` / `--diag-dot` / deterministic replay |
+| **Lightweight native packaging** | Standard Cargo, CMake `find_package(lmflow)`, prebuilt SDK tarballs, Android Prefab AAR, and Apple XCFramework built over a frozen Core ABI v6 & Plugin ABI v3 |
 
 ---
 

@@ -66,12 +66,12 @@ PAGES = [
     (
         ROOT / "docs/web/index.md",
         "index.html",
-        "lmflow — Bazel-free multimodal dataflow engine in Rust",
+        "lmflow — Real-time multimodal & AI dataflow engine in Rust",
         "home",
         "en",
         False,
         "page-home",
-        "A Bazel-free real-time multimodal and AI dataflow-graph engine: pure-Rust "
+        "A real-time multimodal and AI dataflow-graph engine: pure-Rust "
         "scheduler behind a frozen C ABI v6 and Plugin ABI v3, with kernels in Rust, "
         "C++, or Python.",
     ),
@@ -160,7 +160,7 @@ PAGES = [
         "en",
         True,
         "page-doc",
-        "Why we built a Bazel-free multimodal dataflow engine in Rust behind Core "
+        "Inside LMFlow's real-time multimodal dataflow engine in Rust behind Core "
         "ABI v6: zero-copy forwarding, concurrency hardening, and same-YAML ONNX benchmarks.",
     ),
     (

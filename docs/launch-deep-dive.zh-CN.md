@@ -1,12 +1,8 @@
-# 为什么我们用 Rust + 稳定 C ABI 重写了一个不依赖 Bazel 的多模态数据流引擎
+# 用 Rust + 稳定 C ABI 构建实时多模态数据流引擎的工程实践
 
-做实时音视频与端侧 AI 推理流水线时，工程上一直存在一条尴尬的断层：
+实时音视频与端侧 AI 推理流水线往往同时面对多项工程约束：多路传感器与音视频采集解码、CPU/GPU 预处理、异构推理后端、严格的尾延迟预算、高负载下的有界内存控制，以及横跨 Python 算法原型与 C++/Rust/移动端原生部署的团队协作。
 
-- **停留在纯 Python**：一下午就能拼出原型，但只要视频解码、图像预处理、ONNX/TensorRT 推理与结果渲染同时跑起来，GIL 竞争、长尾延迟抖动和重复内存拷贝就会迅速暴露。
-- **转向 MediaPipe**：图执行模型非常成熟，但团队立刻要背上 Bazel、Protobuf Schema 和庞大的 C++ Monorepo 构建栈，想嵌进 Rust 服务、常规 CMake 工程或轻量化边缘设备都很痛苦。
-- **使用 GStreamer**：媒体传输和编解码生态无敌，但遇到强类型 AI 端口契约、Python/Rust/C++ 混编算子、以及声明式延迟/背压诊断时，体验总像外挂拼装。
-
-**LMFlow** 就是针对这条断层做出的工程选择：一个**纯 Rust 编写的单进程多线程数据流计算引擎**，对外暴露冻结的 **Core ABI v6（C ABI）** 与版本化 **Plugin ABI v3**，**零 Bazel、零 Protobuf**。
+**LMFlow** 正是面向这一领域设计的**纯 Rust 单进程多线程数据流计算引擎**：对外暴露冻结的 **Core ABI v6（C ABI）** 与版本化 **Plugin ABI v3**，通过标准 Cargo、CMake、Python、Android 与 Apple 工具链轻量集成。
 
 它的核心工作流很直接：**在 Python 里用分钟级迭代拼出多模态流水线原型，上线时把同一份 YAML 原封不动交给零 Python 的原生 `lmflow` CLI、C++ 或 Rust 宿主运行。**
 
@@ -141,7 +137,7 @@ LMFLOW_KERNEL_PATH=./build \
 ## 6. 明确的非目标 & 5 分钟写出你的第一个插件
 
 LMFlow 刻意保持克制：
-- **不做分布式集群编排**——专注单进程嵌入式数据流；跨机调度请结合 Ray/Dask/Kafka。
+- **专注单进程嵌入式执行**——面向端侧设备、移动应用与本地服务的低延迟进程内数据流，而非跨机分布式集群编排。
 - **不把重型 ML 框架塞进主仓**——`0.5.x` 冻结 Core ABI v6 与 Plugin ABI v3（仅增量演进），让外部插件直接依赖预编译 SDK tarball。
 - **透明的 Tier 1 / Tier 2 支持分层**——Linux x86_64/aarch64 与 macOS arm64 为 Tier 1；Windows MSVC、OpenCL 与 Android/iOS/HarmonyOS 保持 CI 绿灯并通过社区 `help wanted` 持续深化（见 [`docs/support-tiers.md`](support-tiers.md)）。
 
