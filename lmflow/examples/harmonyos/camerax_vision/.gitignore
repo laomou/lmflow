@@ -1,0 +1,14 @@
+# Build artifacts & DevEco Studio local caches
+.hvigor/
+.idea/
+oh_modules/
+entry/oh_modules/
+build/
+entry/build/
+entry/.cxx/
+local.properties
+hvigorw
+hvigorw.bat
+
+# Prebuilt LMFlow OHOS SDK staged by scripts/build_ohos_sdk.sh
+third_party/lmflow/

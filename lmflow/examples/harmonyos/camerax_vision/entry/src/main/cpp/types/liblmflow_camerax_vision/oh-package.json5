@@ -1,0 +1,6 @@
+{
+  "name": "liblmflow_camerax_vision.so",
+  "types": "./index.d.ts",
+  "version": "0.1.0",
+  "description": "LMFlow HarmonyOS CameraKit + VisionEngine NAPI bridge"
+}

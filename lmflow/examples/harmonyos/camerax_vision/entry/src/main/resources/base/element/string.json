@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Real-time LMFlow CameraKit vision demo"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "LMFlow real-time CameraKit vision pipeline"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "LMFlow Vision"
+    },
+    {
+      "name": "camera_permission_reason",
+      "value": "Required to stream live camera frames into the on-device LMFlow native vision pipeline."
+    }
+  ]
+}
