@@ -95,7 +95,9 @@ flowchart LR
 一行命令安装预编译 CLI 与 C/C++ SDK（自动校验 [GitHub Releases](https://github.com/lmflow-ai/lmflow/releases) 的 `SHA256SUMS.txt`；Homebrew、Android/Maven Central 与 Apple SwiftPM 见 [docs/installation.md](docs/installation.md)）：
 
 ```bash
-# Linux (x86_64 / aarch64) 与 macOS (arm64)
+# Homebrew（macOS arm64 及 Linux x86_64 / aarch64）
+brew install lmflow-ai/tap/lmflow
+# 或 SHA-256 校验一键安装脚本（Linux / macOS）：
 curl -fsSL https://lmflow-ai.github.io/lmflow/install.sh | sh
 # Windows (x64 PowerShell): irm https://lmflow-ai.github.io/lmflow/install.ps1 | iex
 ```
@@ -298,7 +300,7 @@ cmake --install build --prefix /opt/lmflow
 - `LMFLOW_BUILD_PYTHON=ON`：构建 Python 扩展（要求 `LMFLOW_BUILD_SHARED_LIBS=ON`）。
 - `LMFLOW_BUILD_FFMPEG_PLUGINS=ON`（默认 `OFF`）：构建全部 11 个音视频运行时插件（CLI 构建需 FFmpeg 5.1+ 开发库，运行需与 `FFMPEG-ABI.txt` 主版本一致；Python 面向 FFmpeg 7.x 头文件编译并在运行时加载宿主 FFmpeg 7.x）。
 - 导出 CMake 目标：`lmflow::kernels`（core + 静态官方算子）、`lmflow::lmflow`（仅 core）、`lmflow::core` / `lmflow::core_static`、`lmflow::plugin` + `lmflow_add_plugin()`（独立仓库 Plugin ABI v3 辅助函数）、`lmflow::cli` 及可选 `lmflow::opencv`。
-- 一等公民移动端 SDK 包：**Android Prefab AAR + Kotlin SDK**（[`lmflow/android`](lmflow/android)，1 行 Gradle 依赖、STL 无关 `lmflow-android::lmflow` Prefab 目标、Android 15+ 16 KB 页对齐）与 **Apple `CLmFlow.xcframework` + SwiftPM**（[`lmflow/apple`](lmflow/apple)，含 `ios-arm64` / `ios-arm64-simulator` / `macos-arm64` 切片与 `import LmFlow` 封装）。
+- 一等公民移动端 SDK 包：**Android Prefab AAR + Kotlin SDK**（[`lmflow/android`](lmflow/android)，1 行 Gradle 依赖、STL 无关 `lmflow-android::lmflow` Prefab 目标、Android 15+ 16 KB 页对齐）与 **Apple `CLmFlow.xcframework` + SwiftPM**（[`lmflow-ai/lmflow-apple`](https://github.com/lmflow-ai/lmflow-apple) / [`lmflow/apple`](lmflow/apple)，含 `ios-arm64` / `ios-arm64-simulator` / `macos-arm64` 切片与 `import LmFlow` 封装）。
 - 移动端静态链接示例（`lmflow::InstallPlatformLogSink()`）：[`lmflow/examples/android/camerax_vision`](lmflow/examples/android/camerax_vision)（Android CameraX 零拷贝实时视觉示例）、[`lmflow/examples/harmonyos/camerax_vision`](lmflow/examples/harmonyos/camerax_vision)（HarmonyOS CameraKit 零拷贝实时视觉示例，NAPI + 原生 SDK）、[`lmflow/examples/android/hello_world`](lmflow/examples/android/hello_world)（极简 JNI）、[`lmflow/examples/ios/hello_world`](lmflow/examples/ios/hello_world)（Swift）、[`lmflow/examples/harmonyos/hello_world`](lmflow/examples/harmonyos/hello_world)（极简 NAPI）。
 
 </details>

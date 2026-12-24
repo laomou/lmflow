@@ -49,9 +49,9 @@ def render_formula(
     suffix = "-ffmpeg" if ffmpeg else ""
     class_name = "LmflowFfmpeg" if ffmpeg else "Lmflow"
     desc = (
-        "Real-time multimodal & AI dataflow-graph engine (CLI + C/C++ SDK + FFmpeg plugins)"
+        "Real-time multimodal dataflow-graph engine (CLI + C/C++ SDK + FFmpeg plugins)"
         if ffmpeg
-        else "Real-time multimodal & AI dataflow-graph engine in Rust (CLI + C/C++ SDK)"
+        else "Real-time multimodal dataflow-graph engine in Rust (CLI + C/C++ SDK)"
     )
     conflict = (
         '  conflicts_with "lmflow", because: "both install the lmflow binary"'
@@ -70,8 +70,7 @@ def render_formula(
     on_arm do
       url "{base}/{larm_asset}"
       sha256 "{linux_aarch64_sha}"
-    end
-"""
+    end"""
 
     ffmpeg_dep = '  depends_on "ffmpeg"\n' if ffmpeg else ""
     ffmpeg_test = (
@@ -103,7 +102,8 @@ class {class_name} < Formula
     on_intel do
       url "{base}/{lx64_asset}"
       sha256 "{linux_x86_64_sha}"
-    end{linux_arm_block}  end
+    end{linux_arm_block}
+  end
 
   def install
     # Keep bin/, lib/, and include/ together under libexec so @loader_path/../lib,

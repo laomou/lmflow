@@ -95,7 +95,9 @@ All native numbers below are reproducible directly from this repository using [`
 Install the prebuilt CLI & C/C++ SDK in one command (SHA-256 verified against [GitHub Releases](https://github.com/lmflow-ai/lmflow/releases); see [docs/installation.md](docs/installation.md) for Homebrew, Android/Maven Central, and Apple SwiftPM):
 
 ```bash
-# Linux (x86_64 / aarch64) & macOS (arm64)
+# Homebrew (macOS arm64 & Linux x86_64 / aarch64)
+brew install lmflow-ai/tap/lmflow
+# Or SHA-256 verified installer (Linux / macOS):
 curl -fsSL https://lmflow-ai.github.io/lmflow/install.sh | sh
 # Windows (x64 PowerShell): irm https://lmflow-ai.github.io/lmflow/install.ps1 | iex
 ```
@@ -325,7 +327,7 @@ cmake --install build --prefix /opt/lmflow
 - `LMFLOW_BUILD_PYTHON=ON`: builds the Python extension (requires `LMFLOW_BUILD_SHARED_LIBS=ON`).
 - `LMFLOW_BUILD_FFMPEG_PLUGINS=ON` (default `OFF`): builds all 11 audio/video kernels as runtime plugins (CLI requires FFmpeg 5.1+ dev libs at build time and matching ABI majors listed in `FFMPEG-ABI.txt` at runtime; Python compiles against FFmpeg 7.x headers and loads host FFmpeg 7.x at runtime).
 - Exported CMake targets: `lmflow::kernels` (core + static bundled kernels), `lmflow::lmflow` (core only), `lmflow::core` / `lmflow::core_static`, `lmflow::plugin` + `lmflow_add_plugin()` (out-of-tree Plugin ABI v3 helper), `lmflow::cli`, and opt-in `lmflow::opencv`.
-- First-class mobile SDK packages: **Android Prefab AAR + Kotlin SDK** ([`lmflow/android`](lmflow/android), 1-line Gradle dependency, STL-agnostic `lmflow-android::lmflow` Prefab target, 16 KB page-aligned) and **Apple `CLmFlow.xcframework` + SwiftPM** ([`lmflow/apple`](lmflow/apple), `ios-arm64` + `ios-arm64-simulator` + `macos-arm64`, `import LmFlow`).
+- First-class mobile SDK packages: **Android Prefab AAR + Kotlin SDK** ([`lmflow/android`](lmflow/android), 1-line Gradle dependency, STL-agnostic `lmflow-android::lmflow` Prefab target, 16 KB page-aligned) and **Apple `CLmFlow.xcframework` + SwiftPM** ([`lmflow-ai/lmflow-apple`](https://github.com/lmflow-ai/lmflow-apple) / [`lmflow/apple`](lmflow/apple), `ios-arm64` + `ios-arm64-simulator` + `macos-arm64`, `import LmFlow`).
 - Additional mobile static-link examples (`lmflow::InstallPlatformLogSink()`): [`lmflow/examples/android/camerax_vision`](lmflow/examples/android/camerax_vision) (Android CameraX real-time zero-copy vision app), [`lmflow/examples/harmonyos/camerax_vision`](lmflow/examples/harmonyos/camerax_vision) (HarmonyOS CameraKit real-time zero-copy vision app, NAPI + native SDK), [`lmflow/examples/android/hello_world`](lmflow/examples/android/hello_world) (minimal JNI), [`lmflow/examples/ios/hello_world`](lmflow/examples/ios/hello_world) (Swift), [`lmflow/examples/harmonyos/hello_world`](lmflow/examples/harmonyos/hello_world) (minimal NAPI).
 
 </details>
