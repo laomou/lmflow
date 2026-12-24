@@ -1,0 +1,67 @@
+# LMFlow real-time HarmonyOS CameraKit vision graph
+#
+# Pipeline:
+#   camera_frame — U8 image buffer adopted zero-copy from OH_ImageReceiverNative:
+#                  * 2D [H, W] U8 Y-plane from CAMERA_FORMAT_YUV_420_SP (default on real devices)
+#                  * 3D [H, W, 4] U8 RGBA_8888 (zero-copy when supported or explicit YUV->RGBA fallback)
+#                  Arbitrary positive row/pixel strides are handled natively without repack copies.
+#     -> preprocess (ResizeKernel from liblmflow_kernels.a -> 320x240, live-resizable)
+#     -> analyze    (CameraVisionKernel: Sobel edges + temporal motion + ROI + pooled RGBA overlay)
+#     -> metrics_json (STR) + edge_rgba (BUFFER [H_out, W_out, 4] U8)
+#
+# Backpressure contract:
+#   - max_queue_size: 2       soft warning watermark
+#   - max_queued_packets: 4   hard ingress watermark -> lmflow_input_try_send returns WOULD_BLOCK
+#                             so CameraKit ImageReceiver callback thread never stalls
+#   - input_policy fixed_size(2) on each node drops stale frames instead of building latency
+#   - output pollers use capacity=1 + LMFLOW_POLLER_LATEST (never block workers)
+#   - buffer_pool_max_bytes: 8 MiB reuses overlay RGBA buffers across frames
+#
+# Zero-downtime live control:
+#   - "analyze" node options: mode (edges|motion|luma|passthrough), edge_threshold,
+#                             motion_threshold, overlay_alpha, roi_grid_x, roi_grid_y
+#   - "preprocess" node options: width, height
+
+executors:
+  - name: vision_pool
+    type: ThreadPoolExecutor
+    num_threads: 2
+
+max_queue_size: 2
+max_queued_packets: 4
+buffer_pool_max_bytes: 8388608
+stats: full
+
+nodes:
+  - name: preprocess
+    kernel: ResizeKernel
+    executor: vision_pool
+    input_ports: [camera_frame]
+    output_ports: [resized_frame]
+    input_policy:
+      type: fixed_size
+      capacity: 2
+    options:
+      width: 320
+      height: 240
+      interpolation: nearest
+
+  - name: analyze
+    kernel: CameraVisionKernel
+    executor: vision_pool
+    input_ports: [resized_frame]
+    output_ports: [metrics_json, edge_rgba]
+    input_policy:
+      type: fixed_size
+      capacity: 2
+    on_error: skip
+    options:
+      mode: edges
+      edge_threshold: 48
+      motion_threshold: 22
+      overlay_alpha: 185
+      roi_grid_x: 16
+      roi_grid_y: 12
+
+input_ports: [camera_frame]
+output_ports: [metrics_json, edge_rgba]

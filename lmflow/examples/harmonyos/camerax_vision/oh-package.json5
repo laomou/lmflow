@@ -1,0 +1,8 @@
+{
+  "modelVersion": "5.0.0",
+  "description": "LMFlow real-time CameraKit vision demo for HarmonyOS (Stage model, API 12+)",
+  "dependencies": {},
+  "devDependencies": {
+    "@ohos/hypium": "1.0.19"
+  }
+}

@@ -207,6 +207,14 @@ jobs:
           /tmp/ex-camerax/lmflow_camerax_bench \
             --yaml lmflow/examples/android/camerax_vision/app/src/main/assets/vision_pipeline.yaml \
             --test
+          cmake -S lmflow/examples/harmonyos/camerax_vision/entry/src/main/cpp -B /tmp/ex-harmonyos-camerax \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLMFLOW_SDK_DIR=/tmp/sdk \
+            -DLMFLOW_BUILD_NATIVE_BENCH=ON
+          cmake --build /tmp/ex-harmonyos-camerax --parallel
+          /tmp/ex-harmonyos-camerax/lmflow_harmonyos_vision_bench \
+            --yaml lmflow/examples/harmonyos/camerax_vision/entry/src/main/resources/rawfile/vision_pipeline.yaml \
+            --test
       - name: 构建并验证仓内插件(plugins/*)
         run: |
           set -euo pipefail
