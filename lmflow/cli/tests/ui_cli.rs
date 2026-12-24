@@ -529,3 +529,120 @@ nodes:
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn run_ui_keep_open_serves_terminated_snapshot_and_validates_preview_flags() {
+    let dir = temp_dir("keep_open");
+    let input_path = dir.join("in.txt");
+    let output_path = dir.join("out.txt");
+    let graph_path = dir.join("pipeline.yaml");
+
+    fs::write(&input_path, "1\n2\n").unwrap();
+    let yaml = format!(
+        r#"
+nodes:
+  - name: src
+    kernel: FileSource
+    output_ports: [raw]
+    options:
+      path: "{}"
+  - name: sink
+    kernel: FileSink
+    input_ports: [raw]
+    options:
+      path: "{}"
+"#,
+        input_path.display().to_string().replace('\\', "/"),
+        output_path.display().to_string().replace('\\', "/"),
+    );
+    fs::write(&graph_path, yaml).unwrap();
+
+    // Mutually exclusive --ui-preview + --no-ui-preview fails with usage exit code 2.
+    let bad = Command::new(lmflow_bin())
+        .args([
+            "run",
+            graph_path.to_str().unwrap(),
+            "--ui",
+            "127.0.0.1:0",
+            "--ui-preview",
+            "--no-ui-preview",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    // --ui-keep-open + --no-ui-preview keeps serving the terminated snapshot after completion.
+    let mut child = Command::new(lmflow_bin())
+        .args([
+            "run",
+            graph_path.to_str().unwrap(),
+            "--ui",
+            "127.0.0.1:0",
+            "--no-ui-preview",
+            "--ui-keep-open",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lmflow run --ui-keep-open");
+
+    let stderr = child.stderr.take().unwrap();
+    let mut stderr_reader = BufReader::new(stderr);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ui_addr: Option<String> = None;
+    let mut kept_open = false;
+    let mut line = String::new();
+    while Instant::now() < deadline {
+        line.clear();
+        let n = stderr_reader.read_line(&mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("ui: listening on http://") {
+            if let Some(addr) = rest.split('/').next() {
+                ui_addr = Some(addr.to_string());
+            }
+        }
+        if line.contains("keeping inspector open at http://") {
+            kept_open = true;
+            break;
+        }
+    }
+    let addr = ui_addr.expect("expected listening URL on stderr");
+    assert!(
+        kept_open,
+        "expected --ui-keep-open notice on stderr after finite graph finished"
+    );
+
+    // Graph has already finished, yet HTTP inspector still serves terminated state!
+    let (status, _, body) = http_request(&addr, "GET", "/api/snapshot");
+    assert_eq!(status, 200);
+    let snap: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(snap["state"], "terminated");
+    assert_eq!(snap["preview"]["enabled"], false);
+    assert_eq!(snap["preview"]["disabled_reason"], "flag");
+
+    // --no-ui-preview enforces 403 on preview endpoints.
+    let (status, _, _) = http_request(&addr, "GET", "/api/preview/anything/frame");
+    assert_eq!(status, 403);
+
+    // Stop child cleanly (SIGINT on Unix tests clean exit code 0; kill fallback elsewhere).
+    #[cfg(unix)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("kill").args(["-INT", &pid]).status();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "Ctrl-C after completed --ui-keep-open run must exit 0, got {:?}",
+            output.status
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
