@@ -42,12 +42,16 @@ With options:
 
 Both installers verify the downloaded archive against the release's `SHA256SUMS.txt` before extraction and install a self-contained SDK usable directly with CMake (`-DCMAKE_PREFIX_PATH=$HOME/.lmflow`).
 
-## 3. Homebrew (macOS `arm64` & Linux)
+## 3. Homebrew (macOS `arm64` & Linux — Self-Hosted / Planned Tap)
+
+> **Status:** The official `lmflow-ai/homebrew-tap` repository is not yet published. On macOS `arm64` and Linux, use the SHA-256 verified [one-line installer](#2-one-line-native-cli--cc-sdk-installer) above today, or generate a local Homebrew formula directly from any GitHub Release's `SHA256SUMS.txt` (see [`packaging/homebrew/README.md`](../packaging/homebrew/README.md)):
 
 ```bash
-brew install lmflow-ai/tap/lmflow
-# Or with FFmpeg 7.x media kernel plugins:
-brew install lmflow-ai/tap/lmflow-ffmpeg
+python3 scripts/generate_homebrew_formula.py \
+  --version v0.9.0 \
+  --checksums SHA256SUMS.txt \
+  --out ./lmflow.rb
+brew install --formula ./lmflow.rb
 ```
 
 ## 4. Rust Engine Crate
@@ -77,25 +81,30 @@ Native C/C++ code can immediately `find_package(lmflow-android REQUIRED CONFIG)`
 
 ## 6. Apple SDK (`CLmFlow.xcframework` / SwiftPM)
 
-Add the SwiftPM package in Xcode or `Package.swift`:
+Reference `CLmFlow-<tag>.xcframework.zip` directly from [GitHub Releases](https://github.com/lmflow-ai/lmflow/releases) with its SHA-256 checksum from `SHA256SUMS.txt`, or use the release-ready `Package.swift` bundled inside `lmflow-<tag>-apple-swiftpm.zip`:
 
 ```swift
-dependencies: [
-    .package(url: "https://github.com/lmflow-ai/lmflow-apple.git", from: "0.9.0"),
-]
+// Package.swift
+.binaryTarget(
+    name: "CLmFlow",
+    url: "https://github.com/lmflow-ai/lmflow/releases/download/v0.9.0/CLmFlow-v0.9.0.xcframework.zip",
+    checksum: "<sha256-from-SHA256SUMS.txt>"
+)
 ```
 
-Or reference `CLmFlow-<tag>.xcframework.zip` directly from GitHub Releases with its checksum from `SHA256SUMS.txt`. See [lmflow/apple/README.md](../lmflow/apple/README.md).
+See [`lmflow/apple/README.md`](../lmflow/apple/README.md) for local macOS XCFramework builds and Swift usage examples. *(A standalone `lmflow-ai/lmflow-apple` SwiftPM mirror repo is planned and automated via `scripts/sync_swiftpm_package.sh` below.)*
 
 ## 7. Out-of-Tree AI & Media Plugins
 
-Once the CLI is installed:
+All 5 official companion plugins publish relocatable, SHA-256 verified archives for `linux-x86_64`, `linux-aarch64`, `macos-arm64`, and `windows-x86_64` (plus `android-arm64` static SDKs for NCNN and Llama). Once the CLI is installed:
 
 ```bash
 lmflow plugin search
 lmflow plugin install lmflow-onnx
 lmflow plugin install lmflow-ncnn
+lmflow plugin install lmflow-whisper
 lmflow plugin install lmflow-llama
+lmflow plugin install lmflow-tts
 ```
 
 ## Maintainer Distribution Automation

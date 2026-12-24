@@ -10,6 +10,34 @@ to each GitHub Release.
 
 ## [Unreleased]
 
+### Added
+
+- **Vulkan Zero-Copy `Image::Borrow` & Real-Silicon GPU Benchmarks (#613):**
+  - Implemented true zero-copy `VulkanAdapter` `Image::Borrow` external-memory import with real-silicon probing and repeatable GPU zero-copy benchmarks (`docs/benchmarks/gpu-zero-copy.md`, up to 56.9% end-to-end latency reduction).
+- **Linux `aarch64` & Windows `x64` Prebuilt Distribution (#614, #620, #623):**
+  - Extended `release.yml` to build and publish `linux-aarch64` and `windows-x86_64` Python wheels and native SDK archives alongside `linux-x86_64` and `macos-arm64`.
+  - Indexed all 5 official companion plugins (`lmflow-onnx`, `lmflow-ncnn`, `lmflow-whisper`, `lmflow-llama`, `lmflow-tts`) in `docs/web/plugins.json` with 4-platform prebuilt binaries (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `windows-x86_64`).
+- **One-Line Installers & Distribution Tooling (#615):**
+  - Added SHA-256 verified installers (`scripts/install.sh`, `scripts/install.ps1`, published on GitHub Pages), symlinked CLI plugin discovery, and maintainer packaging tooling for Homebrew, SwiftPM, and Maven Central (`docs/installation.md`).
+- **Python Zero-Copy DLPack v0.8 / v1.0 Interop (#616):**
+  - Added zero-copy `__dlpack__` / `__dlpack_device__` and `Buffer.from_dlpack()` interoperability for `LMFlowBuffer` and `LMFlowGpuBuffer` across PyTorch, JAX, CuPy, and NumPy.
+- **Deterministic Recording, Replay & Golden Diffs (#617):**
+  - Added `plugins/lmflow-record` (`PacketRecorder`, `PacketReplayer`, `lmflow-record-diff`) and additive `lmflow_packet_from_custom` C ABI support for reproducible offline pipeline verification.
+- **Mid-Stream Barge-In, Realtime Sinks & Flagship Voice Assistant Demo (#618):**
+  - Added cooperative mid-stream barge-in support in the Rust core scheduler so live option updates interrupt active `continue_streaming()` generations cleanly with zero graph restart.
+  - Added `plugins/lmflow-realtime-sinks` and the flagship single-YAML **See + Hear + Think + Speak** multimodal voice assistant demo (`lmflow/examples/voice_assistant`, `docs/demos/voice-assistant.md`).
+- **HarmonyOS CameraKit Real-Time Vision Demo (#627, closes #625):**
+  - Added self-contained DevEco Stage-model demo (`lmflow/examples/harmonyos/camerax_vision`) with native C++ CameraKit + `OH_ImageReceiverNative` zero-copy `LMFlowBuffer` ingestion, bounded backpressure, NAPI bridge, ArkTS UI, and host synthetic test suite.
+- **4-GPU Hardware Qualification, Fuzz Corpora & Calibrated Benchmark Gating (#622, Refs #534):**
+  - Published physical 4-GPU qualification results in `docs/qualification-report.md` (49/49 tests across NVIDIA RTX 5080, Adreno 840, Mali-G625 MC2, and Mali-G610 MC2).
+  - Added malformed YAML (`config_fuzz_corpus.rs`) and FFmpeg (`ffmpeg_fuzz_corpus_test.cc`) fuzz corpora, plus noise-calibrated regression gating in `lmflow/benchmarks/compare_reports.py`.
+
+### Changed
+
+- **Required Safety Gate (#624):** Promoted `safety · asan/miri (required)` to a required CI branch-protection gate on `main` alongside TSan.
+- **CI Caching (#619):** Added GitHub Actions caching for FFmpeg 7.x build prefixes, Gradle dependencies, Homebrew downloads, and `docs.yml`.
+- **License, Package Metadata, Documentation Portal & Skills Polish:** Replaced the root `LICENSE` notice header with the full canonical Apache-2.0 text for clean GitHub license detection; updated `pyproject.toml` description/keywords and `lmflow/core/README.md`; expanded the GitHub Pages portal (`docs/web/build.py`) to render Install, Plugins, Control Plane, GPU Zero-Copy, Voice Assistant, and Hardware Qualification guides directly; removed unpublished tap/mirror 404 install commands from `docs/installation.md`; updated `.agents/skills/` through `v0.9.0`–`v0.11.0`.
+
 ## [0.9.0] — 2026-12-23
 
 Runtime Control Plane, Cross-Plugin GPU Zero-Copy & First-Class Mobile SDK release built on **Core ABI v6** (`LMFLOW_ABI_VERSION == 6`) and **Plugin ABI v3** (`LMFLOW_KERNEL_PLUGIN_ABI_VERSION == 3`) with **zero ABI breaking changes** relative to `v0.5.0`–`v0.8.0`. All new control-plane, dynamic plugin loader, and GPU buffer interfaces are strictly additive; existing plugins compiled against `v0.5.x`–`v0.8.x` headers load unmodified into `v0.9.0` CLI, Python, C/C++, Android, and Apple hosts.

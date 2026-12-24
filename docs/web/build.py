@@ -53,6 +53,7 @@ EXTRAS = {
 # 顶栏导航: (key, 显示名, 相对站点根的路径)
 NAV = [
     ("home", "Home", ""),
+    ("install", "Install", "install/"),
     ("rust", "Rust API", "rust/"),
     ("cpp", "C / C++", "cpp/"),
     ("python", "Python API", "python/"),
@@ -75,6 +76,17 @@ PAGES = [
         "C++, or Python.",
     ),
     (
+        ROOT / "docs/installation.md",
+        "install/index.html",
+        "Installing LMFlow — lmflow",
+        "install",
+        "en",
+        True,
+        "page-doc",
+        "Install LMFlow across Python (pylmflow), native CLI & C/C++ SDK, Rust, "
+        "Android Prefab AAR, Apple XCFramework, and out-of-tree AI plugins.",
+    ),
+    (
         ROOT / "docs/web/cpp.md",
         "cpp/index.html",
         "C / C++ Guide — lmflow",
@@ -84,6 +96,61 @@ PAGES = [
         "page-doc",
         "Using the lmflow engine from C and C++: Core ABI v6, Plugin ABI v3, "
         "flow.hpp kernel sugar, lmflow_add_plugin(), and mobile embedding.",
+    ),
+    (
+        ROOT / "docs/kernel-plugins.md",
+        "plugins/index.html",
+        "Kernel Plugins (Plugin ABI v3) — lmflow",
+        "cpp",
+        "en",
+        True,
+        "page-doc",
+        "Author, package, verify, and dynamically load out-of-tree Plugin ABI v3 "
+        "native kernel plugins across CLI, Python, C/C++, Android, and Apple hosts.",
+    ),
+    (
+        ROOT / "docs/runtime-control-plane.md",
+        "control-plane/index.html",
+        "Runtime Control Plane — lmflow",
+        "deep-dive",
+        "en",
+        True,
+        "page-doc",
+        "Zero-downtime live node options, route switching, scheduled effective_ts "
+        "updates, atomic rollback, and --ui-control Web Inspector.",
+    ),
+    (
+        ROOT / "docs/gpu-buffer-contract.md",
+        "gpu/index.html",
+        "Cross-Plugin GPU Zero-Copy Contract — lmflow",
+        "deep-dive",
+        "en",
+        True,
+        "page-doc",
+        "LMFlowGpuBuffer ownership, synchronization, and zero-copy interop across "
+        "Vulkan, OpenCL, DMA-BUF, AHardwareBuffer, IOSurface, CUDA, and DLPack.",
+    ),
+    (
+        ROOT / "docs/demos/voice-assistant.md",
+        "voice-assistant/index.html",
+        "Multimodal Voice Assistant Demo — lmflow",
+        "deep-dive",
+        "en",
+        True,
+        "page-doc",
+        "Single-YAML See + Hear + Think + Speak real-time multimodal voice "
+        "assistant combining Whisper, Llama VLM, Kokoro/Piper TTS, and barge-in.",
+    ),
+    (
+        ROOT / "docs/qualification-report.md",
+        "qualification/index.html",
+        "Physical Hardware Qualification Report — lmflow",
+        "deep-dive",
+        "en",
+        True,
+        "page-doc",
+        "Measured physical-GPU qualification across NVIDIA RTX 5080, Adreno 840, "
+        "Mali-G625 MC2, and Mali-G610 MC2 plus fuzz and sanitizer gates.",
     ),
     (
         ROOT / "docs/launch-deep-dive.md",
@@ -176,22 +243,26 @@ def highlight_css() -> str:
     )
 
 
-def rewrite_repo_links(md_text: str, src_path: Path) -> str:
-    """Convert repo-relative Markdown links (e.g. ../ROADMAP.md) to GitHub URLs.
+def rewrite_repo_links(md_text: str, src_path: Path, root: str) -> str:
+    """Convert repo-relative Markdown links to intra-site pages or GitHub URLs.
 
-    Only used for repo-root/docs/ sources rendered into the web site, where
-    sibling Markdown files are not copied into the static site output.
+    If a target resolves to another page rendered in PAGES, link directly to its
+    static-site path (avoiding unnecessary hops out to GitHub). Otherwise
+    rewrite valid repo-relative files and directories to GitHub blob/tree URLs.
     """
     src_dir = src_path.parent
+    site_pages = {
+        src.resolve(): ("" if rel_out == "index.html" else rel_out.removesuffix("index.html"))
+        for src, rel_out, *_ in PAGES
+    }
 
     def repl(match: re.Match[str]) -> str:
         target = match.group(1)
-        if (
-            target.startswith(("http://", "https://", "#", "mailto:"))
-            or target.endswith("/")
-        ):
+        if target.startswith(("http://", "https://", "#", "mailto:")):
             return match.group(0)
         path_part, _, frag = target.partition("#")
+        if not path_part:
+            return match.group(0)
         candidate = (src_dir / path_part).resolve()
         try:
             rel = candidate.relative_to(ROOT).as_posix()
@@ -199,8 +270,10 @@ def rewrite_repo_links(md_text: str, src_path: Path) -> str:
             return match.group(0)
         if not candidate.exists():
             return match.group(0)
-        kind = "tree" if candidate.is_dir() else "blob"
         suffix = f"#{frag}" if frag else ""
+        if candidate in site_pages:
+            return f"]({root}{site_pages[candidate]}{suffix})"
+        kind = "tree" if candidate.is_dir() else "blob"
         return f"]({REPO_URL}/{kind}/main/{rel}{suffix})"
 
     return _MD_LINK_RE.sub(repl, md_text)
@@ -296,9 +369,12 @@ def build(out_dir: Path) -> None:
         if not src.exists():
             raise SystemExit(f"build.py: missing source page: {src}")
 
+        # 深度 1 的页面(install/ cpp/ plugins/ deep-dive/ design/ 等)要用 ../ 回到站点根
+        root = "../" if "/" in rel_out else "./"
+
         md_text = src.read_text(encoding="utf-8")
         if src.parent != HERE:
-            md_text = rewrite_repo_links(md_text, src)
+            md_text = rewrite_repo_links(md_text, src, root)
 
         md_text, tab_blocks = extract_tab_groups(md_text)
         html = markdown2.markdown(md_text, extras=EXTRAS)
@@ -326,8 +402,6 @@ def build(out_dir: Path) -> None:
                 f"</aside>"
             )
 
-        # 深度 1 的页面(cpp/ deep-dive/ design/)要用 ../ 回到站点根
-        root = "../" if "/" in rel_out else "./"
         page = (
             template.replace("{{lang}}", lang)
             .replace("{{title}}", title)

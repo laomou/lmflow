@@ -346,8 +346,9 @@ class ScaleKernel : public lmflow::Kernel {
 
 ## Where Next
 
+- [Install LMFlow](install/) &middot; [Kernel Plugins (ABI v3)](plugins/) &middot; [Runtime Control Plane](control-plane/)
 - [Rust API Reference](rust/) &middot; [docs.rs/lmflow](https://docs.rs/lmflow) (published crate)
-- [C / C++ &amp; Plugin Guide](cpp/) &middot; [Python API Reference](python/)
+- [C / C++ Guide](cpp/) &middot; [Python API Reference](python/)
+- [Cross-Plugin GPU Zero-Copy](gpu/) &middot; [Voice Assistant Demo](voice-assistant/) &middot; [Hardware Qualification Report](qualification/)
 - [Engineering Deep Dive](deep-dive/) &middot; [Authoritative Design Document (中文)](design/)
-- [Installation Channels](https://github.com/lmflow-ai/lmflow/blob/main/docs/installation.md) &middot; [Runtime Control Plane](https://github.com/lmflow-ai/lmflow/blob/main/docs/runtime-control-plane.md) &middot; [GPU Zero-Copy Benchmarks](https://github.com/lmflow-ai/lmflow/blob/main/docs/benchmarks/gpu-zero-copy.md) &middot; [Voice Assistant Demo](https://github.com/lmflow-ai/lmflow/blob/main/docs/demos/voice-assistant.md)
-- [Source on GitHub](https://github.com/lmflow-ai/lmflow) &middot; [Roadmap](https://github.com/lmflow-ai/lmflow/blob/main/ROADMAP.md) &middot; [Platform Support Tiers](https://github.com/lmflow-ai/lmflow/blob/main/docs/support-tiers.md)
+- [Source on GitHub](https://github.com/lmflow-ai/lmflow) &middot; [GPU Benchmarks](https://github.com/lmflow-ai/lmflow/blob/main/docs/benchmarks/gpu-zero-copy.md) &middot; [Roadmap](https://github.com/lmflow-ai/lmflow/blob/main/ROADMAP.md) &middot; [Platform Support Tiers](https://github.com/lmflow-ai/lmflow/blob/main/docs/support-tiers.md)

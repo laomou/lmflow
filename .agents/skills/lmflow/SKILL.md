@@ -10,7 +10,7 @@ executors, and scheduling policies. The `lmflow` CLI discovers installed
 kernels and their static contracts, validates plans, runs self-contained graphs,
 and exports Chrome Trace and diagnostic DOT profiling artifacts.
 
-Download LMFlow from <https://github.com/lmflow-ai/lmflow/releases>.
+Install LMFlow via `curl -fsSL https://lmflow-ai.github.io/lmflow/install.sh | sh` (Linux/macOS), `irm https://lmflow-ai.github.io/lmflow/install.ps1 | iex` (Windows), or download archives from <https://github.com/lmflow-ai/lmflow/releases>.
 
 This skill covers **graph usage, validation, execution, and profiling** with an
 installed `lmflow` executable. When implementing custom Rust, C++, or Python
@@ -96,11 +96,16 @@ lmflow run graph.yaml --json --trace trace.json --diag-dot diag.dot
 ## CLI quick reference
 
 ```text
+lmflow plugin search|install|list|verify|remove ...
 lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]
-lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]
+lmflow run <graph.yaml> [--ui [addr]] [--ui-control [addr]] [--json] [--trace <path>] [--diag-dot <path>] [-- <key=value>...]
 lmflow kernels [--json] [--contracts]
 lmflow --help | --version
 ```
+
+- **Plugin management:** `lmflow plugin search` / `install <name>` fetches SHA-256 verified official plugins (`lmflow-onnx`, `lmflow-ncnn`, `lmflow-whisper`, `lmflow-llama`, `lmflow-tts`) into the CLI plugin directory; `lmflow plugin verify <path>` validates Plugin ABI v3 compatibility.
+- **Live Web Inspector & Control Plane:** `--ui [addr]` serves the read-only real-time dashboard; `--ui-control [addr]` enables live node/block-stage options editing and `type: route` hot-switching with atomic rollback (loopback-only by default; non-loopback requires `--ui-control-token` / `LMFLOW_UI_CONTROL_TOKEN`).
+- **Deterministic record & replay:** use in-repo `plugins/lmflow-record` (`PacketRecorder`, `PacketReplayer`, `lmflow-record-diff`) to capture live packet streams and diff offline replays.
 
 Exit codes: `0` success, `1` plugin/configuration/runtime/shutdown/artifact
 write failure, `2` usage error, `130` interrupted.
