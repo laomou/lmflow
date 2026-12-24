@@ -96,12 +96,26 @@ with existing kernels via the CLI, use the `lmflow` skill instead.
   back options and `options_version()` atomically with zero dropped frames. Never
   call `emit` or `set_next_bound` inside the hook. Test with `KernelRunner`'s
   `update_options` / `update_options_json` + `options_version`.
+- **Mid-stream barge-in:** kernels using `continue_streaming()` can observe
+  live `on_options_updated` / `OnOptionsUpdated` updates between continuation
+  steps (e.g. an incremented generation ID or cancel flag) and return early to
+  interrupt active LLM/TTS generation with zero graph restart.
+- **Cross-plugin GPU zero-copy & Python DLPack:** pass GPU buffers across
+  plugins without host copies via `LMFlowGpuBuffer` (`lmflow/gpu_buffer.hpp`,
+  `lmflow.gpu.Buffer` custom packet type supporting Vulkan, OpenCL, DMA-BUF,
+  `AHardwareBuffer`, `IOSurface`, and CUDA). In Python, exchange zero-copy
+  buffers with PyTorch/JAX/CuPy via DLPack v0.8/v1.0 (`Buffer.from_dlpack` /
+  `Buffer.__dlpack__`).
+- **Unified core dynamic plugin loader:** C, C++, Rust, Python, Android JNI,
+  and Apple Swift hosts all share the core Plugin ABI v3 loader
+  (`lmflow_load_plugin`, `lmflow_load_plugin_ex`, `lmflow_verify_plugin`,
+  `lmflow::LoadPlugin`, `lmflow.load_plugin`).
 - **Stateless C ABI kernels:** in raw C `LMFlowKernelVTable`, set `create` to
   `NULL` for stateless kernels; a non-NULL `create` returning `NULL` is treated
   as construction failure (Core ABI v6 rule).
-- **ABI stability (0.5.x):** Core ABI v6 and Plugin ABI v3 are frozen
-  additive-only across `0.5.x`. Plugins built against `v0.5.0` headers run
-  unchanged on all `0.5.x` hosts.
+- **ABI stability (0.5.x–0.11.x):** Core ABI v6 and Plugin ABI v3 are frozen
+  additive-only across `0.5.x`–`0.11.x`. Plugins built against `v0.5.0` headers
+  run unchanged on all `0.5.x`–`0.11.x` hosts.
 
 ## References
 
@@ -116,10 +130,14 @@ with existing kernels via the CLI, use the `lmflow` skill instead.
   CLI plugin verification checks.
 - **Out-of-tree starter & flagship examples:**
   [`lmflow-ai/lmflow-plugin-template`](https://github.com/lmflow-ai/lmflow-plugin-template)
-  (5-minute CMake `lmflow_add_plugin()` starter against prebuilt `v0.5.1+` SDK) and
-  [`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) (flagship ONNX Runtime
-  vision plugin + same-YAML Python/CLI deployment),
+  (5-minute CMake `lmflow_add_plugin()` starter),
+  [`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) (ONNX Runtime
+  vision plugin + GPU zero-copy + same-YAML Python/CLI benchmark),
+  [`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn) (NCNN Vulkan GPU
+  zero-copy + Android `arm64-v8a` static SDK & YOLOv8n APK),
   [`lmflow-ai/lmflow-whisper`](https://github.com/lmflow-ai/lmflow-whisper) (Silero VAD +
-  `whisper.cpp` streaming audio plugin), and
-  [`lmflow-ai/lmflow-ncnn`](https://github.com/lmflow-ai/lmflow-ncnn) (NCNN dynamic desktop +
-  Android `arm64-v8a` static inference plugin).
+  `whisper.cpp` streaming ASR plugin),
+  [`lmflow-ai/lmflow-llama`](https://github.com/lmflow-ai/lmflow-llama) (`llama.cpp` +
+  `libmtmd` streaming LLM/VLM plugin), and
+  [`lmflow-ai/lmflow-tts`](https://github.com/lmflow-ai/lmflow-tts) (`sherpa-onnx`
+  Kokoro/Piper/Matcha streaming TTS plugin with barge-in).
