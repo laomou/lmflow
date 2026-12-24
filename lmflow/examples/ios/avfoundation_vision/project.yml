@@ -1,0 +1,48 @@
+name: LmFlowVisionDemo
+options:
+  bundleIdPrefix: ai.lmflow.demo
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+
+packages:
+  LmFlowApple:
+    path: ../../../apple
+
+targets:
+  LmFlowVisionDemo:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    info:
+      path: Info.plist
+    sources:
+      - path: App
+      - path: Core
+        excludes:
+          - CMakeLists.txt
+          - native_bench.cc
+          - module.modulemap
+      - path: Resources/vision_pipeline.yaml
+        buildPhase: resources
+    dependencies:
+      - package: LmFlowApple
+        product: LmFlow
+      - sdk: AVFoundation.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: CoreGraphics.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.lmflow.demo.avfoundation-vision
+        SWIFT_VERSION: "5.9"
+        CLANG_CXX_LANGUAGE_STANDARD: "c++17"
+        CLANG_CXX_LIBRARY: "libc++"
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Core"
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Core"
+          - "$(SRCROOT)/../../../include"
+        OTHER_SWIFT_FLAGS:
+          - "-Xcc"
+          - "-fmodule-map-file=$(SRCROOT)/Core/module.modulemap"
+        ENABLE_BITCODE: NO

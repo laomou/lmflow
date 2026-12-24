@@ -6,6 +6,24 @@ import Foundation
 /// Packets are automatically released on deinit. Sending a packet into a
 /// GraphInput or Graph.setSidePacket consumes its native handle (zero-copy
 /// ownership transfer). Call clone() beforehand if you need to keep a copy.
+private final class AdoptedBufferReleaseBox: @unchecked Sendable {
+    private let release: @Sendable () -> Void
+
+    init(_ release: @escaping @Sendable () -> Void) {
+        self.release = release
+    }
+
+    func invoke() {
+        release()
+    }
+}
+
+private func lmflowAdoptedBufferReleaseTrampoline(_ userData: UnsafeMutableRawPointer?) {
+    guard let userData else { return }
+    let box = Unmanaged<AdoptedBufferReleaseBox>.fromOpaque(userData).takeRetainedValue()
+    box.invoke()
+}
+
 public final class Packet: @unchecked Sendable {
     private let lock = NSLock()
     private var raw: LMFlowPacket
@@ -171,6 +189,89 @@ public final class Packet: @unchecked Sendable {
                     memcpy(dst, base, expectedBytes)
                 }
             }
+        }
+        self.init(takingOwnership: pkt)
+    }
+
+    /// Zero-copy adopts an externally owned CPU buffer (for example a locked `CVPixelBuffer` plane).
+    ///
+    /// When the packet and all its shared clones are dropped, `onRelease` is invoked exactly once
+    /// (potentially on an LMFlow worker thread).
+    ///
+    /// On error, `onRelease` is **not** invoked and ownership remains with the caller, matching
+    /// `lmflow_packet_adopt_buffer` C ABI semantics.
+    public convenience init(
+        adoptingBuffer baseAddress: UnsafeMutableRawPointer,
+        dtype: LmFlowDType,
+        shape: [Int],
+        strides: [Int]? = nil,
+        readOnly: Bool = true,
+        timestamp: Int64 = 0,
+        onRelease: @escaping @Sendable () -> Void
+    ) throws {
+        guard !shape.isEmpty, shape.count <= Int(LMFLOW_MAX_DIMS) else {
+            throw LmFlowError(
+                code: LMFLOW_ERR_INVALID_ARG,
+                message: "Buffer shape must have 1..\(LMFLOW_MAX_DIMS) dimensions"
+            )
+        }
+        let elemSize = dtype.byteSize
+        guard elemSize > 0 else {
+            throw LmFlowError(code: LMFLOW_ERR_INVALID_ARG, message: "Unsupported dtype \(dtype)")
+        }
+        for dim in shape where dim < 0 {
+            throw LmFlowError(code: LMFLOW_ERR_INVALID_ARG, message: "Negative buffer dimension \(dim)")
+        }
+
+        let resolvedStrides: [Int]
+        if let explicitStrides = strides {
+            guard explicitStrides.count == shape.count else {
+                throw LmFlowError(
+                    code: LMFLOW_ERR_INVALID_ARG,
+                    message: "Buffer strides count \(explicitStrides.count) does not match shape rank \(shape.count)"
+                )
+            }
+            resolvedStrides = explicitStrides
+        } else {
+            var computed = Array(repeating: 0, count: shape.count)
+            var currentStride = elemSize
+            for axis in stride(from: shape.count - 1, through: 0, by: -1) {
+                computed[axis] = currentStride
+                let (next, overflow) = currentStride.multipliedReportingOverflow(by: max(shape[axis], 1))
+                guard !overflow else {
+                    throw LmFlowError(code: LMFLOW_ERR_INVALID_ARG, message: "Buffer stride overflow")
+                }
+                currentStride = next
+            }
+            resolvedStrides = computed
+        }
+
+        var buf = LMFlowBuffer()
+        buf.data = baseAddress
+        buf.ndim = Int32(shape.count)
+        buf.dtype = dtype.rawValue
+        buf.flags = readOnly ? UInt32(LMFLOW_BUF_FLAG_READONLY) : UInt32(LMFLOW_BUF_FLAG_NONE)
+        buf.device = Int32(LMFLOW_DEVICE_CPU)
+        withUnsafeMutablePointer(to: &buf.shape) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: Int64.self, capacity: Int(LMFLOW_MAX_DIMS)) { ptr in
+                for i in 0..<shape.count {
+                    ptr[i] = Int64(shape[i])
+                }
+            }
+        }
+        withUnsafeMutablePointer(to: &buf.strides) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: Int64.self, capacity: Int(LMFLOW_MAX_DIMS)) { ptr in
+                for i in 0..<resolvedStrides.count {
+                    ptr[i] = Int64(resolvedStrides[i])
+                }
+            }
+        }
+
+        let boxPtr = Unmanaged.passRetained(AdoptedBufferReleaseBox(onRelease)).toOpaque()
+        let pkt = lmflow_packet_adopt_buffer(&buf, timestamp, lmflowAdoptedBufferReleaseTrampoline, boxPtr)
+        guard pkt.type_id != 0 else {
+            Unmanaged<AdoptedBufferReleaseBox>.fromOpaque(boxPtr).release()
+            throw LmFlowError(code: LMFLOW_ERR_INVALID_ARG)
         }
         self.init(takingOwnership: pkt)
     }

@@ -74,10 +74,24 @@ while let pkt = try poller.next() {
 print("active scale options =", try graph.nodeOptions("scale"))
 try graph.waitDone()
 
+// Zero-copy adoption of an external buffer (e.g. locked CVPixelBuffer plane):
+// let framePkt = try Packet(
+//     adoptingBuffer: basePtr,
+//     dtype: .u8,
+//     shape: [height, width],
+//     strides: [bytesPerRow, 1],
+//     readOnly: true,
+//     timestamp: ptsUs
+// ) {
+//     CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+// }
+
 // Dynamically verify & load a Plugin ABI v3 shared library (e.g. on macOS):
 // let info = try LmFlow.verifyPlugin(at: pluginURL)
 // try LmFlow.loadPlugin(at: pluginURL)
 ```
+
+For a complete real-device iOS camera app using `AVFoundation` + `CoreVideo` zero-copy frame adoption, built-in `ResizeKernel`, a custom Sobel/motion/thermal `CameraVisionKernel`, and zero-downtime live option controls in SwiftUI, see [`lmflow/examples/ios/avfoundation_vision`](../examples/ios/avfoundation_vision).
 
 ## C / Objective-C++ / Custom Kernels
 

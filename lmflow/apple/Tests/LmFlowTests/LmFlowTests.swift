@@ -76,6 +76,56 @@ final class LmFlowTests: XCTestCase {
         XCTAssertEqual(extracted.data, floatData)
     }
 
+    func testAdoptBufferZeroCopyReleaseSemanticsAndStridedRead() throws {
+        // 2x3 U8 buffer embedded inside a padded 2x4 row-strided allocation (stride=[4, 1]).
+        let rawStorage = UnsafeMutablePointer<UInt8>.allocate(capacity: 8)
+        rawStorage[0] = 10; rawStorage[1] = 20; rawStorage[2] = 30; rawStorage[3] = 0xAA
+        rawStorage[4] = 40; rawStorage[5] = 50; rawStorage[6] = 60; rawStorage[7] = 0xBB
+
+        let releaseCount = LockedValues<Int>()
+        let adopted = try Packet(
+            adoptingBuffer: UnsafeMutableRawPointer(rawStorage),
+            dtype: .u8,
+            shape: [2, 3],
+            strides: [4, 1],
+            readOnly: true,
+            timestamp: 200
+        ) {
+            rawStorage.deallocate()
+            releaseCount.append(1)
+        }
+
+        // Clones share the adopted memory; release fires exactly once after the LAST clone closes.
+        let clone = try adopted.clone()
+        adopted.close()
+        XCTAssertTrue(releaseCount.snapshot().isEmpty)
+
+        let extracted = try clone.bufferValue()
+        XCTAssertEqual(extracted.dtype, .u8)
+        XCTAssertEqual(extracted.shape, [2, 3])
+        XCTAssertEqual(extracted.strides, [4, 1])
+        XCTAssertEqual(Array(extracted.data), [10, 20, 30, 40, 50, 60])
+
+        clone.close()
+        XCTAssertEqual(releaseCount.snapshot().count, 1)
+
+        // Failed adoption must NOT invoke onRelease (caller retains ownership).
+        let failCount = LockedValues<Int>()
+        let dummy = UnsafeMutablePointer<UInt8>.allocate(capacity: 4)
+        defer { dummy.deallocate() }
+        XCTAssertThrowsError(
+            try Packet(
+                adoptingBuffer: UnsafeMutableRawPointer(dummy),
+                dtype: .u8,
+                shape: [],
+                timestamp: 201
+            ) {
+                failCount.append(1)
+            }
+        )
+        XCTAssertTrue(failCount.snapshot().isEmpty)
+    }
+
     func testGraphPollerObserverResetAndDiagnostics() throws {
         let yaml = """
         stats: "full"
