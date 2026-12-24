@@ -4,12 +4,12 @@ This roadmap defines where **lm-flow** is headed from `v0.5.0` through `v0.11.x`
 
 ## Product Thesis
 
-LMFlow is a **lightweight, Bazel-free, cross-language dataflow-graph engine** built around a pure-Rust scheduler and a single stable C ABI (`lmflow/flow.h`).
+LMFlow is a **lightweight, cross-language real-time dataflow-graph engine** built around a pure-Rust scheduler and a single stable C ABI (`lmflow/flow.h`).
 
 The project focuses on a dual-track wedge:
 
 1. **Core Product — Edge & Real-Time Multimodal / AI Inference Pipelines**
-   - Prototype fast in Python (`@lmflow.kernel`, NumPy/DLPack zero-copy, `run_async`, `KernelRunner`) and deploy the **same declarative YAML graph** natively in C++, CLI, or mobile/embedded hosts without carrying a Python runtime or a Bazel build tree.
+   - Prototype fast in Python (`@lmflow.kernel`, NumPy/DLPack zero-copy, `run_async`, `KernelRunner`) and deploy the **same declarative YAML graph** natively in C++, CLI, or mobile/embedded hosts using standard CMake/Cargo tooling and zero Python runtime on the target device.
    - Put hard real-time plumbing in the engine instead of user glue code: timestamp alignment, bounded queues and backpressure, lossy `fixed_size` drop-oldest, deadline-bounded `batch`, multi-rate `sticky_inputs`, cooperative 1-to-N streaming (`continue_streaming`), `rate` pacing, `on_error: skip`, `type: route` confidence branching, inline `block` fusion, and zero-downtime live option updates.
 2. **Developer & Agent Accelerator — Zero-Friction Distribution & Introspection Loop**
    - Make graphs and plugins machine-discoverable, installable in seconds, and self-diagnosable (`lmflow plugin`, `lmflow check-config --json`, static contract introspection, live `--ui` inspector, Chrome Trace, diagnostic DOT, and deterministic packet replay) so both human engineers and coding agents can author, verify, run, and tune real multimodal pipelines deterministically.

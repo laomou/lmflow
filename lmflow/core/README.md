@@ -5,7 +5,7 @@
 [![ci](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/lmflow-ai/lmflow/blob/main/LICENSE)
 
-A **Bazel-free real-time multimodal and AI dataflow-graph compute engine**: a **pure-Rust** scheduler behind a frozen **Core ABI v6** and versioned **Plugin ABI v3**. Computation is described as a directed graph — nodes are **kernels**, and immutable reference-counted **timestamped packets** flow along the edges.
+A **real-time multimodal and AI dataflow-graph compute engine**: a **pure-Rust** scheduler behind a frozen **Core ABI v6** and versioned **Plugin ABI v3**. Computation is described as a directed graph — nodes are **kernels**, and immutable reference-counted **timestamped packets** flow along the edges.
 
 ```rust
 use lmflow::{register_kernel, Graph, Kernel, KernelCtx, Packet};

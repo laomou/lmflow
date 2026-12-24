@@ -1,6 +1,6 @@
 # Installing LMFlow
 
-LMFlow ships prebuilt binaries across Python, native CLI & C/C++ SDK, Rust, Android, and Apple platforms without requiring Bazel or local C++/Rust compilation.
+LMFlow ships prebuilt binaries across Python, native CLI & C/C++ SDK, Rust, Android, and Apple platforms — no local C++ or Rust compilation required.
 
 ## 1. Python (`pylmflow`)
 

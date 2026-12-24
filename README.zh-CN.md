@@ -8,7 +8,7 @@
 [![ci](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-一个**零 Bazel、零 Protobuf 的实时多模态与 AI 数据流图引擎**：纯 Rust 编写调度核心，对外暴露冻结的 **Core ABI v6（C ABI）** 与版本化 **Plugin ABI v3**。支持在 Python 中分钟级原型验证、动态加载独立 C++/ONNX/FFmpeg 插件，并把**同一份 YAML 图**直接部署到零 Python 的原生 CLI、C++ 或 Rust 宿主运行。
+一个**面向实时多模态与 AI 推理的数据流图引擎**：纯 Rust 编写调度核心，对外暴露冻结的 **Core ABI v6（C ABI）** 与版本化 **Plugin ABI v3**。支持在 Python 中分钟级原型验证、动态加载独立 C++/ONNX/FFmpeg 插件，并把**同一份 YAML 图**直接部署到零 Python 的原生 CLI、C++ 或 Rust 宿主运行。
 
 📖 **在线文档**：<https://lmflow-ai.github.io/lmflow/> — [Rust API](https://lmflow-ai.github.io/lmflow/rust/) · [C / C++ 与插件指南](https://lmflow-ai.github.io/lmflow/cpp/) · [Python API](https://lmflow-ai.github.io/lmflow/python/) · [工程深度解析](docs/launch-deep-dive.zh-CN.md)（[EN](docs/launch-deep-dive.md)）· [设计方案（中文）](https://lmflow-ai.github.io/lmflow/design/)
 
@@ -60,16 +60,15 @@ flowchart LR
 
 ---
 
-## 选型对比：什么时候选 LMFlow？
+## 适用领域与核心定位
 
-| 维度 | **LMFlow** | MediaPipe | GStreamer | 纯 Python（`threading`） |
-|---|---|---|---|---|
-| **构建与分发** | Cargo / CMake / 预编译 SDK（**零 Bazel / Protobuf**） | Bazel + Protobuf Monorepo | Meson / GLib 插件体系 | 仅 `pip` |
-| **跨语言算子** | Rust、C++、Python 与独立插件共用冻结 Core ABI v6 | C++ Calculator 为主，Python 包装 | C / Rust 插件，Python 走 GI | 纯 Python（受 GIL 限制） |
-| **Python → 原生迁移** | Python 原型验证后，**同一份 YAML** 直接原生 CLI 部署 | 重写或重新打包 Calculator | 独立的绑定与胶水代码 | 需整条管线用 C++/Rust 重写 |
-| **自省与性能分析** | 静态 `--contracts` 契约探测、Perfetto `--trace`、`--diag-dot` | 图校验 + Tracer | `GST_DEBUG` / DOT 导出 | 手动打日志与计时 |
-| **二进制体积** | CLI **2.6 MB** · `liblmflow_core.so` **3.7 MB**（strip 后） | 依赖较重（Protobuf 等） | 模块化 C 库 | 完整 Python 运行时与依赖 |
-| **最适合场景** | 端侧/边缘实时多模态与 AI 推理管线，重视低尾延迟与轻量化 CMake/Cargo 嵌入 | 已全面标准化在 Google Bazel / MediaPipe Tasks 上的团队 | 广电推拉流、RTSP/WebRTC 与硬件编解码复用 | 一次性脚本或单模型离线批处理 |
+| 适用领域 | LMFlow 提供的核心能力 |
+|---|---|
+| **端侧与边缘实时视觉** | 摄像头 / RTSP 采集、图像预处理、ONNX / NCNN 检测推理、置信度条件路由（`type: route`）与跨插件 `LMFlowGpuBuffer` 零拷贝，覆盖桌面、Android、iOS 与 HarmonyOS |
+| **流式语音与多模态交互** | Silero/能量 VAD 门控、`whisper.cpp` 流式识别、`llama.cpp` 协作式低 TTFT LLM/VLM、`sherpa-onnx` 流式神经网络 TTS 与运行期实时打断（barge-in），单份 YAML 统一编排 |
+| **Python 原型 → 原生部署** | 原型期用 `@lmflow.kernel` + NumPy/DLPack 零拷贝与原生 C++ 插件混编，上线时用**同一份 YAML** 直接运行在 **2.6 MB** 原生 CLI 或 C++/Rust 宿主中 |
+| **确定性嵌入式流式调度** | 纯 Rust 单进程多线程调度器，内置有界背压、`on_error: skip` 节点容错、零停机热更新选项、`--contracts` / `--trace` / `--diag-dot` 与确定性录制回放 |
+| **轻量级跨语言工程集成** | 基于冻结的 Core ABI v6 与 Plugin ABI v3，直接对接标准 Cargo、CMake `find_package(lmflow)`、预编译 SDK、Android Prefab AAR 与 Apple XCFramework |
 
 ---
 

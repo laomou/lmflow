@@ -49,9 +49,9 @@ def render_formula(
     suffix = "-ffmpeg" if ffmpeg else ""
     class_name = "LmflowFfmpeg" if ffmpeg else "Lmflow"
     desc = (
-        "Bazel-free multimodal dataflow-graph engine (CLI + C/C++ SDK + FFmpeg plugins)"
+        "Real-time multimodal & AI dataflow-graph engine (CLI + C/C++ SDK + FFmpeg plugins)"
         if ffmpeg
-        else "Bazel-free multimodal dataflow-graph engine in Rust (CLI + C/C++ SDK)"
+        else "Real-time multimodal & AI dataflow-graph engine in Rust (CLI + C/C++ SDK)"
     )
     conflict = (
         '  conflicts_with "lmflow", because: "both install the lmflow binary"'
