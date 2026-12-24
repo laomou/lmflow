@@ -3,12 +3,12 @@
 
 Usage:
     python3 scripts/generate_homebrew_formula.py \
-        --version v0.9.0 \
+        --version v0.10.0 \
         --checksums SHA256SUMS.txt \
         --out Formula/lmflow.rb
 
     python3 scripts/generate_homebrew_formula.py \
-        --version v0.9.0 \
+        --version v0.10.0 \
         --checksums SHA256SUMS.txt \
         --ffmpeg \
         --out Formula/lmflow-ffmpeg.rb
@@ -136,7 +136,7 @@ end
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="Release tag (e.g. v0.9.0)")
+    parser.add_argument("--version", required=True, help="Release tag (e.g. v0.10.0)")
     parser.add_argument("--checksums", type=Path, required=True, help="Path to SHA256SUMS.txt")
     parser.add_argument("--ffmpeg", action="store_true", help="Generate the lmflow-ffmpeg formula")
     parser.add_argument("--out", type=Path, required=True, help="Output Ruby formula path")

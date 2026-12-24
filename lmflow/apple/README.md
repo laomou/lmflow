@@ -11,7 +11,7 @@ Add the official [`lmflow-ai/lmflow-apple`](https://github.com/lmflow-ai/lmflow-
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/lmflow-ai/lmflow-apple.git", from: "0.9.0"),
+    .package(url: "https://github.com/lmflow-ai/lmflow-apple.git", from: "0.10.0"),
 ]
 ```
 
@@ -23,7 +23,7 @@ Alternatively, reference `CLmFlow-<tag>.xcframework.zip` directly with its SHA-2
 // Package.swift
 .binaryTarget(
     name: "CLmFlow",
-    url: "https://github.com/lmflow-ai/lmflow/releases/download/v0.9.0/CLmFlow-v0.9.0.xcframework.zip",
+    url: "https://github.com/lmflow-ai/lmflow/releases/download/v0.10.0/CLmFlow-v0.10.0.xcframework.zip",
     checksum: "<sha256>"
 )
 ```

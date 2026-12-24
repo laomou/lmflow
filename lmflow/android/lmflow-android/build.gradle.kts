@@ -21,7 +21,7 @@ fun resolveLmflowVersion(): String {
             .find(rootCmake.readText())
         if (match != null) return match.groupValues[1]
     }
-    return "0.9.0"
+    return "0.10.0"
 }
 
 val lmflowVersion: String = resolveLmflowVersion()

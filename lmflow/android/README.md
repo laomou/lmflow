@@ -42,7 +42,7 @@ android {
 }
 
 dependencies {
-    implementation("io.github.lmflow-ai:lmflow-android:0.9.0")
+    implementation("io.github.lmflow-ai:lmflow-android:0.10.0")
 }
 ```
 
@@ -120,7 +120,7 @@ rustup target add aarch64-linux-android
 ./scripts/build_android_aar.sh
 
 # Or reuse an already-installed static android-arm64 SDK
-./scripts/build_android_aar.sh --sdk-dir /path/to/lmflow-v0.9.0-android-arm64
+./scripts/build_android_aar.sh --sdk-dir /path/to/lmflow-v0.10.0-android-arm64
 
 # Verify the 1-line Prefab consumer smoke app with both STL modes
 cd lmflow/android/smoke-app

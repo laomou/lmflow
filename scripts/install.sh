@@ -4,7 +4,7 @@
 # Usage:
 #   curl -fsSL https://lmflow-ai.github.io/lmflow/install.sh | sh
 #   curl -fsSL https://lmflow-ai.github.io/lmflow/install.sh | sh -s -- --with-ffmpeg
-#   curl -fsSL https://lmflow-ai.github.io/lmflow/install.sh | sh -s -- --version v0.9.0 --prefix "$HOME/.lmflow"
+#   curl -fsSL https://lmflow-ai.github.io/lmflow/install.sh | sh -s -- --version v0.10.0 --prefix "$HOME/.lmflow"
 #
 # Environment variables (overridden by flags):
 #   LMFLOW_VERSION            Release tag (default: latest)
@@ -26,7 +26,7 @@ usage() {
 LMFlow installer (Linux x86_64 / aarch64, macOS arm64)
 
 Options:
-  --version <tag>     Release tag to install (e.g. v0.9.0) or "latest" (default)
+  --version <tag>     Release tag to install (e.g. v0.10.0) or "latest" (default)
   --with-ffmpeg       Install the FFmpeg media plugin variant (requires system FFmpeg 7.x)
   --prefix <dir>      Installation root directory (default: $HOME/.lmflow)
   --base-url <url>    Override download directory URL (e.g. mirror or file:///path)
