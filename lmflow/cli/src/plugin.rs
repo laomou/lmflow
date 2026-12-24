@@ -165,9 +165,72 @@ fn validate_private_dll_basenames(paths: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn explicit_dll_directories_from_env(raw: &std::ffi::OsStr) -> Vec<PathBuf> {
+    // Only accept explicit absolute directories; never add CWD or relative paths.
+    std::env::split_paths(raw)
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
+        .collect()
+}
+
+#[cfg(windows)]
+fn register_explicit_dll_directories() {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::Once;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AddDllDirectory(new_directory: *const u16) -> *mut c_void;
+    }
+
+    static REGISTER_ONCE: Once = Once::new();
+    REGISTER_ONCE.call_once(|| {
+        let Some(raw) = std::env::var_os("LMFLOW_FFMPEG_LIBRARY_DIR") else {
+            return;
+        };
+        const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        const VERBATIM_UNC: [u16; 8] = [
+            b'\\' as u16,
+            b'\\' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            b'\\' as u16,
+        ];
+        for dir in explicit_dll_directories_from_env(&raw) {
+            if !dir.is_dir() {
+                continue;
+            }
+            let resolved = fs::canonicalize(&dir).unwrap_or(dir);
+            let mut wide: Vec<u16> = resolved.as_os_str().encode_wide().collect();
+            if wide.contains(&0) {
+                continue;
+            }
+            if wide.len() < 260
+                && wide.starts_with(&VERBATIM_PREFIX)
+                && !wide.starts_with(&VERBATIM_UNC)
+            {
+                wide.drain(..4);
+            }
+            wide.push(0);
+            // SAFETY: wide is a valid NUL-terminated UTF-16 directory path. The returned
+            // cookie is intentionally retained for process lifetime because loaded plugins
+            // may resolve transitive FFmpeg DLLs throughout execution.
+            unsafe {
+                let _ = AddDllDirectory(wide.as_ptr());
+            }
+        }
+    });
+}
+
 /// Probe a plugin shared library for dynamic-link readiness and Plugin ABI v3 / Core ABI v6
 /// compatibility without invoking `lmflow_kernel_plugin_register`.
 pub fn verify_plugin_binary(path: &Path) -> Result<(u32, u32), String> {
+    #[cfg(windows)]
+    register_explicit_dll_directories();
     let info = lmflow::verify_plugin(path).map_err(|error| error.to_string())?;
     Ok((info.plugin_abi, info.core_abi))
 }
@@ -180,7 +243,10 @@ pub fn verify_plugin_binary(path: &Path) -> Result<(u32, u32), String> {
 pub fn load_kernel_plugins() -> Result<PluginLibraries, String> {
     let paths = discover_plugin_paths()?;
     #[cfg(windows)]
-    validate_private_dll_basenames(&paths)?;
+    {
+        validate_private_dll_basenames(&paths)?;
+        register_explicit_dll_directories();
+    }
     let options = lmflow::LoadPluginOptions {
         use_default_dll_search: false,
         // Windows plugin directories may also contain private dependency DLLs.
@@ -225,6 +291,22 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_dll_directories_ignores_relative_and_empty_entries() {
+        use super::explicit_dll_directories_from_env;
+        use std::path::PathBuf;
+
+        let abs = std::env::temp_dir().join("lmflow-ffmpeg-bin");
+        let joined = std::env::join_paths([
+            PathBuf::new(),
+            PathBuf::from("."),
+            PathBuf::from("relative/bin"),
+            abs.clone(),
+        ])
+        .unwrap();
+        assert_eq!(explicit_dll_directories_from_env(&joined), vec![abs]);
     }
 
     #[test]

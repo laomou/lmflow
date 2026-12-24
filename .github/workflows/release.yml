@@ -297,8 +297,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $savedPath = $env:PATH
+          $savedFfmpegDir = $env:LMFLOW_FFMPEG_LIBRARY_DIR
           try {
             if ('${{ matrix.plugins }}' -eq 'ON') {
+              $env:LMFLOW_FFMPEG_LIBRARY_DIR = "$env:LMFLOW_WIN_FFMPEG_ROOT\bin"
               $env:PATH = "$env:LMFLOW_WIN_FFMPEG_ROOT\bin;$savedPath"
             }
             & sdk\bin\lmflow.exe --version
@@ -327,6 +329,11 @@ jobs:
             }
           } finally {
             $env:PATH = $savedPath
+            if ($null -eq $savedFfmpegDir) {
+              Remove-Item Env:LMFLOW_FFMPEG_LIBRARY_DIR -ErrorAction SilentlyContinue
+            } else {
+              $env:LMFLOW_FFMPEG_LIBRARY_DIR = $savedFfmpegDir
+            }
           }
 
       - name: 打包 SDK(Unix)

@@ -331,8 +331,10 @@ unresolved for the host to supply:
 On Linux, a plugin compiled with a different C++ standard library ABI from the host is not safe.
 On Windows, the CLI loads an absolute plugin path with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
 LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`: private dependencies are searched beside that plugin, while the
-working directory and raw `PATH` entries are not added. Keep each plugin and its own dependencies in
-an explicitly trusted installation directory. Before loading, the CLI also rejects a plugin set whose
+working directory and raw `PATH` entries are not added. When `LMFLOW_FFMPEG_LIBRARY_DIR` is set to
+one or more explicit absolute directories, the CLI registers them via `AddDllDirectory` so native
+FFmpeg plugins resolve external FFmpeg DLLs without searching `PATH` or the working directory. Keep
+each plugin and its own dependencies in an explicitly trusted installation directory. Before loading, the CLI also rejects a plugin set whose
 directories contain different DLL files with the same basename, because Windows can otherwise bind
 both plugins to the first same-named module already loaded. Rename private dependencies or move the
 plugins into separate processes when they need incompatible same-named DLLs.
