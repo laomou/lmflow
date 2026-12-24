@@ -32,7 +32,7 @@ Thank you for your interest in contributing to **LMFlow** (`lm-flow`). This guid
 
 ## Local Build & Verification Commands
 
-All commands below mirror [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+All commands below mirror [`.github/workflows/ci.yml`](.github/workflows/ci.yml); Apple-specific commands also mirror the main-branch/scheduled [`.github/workflows/macos-ci.yml`](.github/workflows/macos-ci.yml).
 
 ### Prerequisites
 

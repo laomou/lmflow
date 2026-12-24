@@ -6,6 +6,7 @@
 [![PyPI](https://img.shields.io/pypi/v/pylmflow.svg?logo=pypi&logoColor=white)](https://pypi.org/project/pylmflow/)
 [![docs](https://img.shields.io/badge/docs-lmflow-blue)](https://lmflow-ai.github.io/lmflow/)
 [![ci](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml)
+[![macos-ci](https://github.com/lmflow-ai/lmflow/actions/workflows/macos-ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow/actions/workflows/macos-ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 一个**面向实时多模态与 AI 推理的数据流图引擎**：纯 Rust 编写调度核心，对外暴露冻结的 **Core ABI v6（C ABI）** 与版本化 **Plugin ABI v3**。支持在 Python 中分钟级原型验证、动态加载独立 C++/ONNX/FFmpeg 插件，并把**同一份 YAML 图**直接部署到零 Python 的原生 CLI、C++ 或 Rust 宿主运行。

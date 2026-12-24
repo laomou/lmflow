@@ -1604,7 +1604,9 @@ lm-flow/                          仓库根
 - **CI**(`.github/workflows/ci.yml`):headers(纯 C/C++ `-Werror`)、rust(fmt/clippy `-D warnings`/test/示例输出比对)、
   **external-host**(header 声明与 `.a` 导出符号对齐 + 编译运行外部 C++ 宿主)、
   **tsan**(硬门禁)、**sanitizers-extra**(ASan/Miri,硬门禁)、python(真编扩展 + 跑测 + 示例输出比对)。
-- 跨平台矩阵(见 §14)尚未加入。
+- **macOS / iOS CI**(`.github/workflows/macos-ci.yml`):原生 macOS core/CLI/插件/FFmpeg 隔离与 iOS 交叉编译,
+  在 `main` 合并后、每日定时和手动触发时运行,不参与 PR 门禁,避免共享 Apple runner 容量阻塞 Linux/Windows PR。
+- 跨平台矩阵(见 §14)已加入。
 
 ### 13.2 实现阶段真实抓到的缺陷
 
@@ -1772,7 +1774,7 @@ Debug 三个配置做 `ninja -n` 干跑,断言 profile 与 `--config` 一致,并
 | ABI 布局不一致 | 内存错乱 | `#[repr(C)]` + 双向 `static_assert`;`LMFLOW_ABI_VERSION` 运行期校验 |
 | CoW 静默失效 | 引擎多留一份引用 → 恒复制、不报错只变慢 | 写成显式不变量(§3.4)+ 加断言/测试 |
 | GIL 拖累吞吐 | Python 算子无法真并行 | 文档明示;重活写 C++;考虑 executor 隔离 |
-| 跨平台回归 | 平台工具链、库名、系统依赖与 CRT 容易随构建脚本改动而静默失效 | Windows/MSVC、macOS、iOS、Android、linux-aarch64 均在 CI;Windows 额外覆盖 SDK 安装消费与 Python wheel |
+| 跨平台回归 | 平台工具链、库名、系统依赖与 CRT 容易随构建脚本改动而静默失效 | Windows/MSVC、Android 在 PR CI;macOS/iOS 在主分支后、每日定时与手动 `macos-ci.yml`;release workflow 覆盖各平台 SDK/wheel 打包与冒烟 |
 | B 的简化偏离完整语义 | 丢了时间戳对齐 | 明确划入 A 阶段;**B/A 两阶段均已落地**,对齐语义有专门测试(§13) |
 
 ---

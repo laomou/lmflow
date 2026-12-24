@@ -51,7 +51,7 @@ CTest runs:
 1. `image_kernel_test` — `lmflow::KernelRunner` and end-to-end `LMFlowGraph` tests for aspect ratio, asymmetric padding, bilinear sampling, non-contiguous byte strides, metadata emission and forwarding, `Graph::reset()` counter integrity, NCHW/NHWC conversion, normalization, BGR/RGB swapping, and strict option/payload validation.
 2. `image_cli_smoke` — verifies `lmflow kernels --json --contracts`, generates PNG inputs with the Python standard library, runs the sample graph, and checks output PNG dimensions, exact decoded pixel colors (verifying no R/B channel swap), per-kernel counters, trace, and diagnostic files.
 
-The CLI smoke test is added when the SDK provides `lmflow::cli` and Python 3 is available. In repository CI, root `.github/workflows/ci.yml` automatically builds and runs CTest for every `plugins/*/` plugin on both Linux and macOS against the freshly installed SDK.
+The CLI smoke test is added when the SDK provides `lmflow::cli` and Python 3 is available. In repository CI, root `.github/workflows/ci.yml` builds and runs CTest for every `plugins/*/` plugin on Linux; the scheduled `.github/workflows/macos-ci.yml` performs the equivalent macOS verification against the freshly installed SDK.
 
 ## Run the sample graph
 

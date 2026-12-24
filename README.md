@@ -6,6 +6,7 @@
 [![PyPI](https://img.shields.io/pypi/v/pylmflow.svg?logo=pypi&logoColor=white)](https://pypi.org/project/pylmflow/)
 [![docs](https://img.shields.io/badge/docs-lmflow-blue)](https://lmflow-ai.github.io/lmflow/)
 [![ci](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow/actions/workflows/ci.yml)
+[![macos-ci](https://github.com/lmflow-ai/lmflow/actions/workflows/macos-ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow/actions/workflows/macos-ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 A **real-time multimodal and AI dataflow-graph engine** written in Rust behind a frozen **C ABI (Core ABI v6)** and versioned **Plugin ABI (v3)**. Prototype pipelines in Python, load out-of-tree C++/ONNX/FFmpeg plugins at runtime, and deploy the **exact same YAML graph** natively via the standalone CLI, C++, or Rust — with **zero Python runtime on the target device**.

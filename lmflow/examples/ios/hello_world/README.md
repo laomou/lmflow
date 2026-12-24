@@ -27,7 +27,7 @@ examples/ios/
 
 ## CI 覆盖
 
-`ci.yml` 的 `cross-darwin` job(macOS runner,自带 Xcode iOS SDK)会:
+`.github/workflows/macos-ci.yml` 的 `cross-darwin` job(macOS runner,自带 Xcode iOS SDK;主分支合并后、每日定时或手动触发)会:
 - `cargo build --target aarch64-apple-ios` 交叉编引擎;
 - 用 `xcrun --sdk iphoneos clang -arch arm64` **编译并链接** `bridge_smoke.c` +
   `liblmflow.a` 成一个 iOS arm64 可执行 —— 证明 C ABI 头在 iOS 下能解析、

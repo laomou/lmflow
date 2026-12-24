@@ -34,6 +34,7 @@ to each GitHub Release.
 
 ### Changed
 
+- **Isolated Apple CI Capacity:** Moved macOS/iOS native and FFmpeg checks from PR CI into `.github/workflows/macos-ci.yml`, triggered on `main` pushes, nightly, and manual dispatch so scarce shared Apple runners no longer block otherwise-green Linux/Windows PRs. Release packaging jobs remain unchanged.
 - **Required Safety Gate (#624):** Promoted `safety · asan/miri (required)` to a required CI branch-protection gate on `main` alongside TSan.
 - **CI Caching (#619):** Added GitHub Actions caching for FFmpeg 7.x build prefixes, Gradle dependencies, Homebrew downloads, and `docs.yml`.
 - **License, Package Metadata, Documentation Portal & Skills Polish:** Replaced the root `LICENSE` notice header with the full canonical Apache-2.0 text for clean GitHub license detection; updated `pyproject.toml` description/keywords and `lmflow/core/README.md`; expanded the GitHub Pages portal (`docs/web/build.py`) to render Install, Plugins, Control Plane, GPU Zero-Copy, Voice Assistant, and Hardware Qualification guides directly; removed unpublished tap/mirror 404 install commands from `docs/installation.md`; updated `.agents/skills/` through `v0.9.0`–`v0.11.0`.

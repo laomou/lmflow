@@ -1,0 +1,193 @@
+name: macos-ci
+
+# Apple runners are a scarce shared resource. Keep these checks out of the
+# PR-blocking Linux/Windows matrix: run after main merges, nightly, or manually.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cross-darwin:
+    timeout-minutes: 60
+    concurrency:
+      group: macos-ci-runner
+      cancel-in-progress: false
+    name: cross-platform · macos/ios
+    runs-on: macos-15
+    defaults: { run: { working-directory: lmflow } }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "aarch64-apple-ios,aarch64-apple-ios-sim" }
+      - uses: ./.github/actions/rust-cache
+      # 原生 macOS:既验证 macOS 分支(QoS 优先级)能编,又让引擎真的在 macOS 上跑一遍
+      - name: macOS 原生 core 测试
+        run: cargo test --manifest-path core/Cargo.toml
+      - name: macOS CLI + kernel plugin integration
+        run: |
+          export MACOSX_DEPLOYMENT_TARGET=13.0
+          cmake -S .. -B /tmp/lmflow-macos -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DLMFLOW_BUILD_SHARED_LIBS=OFF \
+            -DLMFLOW_BUILD_TESTS=ON -DLMFLOW_BUILD_CLI=ON
+          cmake --build /tmp/lmflow-macos --parallel
+          ctest --test-dir /tmp/lmflow-macos -R 'kernel_plugin_cli|lmflow_cli_smoke' --output-on-failure
+          cmake --install /tmp/lmflow-macos --prefix /tmp/lmflow-macos-sdk
+          test -s /tmp/lmflow-macos-sdk/include/lmflow/plugin.h
+          test -s /tmp/lmflow-macos-sdk/include/lmflow/plugin.hpp
+          cmake -S ../lmflow/cpp/tests/sdk_consumer -B /tmp/lmflow-macos-consumer \
+            -Dlmflow_DIR=/tmp/lmflow-macos-sdk/lib/cmake/lmflow
+          cmake --build /tmp/lmflow-macos-consumer --parallel
+          /tmp/lmflow-macos-consumer/sdk_raii_smoke
+          LMFLOW_KERNEL_PATH=/tmp/lmflow-macos-consumer/plugins \
+            /tmp/lmflow-macos-sdk/bin/lmflow kernels --json --contracts \
+            | jq -e 'any(.kernels[]; .name == "SdkSmokeScale" and .contract.status == "declared")' > /dev/null
+          found=0
+          for plugin_dir in ../plugins/*/; do
+            [ -f "${plugin_dir}CMakeLists.txt" ] || continue
+            found=1
+            name=$(basename "$plugin_dir")
+            echo "::group::macOS plugin ${name}"
+            cmake -S "$plugin_dir" -B "/tmp/lmflow-macos-plugin-${name}" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_PREFIX_PATH=/tmp/lmflow-macos-sdk
+            cmake --build "/tmp/lmflow-macos-plugin-${name}" --parallel
+            ctest --test-dir "/tmp/lmflow-macos-plugin-${name}" --output-on-failure
+            echo "::endgroup::"
+          done
+          test "$found" -eq 1 || { echo "no in-repo plugins found under plugins/"; exit 1; }
+      # iOS:交叉编译纯 Rust core + CMake C++ kernels。
+      - name: 交叉编译到 iOS
+        run: |
+          export IPHONEOS_DEPLOYMENT_TARGET=15.0
+          cmake -S .. -B /tmp/lmflow-ios \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release -DLMFLOW_BUILD_SHARED_LIBS=OFF \
+            -DLMFLOW_BUILD_TESTS=OFF -DLMFLOW_RUST_TARGET=aarch64-apple-ios
+          cmake --build /tmp/lmflow-ios --parallel
+          cmake --install /tmp/lmflow-ios --prefix /tmp/lmflow-ios-sdk
+      - name: 构建 Apple XCFramework (ios/ios-sim/macos) + SwiftPM 测试
+        working-directory: .
+        run: |
+          ./scripts/build_apple_xcframework.sh \
+            --ios-sdk-dir /tmp/lmflow-ios-sdk \
+            --macos-sdk-dir /tmp/lmflow-macos-sdk \
+            --out-dir /tmp/dist-apple \
+            --install-package-xcframework
+      - name: 验证 iOS AVFoundation 视觉示例 (macOS 原生基准 + iOS arm64 C++ 交叉编译 + SwiftUI 类型检查)
+        working-directory: .
+        run: |
+          set -euo pipefail
+          # 1. Native macOS C++ core tests & synthetic benchmark
+          cmake -S lmflow/examples/ios/avfoundation_vision/Core -B /tmp/lmflow-ios-demo-macos \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLMFLOW_SDK_DIR=/tmp/lmflow-macos-sdk \
+            -DLMFLOW_BUILD_NATIVE_BENCH=ON
+          cmake --build /tmp/lmflow-ios-demo-macos --parallel
+          /tmp/lmflow-ios-demo-macos/lmflow_ios_vision_bench \
+            --yaml lmflow/examples/ios/avfoundation_vision/Resources/vision_pipeline.yaml \
+            --test
+
+          # 2. Real ios-arm64 C++ cross-compilation of the demo core against /tmp/lmflow-ios-sdk
+          cmake -S lmflow/examples/ios/avfoundation_vision/Core -B /tmp/lmflow-ios-demo-arm64 \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLMFLOW_SDK_DIR=/tmp/lmflow-ios-sdk \
+            -DLMFLOW_BUILD_NATIVE_BENCH=OFF
+          cmake --build /tmp/lmflow-ios-demo-arm64 --parallel
+
+          # 3. Type-check all SwiftUI + AVFoundation app sources against both iOS Simulator and iOS Device slices
+          SIM_SLICE="$(find lmflow/apple/CLmFlow.xcframework -maxdepth 1 -type d -name 'ios-*simulator' | head -n1)"
+          IOS_SLICE="lmflow/apple/CLmFlow.xcframework/ios-arm64"
+          mkdir -p /tmp/ios-demo-swiftmod-sim /tmp/ios-demo-swiftmod-ios
+
+          xcrun --sdk iphonesimulator swiftc \
+            -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+            -target arm64-apple-ios15.0-simulator \
+            -F "$SIM_SLICE" \
+            -parse-as-library -emit-module -module-name LmFlow \
+            lmflow/apple/Sources/LmFlow/*.swift \
+            -o /tmp/ios-demo-swiftmod-sim/LmFlow.swiftmodule
+
+          xcrun --sdk iphonesimulator swiftc \
+            -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+            -target arm64-apple-ios15.0-simulator \
+            -F "$SIM_SLICE" \
+            -I /tmp/ios-demo-swiftmod-sim \
+            -I lmflow/examples/ios/avfoundation_vision/Core \
+            -Xcc -fmodule-map-file=lmflow/examples/ios/avfoundation_vision/Core/module.modulemap \
+            -typecheck -parse-as-library \
+            lmflow/examples/ios/avfoundation_vision/App/*.swift
+
+          xcrun --sdk iphoneos swiftc \
+            -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -target arm64-apple-ios15.0 \
+            -F "$IOS_SLICE" \
+            -parse-as-library -emit-module -module-name LmFlow \
+            lmflow/apple/Sources/LmFlow/*.swift \
+            -o /tmp/ios-demo-swiftmod-ios/LmFlow.swiftmodule
+
+          xcrun --sdk iphoneos swiftc \
+            -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -target arm64-apple-ios15.0 \
+            -F "$IOS_SLICE" \
+            -I /tmp/ios-demo-swiftmod-ios \
+            -I lmflow/examples/ios/avfoundation_vision/Core \
+            -Xcc -fmodule-map-file=lmflow/examples/ios/avfoundation_vision/Core/module.modulemap \
+            -typecheck -parse-as-library \
+            lmflow/examples/ios/avfoundation_vision/App/*.swift
+
+  python-ffmpeg-macos:
+    timeout-minutes: 45
+    concurrency:
+      group: macos-ci-runner
+      cancel-in-progress: false
+    name: bindings · macOS FFmpeg runtime isolation
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: recursive }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-cache
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install Python build dependencies
+        run: python -m pip install numpy
+      - name: Cache macOS FFmpeg 7.x runtime prefix
+        uses: actions/cache@v4
+        with:
+          path: ~/.lmflow-ffmpeg
+          key: ffmpeg-7.1.1-macOS-${{ runner.arch }}-${{ hashFiles('.github/scripts/build_ffmpeg_for_wheels.sh') }}
+      - name: Build FFmpeg 7.x runtime for loader tests
+        run: |
+          bash .github/scripts/build_ffmpeg_for_wheels.sh
+          echo "PKG_CONFIG_PATH=$HOME/.lmflow-ffmpeg/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LMFLOW_FFMPEG_LIBRARY_DIR=$HOME/.lmflow-ffmpeg/lib" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=$HOME/.lmflow-ffmpeg/lib" >> "$GITHUB_ENV"
+      - name: Configure macOS FFmpeg loader regression
+        run: |
+          cmake -S . -B /tmp/lmflow-macos-ffmpeg -DCMAKE_BUILD_TYPE=Release \
+            -DLMFLOW_BUILD_SHARED_LIBS=ON \
+            -DLMFLOW_BUILD_TESTS=ON -DLMFLOW_BUILD_PYTHON=ON \
+            -DLMFLOW_BUILD_FFMPEG_PLUGINS=ON \
+            -DPython_EXECUTABLE="$(command -v python)"
+      - name: Run macOS FFmpeg runtime isolation regression
+        run: |
+          cmake --build /tmp/lmflow-macos-ffmpeg --target ffmpeg_runtime_isolation_test --parallel
+          ctest --test-dir /tmp/lmflow-macos-ffmpeg -R '^ffmpeg_runtime_isolation$' --output-on-failure
+
