@@ -135,7 +135,8 @@ jobs:
           - { name: macos-arm64-ffmpeg,    plugins: "ON",  os: macos-15,         target: aarch64-apple-darwin,      shared: "ON",  cli: "ON",  smoke: "ON" }
           - { name: windows-x86_64,        plugins: "OFF", os: windows-latest,   target: x86_64-pc-windows-msvc,    shared: "ON",  cli: "ON",  smoke: "ON" }
           - { name: windows-x86_64-ffmpeg, plugins: "ON",  os: windows-latest,   target: x86_64-pc-windows-msvc,    shared: "ON",  cli: "ON",  smoke: "ON" }
-          - { name: ios-arm64,             plugins: "OFF", os: macos-15,         target: aarch64-apple-ios,         ios: true, shared: "OFF", cli: "OFF", smoke: "OFF" }
+          # iOS is cross-compiled only; use the Intel pool to avoid arm64-runner contention.
+          - { name: ios-arm64,             plugins: "OFF", os: macos-15-intel,  target: aarch64-apple-ios,         ios: true, shared: "OFF", cli: "OFF", smoke: "OFF" }
           - { name: android-arm64,         plugins: "OFF", os: ubuntu-latest,    target: aarch64-linux-android,     ndk: true, shared: "OFF", cli: "OFF", smoke: "OFF" }
     steps:
       - uses: actions/checkout@v7
