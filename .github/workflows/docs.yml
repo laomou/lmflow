@@ -21,23 +21,19 @@ on:
     branches: [main]
   workflow_dispatch: {}
 
-# GitHub Pages 部署所需权限
+# 默认最小权限;仅 deploy job 持有 pages: write / id-token: write
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
-# 同一时刻只保留一个部署,新推送取消进行中的旧部署
+# 同一时刻只保留一个部署;不取消进行中的发布,避免把正在落盘的 Pages 部署半路掐断
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
-  build-deploy:
+  # 构建与校验站点产物,完成后上传 github-pages artifact
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
         with: { submodules: recursive }   # third_party/pybind11:建扩展要用
@@ -86,9 +82,23 @@ jobs:
           done
           python -c "import json; d = json.load(open('site/plugins.json')); assert d['schema_version'] == 1 and len(d['plugins']) >= 3"
           echo "站点产物齐全"
-      - uses: actions/configure-pages@v6
-        with: { enablement: true }   # 未手动开 Pages 时尝试自动开(需 pages: write)
       - uses: actions/upload-pages-artifact@v5
         with: { path: site }
+
+  # 独立部署 job:跨 job 启动自然留出 artifact 元数据同步窗口(避免同 job 内 200ms 读到
+  # Found 0 artifact(s) 竞态),且 Pages 偶发抖动时可秒级 Re-run failed jobs 而不重编产物。
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v6
+        with: { enablement: true }   # 未手动开 Pages 时尝试自动开(需 pages: write)
       - id: deploy
         uses: actions/deploy-pages@v5
