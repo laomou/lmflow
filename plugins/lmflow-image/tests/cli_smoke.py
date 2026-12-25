@@ -114,7 +114,9 @@ def read_png(path, expected_channels=3):
 
 
 def main():
-    cli, plugin_dir, pipeline, silhouette_pipeline = sys.argv[1:5]
+    cli, plugin_dir, pipeline, silhouette_pipeline, bg_blur_pipeline, bg_replace_pipeline = (
+        sys.argv[1:7]
+    )
     contracts = json.loads(run(cli, plugin_dir, "kernels", "--json", "--contracts"))
     by_name = {kernel["name"]: kernel for kernel in contracts["kernels"]}
 
@@ -130,8 +132,18 @@ def main():
         assert [port["type"] for port in contract["outputs"]] == ["Buffer"], (name, contract)
 
     ac_contract = by_name["AlphaCompose"]["contract"]
-    assert ac_contract["status"] in ("declared", "dynamic"), ac_contract
-    assert ac_contract["status"] != "error", ac_contract
+    assert ac_contract["status"] == "dynamic", ac_contract
+    assert ac_contract["inputs_dynamic"] is True, ac_contract
+    assert ac_contract["inputs"][0]["type"] == "Buffer", ac_contract
+    assert [port["type"] for port in ac_contract["outputs"]] == ["Buffer"], ac_contract
+
+    unlb_contract = by_name["Unletterbox"]["contract"]
+    assert unlb_contract["status"] == "dynamic", unlb_contract
+    assert unlb_contract["inputs_dynamic"] is True, unlb_contract
+    assert [port["type"] for port in unlb_contract["inputs"]] == ["Buffer", "Buffer"], unlb_contract
+    assert unlb_contract["inputs"][0]["optional"] is False, unlb_contract
+    assert unlb_contract["inputs"][1]["optional"] is True, unlb_contract
+    assert [port["type"] for port in unlb_contract["outputs"]] == ["Buffer"], unlb_contract
 
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
@@ -192,7 +204,7 @@ def main():
         assert (root / "trace.json").stat().st_size > 0
         assert (root / "diag.dot").stat().st_size > 0
 
-        # Smoke-test the silhouette post-processing graph (GuidedFilter -> GaussianBlur -> AlphaCompose -> RGBA PNG).
+        # 2. Smoke-test silhouette post-processing graph (GuidedFilter -> GaussianBlur -> AlphaCompose -> RGBA PNG).
         gw, gh = 16, 12
         guide_bytes = bytearray(gw * gh * 3)
         mask_bytes = bytearray(gw * gh)
@@ -200,9 +212,16 @@ def main():
             for x in range(gw):
                 fg = 1 if x >= gw // 2 else 0
                 idx = (y * gw + x) * 3
-                guide_bytes[idx] = 230 if fg else 20
-                guide_bytes[idx + 1] = 190 if fg else 30
-                guide_bytes[idx + 2] = 150 if fg else 40
+                if fg:
+                    guide_bytes[idx] = 230
+                    guide_bytes[idx + 1] = 190
+                    guide_bytes[idx + 2] = 150
+                else:
+                    # High-contrast checkerboard on the background side so bokeh blur is measurable.
+                    c = 220 if (x + y) % 2 == 0 else 20
+                    guide_bytes[idx] = c
+                    guide_bytes[idx + 1] = c // 2
+                    guide_bytes[idx + 2] = 40
                 mask_bytes[y * gw + x] = 255 if fg else 0
         guide_path = root / "guide.png"
         mask_path = root / "mask.png"
@@ -222,7 +241,6 @@ def main():
         assert sil_result["ok"] is True, sil_result
         sw, sh, rgba = read_png(out_rgba_path, expected_channels=4)
         assert (sw, sh) == (gw, gh), (sw, sh)
-        # Solid black RGB everywhere; transparent on left edge, opaque on right edge.
         for y in range(gh):
             for x in range(gw):
                 off = (y * gw + x) * 4
@@ -234,6 +252,120 @@ def main():
         assert sil_counters["guided_filter.images_processed"] == 1, sil_counters
         assert sil_counters["gaussian_blur.images_processed"] == 1, sil_counters
         assert sil_counters["alpha_compose.images_processed"] == 1, sil_counters
+
+        # 3. Smoke-test portrait background blur (bokeh) graph using 3-input AlphaCompose.
+        bokeh_out = root / "bokeh.png"
+        bokeh_params = [
+            f"image_path={guide_path}",
+            f"mask_path={mask_path}",
+            f"output_path={bokeh_out}",
+        ]
+        run(cli, plugin_dir, "check-config", bg_blur_pipeline, "--json", "--", *bokeh_params)
+        bokeh_result = json.loads(
+            run(cli, plugin_dir, "run", bg_blur_pipeline, "--json", "--", *bokeh_params)
+        )
+        assert bokeh_result["ok"] is True, bokeh_result
+        bw, bh, bokeh_rgb = read_png(bokeh_out, expected_channels=3)
+        assert (bw, bh) == (gw, gh), (bw, bh)
+        # Foreground right side remains sharp near (230, 190, 150).
+        fg_off = (6 * gw + gw - 2) * 3
+        assert abs(bokeh_rgb[fg_off] - 230) <= 5, list(bokeh_rgb[fg_off : fg_off + 3])
+        # Background left checkerboard pixel (0,0) was R=220; Gaussian blur smooths it strongly.
+        bg_off = (6 * gw + 0) * 3
+        assert 60 < bokeh_rgb[bg_off] < 180, list(bokeh_rgb[bg_off : bg_off + 3])
+        bokeh_counters = bokeh_result["counters"]
+        assert bokeh_counters["gaussian_blur.images_processed"] == 2, bokeh_counters
+        assert bokeh_counters["alpha_compose.images_processed"] == 1, bokeh_counters
+
+        # 4. Smoke-test background replacement graph with wider background image (background_fit: cover).
+        bg_w, bg_h = 32, 12
+        bg_bytes = bytearray(bg_w * bg_h * 3)
+        for y in range(bg_h):
+            for x in range(bg_w):
+                idx = (y * bg_w + x) * 3
+                # Center 16 columns [8..23] are bright blue (10, 40, 240); outer columns are red.
+                if 8 <= x < 24:
+                    bg_bytes[idx : idx + 3] = bytes((10, 40, 240))
+                else:
+                    bg_bytes[idx : idx + 3] = bytes((240, 10, 10))
+        bg_path = root / "bg_wide.png"
+        replaced_out = root / "replaced.png"
+        write_png(bg_path, bg_w, bg_h, bytes(bg_bytes), channels=3)
+        rep_params = [
+            f"image_path={guide_path}",
+            f"mask_path={mask_path}",
+            f"background_path={bg_path}",
+            f"output_path={replaced_out}",
+        ]
+        run(cli, plugin_dir, "check-config", bg_replace_pipeline, "--json", "--", *rep_params)
+        rep_result = json.loads(
+            run(cli, plugin_dir, "run", bg_replace_pipeline, "--json", "--", *rep_params)
+        )
+        assert rep_result["ok"] is True, rep_result
+        rw, rh, rep_rgb = read_png(replaced_out, expected_channels=3)
+        assert (rw, rh) == (gw, gh), (rw, rh)
+        # Left background pixel comes from center-cropped blue region of bg_wide.png, NOT outer red.
+        left_off = (6 * gw + 1) * 3
+        assert rep_rgb[left_off] < 40 and rep_rgb[left_off + 2] > 210, list(
+            rep_rgb[left_off : left_off + 3]
+        )
+        # Right foreground pixel preserves foreground color.
+        right_off = (6 * gw + gw - 2) * 3
+        assert abs(rep_rgb[right_off] - 230) <= 5, list(rep_rgb[right_off : right_off + 3])
+        assert rep_result["counters"]["alpha_compose.images_processed"] == 1
+
+        # 5. Smoke-test LetterboxResize -> Unletterbox bit-exact CLI roundtrip.
+        rt_in = root / "rt_in.png"
+        rt_out = root / "rt_out.png"
+        rt_yaml = root / "roundtrip.yaml"
+        rt_w, rt_h = 6, 4
+        rt_px = bytes(
+            val
+            for y in range(rt_h)
+            for x in range(rt_w)
+            for val in (x * 40, y * 60, (x * 15 + y * 25) % 256)
+        )
+        write_png(rt_in, rt_w, rt_h, rt_px, channels=3)
+        rt_yaml.write_text(
+            f"""stats: full
+nodes:
+  - name: read
+    kernel: ImageRead
+    output_ports: [raw]
+    options:
+      path: "{rt_in}"
+      color_order: rgb
+  - name: lb
+    kernel: LetterboxResize
+    input_ports: [raw]
+    output_ports: [lb_img]
+    options:
+      width: 6
+      height: 8
+      pad_value: 114
+  - name: unlb
+    kernel: Unletterbox
+    input_ports: [lb_img]
+    output_ports: [restored]
+  - name: write
+    kernel: ImageWrite
+    input_ports: [restored]
+    output_ports: [done]
+    options:
+      path: "{rt_out}"
+      color_order: rgb
+  - name: sink
+    kernel: SinkKernel
+    input_ports: [done]
+"""
+        )
+        rt_result = json.loads(run(cli, plugin_dir, "run", str(rt_yaml), "--json"))
+        assert rt_result["ok"] is True, rt_result
+        uw, uh, upx = read_png(rt_out, expected_channels=3)
+        assert (uw, uh) == (rt_w, rt_h), (uw, uh)
+        assert upx == rt_px, "LetterboxResize(scale=1) -> Unletterbox must roundtrip bit-exact"
+        assert rt_result["counters"]["letterbox.images_processed"] == 1
+        assert rt_result["counters"]["unletterbox.images_processed"] == 1
 
     print("image_cli_smoke: OK")
 

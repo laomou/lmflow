@@ -866,15 +866,31 @@ class GaussianBlurKernel final : public lmflow::Kernel {
 // General-purpose alpha composition kernel supporting:
 // - 1-input silhouette mode: [alpha] -> RGBA U8 [H, W, 4] (or RGB U8 [H, W, 3] with background_color)
 //   painted with fill_color (defaults to solid black [0, 0, 0]).
-// - 2-input foreground/background compose mode: [image, alpha] -> RGBA cutout or RGB composite
-//   over background_color, preserving existing RGBA transparency when preserve_input_alpha is true.
+// - 2-input foreground cutout / solid-background compose mode: [image, alpha] -> RGBA cutout or RGB
+//   composite over background_color, preserving existing RGBA transparency when preserve_input_alpha
+//   is true.
+// - 3-input background-image compose mode: [foreground, alpha, background] -> composites foreground
+//   (or fill_color) over a background image (supporting background replacement and portrait bokeh
+//   when background comes from GaussianBlur). Fits mismatched background dimensions via
+//   background_fit (cover | stretch | contain | none). Emits RGB U8 [H, W, 3] for opaque backgrounds
+//   (or when background_color is set / preserve_input_alpha is false), or RGBA U8 [H, W, 4] via
+//   Porter-Duff source-over when background is 4-channel RGBA and preserve_input_alpha is true.
 class AlphaComposeKernel final : public lmflow::Kernel {
  public:
+  enum class BackgroundFit { kCover, kStretch, kContain, kNone };
+
   lmflow::Status Initialize(lmflow::Context& context) override {
+    const size_t num_inputs = context.NumInputs();
+    LMFLOW_RET_CHECK_MSG(
+        context, num_inputs >= 1 && num_inputs <= 3,
+        "AlphaCompose expects 1 input [alpha], 2 inputs [image, alpha], or 3 inputs "
+        "[foreground, alpha, background]");
+
     has_fill_color_ = false;
     fill_color_ = {0, 0, 0};
     has_background_color_ = false;
     background_color_ = {0, 0, 0};
+    background_fit_ = BackgroundFit::kCover;
     invert_ = false;
     has_threshold_ = false;
     threshold_ = 0.0;
@@ -888,6 +904,27 @@ class AlphaComposeKernel final : public lmflow::Kernel {
     st = matting_detail::ParseOptionalRgbColor(context, "background_color", &has_background_color_,
                                                &background_color_);
     if (!st.ok()) return st;
+
+    if (context.HasOption("background_fit")) {
+      const char* raw = nullptr;
+      LMFLOW_RET_CHECK_MSG(context, context.RequireOption("background_fit", &raw) == LMFLOW_OK,
+                           "background_fit must be a string");
+      std::string mode = raw;
+      for (char& ch : mode) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      }
+      if (mode == "cover") {
+        background_fit_ = BackgroundFit::kCover;
+      } else if (mode == "stretch") {
+        background_fit_ = BackgroundFit::kStretch;
+      } else if (mode == "contain") {
+        background_fit_ = BackgroundFit::kContain;
+      } else if (mode == "none") {
+        background_fit_ = BackgroundFit::kNone;
+      } else {
+        return context.Fail("background_fit must be 'cover', 'stretch', 'contain', or 'none'");
+      }
+    }
 
     if (context.HasOption("invert")) {
       LMFLOW_RET_CHECK_MSG(context, context.RequireOption("invert", &invert_) == LMFLOW_OK,
@@ -923,16 +960,21 @@ class AlphaComposeKernel final : public lmflow::Kernel {
 
   lmflow::Status Process(lmflow::Context& context) override {
     const size_t num_inputs = context.NumInputs();
-    LMFLOW_RET_CHECK_MSG(context, num_inputs == 1 || num_inputs == 2,
-                         "AlphaCompose expects 1 input [alpha] or 2 inputs [image, alpha]");
+    LMFLOW_RET_CHECK_MSG(
+        context, num_inputs >= 1 && num_inputs <= 3,
+        "AlphaCompose expects 1 input [alpha], 2 inputs [image, alpha], or 3 inputs "
+        "[foreground, alpha, background]");
 
-    const bool two_input = (num_inputs == 2);
+    const bool has_fg = (num_inputs >= 2);
+    const bool has_bg_img = (num_inputs == 3);
     lmflow::Packet image_pkt;
     lmflow::Packet alpha_pkt;
+    lmflow::Packet bg_pkt;
     LMFlowBuffer image{};
     LMFlowBuffer alpha{};
+    LMFlowBuffer bg{};
 
-    if (two_input) {
+    if (has_fg) {
       image_pkt = context.TakeInput(0);
       alpha_pkt = context.TakeInput(1);
       LMFLOW_RET_CHECK_MSG(context, image_pkt.AsBuffer(&image),
@@ -945,6 +987,18 @@ class AlphaComposeKernel final : public lmflow::Kernel {
       LMFLOW_RET_CHECK_MSG(
           context, image.shape[2] == 1 || image.shape[2] == 3 || image.shape[2] == 4,
           "AlphaCompose image must have 1, 3, or 4 channels");
+      if (has_bg_img) {
+        bg_pkt = context.TakeInput(2);
+        LMFLOW_RET_CHECK_MSG(context, bg_pkt.AsBuffer(&bg),
+                             "AlphaCompose input 2 (background) must be a Buffer packet");
+        st = matting_detail::ValidateImageBuffer(context, bg, /*allow_ndim_2=*/true,
+                                                 /*allow_f32=*/false, 1, 4,
+                                                 "AlphaCompose background");
+        if (!st.ok()) return st;
+        const int64_t bg_c = (bg.ndim == 3) ? bg.shape[2] : 1;
+        LMFLOW_RET_CHECK_MSG(context, bg_c == 1 || bg_c == 3 || bg_c == 4,
+                             "AlphaCompose background must have 1, 3, or 4 channels");
+      }
     } else {
       alpha_pkt = context.TakeInput(0);
       LMFLOW_RET_CHECK_MSG(context, alpha_pkt.AsBuffer(&alpha),
@@ -955,8 +1009,8 @@ class AlphaComposeKernel final : public lmflow::Kernel {
         context, alpha, /*allow_ndim_2=*/true, /*allow_f32=*/true, 1, 1, "AlphaCompose alpha");
     if (!st.ok()) return st;
 
-    const int64_t height = two_input ? image.shape[0] : alpha.shape[0];
-    const int64_t width = two_input ? image.shape[1] : alpha.shape[1];
+    const int64_t height = has_fg ? image.shape[0] : alpha.shape[0];
+    const int64_t width = has_fg ? image.shape[1] : alpha.shape[1];
     const int64_t alpha_h = alpha.shape[0];
     const int64_t alpha_w = alpha.shape[1];
     const bool needs_resize = (alpha_h != height || alpha_w != width);
@@ -973,7 +1027,81 @@ class AlphaComposeKernel final : public lmflow::Kernel {
                                           &resized_alpha);
     }
 
-    const int64_t out_channels = has_background_color_ ? 3 : 4;
+    // Precompute background sampling axes when compositing over a 3rd background image input.
+    bool bg_needs_resize = false;
+    bool bg_has_alpha = false;
+    bool bg_is_gray = false;
+    std::vector<BilinearAxisSample> bg_x_samples;
+    std::vector<BilinearAxisSample> bg_y_samples;
+    if (has_bg_img) {
+      const int64_t bg_h = bg.shape[0];
+      const int64_t bg_w = bg.shape[1];
+      const int64_t bg_c = (bg.ndim == 3) ? bg.shape[2] : 1;
+      bg_has_alpha = (bg_c == 4);
+      bg_is_gray = (bg_c == 1);
+      bg_needs_resize = (bg_h != height || bg_w != width);
+      if (bg_needs_resize) {
+        LMFLOW_RET_CHECK_MSG(
+            context, background_fit_ != BackgroundFit::kNone,
+            "AlphaCompose background dimensions do not match foreground and background_fit is 'none'");
+        bg_x_samples.resize(static_cast<size_t>(width));
+        bg_y_samples.resize(static_cast<size_t>(height));
+        if (background_fit_ == BackgroundFit::kStretch) {
+          for (int64_t x = 0; x < width; ++x) {
+            bg_x_samples[static_cast<size_t>(x)] = ComputeBilinearAxis(x, width, bg_w);
+          }
+          for (int64_t y = 0; y < height; ++y) {
+            bg_y_samples[static_cast<size_t>(y)] = ComputeBilinearAxis(y, height, bg_h);
+          }
+        } else if (background_fit_ == BackgroundFit::kCover) {
+          const double scale = std::max(static_cast<double>(width) / bg_w,
+                                        static_cast<double>(height) / bg_h);
+          const double max_x = static_cast<double>(bg_w - 1);
+          const double max_y = static_cast<double>(bg_h - 1);
+          for (int64_t x = 0; x < width; ++x) {
+            const double src = (static_cast<double>(x) + 0.5 - 0.5 * static_cast<double>(width)) /
+                                   scale +
+                               0.5 * static_cast<double>(bg_w) - 0.5;
+            const double clamped = std::clamp(src, 0.0, max_x);
+            const int64_t i0 = static_cast<int64_t>(std::floor(clamped));
+            const int64_t i1 = std::min(i0 + 1, bg_w - 1);
+            bg_x_samples[static_cast<size_t>(x)] = {i0, i1, clamped - static_cast<double>(i0)};
+          }
+          for (int64_t y = 0; y < height; ++y) {
+            const double src = (static_cast<double>(y) + 0.5 - 0.5 * static_cast<double>(height)) /
+                                   scale +
+                               0.5 * static_cast<double>(bg_h) - 0.5;
+            const double clamped = std::clamp(src, 0.0, max_y);
+            const int64_t i0 = static_cast<int64_t>(std::floor(clamped));
+            const int64_t i1 = std::min(i0 + 1, bg_h - 1);
+            bg_y_samples[static_cast<size_t>(y)] = {i0, i1, clamped - static_cast<double>(i0)};
+          }
+        } else {  // BackgroundFit::kContain
+          const LetterboxGeometry geom = ComputeLetterboxGeometry(bg_w, bg_h, width, height);
+          for (int64_t x = 0; x < width; ++x) {
+            if (x < geom.pad_left || x >= geom.pad_left + geom.scaled_width) {
+              bg_x_samples[static_cast<size_t>(x)] = {-1, -1, 0.0};
+            } else {
+              bg_x_samples[static_cast<size_t>(x)] =
+                  ComputeBilinearAxis(x - geom.pad_left, geom.scaled_width, bg_w);
+            }
+          }
+          for (int64_t y = 0; y < height; ++y) {
+            if (y < geom.pad_top || y >= geom.pad_top + geom.scaled_height) {
+              bg_y_samples[static_cast<size_t>(y)] = {-1, -1, 0.0};
+            } else {
+              bg_y_samples[static_cast<size_t>(y)] =
+                  ComputeBilinearAxis(y - geom.pad_top, geom.scaled_height, bg_h);
+            }
+          }
+        }
+      }
+    }
+
+    const bool bg_emit_rgba =
+        has_bg_img && bg_has_alpha && preserve_input_alpha_ && !has_background_color_;
+    const int64_t out_channels =
+        has_bg_img ? (bg_emit_rgba ? 4 : 3) : (has_background_color_ ? 3 : 4);
     const int64_t out_shape[3] = {height, width, out_channels};
     size_t out_elements = 0;
     LMFLOW_RET_CHECK_MSG(context, CheckedShapeElements(out_shape, 3, sizeof(uint8_t), &out_elements),
@@ -987,11 +1115,25 @@ class AlphaComposeKernel final : public lmflow::Kernel {
 
     auto* dst = static_cast<uint8_t*>(output.data);
     constexpr double kInv255 = 1.0 / 255.0;
-    const bool use_fill = !two_input || has_fill_color_;
-    const bool img_has_alpha = two_input && (image.shape[2] == 4);
-    const bool img_is_gray = two_input && (image.shape[2] == 1);
+    const bool use_fill = !has_fg || has_fill_color_;
+    const bool img_has_alpha = has_fg && (image.shape[2] == 4);
+    const bool img_is_gray = has_fg && (image.shape[2] == 1);
+
+    auto sample_bg_opaque = [&](int64_t y, int64_t x, int64_t ch) -> double {
+      if (!bg_needs_resize) {
+        return static_cast<double>(matting_detail::ReadU8(bg, y, x, ch));
+      }
+      const BilinearAxisSample& ys = bg_y_samples[static_cast<size_t>(y)];
+      const BilinearAxisSample& xs = bg_x_samples[static_cast<size_t>(x)];
+      const double top = (1.0 - xs.weight) * matting_detail::ReadU8(bg, ys.i0, xs.i0, ch) +
+                         xs.weight * matting_detail::ReadU8(bg, ys.i0, xs.i1, ch);
+      const double bot = (1.0 - xs.weight) * matting_detail::ReadU8(bg, ys.i1, xs.i0, ch) +
+                         xs.weight * matting_detail::ReadU8(bg, ys.i1, xs.i1, ch);
+      return (1.0 - ys.weight) * top + ys.weight * bot;
+    };
 
     for (int64_t y = 0; y < height; ++y) {
+      const bool y_pad = has_bg_img && bg_needs_resize && bg_y_samples[static_cast<size_t>(y)].i0 < 0;
       for (int64_t x = 0; x < width; ++x) {
         double a = 0.0;
         if (needs_resize) {
@@ -1027,7 +1169,109 @@ class AlphaComposeKernel final : public lmflow::Kernel {
         }
 
         uint8_t* out_px = dst + (y * width + x) * out_channels;
-        if (has_background_color_) {
+        if (has_bg_img) {
+          const bool is_border =
+              y_pad || (bg_needs_resize && bg_x_samples[static_cast<size_t>(x)].i0 < 0);
+          double bg_pr = 0.0;
+          double bg_pg = 0.0;
+          double bg_pb = 0.0;
+          double bg_a = 1.0;
+
+          if (is_border) {
+            if (has_background_color_) {
+              bg_pr = background_color_[0];
+              bg_pg = background_color_[1];
+              bg_pb = background_color_[2];
+              bg_a = 1.0;
+            } else if (bg_emit_rgba) {
+              bg_pr = bg_pg = bg_pb = 0.0;
+              bg_a = 0.0;
+            } else {
+              bg_pr = bg_pg = bg_pb = 0.0;
+              bg_a = 1.0;
+            }
+          } else if (bg_has_alpha && preserve_input_alpha_) {
+            if (!bg_needs_resize) {
+              bg_a = static_cast<double>(matting_detail::ReadU8(bg, y, x, 3)) * kInv255;
+              bg_pr = static_cast<double>(matting_detail::ReadU8(bg, y, x, 0)) * bg_a;
+              bg_pg = static_cast<double>(matting_detail::ReadU8(bg, y, x, 1)) * bg_a;
+              bg_pb = static_cast<double>(matting_detail::ReadU8(bg, y, x, 2)) * bg_a;
+            } else {
+              // Premultiplied bilinear sampling prevents dark fringes around transparent edges.
+              const BilinearAxisSample& ys = bg_y_samples[static_cast<size_t>(y)];
+              const BilinearAxisSample& xs = bg_x_samples[static_cast<size_t>(x)];
+              const double w00 = (1.0 - ys.weight) * (1.0 - xs.weight);
+              const double w01 = (1.0 - ys.weight) * xs.weight;
+              const double w10 = ys.weight * (1.0 - xs.weight);
+              const double w11 = ys.weight * xs.weight;
+              const double a00 = static_cast<double>(matting_detail::ReadU8(bg, ys.i0, xs.i0, 3)) * kInv255;
+              const double a01 = static_cast<double>(matting_detail::ReadU8(bg, ys.i0, xs.i1, 3)) * kInv255;
+              const double a10 = static_cast<double>(matting_detail::ReadU8(bg, ys.i1, xs.i0, 3)) * kInv255;
+              const double a11 = static_cast<double>(matting_detail::ReadU8(bg, ys.i1, xs.i1, 3)) * kInv255;
+              bg_a = w00 * a00 + w01 * a01 + w10 * a10 + w11 * a11;
+              const double pa00 = w00 * a00;
+              const double pa01 = w01 * a01;
+              const double pa10 = w10 * a10;
+              const double pa11 = w11 * a11;
+              bg_pr = pa00 * matting_detail::ReadU8(bg, ys.i0, xs.i0, 0) +
+                      pa01 * matting_detail::ReadU8(bg, ys.i0, xs.i1, 0) +
+                      pa10 * matting_detail::ReadU8(bg, ys.i1, xs.i0, 0) +
+                      pa11 * matting_detail::ReadU8(bg, ys.i1, xs.i1, 0);
+              bg_pg = pa00 * matting_detail::ReadU8(bg, ys.i0, xs.i0, 1) +
+                      pa01 * matting_detail::ReadU8(bg, ys.i0, xs.i1, 1) +
+                      pa10 * matting_detail::ReadU8(bg, ys.i1, xs.i0, 1) +
+                      pa11 * matting_detail::ReadU8(bg, ys.i1, xs.i1, 1);
+              bg_pb = pa00 * matting_detail::ReadU8(bg, ys.i0, xs.i0, 2) +
+                      pa01 * matting_detail::ReadU8(bg, ys.i0, xs.i1, 2) +
+                      pa10 * matting_detail::ReadU8(bg, ys.i1, xs.i0, 2) +
+                      pa11 * matting_detail::ReadU8(bg, ys.i1, xs.i1, 2);
+            }
+            if (has_background_color_) {
+              const double inv_bg_a = 1.0 - bg_a;
+              bg_pr += background_color_[0] * inv_bg_a;
+              bg_pg += background_color_[1] * inv_bg_a;
+              bg_pb += background_color_[2] * inv_bg_a;
+              bg_a = 1.0;
+            }
+          } else {
+            if (bg_is_gray) {
+              const double g = sample_bg_opaque(y, x, 0);
+              bg_pr = bg_pg = bg_pb = g;
+            } else {
+              bg_pr = sample_bg_opaque(y, x, 0);
+              bg_pg = sample_bg_opaque(y, x, 1);
+              bg_pb = sample_bg_opaque(y, x, 2);
+            }
+            bg_a = 1.0;
+          }
+
+          const double inv_a = 1.0 - a;
+          if (bg_emit_rgba) {
+            const double out_a = std::clamp(a + bg_a * inv_a, 0.0, 1.0);
+            const double pr = fg_r * a + bg_pr * inv_a;
+            const double pg = fg_g * a + bg_pg * inv_a;
+            const double pb = fg_b * a + bg_pb * inv_a;
+            if (premultiply_) {
+              out_px[0] = matting_detail::DoubleToU8(pr);
+              out_px[1] = matting_detail::DoubleToU8(pg);
+              out_px[2] = matting_detail::DoubleToU8(pb);
+            } else if (out_a > 1e-12) {
+              const double inv_out_a = 1.0 / out_a;
+              out_px[0] = matting_detail::DoubleToU8(pr * inv_out_a);
+              out_px[1] = matting_detail::DoubleToU8(pg * inv_out_a);
+              out_px[2] = matting_detail::DoubleToU8(pb * inv_out_a);
+            } else {
+              out_px[0] = 0;
+              out_px[1] = 0;
+              out_px[2] = 0;
+            }
+            out_px[3] = matting_detail::UnitDoubleToU8(out_a);
+          } else {
+            out_px[0] = matting_detail::DoubleToU8(fg_r * a + bg_pr * inv_a);
+            out_px[1] = matting_detail::DoubleToU8(fg_g * a + bg_pg * inv_a);
+            out_px[2] = matting_detail::DoubleToU8(fg_b * a + bg_pb * inv_a);
+          }
+        } else if (has_background_color_) {
           const double inv_a = 1.0 - a;
           out_px[0] = matting_detail::DoubleToU8(fg_r * a + background_color_[0] * inv_a);
           out_px[1] = matting_detail::DoubleToU8(fg_g * a + background_color_[1] * inv_a);
@@ -1047,7 +1291,11 @@ class AlphaComposeKernel final : public lmflow::Kernel {
       }
     }
 
-    if (two_input) {
+    if (has_bg_img) {
+      st = ForwardMetadata(context, bg_pkt, &out_pkt);
+      if (!st.ok()) return st;
+    }
+    if (has_fg) {
       st = ForwardMetadata(context, image_pkt, &out_pkt);
       if (!st.ok()) return st;
     }
@@ -1067,6 +1315,9 @@ class AlphaComposeKernel final : public lmflow::Kernel {
     if (contract.NumInputs() >= 2) {
       contract.InputSetBuiltin(1, LMFLOW_TYPE_BUFFER);
     }
+    if (contract.NumInputs() >= 3) {
+      contract.InputSetBuiltin(2, LMFLOW_TYPE_BUFFER);
+    }
     contract.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
   }
 
@@ -1075,6 +1326,7 @@ class AlphaComposeKernel final : public lmflow::Kernel {
   std::array<uint8_t, 3> fill_color_ = {0, 0, 0};
   bool has_background_color_ = false;
   std::array<uint8_t, 3> background_color_ = {0, 0, 0};
+  BackgroundFit background_fit_ = BackgroundFit::kCover;
   bool invert_ = false;
   bool has_threshold_ = false;
   double threshold_ = 0.0;

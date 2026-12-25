@@ -1,6 +1,6 @@
 # lmflow-image
 
-In-repo C++17 LMFlow kernel plugin (`plugins/lmflow-image/`) for image preprocessing, edge-aware alpha refinement, and alpha compositing. It builds via `find_package(lmflow CONFIG REQUIRED)` and `lmflow_add_plugin()` against an installed or prebuilt LMFlow `v0.5.1+` native SDK (Core ABI v6 / Plugin ABI v3) and has no OpenCV, Eigen, or other heavy runtime dependency.
+In-repo C++17 LMFlow kernel plugin (`plugins/lmflow-image/`) for image preprocessing, unletterboxing, edge-aware alpha refinement, and alpha compositing. It builds via `find_package(lmflow CONFIG REQUIRED)` and `lmflow_add_plugin()` against an installed or prebuilt LMFlow `v0.5.1+` native SDK (Core ABI v6 / Plugin ABI v3) and has no OpenCV, Eigen, or other heavy runtime dependency.
 
 All kernels validate their options and input payloads strictly (rejecting non-finite numbers, invalid array elements, out-of-range dimensions, and overflowing byte strides) and write outputs through LMFlow's pooled graph-buffer allocator.
 
@@ -15,9 +15,26 @@ Preserves the input aspect ratio while resizing a CPU `U8 [H, W, C]` image to an
 | `width` | integer | required | Positive output width. |
 | `height` | integer | required | Positive output height. |
 | `pad_value` | integer | `0` | Canvas fill value in the inclusive range 0–255. |
-| `emit_metadata` | bool | `true` | Attach scale and padding metadata to each output packet. |
+| `emit_metadata` | bool | `true` | Attach original size, scale, and padding metadata to each output packet. |
 
-Output: contiguous `U8 [height, width, C]`. Metadata: `scale`, `scaled_width`, `scaled_height`, `pad_left`, `pad_top`, `pad_right`, `pad_bottom`. Counter: `letterbox.images_processed`.
+Output: contiguous `U8 [height, width, C]`. Metadata: `orig_width`, `orig_height`, `scale`, `scaled_width`, `scaled_height`, `pad_left`, `pad_top`, `pad_right`, `pad_bottom` (plus forwarded upstream metadata). Counter: `letterbox.images_processed`.
+
+### `Unletterbox`
+
+Inverse of `LetterboxResize`: removes letterbox padding and resizes the active crop back to the original image dimensions for 2D/3D/4D CPU `U8`, `F32`, or `I32` images, masks, and dense model tensors (including strided/downsampled feature or segmentation mask outputs whose spatial size is a fraction of the letterbox canvas).
+
+- **1-input mode (`[letterboxed]`)**: reads geometry from forwarded `LetterboxResize` packet metadata (or explicit `width`/`height` and `pad_*` options).
+- **2-input mode (`[letterboxed, reference]`)**: accepts either the original un-letterboxed image as `reference` (using its dimensions and recomputing exact centered `LetterboxResize` padding even if intermediate nodes stripped metadata) or a letterboxed packet carrying metadata.
+
+| Option | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `width`, `height` | integer | unset | Optional explicit positive output dimensions (must be set together). |
+| `pad_left`, `pad_top`, `pad_right`, `pad_bottom` | integer | unset | Optional non-negative static padding overrides in pixels. |
+| `layout` | string | `"auto"` | `auto`, `hw`, `hwc`, `chw`, `nchw`, or `nhwc` (case-insensitive). |
+| `interpolation` | string | `"auto"` | `auto` (`nearest` for `I32`, `bilinear` for `U8`/`F32`), `bilinear`, or `nearest`. |
+| `strip_metadata` | bool | `true` | Strip consumed letterbox geometry metadata keys while forwarding other metadata. |
+
+Output: contiguous buffer preserving `ndim`, `layout`, `dtype`, batch, and channels with restored spatial size `[orig_height, orig_width]`. Counter: `unletterbox.images_processed`.
 
 ### `ImageToTensor`
 
@@ -63,20 +80,22 @@ Output: contiguous buffer matching input `ndim`, `shape`, and `dtype`. Counter: 
 
 ### `AlphaCompose`
 
-Composes an alpha matte into an RGBA cutout / silhouette or an RGB solid-background composite directly into a pooled destination buffer:
+Composes an alpha matte into an RGBA cutout / silhouette, an RGB solid-background composite, or a 3-input foreground-over-background image composite (unlocking background replacement and portrait bokeh / background blur) directly into a pooled destination buffer:
 
 - **1-input mode (`[alpha]`)**: paints `fill_color` (default solid black `[0, 0, 0]`) with the input alpha mask.
 - **2-input mode (`[image, alpha]`)**: takes foreground RGB from `image` (unless overridden by `fill_color`) and combines with `alpha`. When `image` is 4-channel RGBA and `preserve_input_alpha` is `true`, existing transparency is multiplied into the final alpha.
+- **3-input mode (`[foreground, alpha, background]`)**: composites `foreground` (or `fill_color`) over `background` (`U8 [Hb, Wb]` or `[Hb, Wb, 1|3|4]`). Mismatched background dimensions are fitted according to `background_fit`. Emits `U8 [H, W, 3]` RGB for opaque backgrounds (or when `background_color` is set / `preserve_input_alpha` is `false`), or `U8 [H, W, 4]` RGBA via Porter-Duff `source-over` when `background` is 4-channel RGBA and `preserve_input_alpha` is `true`.
 
 | Option | Type | Default | Behavior |
 | --- | --- | --- | --- |
-| `fill_color` | `[R, G, B]` | `[0, 0, 0]` (1-input) / none (2-input) | Integer RGB channels in `[0, 255]` for solid foreground fill. |
-| `background_color` | `[R, G, B]` | unset | Integer RGB background; emits `U8 [H, W, 3]` RGB composite instead of `U8 [H, W, 4]` RGBA. |
+| `fill_color` | `[R, G, B]` | `[0, 0, 0]` (1-in) / none (2/3-in) | Integer RGB channels in `[0, 255]` for solid foreground fill. |
+| `background_color` | `[R, G, B]` | unset | Integer RGB solid background; emits `U8 [H, W, 3]` in 1/2-in mode, and fills `contain` borders / flattens RGBA backgrounds in 3-in mode. |
+| `background_fit` | string | `"cover"` | 3-input background sizing when dimensions differ: `cover` (aspect-preserving fill + center crop), `stretch`, `contain` (letterbox), or `none` (strict exact match). |
 | `invert` | bool | `false` | Invert alpha (`1 - alpha`) before thresholding and compositing. |
 | `threshold` | number | unset | Optional finite threshold in `[0.0, 1.0]` for hard binarization. |
-| `preserve_input_alpha` | bool | `true` | Multiply existing alpha channel of 4-channel RGBA input images. |
+| `preserve_input_alpha` | bool | `true` | Multiply existing alpha channel of 4-channel RGBA foreground images and preserve 4-channel RGBA background transparency in 3-input mode. |
 | `premultiply` | bool | `false` | Emit premultiplied RGB in RGBA output mode. |
-| `auto_resize_mask` | bool | `true` | Bilinearly resize `alpha` to match `image` in 2-input mode. |
+| `auto_resize_mask` | bool | `true` | Bilinearly resize `alpha` to match foreground in 2/3-input modes. |
 
 Counter: `alpha_compose.images_processed`.
 
@@ -94,8 +113,8 @@ ctest --test-dir build-image --output-on-failure
 
 CTest runs:
 
-1. `image_kernel_test` — `lmflow::KernelRunner` and end-to-end `LMFlowGraph` tests for `LetterboxResize`, `ImageToTensor`, `GuidedFilter` (including full 3×3 RGB covariance accuracy on correlated edges, grayscale, subsampling, and auto-resize), `GaussianBlur`, `AlphaCompose` (1-input silhouette, 2-input cutout, RGBA alpha preservation, solid background compositing), metadata forwarding, `Graph::reset()` counter integrity, and strict validation.
-2. `image_cli_smoke` — verifies `lmflow kernels --json --contracts` for all five kernels, runs both `examples/pipeline.yaml` and `examples/silhouette_postprocess.yaml`, and verifies decoded RGB/RGBA PNG pixels, counters, trace, and diagnostic outputs.
+1. `image_kernel_test` — `lmflow::KernelRunner` and end-to-end `LMFlowGraph` tests for `LetterboxResize`, `Unletterbox` (1-input metadata, legacy metadata fallback, static options, 2-input reference image & metadata carrier, strided downsampled outputs, 2D/3D/4D layouts, U8/F32/I32 bilinear & nearest), `ImageToTensor`, `GuidedFilter`, `GaussianBlur`, `AlphaCompose` (1-input silhouette, 2-input cutout, 3-input background replacement across `cover`/`stretch`/`contain`/`none`, 3-input background blur graph, RGBA Porter-Duff `source-over`), metadata forwarding, `Graph::reset()` counter integrity, and strict validation.
+2. `image_cli_smoke` — verifies `lmflow kernels --json --contracts` for all six kernels, runs `examples/pipeline.yaml`, `examples/silhouette_postprocess.yaml`, `examples/background_blur.yaml`, `examples/background_replace.yaml`, and a `LetterboxResize -> Unletterbox` roundtrip graph, verifying decoded RGB/RGBA PNG pixels, counters, trace, and diagnostic outputs.
 
 ## Run the sample graphs
 
@@ -118,6 +137,21 @@ export LMFLOW_KERNEL_PATH="$PWD/build-image"
   guide_path=/path/to/photo.png \
   mask_path=/path/to/coarse_mask.png \
   output_path=build-image/silhouette.png
+
+# 3. Portrait background blur (bokeh) via GaussianBlur + 3-input AlphaCompose
+/path/to/lmflow-sdk/bin/lmflow run plugins/lmflow-image/examples/background_blur.yaml \
+  -- \
+  image_path=/path/to/photo.png \
+  mask_path=/path/to/coarse_mask.png \
+  output_path=build-image/bokeh.png
+
+# 4. Background replacement via 3-input AlphaCompose (background_fit: cover)
+/path/to/lmflow-sdk/bin/lmflow run plugins/lmflow-image/examples/background_replace.yaml \
+  -- \
+  image_path=/path/to/photo.png \
+  mask_path=/path/to/coarse_mask.png \
+  background_path=/path/to/new_bg.png \
+  output_path=build-image/replaced.png
 ```
 
 ## Project layout
@@ -126,13 +160,15 @@ export LMFLOW_KERNEL_PATH="$PWD/build-image"
 | --- | --- |
 | [`CMakeLists.txt`](CMakeLists.txt) | `find_package(lmflow)` + `lmflow_add_plugin()` + CTest wiring |
 | [`plugin.yaml`](plugin.yaml) | ABI versions, kernel contracts, options, metadata, and counters |
-| [`src/image_kernel.hpp`](src/image_kernel.hpp) | `LetterboxResize`, `ImageToTensor`, and shared buffer/JSON helpers |
-| [`src/matting_kernels.hpp`](src/matting_kernels.hpp) | `GuidedFilter`, `GaussianBlur`, and `AlphaCompose` implementations |
+| [`src/image_kernel.hpp`](src/image_kernel.hpp) | `LetterboxResize`, `Unletterbox`, `ImageToTensor`, and shared buffer/JSON helpers |
+| [`src/matting_kernels.hpp`](src/matting_kernels.hpp) | `GuidedFilter`, `GaussianBlur`, and 1/2/3-input `AlphaCompose` implementations |
 | [`src/plugin.cc`](src/plugin.cc) | Plugin registration and required ABI entry points |
 | [`tests/image_kernel_test.cc`](tests/image_kernel_test.cc) | `KernelRunner` and `Graph` unit/integration tests |
 | [`tests/cli_smoke.py`](tests/cli_smoke.py) | CLI contract and end-to-end RGB/RGBA PNG pipeline smoke tests |
 | [`examples/pipeline.yaml`](examples/pipeline.yaml) | Runnable read → resize → tensor graph |
 | [`examples/silhouette_postprocess.yaml`](examples/silhouette_postprocess.yaml) | Runnable read → guided filter → feather → RGBA silhouette graph |
+| [`examples/background_blur.yaml`](examples/background_blur.yaml) | Runnable portrait background blur (bokeh) graph using 3-input `AlphaCompose` |
+| [`examples/background_replace.yaml`](examples/background_replace.yaml) | Runnable background replacement graph using 3-input `AlphaCompose` |
 
 ## License
 
