@@ -24,6 +24,12 @@ project(lmflow VERSION 0.10.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_GENERATOR MATCHES "Visual Studio")
+  # MSBuild compiles sources inside each .vcxproj serially by default even with
+  # `cmake --build --parallel`. Enable `/MP` for Visual Studio generators so
+  # multi-file targets parallelize across cores; Ninja/Make already schedule per TU.
+  add_compile_options(/MP)
+endif()
 set(LMFLOW_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")   # 仓库根:cmake/ · third_party/ · pyproject
 set(LMFLOW_SRC  "${LMFLOW_ROOT}/lmflow")          # 源码根:core/ · cli/ · cpp/ · include/ · python/
 

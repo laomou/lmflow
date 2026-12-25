@@ -375,6 +375,12 @@ target_include_directories(lmflow_kernels_archive
     "${LMFLOW_SRC}/cpp/kernels")
 target_link_libraries(lmflow_kernels_archive PUBLIC lmflow_core_static)
 add_dependencies(lmflow_kernels_archive flow_engine)
+if(LMFLOW_BUILD_PYTHON)
+  # Python loads bundled kernels from lmflow_python_cpp_plugin rather than the
+  # static SDK archive. Keep the target available if linked explicitly, without
+  # compiling it on default wheel builds.
+  set_target_properties(lmflow_kernels_archive PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
 
 # Keep the ABI/macro assertions under compilation without registering
 # AbiProbeKernel in the default runtime registry.
@@ -507,6 +513,10 @@ if(LMFLOW_BUILD_SHARED_LIBS)
   add_dependencies(lmflow_complete flow_engine)
   _lmflow_whole_archive(lmflow_complete lmflow_core_static)
   _lmflow_add_windows_exports(lmflow_complete)
+  if(LMFLOW_BUILD_PYTHON)
+    # Python wheels link and package lmflow_core_shared, not lmflow_complete.
+    set_target_properties(lmflow_complete PROPERTIES EXCLUDE_FROM_ALL TRUE)
+  endif()
 else()
   add_library(lmflow_core INTERFACE)
   target_link_libraries(lmflow_core INTERFACE lmflow_core_static)

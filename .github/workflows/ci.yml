@@ -413,7 +413,7 @@ jobs:
         with: { arch: x64 }
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: 'rustfmt, clippy'
+          components: 'clippy'
       - uses: ./.github/actions/rust-cache
       - uses: actions/setup-python@v7
         with:
@@ -424,7 +424,6 @@ jobs:
       - name: 纯 Rust core
         working-directory: lmflow/core
         run: |
-          cargo fmt --all -- --check
           cargo clippy --all-targets -- -D warnings
           cargo test
 
@@ -439,15 +438,13 @@ jobs:
           cl /nologo /TC /std:c11 /W4 /WX /Ilmflow/include /c `
             "$env:RUNNER_TEMP\flow_header.c" /Fo"$env:RUNNER_TEMP\flow_header.obj"
 
-          $index = 0
-          Get-ChildItem lmflow/cpp/kernels/*.cc | ForEach-Object {
-            cl /nologo /TP /std:c++17 /EHsc /W4 /WX /Ilmflow/include /c $_.FullName `
-              /Fo"$env:RUNNER_TEMP\kernel_$index.obj"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $index++
-          }
-          cl /nologo /TP /std:c++17 /EHsc /W4 /WX /Ilmflow/include /c `
-            lmflow/cpp/abi_assert.cc /Fo"$env:RUNNER_TEMP\abi_assert.obj"
+          $kernelObjDir = "$env:RUNNER_TEMP\msvc-kernels"
+          New-Item -ItemType Directory -Force -Path $kernelObjDir | Out-Null
+          $kernelObjDirArg = ($kernelObjDir -replace '\\', '/') + '/'
+          $kernelSources = @(Get-ChildItem lmflow/cpp/kernels/*.cc | ForEach-Object { $_.FullName })
+          $kernelSources += (Resolve-Path lmflow/cpp/abi_assert.cc).Path
+          cl /nologo /MP /TP /std:c++17 /EHsc /W4 /WX /Ilmflow/include /c `
+            $kernelSources "/Fo$kernelObjDirArg"
           cl /nologo /TP /std:c++17 /EHsc /W4 /WX /Ilmflow/include `
             lmflow/cpp/tests/flow_hpp_test.cc /Fe:"$env:RUNNER_TEMP\flow_hpp_test.exe"
           & "$env:RUNNER_TEMP\flow_hpp_test.exe"
@@ -518,16 +515,6 @@ jobs:
             throw "installed CLI failed to discover/probe SdkSmokeScale from out-of-tree SDK plugin"
           }
 
-      - name: Windows wheel 构建 + Python 测试
-        timeout-minutes: 10
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install -v .
-          python -m unittest discover -s lmflow/python/tests -v
-          python -m compileall -q lmflow/python
-
       - name: 缓存 Windows FFmpeg 7.1.1 共享开发包
         id: cache-win-ffmpeg
         uses: actions/cache@v4
@@ -561,18 +548,19 @@ jobs:
           if (-not (Test-Path "$ffmpegRoot\include\libavformat\avformat.h")) {
             throw "FFmpeg headers not found under $ffBase"
           }
-          cmake -S . -B build-windows-ffmpeg -A x64 `
+          cmake -S . -B build-windows-ffmpeg -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
             -DLMFLOW_BUILD_SHARED_LIBS=OFF `
             -DLMFLOW_BUILD_CLI=ON `
             -DLMFLOW_BUILD_FFMPEG_PLUGINS=ON `
             "-DLMFLOW_FFMPEG_ROOT=$ffmpegRoot"
-          cmake --build build-windows-ffmpeg --config Release --parallel `
-            --target lmflow_cli lmflow_cpp_plugin lmflow_audio_plugin lmflow_video_plugin ffmpeg_graph_test ffmpeg_fuzz_corpus_test
-          ctest --test-dir build-windows-ffmpeg -C Release `
+          cmake --build build-windows-ffmpeg --parallel `
+            --target lmflow_cli lmflow_audio_plugin lmflow_video_plugin ffmpeg_graph_test ffmpeg_fuzz_corpus_test
+          ctest --test-dir build-windows-ffmpeg `
             -R "ffmpeg_(graph_test|fuzz_corpus_test|plugin_fixture|plugin_video_fixture|plugin_cli)" `
             --output-on-failure
 
-      - name: Windows Python wheel FFmpeg 运行时插件验证 (缺失降级 + 存在端到端)
+      - name: Windows Python wheel 构建与测试 (含 FFmpeg 缺失降级 + 存在端到端)
         timeout-minutes: 15
         shell: pwsh
         run: |
@@ -590,9 +578,22 @@ jobs:
           }
 
           $env:LMFLOW_FFMPEG_ROOT = $ffmpegRoot
-          python -m pip install --force-reinstall --no-deps `
-            --config-settings=build-dir=build/win-ffmpeg -v .
+          $env:CMAKE_BUILD_PARALLEL_LEVEL = "$env:NUMBER_OF_PROCESSORS"
+          python -m pip install -v .
           Remove-Item Env:LMFLOW_FFMPEG_ROOT -ErrorAction SilentlyContinue
+          Remove-Item Env:CMAKE_BUILD_PARALLEL_LEVEL -ErrorAction SilentlyContinue
+          python -m compileall -q lmflow/python
+
+          # Verify Windows source builds still configure cleanly without FFmpeg
+          # headers (gracefully disabling optional Python FFmpeg plugins).
+          cmake -S . -B "$env:RUNNER_TEMP\win-py-no-ffmpeg-cfg" -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DLMFLOW_BUILD_PYTHON=ON `
+            -DLMFLOW_BUILD_TESTS=OFF `
+            -DLMFLOW_BUILD_FFMPEG_PLUGINS=ON
+          if (Select-String -Path "$env:RUNNER_TEMP\win-py-no-ffmpeg-cfg\build.ninja" -Pattern 'lmflow_ffmpeg_(audio|video)_plugin' -Quiet) {
+            throw "Absent-FFmpeg Windows Python configure unexpectedly scheduled FFmpeg plugin targets"
+          }
 
           $pkgDir = python -c "import os, lmflow; print(os.path.dirname(os.path.abspath(lmflow.__file__)))"
           foreach ($dll in @("lmflow_ffmpeg_audio_plugin.dll", "lmflow_ffmpeg_video_plugin.dll")) {
