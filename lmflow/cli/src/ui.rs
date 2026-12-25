@@ -10,6 +10,12 @@
 //! - `GET /api/trace`                — live Perfetto-compatible Chrome Trace JSON
 //! - `GET /metrics`                  — Prometheus text exposition v0.0.4
 //!
+//! Read-only live preview endpoints (auto-enabled on loopback; opt-in via `--ui-preview` on non-loopback):
+//! - `GET /api/preview/<node>/stream` — bounded MJPEG relay for `MjpegHttpSink`
+//! - `GET /api/preview/<node>/frame`  — latest JPEG/PNG/WebP/BMP/GIF frame for `MjpegHttpSink`, `ImageRead`, `ImageWrite`
+//! - `GET /api/preview/<node>/text`   — live JSONL/text tail for `TextStreamSink`, `TranscriptSink`, `OnnxJsonSink`
+//! - `GET /api/preview/<node>/audio`  — range-capable WAV audio for `WavAudioSink`, `WavAudioSource`, `AudioPlaybackSink`, `AudioCaptureSource`
+//!
 //! Opt-in live control endpoints (`--ui-control`, loopback by default or Bearer-protected):
 //! - `GET /api/nodes/<name>/options` — active options JSON, version, pending/applied/rejected stats
 //! - `POST /api/nodes/<name>/options` — apply live merge-patch / replace update with optional `effective_ts`
@@ -17,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -28,6 +34,11 @@ use lmflow::{
     Timestamp,
 };
 use serde_json::{json, Map, Value};
+
+use crate::ui_preview::{
+    self, capture_final_mjpeg_frames, discover_preview_sources_from_graph, handle_preview_request,
+    merge_preview_sources, parse_preview_path, reap_finished_threads, PreviewSource,
+};
 
 pub const DEFAULT_UI_ADDR: &str = "127.0.0.1:8080";
 const INDEX_HTML: &str = include_str!("ui_index.html");
@@ -45,6 +56,14 @@ pub struct UiServerOptions {
     /// Optional Bearer token required on control endpoints. Mandatory when
     /// `control_enabled` is true on a non-loopback bind address.
     pub control_token: Option<String>,
+    /// Explicit live-preview override:
+    /// - `None`: auto-enabled on loopback binds, disabled on non-loopback binds
+    /// - `Some(true)`: force-enabled (`--ui-preview`)
+    /// - `Some(false)`: force-disabled (`--no-ui-preview`)
+    pub preview_enabled: Option<bool>,
+    /// Optional pre-discovered preview sources (e.g. including fused `block` stages).
+    /// Merged automatically with graph-level discovery.
+    pub preview_sources: Vec<PreviewSource>,
 }
 
 #[derive(Debug, Clone)]
@@ -53,13 +72,19 @@ struct ServerConfig {
     local_addr: SocketAddr,
     control_enabled: bool,
     control_token: Option<String>,
+    preview_enabled: bool,
+    preview_disabled_reason: Option<&'static str>,
+    preview_sources: Arc<Vec<PreviewSource>>,
+    active_preview_streams: Arc<AtomicUsize>,
 }
 
-/// Running background HTTP inspector (and optional live control) server tied to a single `Graph`.
+/// Running background HTTP inspector (and optional live control/preview) server tied to a single `Graph`.
 pub struct UiServer {
     local_addr: SocketAddr,
     control_enabled: bool,
     control_auth_required: bool,
+    preview_enabled: bool,
+    preview_sources: Arc<Vec<PreviewSource>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -124,11 +149,27 @@ impl UiServer {
         }
 
         let control_auth_required = options.control_enabled && control_token.is_some();
+        let is_loopback = local_addr.ip().is_loopback();
+        let (preview_enabled, preview_disabled_reason) = match options.preview_enabled {
+            Some(true) => (true, None),
+            Some(false) => (false, Some("flag")),
+            None if is_loopback => (true, None),
+            None => (false, Some("non_loopback")),
+        };
+        let discovered_from_graph = discover_preview_sources_from_graph(&graph);
+        let preview_sources = Arc::new(merge_preview_sources(
+            options.preview_sources,
+            discovered_from_graph,
+        ));
         let config = ServerConfig {
             graph_path: graph_path.into(),
             local_addr,
             control_enabled: options.control_enabled,
             control_token,
+            preview_enabled,
+            preview_disabled_reason,
+            preview_sources: Arc::clone(&preview_sources),
+            active_preview_streams: Arc::new(AtomicUsize::new(0)),
         };
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
@@ -144,6 +185,8 @@ impl UiServer {
             local_addr,
             control_enabled: options.control_enabled,
             control_auth_required,
+            preview_enabled,
+            preview_sources,
             stop,
             thread: Some(thread),
         })
@@ -170,6 +213,22 @@ impl UiServer {
 
     pub fn control_auth_required(&self) -> bool {
         self.control_auth_required
+    }
+
+    pub fn preview_enabled(&self) -> bool {
+        self.preview_enabled
+    }
+
+    pub fn preview_sources(&self) -> &[PreviewSource] {
+        &self.preview_sources
+    }
+
+    /// Snapshot latest frames from any live `MjpegHttpSink` sources before shutdown
+    /// tears down their HTTP listeners (used by `--ui-keep-open`).
+    pub fn capture_final_preview_frames(&self) {
+        if self.preview_enabled {
+            capture_final_mjpeg_frames(&self.preview_sources);
+        }
     }
 
     fn shutdown_inner(&mut self) {
@@ -201,10 +260,14 @@ fn serve_loop(
     config: ServerConfig,
     stop: Arc<AtomicBool>,
 ) {
+    let mut relay_threads: Vec<JoinHandle<()>> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
+        reap_finished_threads(&mut relay_threads);
         match listener.accept() {
             Ok((stream, _peer)) => {
-                let _ = handle_connection(stream, &graph, &config);
+                if let Ok(Some(handle)) = handle_connection(stream, &graph, &config, &stop) {
+                    relay_threads.push(handle);
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -213,6 +276,9 @@ fn serve_loop(
                 thread::sleep(Duration::from_millis(20));
             }
         }
+    }
+    for handle in relay_threads {
+        let _ = handle.join();
     }
 }
 
@@ -272,7 +338,7 @@ fn is_origin_allowed(headers: &BTreeMap<String, String>, local_addr: SocketAddr)
     }
 }
 
-fn percent_decode(raw: &str) -> std::result::Result<String, String> {
+pub(crate) fn percent_decode(raw: &str) -> std::result::Result<String, String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -656,7 +722,8 @@ fn handle_connection(
     mut stream: TcpStream,
     graph: &Graph,
     config: &ServerConfig,
-) -> std::io::Result<()> {
+    stop: &Arc<AtomicBool>,
+) -> std::io::Result<Option<JoinHandle<()>>> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -665,7 +732,7 @@ fn handle_connection(
     let mut request_line = String::new();
     let n = reader.read_line(&mut request_line)?;
     if n == 0 || request_line.len() > MAX_REQUEST_LINE_BYTES {
-        return Ok(());
+        return Ok(None);
     }
 
     // Parse request headers up to blank line (bounded).
@@ -685,7 +752,8 @@ fn handle_connection(
                 b"{\"error\":\"request header line too large\"}",
                 false,
                 &[],
-            );
+            )
+            .map(|()| None);
         }
         if let Some((name, val)) = header_buf.split_once(':') {
             headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_string());
@@ -701,7 +769,8 @@ fn handle_connection(
             b"{\"error\":\"malformed HTTP request\"}",
             false,
             &[],
-        );
+        )
+        .map(|()| None);
     };
     let Some(raw_target) = parts.next() else {
         return write_response(
@@ -711,7 +780,8 @@ fn handle_connection(
             b"{\"error\":\"malformed HTTP target\"}",
             false,
             &[],
-        );
+        )
+        .map(|()| None);
     };
 
     // Strict read-only guardrail: reject every non-GET/HEAD method before routing.
@@ -723,7 +793,8 @@ fn handle_connection(
             b"{\"error\":\"read-only inspector: only GET and HEAD are allowed\"}",
             false,
             &[("Allow", "GET, HEAD")],
-        );
+        )
+        .map(|()| None);
     }
 
     if !matches!(method, "GET" | "HEAD" | "POST") {
@@ -734,7 +805,8 @@ fn handle_connection(
             b"{\"error\":\"method not allowed\"}",
             false,
             &[("Allow", "GET, HEAD, POST")],
-        );
+        )
+        .map(|()| None);
     }
 
     let head_only = method == "HEAD";
@@ -749,7 +821,8 @@ fn handle_connection(
                 b"{\"error\":\"live control endpoints are disabled; restart with --ui-control\"}",
                 head_only,
                 &[("Cache-Control", "no-store")],
-            );
+            )
+            .map(|()| None);
         }
         if method == "POST" && !is_origin_allowed(&headers, config.local_addr) {
             return write_response(
@@ -759,7 +832,8 @@ fn handle_connection(
                 b"{\"ok\":false,\"error\":\"cross-origin control request rejected\"}",
                 false,
                 &[("Cache-Control", "no-store")],
-            );
+            )
+            .map(|()| None);
         }
         if let Some(expected_token) = config.control_token.as_deref() {
             if !check_bearer_auth(&headers, expected_token) {
@@ -773,7 +847,8 @@ fn handle_connection(
                         ("Cache-Control", "no-store"),
                         ("WWW-Authenticate", "Bearer realm=\"lmflow-ui-control\""),
                     ],
-                );
+                )
+                .map(|()| None);
             }
         }
         let node_name = match parsed_node {
@@ -787,7 +862,8 @@ fn handle_connection(
                     body.as_bytes(),
                     head_only,
                     &[("Cache-Control", "no-store")],
-                );
+                )
+                .map(|()| None);
             }
         };
         return match method {
@@ -807,7 +883,8 @@ fn handle_connection(
                 }
             },
             _ => unreachable!(),
-        };
+        }
+        .map(|()| None);
     }
 
     if method == "POST" {
@@ -818,6 +895,61 @@ fn handle_connection(
             b"{\"error\":\"endpoint only accepts GET and HEAD\"}",
             false,
             &[("Allow", "GET, HEAD")],
+        )
+        .map(|()| None);
+    }
+
+    if let Some(parsed_preview) = parse_preview_path(path) {
+        if !config.preview_enabled {
+            return write_response(
+                &mut stream,
+                "403 Forbidden",
+                "application/json; charset=utf-8",
+                b"{\"error\":\"live preview is disabled; pass --ui-preview to enable on non-loopback addresses\"}",
+                head_only,
+                &[("Cache-Control", "no-store")],
+            )
+            .map(|()| None);
+        }
+        let (node_name, action) = match parsed_preview {
+            Ok(pair) => pair,
+            Err(msg) => {
+                let body = json!({ "error": msg }).to_string();
+                return write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    body.as_bytes(),
+                    head_only,
+                    &[("Cache-Control", "no-store")],
+                )
+                .map(|()| None);
+            }
+        };
+        let Some(source) = config
+            .preview_sources
+            .iter()
+            .find(|src| src.node == node_name)
+        else {
+            return write_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json; charset=utf-8",
+                b"{\"error\":\"preview source not found for node\"}",
+                head_only,
+                &[("Cache-Control", "no-store")],
+            )
+            .map(|()| None);
+        };
+        drop(reader);
+        return handle_preview_request(
+            stream,
+            source,
+            action,
+            &headers,
+            head_only,
+            &config.active_preview_streams,
+            stop,
         );
     }
 
@@ -832,14 +964,7 @@ fn handle_connection(
         ),
         "/api/snapshot" => {
             let snap = graph.diagnostics_snapshot();
-            let body = snapshot_to_json_with_control(
-                &snap,
-                graph,
-                &config.graph_path,
-                config.control_enabled,
-                config.control_token.is_some(),
-            )
-            .to_string();
+            let body = snapshot_to_json_with_config(&snap, graph, config).to_string();
             write_response(
                 &mut stream,
                 "200 OK",
@@ -887,9 +1012,10 @@ fn handle_connection(
             &[],
         ),
     }
+    .map(|()| None)
 }
 
-fn write_response(
+pub(crate) fn write_response(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
@@ -1108,18 +1234,40 @@ pub fn snapshot_to_json(snap: &GraphDiagnosticsSnapshot, graph_path: &str) -> Va
     })
 }
 
-fn snapshot_to_json_with_control(
+fn snapshot_to_json_with_config(
     snap: &GraphDiagnosticsSnapshot,
     graph: &Graph,
-    graph_path: &str,
-    control_enabled: bool,
-    control_auth_required: bool,
+    config: &ServerConfig,
 ) -> Value {
-    let mut val = snapshot_to_json(snap, graph_path);
+    let mut val = snapshot_to_json(snap, &config.graph_path);
     if let Some(root) = val.as_object_mut() {
-        root.insert("read_only".into(), json!(!control_enabled));
-        root.insert("control_enabled".into(), json!(control_enabled));
-        root.insert("control_auth_required".into(), json!(control_auth_required));
+        root.insert("read_only".into(), json!(!config.control_enabled));
+        root.insert("control_enabled".into(), json!(config.control_enabled));
+        root.insert(
+            "control_auth_required".into(),
+            json!(config.control_token.is_some()),
+        );
+        let preview_sources_json: Vec<Value> = if config.preview_enabled {
+            config
+                .preview_sources
+                .iter()
+                .map(PreviewSource::descriptor_json)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut preview_obj = Map::new();
+        preview_obj.insert("enabled".into(), json!(config.preview_enabled));
+        preview_obj.insert(
+            "available_sources".into(),
+            json!(config.preview_sources.len()),
+        );
+        if let Some(reason) = config.preview_disabled_reason {
+            preview_obj.insert("disabled_reason".into(), json!(reason));
+        }
+        preview_obj.insert("sources".into(), Value::Array(preview_sources_json));
+        preview_obj.insert("max_streams".into(), json!(ui_preview::MAX_PREVIEW_STREAMS));
+        root.insert("preview".into(), Value::Object(preview_obj));
         if let Some(nodes) = root.get_mut("nodes").and_then(Value::as_array_mut) {
             for node_val in nodes {
                 let Some(node_obj) = node_val.as_object_mut() else {
@@ -1518,6 +1666,7 @@ mod tests {
         assert!(INDEX_HTML.contains("/api/trace"));
         assert!(INDEX_HTML.contains("/metrics"));
         assert!(INDEX_HTML.contains("/api/nodes/"));
+        assert!(INDEX_HTML.contains("preview-strip"));
     }
 
     #[test]
@@ -1600,6 +1749,7 @@ output_ports: [out]
             UiServerOptions {
                 control_enabled: true,
                 control_token: None,
+                ..Default::default()
             },
         )
         .err()
@@ -1613,6 +1763,7 @@ output_ports: [out]
             UiServerOptions {
                 control_enabled: true,
                 control_token: Some("top-secret-token".into()),
+                ..Default::default()
             },
         )
         .expect("non-loopback --ui-control with token should start");
@@ -1670,6 +1821,7 @@ output_ports: [high, low_out]
             UiServerOptions {
                 control_enabled: true,
                 control_token: Some("s3cr3t".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1828,5 +1980,352 @@ output_ports: [high, low_out]
         graph.close_all_inputs();
         graph.wait_done().unwrap();
         let _ = graph.shutdown();
+    }
+
+    fn raw_http_bytes(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> (u16, String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let sep = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP separator");
+        let hdrs = String::from_utf8(buf[..sep].to_vec()).unwrap();
+        let code: u16 = hdrs
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, hdrs, buf[sep + 4..].to_vec())
+    }
+
+    fn make_minimal_wav(pcm_bytes: &[u8]) -> Vec<u8> {
+        let sample_rate: u32 = 16_000;
+        let channels: u16 = 1;
+        let bits_per_sample: u16 = 16;
+        let byte_rate: u32 = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+        let block_align: u16 = channels * (bits_per_sample / 8);
+        let data_len = pcm_bytes.len() as u32;
+        let riff_len = 36 + data_len;
+        let mut out = Vec::with_capacity(44 + pcm_bytes.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_len.to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits_per_sample.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(pcm_bytes);
+        out
+    }
+
+    #[test]
+    fn preview_endpoints_serve_all_modalities_and_enforce_security_defaults() {
+        use crate::ui_preview::{PreviewSource, PreviewTarget};
+        use std::sync::Mutex;
+
+        register_ui_test_kernels();
+        let graph = Arc::new(
+            Graph::from_yaml(
+                r#"
+nodes:
+  - name: gate
+    kernel: UiControlThresholdKernel
+    input_ports: [in]
+    output_ports: [out]
+input_ports: [in]
+output_ports: [out]
+"#,
+            )
+            .unwrap(),
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("lmflow_ui_preview_http_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png_path = dir.join("frame.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\nMOCKPNGDATA";
+        std::fs::write(&png_path, png_bytes).unwrap();
+
+        let text_path = dir.join("tokens.jsonl");
+        std::fs::write(
+            &text_path,
+            "{\"text\":\"Merry \",\"is_final\":false}\n{\"text\":\"Christmas!\",\"is_final\":true}\n",
+        )
+        .unwrap();
+
+        let wav_path = dir.join("reply.wav");
+        let wav_bytes = make_minimal_wav(&vec![0x11u8; 3200]); // 0.1s at 16kHz 16-bit mono
+        std::fs::write(&wav_path, &wav_bytes).unwrap();
+
+        // Spawn a tiny mock loopback MJPEG server handling /snapshot.jpg and /stream.mjpg.
+        let mock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_stop = Arc::new(AtomicBool::new(false));
+        let mock_stop_t = Arc::clone(&mock_stop);
+        mock_listener.set_nonblocking(true).unwrap();
+        let mock_jpeg = b"\xff\xd8\xff\xe0MOCKJPEG\xff\xd9".to_vec();
+        let mock_jpeg_t = mock_jpeg.clone();
+        let mock_thread = thread::spawn(move || {
+            while !mock_stop_t.load(Ordering::Relaxed) {
+                match mock_listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut line = String::new();
+                        let mut rdr = BufReader::new(conn.try_clone().unwrap());
+                        let _ = rdr.read_line(&mut line);
+                        if line.contains("/snapshot.jpg") {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                mock_jpeg_t.len()
+                            );
+                            let _ = conn.write_all(hdr.as_bytes());
+                            let _ = conn.write_all(&mock_jpeg_t);
+                        } else if line.contains("/stream.mjpg") {
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=lmflowmjpeg\r\nConnection: close\r\n\r\n";
+                            let _ = conn.write_all(hdr.as_bytes());
+                            for _ in 0..2 {
+                                let part = format!(
+                                    "--lmflowmjpeg\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                                    mock_jpeg_t.len()
+                                );
+                                let _ = conn.write_all(part.as_bytes());
+                                let _ = conn.write_all(&mock_jpeg_t);
+                                let _ = conn.write_all(b"\r\n");
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let make_sources = || {
+            vec![
+                PreviewSource {
+                    node: "cam".into(),
+                    kernel: "MjpegHttpSink".into(),
+                    title: "Live Cam".into(),
+                    role: "output",
+                    target: PreviewTarget::VideoMjpeg {
+                        host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        port: Some(mock_port),
+                        port_file: None,
+                        snapshot_path: None,
+                        last_frame: Arc::new(Mutex::new(None)),
+                    },
+                },
+                PreviewSource {
+                    node: "img".into(),
+                    kernel: "ImageWrite".into(),
+                    title: "img".into(),
+                    role: "output",
+                    target: PreviewTarget::ImageFile {
+                        path: png_path.clone(),
+                        content_type: "image/png",
+                    },
+                },
+                PreviewSource {
+                    node: "txt".into(),
+                    kernel: "TextStreamSink".into(),
+                    title: "txt".into(),
+                    role: "output",
+                    target: PreviewTarget::TextStream {
+                        path: text_path.clone(),
+                        format: "jsonl".into(),
+                    },
+                },
+                PreviewSource {
+                    node: "wav".into(),
+                    kernel: "WavAudioSink".into(),
+                    title: "wav".into(),
+                    role: "output",
+                    target: PreviewTarget::AudioWav {
+                        path: wav_path.clone(),
+                    },
+                },
+            ]
+        };
+
+        // 1. Loopback default: preview enabled automatically.
+        let srv = UiServer::start_with_options(
+            Arc::clone(&graph),
+            "preview_test.yaml",
+            "127.0.0.1:0",
+            UiServerOptions {
+                control_enabled: true,
+                control_token: None,
+                preview_enabled: None,
+                preview_sources: make_sources(),
+            },
+        )
+        .unwrap();
+        assert!(srv.preview_enabled());
+        let addr = srv.local_addr();
+
+        // Snapshot advertises preview descriptors with zero raw filesystem path leakage.
+        let (st, _, body) = raw_http(addr, "GET", "/api/snapshot", &[], None);
+        assert_eq!(st, 200);
+        let snap: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(snap["preview"]["enabled"], true);
+        assert_eq!(snap["preview"]["sources"].as_array().unwrap().len(), 4);
+        assert!(!body.contains("tokens.jsonl"));
+        assert!(!body.contains("reply.wav"));
+
+        // Image frame GET + HEAD
+        let (st, hdrs, bytes) = raw_http_bytes(addr, "GET", "/api/preview/img/frame", &[]);
+        assert_eq!(st, 200);
+        assert!(hdrs.contains("Content-Type: image/png"));
+        assert!(hdrs.contains("X-LMFlow-Mtime-Ms:"));
+        assert_eq!(bytes, png_bytes);
+        let (st, _, head_bytes) = raw_http_bytes(addr, "HEAD", "/api/preview/img/frame", &[]);
+        assert_eq!(st, 200);
+        assert!(head_bytes.is_empty());
+
+        // Text stream JSONL assembly
+        let (st, _, txt_body) = raw_http(addr, "GET", "/api/preview/txt/text", &[], None);
+        assert_eq!(st, 200);
+        let txt_json: Value = serde_json::from_str(&txt_body).unwrap();
+        assert_eq!(txt_json["text"], "Merry Christmas!");
+        assert_eq!(txt_json["token_count"], 2);
+        assert_eq!(txt_json["is_final"], true);
+
+        // WAV full GET + Range 206 + invalid Range 416
+        let (st, hdrs, wav_body) = raw_http_bytes(addr, "GET", "/api/preview/wav/audio", &[]);
+        assert_eq!(st, 200);
+        assert!(hdrs.contains("Content-Type: audio/wav"));
+        assert!(hdrs.contains("Accept-Ranges: bytes"));
+        assert!(hdrs.contains("X-LMFlow-Duration-Ms: 100"));
+        assert_eq!(wav_body, wav_bytes);
+
+        let (st, hdrs, part) = raw_http_bytes(
+            addr,
+            "GET",
+            "/api/preview/wav/audio",
+            &[("Range", "bytes=0-43")],
+        );
+        assert_eq!(st, 206);
+        assert!(hdrs.contains(&format!("Content-Range: bytes 0-43/{}", wav_bytes.len())));
+        assert_eq!(part, &wav_bytes[..44]);
+
+        let (st, _, _) = raw_http_bytes(
+            addr,
+            "GET",
+            "/api/preview/wav/audio",
+            &[("Range", "bytes=999999-")],
+        );
+        assert_eq!(st, 416);
+
+        // MJPEG live snapshot + bounded stream relay
+        let (st, hdrs, jpeg) = raw_http_bytes(addr, "GET", "/api/preview/cam/frame", &[]);
+        assert_eq!(st, 200);
+        assert!(hdrs.contains("Content-Type: image/jpeg"));
+        assert_eq!(jpeg, mock_jpeg);
+
+        let (st, hdrs, mjpeg_body) = raw_http_bytes(addr, "GET", "/api/preview/cam/stream", &[]);
+        assert_eq!(st, 200);
+        assert!(hdrs.contains("multipart/x-mixed-replace; boundary=lmflowmjpeg"));
+        assert!(
+            mjpeg_body
+                .windows(mock_jpeg.len())
+                .filter(|w| *w == mock_jpeg.as_slice())
+                .count()
+                == 2
+        );
+
+        // Strictly read-only: POST to preview endpoints must return 405 even when --ui-control is enabled.
+        let (st, hdrs, _) = raw_http(addr, "POST", "/api/preview/txt/text", &[], Some("{}"));
+        assert_eq!(st, 405);
+        assert!(hdrs.contains("Allow: GET, HEAD"));
+
+        // Capture final frame, shut down mock MJPEG upstream, and verify cached frame stays available (--ui-keep-open).
+        srv.capture_final_preview_frames();
+        mock_stop.store(true, Ordering::SeqCst);
+        mock_thread.join().unwrap();
+        let (st, _, cached_jpeg) = raw_http_bytes(addr, "GET", "/api/preview/cam/frame", &[]);
+        assert_eq!(st, 200);
+        assert_eq!(cached_jpeg, mock_jpeg);
+        drop(srv);
+
+        // 2. Non-loopback default: preview MUST be disabled unless --ui-preview is explicit.
+        let non_loop = UiServer::start_with_options(
+            Arc::clone(&graph),
+            "preview_test.yaml",
+            "0.0.0.0:0",
+            UiServerOptions {
+                control_enabled: false,
+                control_token: None,
+                preview_enabled: None,
+                preview_sources: make_sources(),
+            },
+        )
+        .unwrap();
+        assert!(!non_loop.preview_enabled());
+        let nl_addr = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            non_loop.local_addr().port(),
+        );
+        let (st, _, body) = raw_http(nl_addr, "GET", "/api/snapshot", &[], None);
+        assert_eq!(st, 200);
+        let nl_snap: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(nl_snap["preview"]["enabled"], false);
+        assert_eq!(nl_snap["preview"]["disabled_reason"], "non_loopback");
+        assert_eq!(nl_snap["preview"]["available_sources"], 4);
+        assert!(nl_snap["preview"]["sources"].as_array().unwrap().is_empty());
+        let (st, _, _) = raw_http(nl_addr, "GET", "/api/preview/img/frame", &[], None);
+        assert_eq!(st, 403);
+        drop(non_loop);
+
+        // 3. Explicit --no-ui-preview disables preview even on loopback.
+        let disabled = UiServer::start_with_options(
+            Arc::clone(&graph),
+            "preview_test.yaml",
+            "127.0.0.1:0",
+            UiServerOptions {
+                preview_enabled: Some(false),
+                preview_sources: make_sources(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!disabled.preview_enabled());
+        let (st, _, _) = raw_http(
+            disabled.local_addr(),
+            "GET",
+            "/api/preview/img/frame",
+            &[],
+            None,
+        );
+        assert_eq!(st, 403);
+        drop(disabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

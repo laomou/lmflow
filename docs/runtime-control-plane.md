@@ -209,3 +209,44 @@ LMFLOW_UI_CONTROL_TOKEN="replace-with-random-secret" \
     future `effective_ts` or idle nodes), or `422 Unprocessable Entity`
     (`status: "rolled_back"` with `last_rejection_error` populated from the
     kernel's `OnOptionsUpdated` failure).
+
+---
+
+## Built-In Live Media & Text Preview (`--ui-preview` / `--ui-keep-open`)
+
+When a graph uses official media, text, or audio kernels, `lmflow run <graph.yaml> --ui`
+automatically surfaces a collapsible **Live Preview** strip above the DAG in the same
+zero-CDN Web UI—no external dashboard server or YAML changes required.
+
+### Auto-Discovered Kernels
+
+| Modality | Supported Kernels | Preview Endpoint |
+| --- | --- | --- |
+| Live video (MJPEG) | `MjpegHttpSink` (loopback only) | `GET /api/preview/<node>/stream`, `/frame` |
+| Still / updated image | `ImageRead` (source mode), `ImageWrite` | `GET /api/preview/<node>/frame` |
+| Streaming / JSONL text | `TextStreamSink`, `TranscriptSink`, `OnnxJsonSink` | `GET /api/preview/<node>/text` |
+| WAV audio (Range 206) | `WavAudioSink`, `WavAudioSource`, `AudioPlaybackSink` (`wav`), `AudioCaptureSource` (`wav`) | `GET /api/preview/<node>/audio` |
+
+### CLI Flags & Security Defaults
+
+```bash
+# Loopback bind: live preview is enabled automatically when supported nodes exist
+lmflow run multimodal.yaml --ui 127.0.0.1:8080 --ui-keep-open
+
+# Explicitly disable preview endpoints even on loopback
+lmflow run multimodal.yaml --ui 127.0.0.1:8080 --no-ui-preview
+
+# Non-loopback bind: preview is OFF by default; pass --ui-preview to opt in
+lmflow run multimodal.yaml --ui 0.0.0.0:8080 --ui-preview
+```
+
+- **Strictly read-only:** Preview endpoints only accept `GET` and `HEAD` (even when
+  `--ui-control` is enabled, `POST` returns `405 Method Not Allowed`).
+- **Allowlist-only & no path leakage:** Only nodes explicitly declared in the loaded
+  graph are exposed via opaque node-scoped URLs; `/api/snapshot` never exposes local
+  filesystem paths or internal host/port strings.
+- **SSRF & resource bounds:** `MjpegHttpSink` relays strictly require loopback hosts
+  and cap concurrent relay streams (`8`) with bounded response sizes.
+- **Keep-open post-run inspection (`--ui-keep-open`):** Captures final MJPEG frames
+  before shutdown and keeps the Web UI running after finite graphs terminate (serving
+  final DAG metrics, text outputs, and playable WAV audio) until Ctrl-C.

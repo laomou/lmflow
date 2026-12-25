@@ -32,6 +32,7 @@ const DEFAULT_CLI_TRACE_CAPACITY: usize = 65_536;
 mod plugin;
 mod plugin_store;
 mod ui;
+mod ui_preview;
 
 fn is_user_visible_kernel(name: &str) -> bool {
     // Core execution primitives such as __lmflow.route and __lmflow.block use
@@ -40,7 +41,7 @@ fn is_user_visible_kernel(name: &str) -> bool {
 }
 
 fn usage() -> &'static str {
-    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [--ui [addr]] [--ui-control [--ui-control-token <token>]] [-- <key=value>...]\n       lmflow kernels [--json] [--contracts]\n       lmflow plugin <search|install|list|remove|verify> ...\n       lmflow --help | --version"
+    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [--ui [addr]] [--ui-preview|--no-ui-preview] [--ui-keep-open] [--ui-control [--ui-control-token <token>]] [-- <key=value>...]\n       lmflow kernels [--json] [--contracts]\n       lmflow plugin <search|install|list|remove|verify> ...\n       lmflow --help | --version"
 }
 
 fn help() -> &'static str {
@@ -48,7 +49,7 @@ fn help() -> &'static str {
      Commands:\n  \
        check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n      \
            Parse, expand, and validate a graph without instantiating kernels or starting threads.\n  \
-       run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [--ui [addr]] [--ui-control [--ui-control-token <token>]] [-- <key=value>...]\n      \
+       run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [--ui [addr]] [--ui-preview|--no-ui-preview] [--ui-keep-open] [--ui-control [--ui-control-token <token>]] [-- <key=value>...]\n      \
            Build and run a self-contained graph. FileSource/FileSink read and write I64 lines.\n  \
        kernels [--json] [--contracts]\n      \
            List registered kernels and their implementation language.\n      \
@@ -65,6 +66,9 @@ fn help() -> &'static str {
        --trace <path>               Write Chrome Trace JSON after execution (run only)\n  \
        --diag-dot <path>            Write diagnostic Graphviz DOT after execution (run only)\n  \
        --ui [addr]                  Serve read-only live DAG & metrics inspector (default 127.0.0.1:8080, run only)\n  \
+       --ui-preview                 Enable built-in live media/text preview panel (default on loopback, opt-in on non-loopback, run only)\n  \
+       --no-ui-preview              Disable built-in live media/text preview endpoints in --ui (run only)\n  \
+       --ui-keep-open               Keep --ui server running after graph completion until Ctrl-C (run only)\n  \
        --ui-control                 Opt-in live control panel for node options & route rules (loopback by default, run only)\n  \
        --ui-control-token <token>   Require Bearer token for --ui-control (required on non-loopback; or LMFLOW_UI_CONTROL_TOKEN)\n  \
        --                           Separate LMFlow options from task key=value parameters\n\n\
@@ -136,6 +140,8 @@ struct GraphArgs {
     ui_addr: Option<String>,
     ui_control: bool,
     ui_control_token: Option<String>,
+    ui_preview: Option<bool>,
+    ui_keep_open: bool,
     params: BTreeMap<String, String>,
 }
 
@@ -213,6 +219,8 @@ fn parse_graph_args(
     let mut ui_addr = None;
     let mut ui_control = false;
     let mut ui_control_token = None;
+    let mut ui_preview: Option<bool> = None;
+    let mut ui_keep_open = false;
     let mut index = 0;
     while index < options.len() {
         let arg = &options[index];
@@ -269,6 +277,34 @@ fn parse_graph_args(
                 let value = &arg["--ui=".len()..];
                 set_ui_option(&mut ui_addr, value)?;
             }
+            "--ui-preview" if mode == GraphCommandMode::Run => match ui_preview {
+                Some(true) => {
+                    return Err(UsageError("duplicate option `--ui-preview`".into()));
+                }
+                Some(false) => {
+                    return Err(UsageError(
+                        "`--ui-preview` and `--no-ui-preview` are mutually exclusive".into(),
+                    ));
+                }
+                None => ui_preview = Some(true),
+            },
+            "--no-ui-preview" if mode == GraphCommandMode::Run => match ui_preview {
+                Some(false) => {
+                    return Err(UsageError("duplicate option `--no-ui-preview`".into()));
+                }
+                Some(true) => {
+                    return Err(UsageError(
+                        "`--ui-preview` and `--no-ui-preview` are mutually exclusive".into(),
+                    ));
+                }
+                None => ui_preview = Some(false),
+            },
+            "--ui-keep-open" if mode == GraphCommandMode::Run => {
+                if ui_keep_open {
+                    return Err(UsageError("duplicate option `--ui-keep-open`".into()));
+                }
+                ui_keep_open = true;
+            }
             "--ui-control" if mode == GraphCommandMode::Run => {
                 if ui_control {
                     return Err(UsageError("duplicate option `--ui-control`".into()));
@@ -319,8 +355,13 @@ fn parse_graph_args(
             "option `--ui-control-token` requires `--ui-control`".into(),
         ));
     }
-    if ui_control && ui_addr.is_none() {
+    if (ui_control || ui_preview == Some(true) || ui_keep_open) && ui_addr.is_none() {
         ui_addr = Some(ui::DEFAULT_UI_ADDR.to_string());
+    }
+    if ui_preview == Some(false) && ui_addr.is_none() {
+        return Err(UsageError(
+            "option `--no-ui-preview` requires `--ui`".into(),
+        ));
     }
 
     let mut params = BTreeMap::new();
@@ -344,6 +385,8 @@ fn parse_graph_args(
         ui_addr,
         ui_control,
         ui_control_token,
+        ui_preview,
+        ui_keep_open,
         params,
     })
 }
@@ -726,6 +769,8 @@ fn check_config(args: &[String]) -> ExitCode {
         ui_addr: _,
         ui_control: _,
         ui_control_token: _,
+        ui_preview: _,
+        ui_keep_open: _,
         params,
     } = parsed;
 
@@ -941,7 +986,10 @@ fn run_graph_command(args: &[String]) -> ExitCode {
         ui::UiServerOptions {
             control_enabled: parsed.ui_control,
             control_token: ui_control_token,
+            preview_enabled: parsed.ui_preview,
+            preview_sources: Vec::new(),
         },
+        parsed.ui_keep_open,
         &parsed.params,
     )
 }
@@ -1093,13 +1141,15 @@ fn run_summary_json(graph: &Graph, stats_level: StatsLevel, trace_capacity: usiz
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_graph(
     path: &str,
     json_output: bool,
     trace_path: Option<&Path>,
     diag_dot_path: Option<&Path>,
     ui_addr: Option<&str>,
-    ui_options: ui::UiServerOptions,
+    mut ui_options: ui::UiServerOptions,
+    ui_keep_open: bool,
     params: &BTreeMap<String, String>,
 ) -> ExitCode {
     install_log_sink();
@@ -1134,6 +1184,9 @@ fn run_graph(
     }
     let effective_stats = config.effective_stats_level();
     let effective_trace_capacity = config.trace_capacity;
+    if ui_addr.is_some() {
+        ui_options.preview_sources = ui_preview::discover_preview_sources(&config);
+    }
 
     let graph = Arc::new(match Graph::from_config(config) {
         Ok(graph) => graph,
@@ -1165,6 +1218,24 @@ fn run_graph(
                             );
                         }
                     }
+                    let preview_count = server.preview_sources().len();
+                    if preview_count > 0 {
+                        if server.preview_enabled() {
+                            let names: Vec<&str> = server
+                                .preview_sources()
+                                .iter()
+                                .map(|s| s.node.as_str())
+                                .collect();
+                            eprintln!(
+                                "ui: live preview enabled ({preview_count} source(s): {})",
+                                names.join(", ")
+                            );
+                        } else if !server.is_loopback() {
+                            eprintln!(
+                                "ui: live preview disabled on non-loopback address ({preview_count} source(s) detected; pass --ui-preview to enable)"
+                            );
+                        }
+                    }
                     Some(server)
                 }
                 Err(error) => return report_error("run", Some(path), json_output, &error, 1),
@@ -1175,13 +1246,29 @@ fn run_graph(
     let result = match graph.start() {
         Ok(()) => {
             let wait_result = wait_for_graph(&graph, &interrupted);
+            if ui_keep_open {
+                if let Some(server) = &ui_server {
+                    server.capture_final_preview_frames();
+                }
+            }
             finish_graph_run(&graph, wait_result)
         }
         Err(error) => Err(error),
     };
+    let elapsed_ms = started.elapsed().as_millis();
+    if ui_keep_open && !interrupted.load(Ordering::SeqCst) {
+        if let Some(server) = &ui_server {
+            eprintln!(
+                "ui: graph finished; keeping inspector open at {} (press Ctrl-C to exit)",
+                server.url()
+            );
+            while !interrupted.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
     drop(ui_server);
 
-    let elapsed_ms = started.elapsed().as_millis();
     let artifacts = export_run_artifacts(&graph, trace_path, diag_dot_path);
     let counters = collect_counters(&graph);
     let summary = run_summary_json(&graph, effective_stats, effective_trace_capacity);
@@ -1859,5 +1946,31 @@ output_ports: [done]
         assert_eq!(summary["nodes"][0]["builtin"], true);
         assert_eq!(summary["nodes"][1]["kernel"], "__lmflow.block");
         assert_eq!(summary["nodes"][1]["builtin"], true);
+    }
+
+    #[test]
+    fn parse_graph_args_handles_ui_preview_and_keep_open_flags() {
+        let parse = |raw: &[&str]| {
+            let owned: Vec<String> = raw.iter().map(|s| (*s).to_string()).collect();
+            super::parse_graph_args(&owned, super::GraphCommandMode::Run)
+        };
+
+        let p = parse(&["g.yaml", "--ui-preview"]).unwrap();
+        assert_eq!(p.ui_addr.as_deref(), Some(super::ui::DEFAULT_UI_ADDR));
+        assert_eq!(p.ui_preview, Some(true));
+        assert!(!p.ui_keep_open);
+
+        let k = parse(&["g.yaml", "--ui-keep-open"]).unwrap();
+        assert_eq!(k.ui_addr.as_deref(), Some(super::ui::DEFAULT_UI_ADDR));
+        assert_eq!(k.ui_preview, None);
+        assert!(k.ui_keep_open);
+
+        let np = parse(&["g.yaml", "--ui", "127.0.0.1:9090", "--no-ui-preview"]).unwrap();
+        assert_eq!(np.ui_addr.as_deref(), Some("127.0.0.1:9090"));
+        assert_eq!(np.ui_preview, Some(false));
+
+        assert!(parse(&["g.yaml", "--no-ui-preview"]).is_err());
+        assert!(parse(&["g.yaml", "--ui", "--ui-preview", "--no-ui-preview"]).is_err());
+        assert!(parse(&["g.yaml", "--ui", "--ui-keep-open", "--ui-keep-open"]).is_err());
     }
 }
