@@ -115,6 +115,7 @@ pub mod plugin_host;
 mod route;
 pub mod runtime;
 pub mod status;
+pub(crate) mod time;
 pub mod timestamp;
 pub mod trace;
 

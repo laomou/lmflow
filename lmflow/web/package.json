@@ -1,0 +1,48 @@
+{
+  "name": "@lmflow/web",
+  "version": "0.10.0",
+  "description": "WebAssembly SDK for the pure-Rust LMFlow dataflow engine (zero-copy linear memory views, JS kernels, Web Worker driver, camera/VideoFrame adapter, and async ORT Web / WebGPU stage bridge)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./src/index.mjs",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./zero-copy": {
+      "types": "./types/zero_copy.d.ts",
+      "import": "./src/zero_copy.mjs"
+    },
+    "./worker": {
+      "types": "./types/worker.d.ts",
+      "import": "./src/worker_client.mjs"
+    },
+    "./worker-entry": {
+      "import": "./src/worker_entry.mjs"
+    },
+    "./media": {
+      "types": "./types/media.d.ts",
+      "import": "./src/media.mjs"
+    },
+    "./async": {
+      "types": "./types/async.d.ts",
+      "import": "./src/async_pipeline.mjs"
+    }
+  },
+  "files": [
+    "src/",
+    "types/",
+    "dist/",
+    "README.md"
+  ],
+  "scripts": {
+    "build:wasm": "./scripts/build.sh",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

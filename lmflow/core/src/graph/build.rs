@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Instant;
 
 use crate::config::{diagnostic_node_path, planned_node_name, GraphConfig, GraphPlan, StatsLevel};
 use crate::context::{Context, Options};
@@ -21,6 +20,7 @@ use crate::executor::{DelegatingExecutor, Executor, ThreadPool, DEFAULT_EXECUTOR
 use crate::kernel::{Contract, KernelInstance, PortTable};
 use crate::runtime::{self, GraphShared};
 use crate::status::{Error, Result};
+use crate::time::Instant;
 
 use super::{
     Activity, Edge, EdgeId, GraphInner, InputPolicy, InputPort, Node, NodeSched, NodeStats,

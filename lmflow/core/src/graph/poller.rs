@@ -175,7 +175,7 @@ impl Poller {
         self.next_deadline(super::deadline_after(timeout))
     }
 
-    fn next_deadline(&self, deadline: Option<std::time::Instant>) -> Result<Option<Packet>> {
+    fn next_deadline(&self, deadline: Option<crate::time::Instant>) -> Result<Option<Packet>> {
         // Keep the lease through pop, terminal checks, pumping, and condvar
         // waits. Reset drains it before clearing/repopulating the queue, making
         // the generation check atomic with consumption.

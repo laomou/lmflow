@@ -15,7 +15,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::config::{GraphConfig, StatsLevel};
 use crate::context::Context;
@@ -24,6 +24,7 @@ use crate::kernel::{KernelInstance, PortTable};
 use crate::packet::Packet;
 use crate::runtime::{self, GraphShared};
 use crate::status::{Error, Result};
+use crate::time::Instant;
 use crate::timestamp::Timestamp;
 
 mod admission;
