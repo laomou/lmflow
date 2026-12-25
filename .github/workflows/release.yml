@@ -34,6 +34,11 @@ jobs:
       # Linux 的 Rust 在 manylinux 容器内由 cibuildwheel 的 before-all 装;
       # macOS 与 Windows 直接在宿主机 runner 上装。
       - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Linux'
+      - uses: ./.github/actions/rust-cache
+        if: runner.os != 'Linux'
+        with:
+          workspaces: lmflow/core -> target
       - name: 缓存 Linux manylinux FFmpeg 7.1.1 预编译前缀
         if: runner.os == 'Linux'
         uses: actions/cache@v4
@@ -80,6 +85,7 @@ jobs:
           }
           "LMFLOW_FFMPEG_ROOT=$ffmpegRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "LMFLOW_FFMPEG_LIBRARY_DIR=$ffmpegBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: 构建 wheel(cibuildwheel:含 Rust 引擎 + pybind11 扩展)
         # 钉在 3.4.1:这是最后一个能构建 cp38 的 cibuildwheel(4.0 起移除了 cp38,
         # 因为 3.8 已 EOL)。本包最低支持 Python 3.8,故不能升到 4.x。

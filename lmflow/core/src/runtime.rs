@@ -712,7 +712,8 @@ mod tests {
     fn concurrent_error_claims_publish_one_primary_error() {
         use std::sync::{Arc, Barrier};
 
-        for _ in 0..128 {
+        const ITERATIONS: usize = if cfg!(miri) { 8 } else { 128 };
+        for _ in 0..ITERATIONS {
             let shared = Arc::new(shared());
             let barrier = Arc::new(Barrier::new(3));
             let mut workers = Vec::new();

@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn thread_metadata_is_bounded_by_capacity() {
         const CAPACITY: usize = 4;
-        const THREADS: usize = 128;
+        const THREADS: usize = if cfg!(miri) { 16 } else { 128 };
         let ring = Arc::new(TraceRing::new(CAPACITY));
         let barrier = Arc::new(Barrier::new(THREADS + 1));
         let mut handles = Vec::with_capacity(THREADS);
