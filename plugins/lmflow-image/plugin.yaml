@@ -1,9 +1,10 @@
 name: lmflow-image
-version: 0.2.0
+version: 0.3.0
 description: >-
-  Zero-dependency C++17 image preprocessing, edge-aware alpha refinement, and
-  compositing kernels (LetterboxResize, ImageToTensor, GuidedFilter,
-  GaussianBlur, AlphaCompose) built against LMFlow Core ABI v6 / Plugin ABI v3.
+  Zero-dependency C++17 image preprocessing, unletterboxing, edge-aware alpha
+  refinement, and compositing kernels (LetterboxResize, Unletterbox,
+  ImageToTensor, GuidedFilter, GaussianBlur, AlphaCompose) built against
+  LMFlow Core ABI v6 / Plugin ABI v3.
 plugin_abi: 3
 core_abi: 6
 library: lmflow_image_plugin
@@ -40,9 +41,68 @@ kernels:
       emit_metadata:
         type: bool
         default: true
-        description: Attach scale, scaled_width, scaled_height, and pad_* packet metadata.
+        description: >-
+          Attach orig_width, orig_height, scale, scaled_width, scaled_height,
+          and pad_* packet metadata.
     counters:
       - letterbox.images_processed
+  - name: Unletterbox
+    description: >-
+      Inverse of LetterboxResize: crops letterbox padding and resizes the active
+      region back to original spatial dimensions for 2D/3D/4D CPU U8, F32, or
+      I32 images, masks, and dense model tensors (including strided/downsampled
+      outputs). Supports 1-input metadata/options mode or 2-input reference mode.
+    inputs:
+      - name: letterboxed
+        type: Buffer
+        dtype: U8, F32, or I32
+        device: CPU
+        shape: "[H, W], [H, W, C], [C, H, W], [N, C, H, W], or [N, H, W, C]"
+      - name: reference
+        type: Buffer
+        optional: true
+        dtype: any CPU Buffer
+        device: CPU
+        shape: "original un-letterboxed image/mask or letterbox metadata carrier"
+    outputs:
+      - name: restored
+        type: Buffer
+        dtype: same as input 0
+        device: CPU
+        shape: "same rank, layout, batch, and channels with restored [orig_height, orig_width]"
+    options:
+      width:
+        type: int
+        description: Optional positive output width (must be paired with height).
+      height:
+        type: int
+        description: Optional positive output height (must be paired with width).
+      pad_left:
+        type: int
+        description: Optional non-negative static left padding override in pixels.
+      pad_top:
+        type: int
+        description: Optional non-negative static top padding override in pixels.
+      pad_right:
+        type: int
+        description: Optional non-negative static right padding override in pixels.
+      pad_bottom:
+        type: int
+        description: Optional non-negative static bottom padding override in pixels.
+      layout:
+        type: string
+        default: auto
+        description: "Spatial layout: auto, hw, hwc, chw, nchw, or nhwc (case-insensitive)."
+      interpolation:
+        type: string
+        default: auto
+        description: "Resampling mode: auto (nearest for I32, bilinear for U8/F32), bilinear, or nearest."
+      strip_metadata:
+        type: bool
+        default: true
+        description: Strip consumed letterbox geometry metadata keys from the output packet.
+    counters:
+      - unletterbox.images_processed
   - name: ImageToTensor
     description: >-
       Convert CPU U8 HWC images to normalized F32 NCHW or NHWC tensors while
@@ -152,35 +212,56 @@ kernels:
       - gaussian_blur.images_processed
   - name: AlphaCompose
     description: >-
-      Compose a 1-input solid-color RGBA silhouette ([alpha]) or a 2-input
-      foreground cutout / solid-background composite ([image, alpha]) directly
-      into a pooled CPU U8 buffer.
+      Compose a 1-input solid-color RGBA silhouette ([alpha]), a 2-input
+      foreground cutout / solid-background composite ([image, alpha]), or a
+      3-input foreground-over-background image composite ([foreground, alpha,
+      background]) for background replacement and portrait bokeh directly into
+      a pooled CPU U8 buffer.
     inputs:
       - name: input0
         type: Buffer
         dtype: U8 or F32
         device: CPU
-        shape: "[H, W] / [H, W, 1] alpha (1-input) or [H, W, 1|3|4] U8 image (2-input)"
+        shape: "[H, W] / [H, W, 1] alpha (1-input) or [H, W, 1|3|4] U8 foreground image (2/3-input)"
       - name: alpha
         type: Buffer
         optional: true
         dtype: U8 or F32
         device: CPU
-        shape: "[Hm, Wm] or [Hm, Wm, 1] (required in 2-input mode)"
+        shape: "[Hm, Wm] or [Hm, Wm, 1] (required in 2- and 3-input modes)"
+      - name: background
+        type: Buffer
+        optional: true
+        dtype: U8
+        device: CPU
+        shape: "[Hb, Wb] or [Hb, Wb, 1|3|4] (3-input background image mode)"
     outputs:
       - name: composed
         type: Buffer
         dtype: U8
         device: CPU
-        shape: "[H, W, 4] RGBA (default) or [H, W, 3] RGB when background_color is set"
+        shape: >-
+          [H, W, 4] RGBA (1/2-input default, or 3-input with RGBA background and
+          preserve_input_alpha=true) or [H, W, 3] RGB (background_color set, or
+          3-input with opaque background)
     options:
       fill_color:
         type: array[int]
-        default: "[0, 0, 0] in 1-input mode; source RGB in 2-input mode"
+        default: "[0, 0, 0] in 1-input mode; foreground RGB in 2/3-input modes"
         description: Optional [R, G, B] foreground fill color with integer channels in [0, 255].
       background_color:
         type: array[int]
-        description: Optional [R, G, B] solid background color; switches output to 3-channel RGB composite.
+        description: >-
+          Optional [R, G, B] solid background color. Switches 1/2-input output
+          to 3-channel RGB; in 3-input mode fills contain borders and flattens
+          RGBA backgrounds into 3-channel RGB.
+      background_fit:
+        type: string
+        default: cover
+        description: >-
+          How to fit a 3rd background image whose dimensions differ from foreground:
+          cover (aspect-preserving fill + center crop), stretch (bilinear resize),
+          contain (aspect-preserving letterbox), or none (require exact match).
       invert:
         type: bool
         default: false
@@ -191,7 +272,11 @@ kernels:
       preserve_input_alpha:
         type: bool
         default: true
-        description: In 2-input mode with 4-channel RGBA image, multiply output alpha by input alpha.
+        description: >-
+          Multiply existing alpha channel of 4-channel RGBA foreground images;
+          in 3-input mode with a 4-channel RGBA background (without
+          background_color), also preserves background transparency via
+          Porter-Duff source-over.
       premultiply:
         type: bool
         default: false
@@ -199,6 +284,6 @@ kernels:
       auto_resize_mask:
         type: bool
         default: true
-        description: Bilinearly resize alpha to image dimensions in 2-input mode when shapes differ.
+        description: Bilinearly resize alpha to foreground dimensions in 2/3-input modes when shapes differ.
     counters:
       - alpha_compose.images_processed

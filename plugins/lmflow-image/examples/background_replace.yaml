@@ -1,0 +1,60 @@
+stats: full
+
+nodes:
+  - name: read_image
+    kernel: ImageRead
+    output_ports: [raw_image]
+    options:
+      path: "${image_path}"
+      color_order: rgb
+
+  - name: read_mask
+    kernel: ImageRead
+    output_ports: [coarse_mask]
+    options:
+      path: "${mask_path}"
+      color_order: rgb
+
+  - name: read_background
+    kernel: ImageRead
+    output_ports: [bg_image]
+    options:
+      path: "${background_path}"
+      color_order: rgb
+
+  - name: refine_mask
+    kernel: GuidedFilter
+    input_ports: [raw_image, coarse_mask]
+    output_ports: [refined_mask]
+    options:
+      radius: 4
+      eps: 0.0001
+      subsample: 1
+      auto_resize_mask: true
+      output_dtype: u8
+
+  - name: feather_mask
+    kernel: GaussianBlur
+    input_ports: [refined_mask]
+    output_ports: [feathered_mask]
+    options:
+      sigma: 1.0
+
+  - name: compose_bg
+    kernel: AlphaCompose
+    input_ports: [raw_image, feathered_mask, bg_image]
+    output_ports: [composited_rgb]
+    options:
+      background_fit: cover
+
+  - name: write_output
+    kernel: ImageWrite
+    input_ports: [composited_rgb]
+    output_ports: [written_output]
+    options:
+      path: "${output_path}"
+      color_order: rgb
+
+  - name: sink
+    kernel: SinkKernel
+    input_ports: [written_output]

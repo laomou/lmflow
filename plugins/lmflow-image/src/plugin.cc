@@ -5,6 +5,7 @@
 
 namespace lmflow_image {
 LMFLOW_REGISTER_KERNEL_AS(LetterboxResizeKernel, "LetterboxResize");
+LMFLOW_REGISTER_KERNEL_AS(UnletterboxKernel, "Unletterbox");
 LMFLOW_REGISTER_KERNEL_AS(ImageToTensorKernel, "ImageToTensor");
 LMFLOW_REGISTER_KERNEL_AS(GuidedFilterKernel, "GuidedFilter");
 LMFLOW_REGISTER_KERNEL_AS(GaussianBlurKernel, "GaussianBlur");
