@@ -1,22 +1,53 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-25T12:46:31Z",
+  "generated_at": "2026-12-25T14:38:00Z",
   "core_abi": 6,
   "plugin_abi": 3,
   "plugins": [
     {
       "name": "lmflow-onnx",
       "repo": "lmflow-ai/lmflow-onnx",
-      "description": "ONNX Runtime vision detection and dense segmentation / alpha matting plugin (Plugin ABI v3, LMFlowGpuBuffer zero-copy)",
+      "description": "General-purpose ONNX Runtime inference plugin (multi-I/O OnnxInfer, vision detection, segmentation/matting, configurable EPs, LMFlowGpuBuffer zero-copy)",
       "license": "Apache-2.0",
-      "latest": "v0.8.0",
+      "latest": "v0.9.0",
       "kernels": [
         "OnnxDetect",
         "OnnxDrawBoxes",
+        "OnnxInfer",
         "OnnxJsonSink",
         "OnnxSegment"
       ],
       "releases": {
+        "v0.9.0": {
+          "core_abi": 6,
+          "plugin_abi": 3,
+          "targets": {
+            "linux-aarch64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-onnx/releases/download/v0.9.0/lmflow-onnx-v0.9.0-linux-aarch64.tar.gz",
+              "sha256": "03651a462320c7f75b1b913364d309983e67ff82c4ffa3bb30d7929ad9b68c29",
+              "size_bytes": 5408189
+            },
+            "linux-x86_64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-onnx/releases/download/v0.9.0/lmflow-onnx-v0.9.0-linux-x86_64.tar.gz",
+              "sha256": "d8e211d0b872711debc056b0076c45eeec1fdaa1fb34b143fd65e475dd2df417",
+              "size_bytes": 6223346
+            },
+            "macos-arm64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-onnx/releases/download/v0.9.0/lmflow-onnx-v0.9.0-macos-arm64.tar.gz",
+              "sha256": "615cc6f33670bf64a3b4d3906957ca9a5ccb944ef180ddbdc54d2253df27a1f0",
+              "size_bytes": 6971497
+            },
+            "windows-x86_64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-onnx/releases/download/v0.9.0/lmflow-onnx-v0.9.0-windows-x86_64.zip",
+              "sha256": "402cc9f51967821d76dea7fdbac016f015146cd4e6170535ac537b31c675b3dc",
+              "size_bytes": 4576285
+            }
+          }
+        },
         "v0.8.0": {
           "core_abi": 6,
           "plugin_abi": 3,

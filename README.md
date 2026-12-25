@@ -29,7 +29,7 @@ flowchart TB
 
 ## Flagship Demo: Same-YAML Real-Time ONNX Vision Pipeline
 
-[`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) wraps ONNX Runtime as an out-of-tree **Plugin ABI v3** shared library (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`, `OnnxSegment`, with `LMFlowGpuBuffer` zero-copy input) built against a prebuilt SDK tarball — no monorepo checkout required. Prototype custom nodes in Python via `lmflow.load_plugin()`, then run the **exact same YAML** natively in the CLI with zero Python overhead and built-in `--trace` / `--diag-dot` profiling:
+[`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx) wraps ONNX Runtime as an out-of-tree **Plugin ABI v3** shared library (`OnnxInfer`, `OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`, `OnnxSegment`, with configurable Execution Providers and `LMFlowGpuBuffer` zero-copy input) built against a prebuilt SDK tarball — no monorepo checkout required. Prototype custom nodes in Python via `lmflow.load_plugin()`, then run the **exact same YAML** natively in the CLI with zero Python overhead and built-in `--trace` / `--diag-dot` profiling:
 
 ```mermaid
 flowchart LR
