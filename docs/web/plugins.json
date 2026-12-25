@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-23T12:29:16Z",
+  "generated_at": "2026-12-25T02:19:49Z",
   "core_abi": 6,
   "plugin_abi": 3,
   "plugins": [
@@ -268,7 +268,7 @@
       "repo": "lmflow-ai/lmflow-llama",
       "description": "Streaming GGUF LLM and multimodal VLM inference plugin wrapping llama.cpp (libmtmd + LMFlowGpuBuffer)",
       "license": "Apache-2.0",
-      "latest": "v0.2.1",
+      "latest": "v0.2.2",
       "kernels": [
         "LlamaGenerate",
         "PromptTemplate",
@@ -276,6 +276,42 @@
         "TextStreamSink"
       ],
       "releases": {
+        "v0.2.2": {
+          "core_abi": 6,
+          "plugin_abi": 3,
+          "targets": {
+            "android-arm64": {
+              "kind": "static_lib",
+              "url": "https://github.com/lmflow-ai/lmflow-llama/releases/download/v0.2.2/lmflow-llama-v0.2.2-android-arm64.tar.gz",
+              "sha256": "95d5f6788c5029e76b1e2b10d68cfec1ace693566d1c35ef9d539bfd1eedf861",
+              "size_bytes": 29915020
+            },
+            "linux-aarch64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-llama/releases/download/v0.2.2/lmflow-llama-v0.2.2-linux-aarch64.tar.gz",
+              "sha256": "696e8aeba3b543addd5d3c88ace6722af3aa3017470252c29e668b35d0099624",
+              "size_bytes": 3909411
+            },
+            "linux-x86_64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-llama/releases/download/v0.2.2/lmflow-llama-v0.2.2-linux-x86_64.tar.gz",
+              "sha256": "e85dff367af5067b52762b95bf05d23aa1b97405edcca55c501eb314e510ee30",
+              "size_bytes": 4216768
+            },
+            "macos-arm64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-llama/releases/download/v0.2.2/lmflow-llama-v0.2.2-macos-arm64.tar.gz",
+              "sha256": "d40cb0f0d9889e8567bb7f90c5e6fa7b477da26e9c429769c82b4caa13dbc1b1",
+              "size_bytes": 4522933
+            },
+            "windows-x86_64": {
+              "kind": "shared_plugin",
+              "url": "https://github.com/lmflow-ai/lmflow-llama/releases/download/v0.2.2/lmflow-llama-v0.2.2-windows-x86_64.zip",
+              "sha256": "86b972ae687f7028177d7ac17feb7fbf1f4a8523c7cf7fe4cf8eb71a5bc39d3c",
+              "size_bytes": 2912957
+            }
+          }
+        },
         "v0.2.1": {
           "core_abi": 6,
           "plugin_abi": 3,
