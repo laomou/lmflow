@@ -376,30 +376,35 @@ add_test(NAME image_io_graph_test COMMAND image_io_graph_test)
 # Optional FFmpeg audio/video kernels: exercise real encode/decode graphs without
 # requiring the ffmpeg executable or external media fixtures.
 if(_lmflow_build_cli_ffmpeg_plugins)
-  add_executable(ffmpeg_graph_test ffmpeg_graph_test.cc)
-  target_include_directories(ffmpeg_graph_test PRIVATE
-    "${LMFLOW_SRC}/include" "${LMFLOW_SRC}/cpp/kernels")
-  # Plugin mode keeps the wrappers out of the static archive. Compile them
-  # into this codec test only, with normal direct registration.
+  # Plugin mode keeps the wrappers out of the static archive. Compile them once
+  # into an OBJECT library so both codec test executables preserve static kernel
+  # registration without compiling every FFmpeg kernel source twice.
   file(GLOB _ffmpeg_test_sources CONFIGURE_DEPENDS
        "${LMFLOW_SRC}/cpp/kernels/audio/*.cc"
        "${LMFLOW_SRC}/cpp/kernels/video/*.cc")
-  target_sources(ffmpeg_graph_test PRIVATE
+  add_library(lmflow_ffmpeg_test_kernels OBJECT
     ${_ffmpeg_test_sources}
     "${LMFLOW_SRC}/cpp/kernels/gpu_buffer_host.cc"
     "${LMFLOW_SRC}/cpp/abi_assert.cc")
+  target_include_directories(lmflow_ffmpeg_test_kernels PRIVATE
+    "${LMFLOW_SRC}/include" "${LMFLOW_SRC}/cpp/kernels")
+  target_link_libraries(lmflow_ffmpeg_test_kernels PRIVATE lmflow_ffmpeg_libs)
+
+  add_executable(ffmpeg_graph_test
+    ffmpeg_graph_test.cc
+    $<TARGET_OBJECTS:lmflow_ffmpeg_test_kernels>)
+  target_include_directories(ffmpeg_graph_test PRIVATE
+    "${LMFLOW_SRC}/include" "${LMFLOW_SRC}/cpp/kernels")
   target_link_libraries(ffmpeg_graph_test PRIVATE lmflow::core lmflow_ffmpeg_libs)
   add_dependencies(ffmpeg_graph_test flow_engine)
   add_test(NAME ffmpeg_graph_test COMMAND ffmpeg_graph_test)
   set_tests_properties(ffmpeg_graph_test PROPERTIES LABELS "ffmpeg")
 
-  add_executable(ffmpeg_fuzz_corpus_test ffmpeg_fuzz_corpus_test.cc)
+  add_executable(ffmpeg_fuzz_corpus_test
+    ffmpeg_fuzz_corpus_test.cc
+    $<TARGET_OBJECTS:lmflow_ffmpeg_test_kernels>)
   target_include_directories(ffmpeg_fuzz_corpus_test PRIVATE
     "${LMFLOW_SRC}/include" "${LMFLOW_SRC}/cpp/kernels")
-  target_sources(ffmpeg_fuzz_corpus_test PRIVATE
-    ${_ffmpeg_test_sources}
-    "${LMFLOW_SRC}/cpp/kernels/gpu_buffer_host.cc"
-    "${LMFLOW_SRC}/cpp/abi_assert.cc")
   target_link_libraries(ffmpeg_fuzz_corpus_test PRIVATE lmflow::core lmflow_ffmpeg_libs)
   add_dependencies(ffmpeg_fuzz_corpus_test flow_engine)
   add_test(NAME ffmpeg_fuzz_corpus_test COMMAND ffmpeg_fuzz_corpus_test)
