@@ -533,13 +533,13 @@ impl GraphInner {
     /// 轮询上限,以免因通知丢失而永久挂住。
     pub(super) fn remaining(
         &self,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<crate::time::Instant>,
     ) -> Option<std::time::Duration> {
         const POLL_CAP: std::time::Duration = std::time::Duration::from_millis(50);
         match deadline {
             None => Some(POLL_CAP),
             Some(d) => {
-                let now = std::time::Instant::now();
+                let now = crate::time::Instant::now();
                 if now >= d {
                     None
                 } else {
@@ -965,7 +965,7 @@ impl GraphInner {
     ///
     /// 期间会**借用宿主线程**执行主线程任务(默认执行器,§7.9),
     /// 同时等待线程池里的任务完成。
-    pub(super) fn wait_done(&self, deadline: Option<std::time::Instant>) -> Result<()> {
+    pub(super) fn wait_done(&self, deadline: Option<crate::time::Instant>) -> Result<()> {
         let _admission = self.admission()?;
         if self.lifecycle_failed.load(Ordering::Acquire) {
             if let Some(error) = self.shared.first_error() {
@@ -1092,7 +1092,7 @@ impl GraphInner {
     }
 
     /// 等到在途任务都处理完(但不结束图)。
-    pub(super) fn wait_until_idle(&self, deadline: Option<std::time::Instant>) -> Result<()> {
+    pub(super) fn wait_until_idle(&self, deadline: Option<crate::time::Instant>) -> Result<()> {
         let _admission = self.admission()?;
         if self.lifecycle_failed.load(Ordering::Acquire) {
             if let Some(error) = self.shared.first_error() {

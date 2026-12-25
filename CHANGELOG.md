@@ -10,6 +10,13 @@ to each GitHub Release.
 
 ## [Unreleased]
 
+### Added
+
+- **Web / WebAssembly SDK (`lmflow/web` / `@lmflow/web`) & `lmflow/core` `wasm32` Clock Support:**
+  - Added target-gated `web-time` monotonic `Instant` support (`lmflow/core/src/time.rs`) so `lmflow/core` compiles and runs on `wasm32-unknown-unknown` without panicking and with zero impact on native targets.
+  - Added pure-Rust WASM bindings and ESM/TypeScript Web SDK (`lmflow/web`, `@lmflow/web`) exposing the LMFlow graph engine with zero new built-in Rust business kernels: dynamic JS kernel registration (`registerKernel`) with scoped RAII handle safety, zero-copy WASM linear memory views and CoW in-place mutation (`WasmLinearBuffer`, `viewPacket*`, `withMutablePacketView`), Dedicated Web Worker / Node `worker_threads` async driver with `Transferable ArrayBuffer` support (`WorkerGraphClient`), browser `getUserMedia` / `VideoFrame` / Canvas adapters (`CameraStream`, `videoFrameToPacket`, `renderPacketToCanvas`), and async ONNX Runtime Web / WebGPU stage bridging (`AsyncStagePipeline`, `createOnnxStage`, `createWebGpuStage`).
+  - Added an interactive pure-JS browser demo (`lmflow/examples/web/browser_demo`) and Tier 2 Web/WASM platform documentation in `docs/support-tiers.md`.
+
 ## [0.10.0] — 2026-12-24
 
 Full-Platform Distribution, Live Control UI, End-to-End GPU Zero-Copy, Full-Duplex Multimodal Runtime, Python DLPack, Deterministic Replay & Out-of-the-Box Mobile / RTSP / Voice Demos built on **Core ABI v6** (`LMFLOW_ABI_VERSION == 6`) and **Plugin ABI v3** (`LMFLOW_KERNEL_PLUGIN_ABI_VERSION == 3`) with **zero ABI breaking changes** relative to `v0.5.0`–`v0.9.0`.

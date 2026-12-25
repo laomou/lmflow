@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LMFlow Web SDK (@lmflow/web) — Live Graph Demo</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131b31;
+      --border: #243152;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --good: #34d399;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 1.35rem; font-weight: 700; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.78rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #172554;
+      color: #93c5fd;
+      border: 1px solid #1e40af;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(320px, 1.25fr) minmax(300px, 1fr);
+      gap: 16px;
+    }
+    @media (max-width: 960px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px 0;
+      font-size: 0.95rem;
+      color: var(--accent);
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    button, select {
+      background: #1e293b;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 0.85rem;
+      cursor: pointer;
+    }
+    button:hover, select:hover { border-color: var(--accent); }
+    button.primary { background: #0284c7; border-color: #0ea5e9; color: #fff; font-weight: 600; }
+    button.active { background: #065f46; border-color: var(--good); color: #ecfdf5; }
+    .canvases {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .canvas-wrap {
+      background: #060913;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      text-align: center;
+    }
+    .canvas-wrap span {
+      display: block;
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    canvas {
+      width: 100%;
+      height: auto;
+      border-radius: 6px;
+      background: #000;
+      display: block;
+    }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .metric {
+      background: #0d1427;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .metric .label { font-size: 0.72rem; color: var(--muted); }
+    .metric .value { font-size: 1.08rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    textarea {
+      width: 100%;
+      min-height: 220px;
+      background: #090e1c;
+      color: #cbd5e1;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.8rem;
+      resize: vertical;
+    }
+    pre {
+      margin: 8px 0 0 0;
+      padding: 10px;
+      background: #090e1c;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 0.76rem;
+      max-height: 200px;
+      overflow: auto;
+      color: #a5f3fc;
+    }
+    .status {
+      margin-top: 8px;
+      font-size: 0.82rem;
+      color: var(--good);
+      min-height: 1.2em;
+    }
+    .status.error { color: #f87171; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>LMFlow Web SDK (<code style="color:#38bdf8">@lmflow/web</code>)</h1>
+      <div style="font-size:0.84rem;color:var(--muted)">
+        Pure-Rust WASM engine + dynamic JS kernels + zero-copy linear memory + Dedicated Web Worker + getUserMedia
+      </div>
+    </div>
+    <div class="badge" id="sdkInfo">Initializing WASM…</div>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <h2>Live Video Pipeline</h2>
+      <div class="controls">
+        <select id="modeSelect" title="Execution mode">
+          <option value="worker">Dedicated Web Worker (Transferable)</option>
+          <option value="main">Main Thread (Zero-Copy WASM Memory)</option>
+        </select>
+        <select id="sourceSelect" title="Frame source">
+          <option value="synthetic">Synthetic Motion Scene (320×240)</option>
+          <option value="camera">Live Camera (getUserMedia)</option>
+        </select>
+        <button id="toggleRun" class="primary">Pause</button>
+        <button id="exportTrace">Download Chrome Trace</button>
+      </div>
+
+      <div class="canvases">
+        <div class="canvas-wrap">
+          <span>Input Frame (RGBA8)</span>
+          <canvas id="srcCanvas" width="320" height="240"></canvas>
+        </div>
+        <div class="canvas-wrap">
+          <span>LMFlow Graph Output</span>
+          <canvas id="outCanvas" width="320" height="240"></canvas>
+        </div>
+      </div>
+
+      <div class="metrics">
+        <div class="metric"><div class="label">Throughput</div><div class="value" id="mFps">--</div></div>
+        <div class="metric"><div class="label">Frame Latency</div><div class="value" id="mLatency">--</div></div>
+        <div class="metric"><div class="label">Frames Processed</div><div class="value" id="mFrames">0</div></div>
+        <div class="metric"><div class="label">Execution Mode</div><div class="value" id="mMode">Worker</div></div>
+      </div>
+      <div class="status" id="statusLine"></div>
+    </section>
+
+    <section class="card">
+      <h2>Graph YAML &amp; Diagnostics</h2>
+      <div class="controls">
+        <select id="presetSelect">
+          <option value="sobel">Preset: Gray → Sobel Edges</option>
+          <option value="sobel_invert">Preset: Gray → Sobel → In-Place CoW Invert</option>
+          <option value="threshold">Preset: Gray → Binary Threshold</option>
+        </select>
+        <button id="applyYaml" class="primary">Apply YAML</button>
+        <button id="refreshDiag">Refresh Stats &amp; DOT</button>
+      </div>
+      <textarea id="yamlEditor" spellcheck="false"></textarea>
+      <pre id="diagOutput">Diagnostics will appear here…</pre>
+    </section>
+  </div>
+
+  <script type="module">
+    import * as lmflow from "../../../web/src/index.mjs";
+    import { WorkerGraphClient } from "../../../web/src/worker_client.mjs";
+    import { CameraStream, imageDataToPacket, renderPacketToCanvas } from "../../../web/src/media.mjs";
+    import { PRESET_GRAPHS, registerKernels } from "./kernels.mjs";
+
+    const WIDTH = 320;
+    const HEIGHT = 240;
+
+    const sdkInfo = document.getElementById("sdkInfo");
+    const modeSelect = document.getElementById("modeSelect");
+    const sourceSelect = document.getElementById("sourceSelect");
+    const presetSelect = document.getElementById("presetSelect");
+    const yamlEditor = document.getElementById("yamlEditor");
+    const toggleRunBtn = document.getElementById("toggleRun");
+    const applyYamlBtn = document.getElementById("applyYaml");
+    const refreshDiagBtn = document.getElementById("refreshDiag");
+    const exportTraceBtn = document.getElementById("exportTrace");
+    const statusLine = document.getElementById("statusLine");
+    const diagOutput = document.getElementById("diagOutput");
+
+    const srcCanvas = document.getElementById("srcCanvas");
+    const srcCtx = srcCanvas.getContext("2d", { willReadFrequently: true });
+    const outCanvas = document.getElementById("outCanvas");
+    const outCtx = outCanvas.getContext("2d");
+
+    const mFps = document.getElementById("mFps");
+    const mLatency = document.getElementById("mLatency");
+    const mFrames = document.getElementById("mFrames");
+    const mMode = document.getElementById("mMode");
+
+    yamlEditor.value = PRESET_GRAPHS.sobel;
+
+    let running = true;
+    let mode = modeSelect.value;
+    let frameIndex = 0;
+    let fpsCounter = 0;
+    let lastFpsAt = performance.now();
+    let inFlight = false;
+
+    let mainGraph = null;
+    let mainPoller = null;
+    let workerClient = null;
+    let camera = null;
+
+    function setStatus(msg, isError = false) {
+      statusLine.textContent = msg;
+      statusLine.className = isError ? "status error" : "status";
+    }
+
+    function drawSyntheticScene(t) {
+      srcCtx.fillStyle = "#0b1224";
+      srcCtx.fillRect(0, 0, WIDTH, HEIGHT);
+
+      // Moving geometric shapes for crisp Sobel / threshold edges
+      const cx = WIDTH * 0.5 + Math.cos(t * 0.0018) * 85;
+      const cy = HEIGHT * 0.5 + Math.sin(t * 0.0024) * 55;
+      const grad = srcCtx.createRadialGradient(cx, cy, 8, cx, cy, 65);
+      grad.addColorStop(0, "#ffffff");
+      grad.addColorStop(0.55, "#38bdf8");
+      grad.addColorStop(1, "#0f172a");
+      srcCtx.fillStyle = grad;
+      srcCtx.beginPath();
+      srcCtx.arc(cx, cy, 48, 0, Math.PI * 2);
+      srcCtx.fill();
+
+      srcCtx.save();
+      srcCtx.translate(WIDTH * 0.5, HEIGHT * 0.5);
+      srcCtx.rotate(t * 0.0012);
+      srcCtx.strokeStyle = "#f8fafc";
+      srcCtx.lineWidth = 6;
+      srcCtx.strokeRect(-55, -55, 110, 110);
+      srcCtx.restore();
+
+      srcCtx.fillStyle = "#facc15";
+      srcCtx.font = "bold 20px ui-monospace, monospace";
+      srcCtx.fillText("LMFLOW WASM", 18, 32);
+    }
+
+    async function teardownRuntime() {
+      if (mainPoller) {
+        mainPoller.dispose();
+        mainPoller = null;
+      }
+      if (mainGraph) {
+        mainGraph.close();
+        mainGraph = null;
+      }
+      if (workerClient) {
+        await workerClient.terminate();
+        workerClient = null;
+      }
+    }
+
+    async function buildRuntime() {
+      inFlight = true;
+      try {
+        await teardownRuntime();
+        const yaml = yamlEditor.value;
+        mode = modeSelect.value;
+        mMode.textContent = mode === "worker" ? "Worker" : "Main";
+
+        if (mode === "main") {
+          await lmflow.initLmflow();
+          registerKernels(lmflow);
+          mainGraph = lmflow.Graph.fromYaml(yaml);
+          mainPoller = mainGraph.addPoller("out");
+          mainGraph.start();
+          sdkInfo.textContent = `LMFlow ${lmflow.sdkVersion()} · ABI v${lmflow.abiVersion()} · Main Thread`;
+        } else {
+          workerClient = await WorkerGraphClient.create();
+          const kernelsUrl = new URL("./kernels.mjs", import.meta.url);
+          await workerClient.loadKernelModule(kernelsUrl);
+          await workerClient.createGraph(yaml, { subscribePorts: ["out"] });
+          workerClient.onOutput("out", (pkt) => {
+            if (pkt.kind !== "buffer") return;
+            const [h, w] = pkt.shape;
+            const img = new ImageData(new Uint8ClampedArray(pkt.buffer, pkt.byteOffset, pkt.byteLength), w, h);
+            outCtx.putImageData(img, 0, 0);
+          });
+          await workerClient.start();
+          sdkInfo.textContent = `LMFlow ${lmflow.sdkVersion()} · ABI v${lmflow.abiVersion()} · Web Worker`;
+        }
+        frameIndex = 0;
+        setStatus(`Graph active (${mode} mode)`);
+        await refreshDiagnostics();
+      } catch (err) {
+        setStatus(err?.message || String(err), true);
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    async function refreshDiagnostics() {
+      try {
+        let stats, dot;
+        if (mode === "main" && mainGraph) {
+          stats = mainGraph.allNodeStats();
+          dot = mainGraph.toDot("diagnostics");
+        } else if (mode === "worker" && workerClient) {
+          stats = await workerClient.allNodeStats();
+          dot = await workerClient.toDot("diagnostics");
+        } else {
+          return;
+        }
+        diagOutput.textContent =
+          "=== Node Stats ===\n" +
+          JSON.stringify(stats, null, 2) +
+          "\n\n=== GraphViz DOT ===\n" +
+          dot;
+      } catch (err) {
+        diagOutput.textContent = String(err);
+      }
+    }
+
+    async function stepFrame(now) {
+      if (running && !inFlight && (mainGraph || workerClient)) {
+        inFlight = true;
+        const t0 = performance.now();
+        try {
+          if (sourceSelect.value === "camera" && camera && camera.video.readyState >= 2) {
+            srcCtx.drawImage(camera.video, 0, 0, WIDTH, HEIGHT);
+          } else {
+            drawSyntheticScene(now);
+          }
+          const imgData = srcCtx.getImageData(0, 0, WIDTH, HEIGHT);
+          const ts = BigInt(++frameIndex) * 16667n;
+
+          if (mode === "main" && mainGraph && mainPoller) {
+            const pkt = imageDataToPacket(imgData, ts);
+            const { outputs } = mainGraph.runFrame("rgba", pkt, mainPoller, { take: true });
+            pkt.dispose();
+            for (const outPkt of outputs) {
+              renderPacketToCanvas(outPkt, outCtx);
+              outPkt.dispose();
+            }
+          } else if (mode === "worker" && workerClient) {
+            // Transferable ArrayBuffer moves frame bytes to the worker with zero copy
+            await workerClient.send(
+              "rgba",
+              { kind: "buffer", data: imgData.data, shape: [HEIGHT, WIDTH, 4], dtype: lmflow.DType.U8, ts },
+              { transfer: true }
+            );
+          }
+
+          const dt = performance.now() - t0;
+          mLatency.textContent = `${dt.toFixed(2)} ms`;
+          mFrames.textContent = String(frameIndex);
+          fpsCounter++;
+          if (now - lastFpsAt >= 500) {
+            const fps = (fpsCounter * 1000) / (now - lastFpsAt);
+            mFps.textContent = `${fps.toFixed(1)} FPS`;
+            fpsCounter = 0;
+            lastFpsAt = now;
+          }
+        } catch (err) {
+          setStatus(err?.message || String(err), true);
+        } finally {
+          inFlight = false;
+        }
+      }
+      requestAnimationFrame(stepFrame);
+    }
+
+    presetSelect.addEventListener("change", () => {
+      yamlEditor.value = PRESET_GRAPHS[presetSelect.value];
+      buildRuntime();
+    });
+    modeSelect.addEventListener("change", buildRuntime);
+    applyYamlBtn.addEventListener("click", buildRuntime);
+    refreshDiagBtn.addEventListener("click", refreshDiagnostics);
+
+    toggleRunBtn.addEventListener("click", () => {
+      running = !running;
+      toggleRunBtn.textContent = running ? "Pause" : "Resume";
+      toggleRunBtn.classList.toggle("active", !running);
+    });
+
+    sourceSelect.addEventListener("change", async () => {
+      if (sourceSelect.value === "camera") {
+        try {
+          camera = await CameraStream.open({ width: WIDTH, height: HEIGHT });
+          setStatus("Camera active (getUserMedia)");
+        } catch (err) {
+          sourceSelect.value = "synthetic";
+          setStatus(`Camera unavailable: ${err?.message || err}`, true);
+        }
+      } else if (camera) {
+        camera.stop();
+        camera = null;
+        setStatus("Switched to synthetic motion scene");
+      }
+    });
+
+    exportTraceBtn.addEventListener("click", async () => {
+      try {
+        const json =
+          mode === "main" && mainGraph
+            ? mainGraph.toChromeTrace()
+            : workerClient
+              ? await workerClient.toChromeTrace()
+              : null;
+        if (!json) return;
+        const blob = new Blob([json], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `lmflow-web-trace-${Date.now()}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        setStatus("Downloaded Chrome Trace JSON (open in chrome://tracing or ui.perfetto.dev)");
+      } catch (err) {
+        setStatus(err?.message || String(err), true);
+      }
+    });
+
+    await lmflow.initLmflow();
+    await buildRuntime();
+    requestAnimationFrame(stepFrame);
+  </script>
+</body>
+</html>

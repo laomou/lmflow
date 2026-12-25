@@ -2,6 +2,9 @@
 # Cargo.lock 提交以复现构建)
 /lmflow/core/target/
 /lmflow/cli/target/
+/lmflow/web/target/
+/lmflow/web/dist/
+/lmflow/web/node_modules/
 /lmflow/examples/rust/*/target/
 /lmflow/examples/cli/output.txt
 **/*.rs.bk

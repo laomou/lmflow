@@ -10,11 +10,12 @@ use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::packet::Packet;
 use crate::runtime;
 use crate::status::{Error, Result};
+use crate::time::Instant;
 use crate::timestamp::Timestamp;
 
 use super::{BackpressureStats, Edge, EdgeId, GraphInner, PacketBatch};
