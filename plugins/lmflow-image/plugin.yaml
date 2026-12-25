@@ -1,43 +1,204 @@
-schema_version: 1
 name: lmflow-image
-version: 0.1.0
-license: Apache-2.0
-abi:
-  core_abi_version: 6
-  plugin_abi_version: 3
-  min_lmflow_version: "0.5.1"
-library_target: lmflow_image_plugin
+version: 0.2.0
+description: >-
+  Zero-dependency C++17 image preprocessing, edge-aware alpha refinement, and
+  compositing kernels (LetterboxResize, ImageToTensor, GuidedFilter,
+  GaussianBlur, AlphaCompose) built against LMFlow Core ABI v6 / Plugin ABI v3.
+plugin_abi: 3
+core_abi: 6
+library: lmflow_image_plugin
 kernels:
   - name: LetterboxResize
-    summary: Resize a U8 HWC Buffer with aspect-preserving bilinear interpolation and centered padding.
+    description: >-
+      Aspect-ratio-preserving bilinear resize and center padding for CPU U8 HWC
+      images with optional letterbox coordinate metadata.
     inputs:
-      - { index: 0, type: Buffer, optional: false }
+      - name: image
+        type: Buffer
+        dtype: U8
+        device: CPU
+        shape: "[H, W, C]"
     outputs:
-      - { index: 0, type: Buffer, optional: false }
+      - name: resized
+        type: Buffer
+        dtype: U8
+        device: CPU
+        shape: "[height, width, C]"
     options:
-      - { name: width, type: int, description: "Target width in pixels; must be positive." }
-      - { name: height, type: int, description: "Target height in pixels; must be positive." }
-      - { name: pad_value, type: int, default: 0, description: "Padding value in the inclusive range 0..255." }
-      - { name: emit_metadata, type: bool, default: true, description: "Attach scale, resized dimensions, and padding metadata." }
-    metadata_emitted:
-      - { key: scale, type: float, description: "Uniform scale factor applied to the input image." }
-      - { key: scaled_width, type: int, description: "Width of the resized image before padding." }
-      - { key: scaled_height, type: int, description: "Height of the resized image before padding." }
-      - { key: pad_left, type: int, description: "Left padding in pixels." }
-      - { key: pad_top, type: int, description: "Top padding in pixels." }
-      - { key: pad_right, type: int, description: "Right padding in pixels." }
-      - { key: pad_bottom, type: int, description: "Bottom padding in pixels." }
-    counters: [letterbox.images_processed]
+      width:
+        type: int
+        required: true
+        description: Positive output image width.
+      height:
+        type: int
+        required: true
+        description: Positive output image height.
+      pad_value:
+        type: int
+        default: 0
+        description: Constant fill value in [0, 255] for letterbox borders.
+      emit_metadata:
+        type: bool
+        default: true
+        description: Attach scale, scaled_width, scaled_height, and pad_* packet metadata.
+    counters:
+      - letterbox.images_processed
   - name: ImageToTensor
-    summary: Convert a U8 HWC Buffer into a normalized F32 NCHW or NHWC tensor while forwarding upstream packet metadata.
+    description: >-
+      Convert CPU U8 HWC images to normalized F32 NCHW or NHWC tensors while
+      forwarding upstream packet metadata.
     inputs:
-      - { index: 0, type: Buffer, optional: false }
+      - name: image
+        type: Buffer
+        dtype: U8
+        device: CPU
+        shape: "[H, W, C]"
     outputs:
-      - { index: 0, type: Buffer, optional: false }
+      - name: tensor
+        type: Buffer
+        dtype: F32
+        device: CPU
+        shape: "[C, H, W] or [H, W, C]"
     options:
-      - { name: layout, type: string, default: NCHW, description: "Output layout, NCHW or NHWC (case-insensitive)." }
-      - { name: mean, type: number, default: 0, description: "Finite scalar or non-empty numeric array (length 1 or C)." }
-      - { name: std, type: number, default: 1, description: "Finite non-zero scalar or non-empty numeric array (length 1 or C)." }
-      - { name: bgr_to_rgb, type: bool, default: false, description: "Swap the first and third channels before normalization." }
-    metadata_emitted: []
-    counters: [image_to_tensor.images_processed]
+      layout:
+        type: string
+        default: NCHW
+        description: Output layout, NCHW or NHWC (case-insensitive).
+      mean:
+        type: number_or_array
+        default: 0.0
+        description: Finite scalar, singleton array, or per-channel subtraction values.
+      std:
+        type: number_or_array
+        default: 1.0
+        description: Finite non-zero scalar, singleton array, or per-channel divisors.
+      bgr_to_rgb:
+        type: bool
+        default: false
+        description: Swap channels 0 and 2 before normalization; requires C >= 3.
+    counters:
+      - image_to_tensor.images_processed
+  - name: GuidedFilter
+    description: >-
+      Edge-aware guided image filter (He, Sun & Tang 2013) solving the full 3x3
+      symmetric RGB covariance system (or 1-channel grayscale variance) with
+      optional fast subsampling (He & Sun 2015).
+    inputs:
+      - name: guide
+        type: Buffer
+        dtype: U8
+        device: CPU
+        shape: "[H, W], [H, W, 1], [H, W, 3], or [H, W, 4]"
+      - name: mask
+        type: Buffer
+        dtype: U8 or F32
+        device: CPU
+        shape: "[Hm, Wm] or [Hm, Wm, 1]"
+    outputs:
+      - name: refined_mask
+        type: Buffer
+        dtype: U8 or F32
+        device: CPU
+        shape: "[H, W] or [H, W, 1]"
+    options:
+      radius:
+        type: int
+        default: 4
+        description: Non-negative box-filter half-window radius (0 skips filtering).
+      eps:
+        type: number
+        default: 0.0001
+        description: Positive finite covariance regularization in normalized [0, 1] guide scale.
+      subsample:
+        type: int
+        default: 1
+        description: Fast guided filter downsampling factor (>= 1).
+      auto_resize_mask:
+        type: bool
+        default: true
+        description: Bilinearly resize mask to guide dimensions when spatial sizes differ.
+      output_dtype:
+        type: string
+        default: auto
+        description: Output dtype ('auto' preserves mask dtype, or 'u8' / 'f32').
+    counters:
+      - guided_filter.images_processed
+  - name: GaussianBlur
+    description: >-
+      Separable 2D Gaussian blur with edge-clamp padding for CPU U8 or F32
+      images and masks. When sigma is 0, forwards the input packet zero-copy.
+    inputs:
+      - name: image
+        type: Buffer
+        dtype: U8 or F32
+        device: CPU
+        shape: "[H, W] or [H, W, C]"
+    outputs:
+      - name: blurred
+        type: Buffer
+        dtype: same as input
+        device: CPU
+        shape: same as input
+    options:
+      sigma:
+        type: number
+        default: 0.0
+        description: Non-negative finite Gaussian standard deviation in pixels (0 = zero-copy passthrough).
+      kernel_radius:
+        type: int
+        default: 0
+        description: Non-negative integer half-kernel width (0 = automatic max(1, ceil(3 * sigma))).
+    counters:
+      - gaussian_blur.images_processed
+  - name: AlphaCompose
+    description: >-
+      Compose a 1-input solid-color RGBA silhouette ([alpha]) or a 2-input
+      foreground cutout / solid-background composite ([image, alpha]) directly
+      into a pooled CPU U8 buffer.
+    inputs:
+      - name: input0
+        type: Buffer
+        dtype: U8 or F32
+        device: CPU
+        shape: "[H, W] / [H, W, 1] alpha (1-input) or [H, W, 1|3|4] U8 image (2-input)"
+      - name: alpha
+        type: Buffer
+        optional: true
+        dtype: U8 or F32
+        device: CPU
+        shape: "[Hm, Wm] or [Hm, Wm, 1] (required in 2-input mode)"
+    outputs:
+      - name: composed
+        type: Buffer
+        dtype: U8
+        device: CPU
+        shape: "[H, W, 4] RGBA (default) or [H, W, 3] RGB when background_color is set"
+    options:
+      fill_color:
+        type: array[int]
+        default: "[0, 0, 0] in 1-input mode; source RGB in 2-input mode"
+        description: Optional [R, G, B] foreground fill color with integer channels in [0, 255].
+      background_color:
+        type: array[int]
+        description: Optional [R, G, B] solid background color; switches output to 3-channel RGB composite.
+      invert:
+        type: bool
+        default: false
+        description: Invert alpha (1 - alpha) before thresholding and composition.
+      threshold:
+        type: number
+        description: Optional finite threshold in [0.0, 1.0] to binarize alpha.
+      preserve_input_alpha:
+        type: bool
+        default: true
+        description: In 2-input mode with 4-channel RGBA image, multiply output alpha by input alpha.
+      premultiply:
+        type: bool
+        default: false
+        description: Store premultiplied RGB in RGBA output mode.
+      auto_resize_mask:
+        type: bool
+        default: true
+        description: Bilinearly resize alpha to image dimensions in 2-input mode when shapes differ.
+    counters:
+      - alpha_compose.images_processed

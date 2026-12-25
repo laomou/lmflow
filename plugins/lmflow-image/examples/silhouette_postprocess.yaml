@@ -1,0 +1,53 @@
+stats: full
+
+nodes:
+  - name: read_guide
+    kernel: ImageRead
+    output_ports: [guide_image]
+    options:
+      path: "${guide_path}"
+      color_order: rgb
+
+  - name: read_mask
+    kernel: ImageRead
+    output_ports: [coarse_mask]
+    options:
+      path: "${mask_path}"
+      color_order: rgb
+
+  - name: refine_mask
+    kernel: GuidedFilter
+    input_ports: [guide_image, coarse_mask]
+    output_ports: [refined_mask]
+    options:
+      radius: 4
+      eps: 0.0001
+      subsample: 1
+      auto_resize_mask: true
+      output_dtype: u8
+
+  - name: feather_mask
+    kernel: GaussianBlur
+    input_ports: [refined_mask]
+    output_ports: [feathered_mask]
+    options:
+      sigma: 1.0
+
+  - name: compose_silhouette
+    kernel: AlphaCompose
+    input_ports: [feathered_mask]
+    output_ports: [silhouette_rgba]
+    options:
+      fill_color: [0, 0, 0]
+
+  - name: write_silhouette
+    kernel: ImageWrite
+    input_ports: [silhouette_rgba]
+    output_ports: [written_silhouette]
+    options:
+      path: "${output_path}"
+      color_order: rgb
+
+  - name: sink
+    kernel: SinkKernel
+    input_ports: [written_silhouette]

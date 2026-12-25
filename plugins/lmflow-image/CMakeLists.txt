@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(lmflow_image_plugin VERSION 0.1.0 LANGUAGES CXX)
+project(lmflow_image_plugin VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,6 +27,7 @@ if(BUILD_TESTING)
                 "$<TARGET_FILE:lmflow::cli>"
                 "$<TARGET_FILE_DIR:lmflow_image_plugin>"
                 "${CMAKE_CURRENT_SOURCE_DIR}/examples/pipeline.yaml"
+                "${CMAKE_CURRENT_SOURCE_DIR}/examples/silhouette_postprocess.yaml"
       )
     endif()
   endif()

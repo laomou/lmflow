@@ -13,10 +13,14 @@
 #include <lmflow/mat.hpp>
 
 #include "image_kernel.hpp"
+#include "matting_kernels.hpp"
 
 namespace lmflow_image {
 LMFLOW_REGISTER_KERNEL_AS(LetterboxResizeKernel, "LetterboxResize");
 LMFLOW_REGISTER_KERNEL_AS(ImageToTensorKernel, "ImageToTensor");
+LMFLOW_REGISTER_KERNEL_AS(GuidedFilterKernel, "GuidedFilter");
+LMFLOW_REGISTER_KERNEL_AS(GaussianBlurKernel, "GaussianBlur");
+LMFLOW_REGISTER_KERNEL_AS(AlphaComposeKernel, "AlphaCompose");
 }  // namespace lmflow_image
 
 #define CHECK(cond)                                                            \
@@ -522,6 +526,543 @@ nodes:
   lmflow_poller_free(poller);
 }
 
+
+lmflow::Packet MakeF32Plane(int64_t height, int64_t width, int32_t ndim,
+                            const std::vector<float>& values) {
+  const int64_t shape[3] = {height, width, 1};
+  CHECK(ndim == 2 || ndim == 3);
+  CHECK(values.size() == static_cast<size_t>(height * width));
+  lmflow::Mat mat = lmflow::Mat::New(ndim, shape, LMFLOW_DTYPE_F32);
+  lmflow::MutableMatView view = mat.MutableView();
+  CHECK(view.data() != nullptr);
+  std::memcpy(view.data(), values.data(), values.size() * sizeof(float));
+  return mat.ToPacket();
+}
+
+lmflow::Packet MakeU8Plane(int64_t height, int64_t width, int32_t ndim,
+                           const std::vector<uint8_t>& values) {
+  const int64_t shape[3] = {height, width, 1};
+  CHECK(ndim == 2 || ndim == 3);
+  CHECK(values.size() == static_cast<size_t>(height * width));
+  lmflow::Mat mat = lmflow::Mat::New(ndim, shape, LMFLOW_DTYPE_U8);
+  lmflow::MutableMatView view = mat.MutableView();
+  CHECK(view.data() != nullptr);
+  std::memcpy(view.data(), values.data(), values.size());
+  return mat.ToPacket();
+}
+
+void ExpectInitializeFailureN(const char* kernel, size_t num_inputs, const char* options) {
+  lmflow::KernelRunner runner(kernel, num_inputs, 1);
+  CHECK(runner.set_options_json(options).ok());
+  CHECK(!runner.initialize().ok());
+  CHECK(runner.shutdown().ok());
+}
+
+void ExpectProcessFailure2(const char* kernel, const char* options,
+                           lmflow::Packet in0, lmflow::Packet in1) {
+  lmflow::KernelRunner runner(kernel, 2, 1);
+  CHECK(runner.set_options_json(options).ok());
+  CHECK(runner.initialize().ok());
+  CHECK(runner.begin_run().ok());
+  CHECK(runner.add_input(0, std::move(in0)).ok());
+  CHECK(runner.add_input(1, std::move(in1)).ok());
+  CHECK(!runner.process(0).ok());
+  CHECK(runner.end_run(LMFLOW_TERMINATION_ERROR, "invalid matting input").ok());
+  CHECK(runner.shutdown().ok());
+}
+
+// Brute-force edge-clamped 2D box mean used as an independent oracle for BoxMean.
+std::vector<double> NaiveBoxMean(const std::vector<double>& src, int64_t h, int64_t w, int64_t r) {
+  std::vector<double> out(static_cast<size_t>(h * w), 0.0);
+  const double inv = 1.0 / static_cast<double>((2 * r + 1) * (2 * r + 1));
+  for (int64_t y = 0; y < h; ++y) {
+    for (int64_t x = 0; x < w; ++x) {
+      double sum = 0.0;
+      for (int64_t dy = -r; dy <= r; ++dy) {
+        const int64_t sy = std::clamp<int64_t>(y + dy, 0, h - 1);
+        for (int64_t dx = -r; dx <= r; ++dx) {
+          const int64_t sx = std::clamp<int64_t>(x + dx, 0, w - 1);
+          sum += src[static_cast<size_t>(sy * w + sx)];
+        }
+      }
+      out[static_cast<size_t>(y * w + x)] = sum * inv;
+    }
+  }
+  return out;
+}
+
+void TestGuidedFilterFull3x3ColorCovarianceOnCorrelatedRamp() {
+  // Correlated RGB ramp (R == G == B): a buggy 3x1D diagonal approximation overshoots by ~3x
+  // (max error ~0.25 on a 4-px soft hair ramp). Full 3x3 covariance solve preserves it within < 0.005.
+  constexpr int64_t H = 16;
+  constexpr int64_t W = 24;
+  std::vector<uint8_t> guide_rgb(static_cast<size_t>(H * W * 3), 0);
+  std::vector<float> mask_f32(static_cast<size_t>(H * W), 0.0f);
+  for (int64_t y = 0; y < H; ++y) {
+    for (int64_t x = 0; x < W; ++x) {
+      double t = 0.0;
+      if (x <= 9) {
+        t = 0.0;
+      } else if (x >= 14) {
+        t = 1.0;
+      } else {
+        t = static_cast<double>(x - 10) / 4.0;  // 0.0, 0.25, 0.5, 0.75
+      }
+      const uint8_t v = static_cast<uint8_t>(std::round(t * 255.0));
+      const size_t idx = static_cast<size_t>(y * W + x);
+      guide_rgb[idx * 3 + 0] = v;
+      guide_rgb[idx * 3 + 1] = v;
+      guide_rgb[idx * 3 + 2] = v;
+      mask_f32[idx] = static_cast<float>(v) / 255.0f;
+    }
+  }
+
+  lmflow::KernelRunner runner("GuidedFilter", 2, 1);
+  CHECK(runner.set_options_json(R"({"radius":2,"eps":0.0001,"output_dtype":"f32"})").ok());
+  CHECK(runner.initialize().ok());
+  CHECK(runner.begin_run().ok());
+  CHECK(runner.add_input(0, MakeHwc(H, W, 3, guide_rgb)).ok());
+  CHECK(runner.add_input(1, MakeF32Plane(H, W, 2, mask_f32)).ok());
+  CHECK(runner.process(10).ok());
+
+  auto output = runner.try_next(0);
+  CHECK(output.has_value());
+  LMFlowBuffer out_buf{};
+  CHECK(output->AsBuffer(&out_buf));
+  CheckShape(out_buf, {H, W});
+  CHECK(out_buf.dtype == LMFLOW_DTYPE_F32);
+
+  double max_err = 0.0;
+  for (int64_t i = 0; i < H * W; ++i) {
+    const double err = std::fabs(static_cast<double>(*TensorElement(out_buf, i)) -
+                                 static_cast<double>(mask_f32[static_cast<size_t>(i)]));
+    if (err > max_err) max_err = err;
+  }
+  CHECK(max_err < 0.005);
+  CHECK(runner.end_run().ok());
+  CHECK(runner.shutdown().ok());
+
+  // Also test fast guided filter (subsample=2) + U8 output conversion.
+  lmflow::KernelRunner fast_runner("GuidedFilter", 2, 1);
+  CHECK(fast_runner.set_options_json(
+            R"({"radius":4,"eps":0.001,"subsample":2,"output_dtype":"u8"})").ok());
+  CHECK(fast_runner.initialize().ok());
+  CHECK(fast_runner.begin_run().ok());
+  CHECK(fast_runner.add_input(0, MakeHwc(H, W, 3, guide_rgb)).ok());
+  CHECK(fast_runner.add_input(1, MakeF32Plane(H, W, 3, mask_f32)).ok());
+  CHECK(fast_runner.process(11).ok());
+  auto fast_out = fast_runner.try_next(0);
+  CHECK(fast_out.has_value());
+  LMFlowBuffer fast_buf{};
+  CHECK(fast_out->AsBuffer(&fast_buf));
+  CheckShape(fast_buf, {H, W, 1});
+  CHECK(fast_buf.dtype == LMFLOW_DTYPE_U8);
+  CHECK(Pixel(fast_buf, 8, 2)[0] <= 2);
+  CHECK(Pixel(fast_buf, 8, 21)[0] >= 253);
+  CHECK(fast_runner.end_run().ok());
+  CHECK(fast_runner.shutdown().ok());
+}
+
+void TestGuidedFilterGrayscaleOracleAutoResizeRgbaGuideAndStrides() {
+  constexpr int64_t H = 6;
+  constexpr int64_t W = 7;
+  constexpr int64_t R = 2;
+  constexpr double kEps = 0.01;
+  std::vector<uint8_t> g_u8(static_cast<size_t>(H * W));
+  std::vector<float> p_f32(static_cast<size_t>(H * W));
+  std::vector<double> g_d(static_cast<size_t>(H * W));
+  std::vector<double> p_d(static_cast<size_t>(H * W));
+  for (int64_t y = 0; y < H; ++y) {
+    for (int64_t x = 0; x < W; ++x) {
+      const size_t idx = static_cast<size_t>(y * W + x);
+      g_u8[idx] = static_cast<uint8_t>((y * 37 + x * 23) % 256);
+      p_f32[idx] = static_cast<float>((y * 19 + x * 31) % 100) / 100.0f;
+      g_d[idx] = static_cast<double>(g_u8[idx]) / 255.0;
+      p_d[idx] = static_cast<double>(p_f32[idx]);
+    }
+  }
+
+  // Independent brute-force grayscale guided filter oracle.
+  const auto mean_i = NaiveBoxMean(g_d, H, W, R);
+  const auto mean_p = NaiveBoxMean(p_d, H, W, R);
+  std::vector<double> ii(H * W), ip(H * W);
+  for (size_t k = 0; k < static_cast<size_t>(H * W); ++k) {
+    ii[k] = g_d[k] * g_d[k];
+    ip[k] = g_d[k] * p_d[k];
+  }
+  const auto mean_ii = NaiveBoxMean(ii, H, W, R);
+  const auto mean_ip = NaiveBoxMean(ip, H, W, R);
+  std::vector<double> a(H * W), b(H * W);
+  for (size_t k = 0; k < static_cast<size_t>(H * W); ++k) {
+    const double var_i = std::max(0.0, mean_ii[k] - mean_i[k] * mean_i[k]);
+    const double cov_ip = mean_ip[k] - mean_i[k] * mean_p[k];
+    a[k] = cov_ip / (var_i + kEps);
+    b[k] = mean_p[k] - a[k] * mean_i[k];
+  }
+  const auto mean_a = NaiveBoxMean(a, H, W, R);
+  const auto mean_b = NaiveBoxMean(b, H, W, R);
+
+  lmflow::KernelRunner runner("GuidedFilter", 2, 1);
+  CHECK(runner.set_options_json(R"({"radius":2,"eps":0.01,"output_dtype":"f32"})").ok());
+  CHECK(runner.initialize().ok());
+  CHECK(runner.begin_run().ok());
+  // Use non-contiguous strided guide buffer.
+  CHECK(runner.add_input(0, MakeStridedHwc(H, W, 1, W * 4 + 3, 4, 1, g_u8)).ok());
+  CHECK(runner.add_input(1, MakeF32Plane(H, W, 2, p_f32)).ok());
+  CHECK(runner.process(1).ok());
+  auto out = runner.try_next(0);
+  CHECK(out.has_value());
+  LMFlowBuffer out_buf{};
+  CHECK(out->AsBuffer(&out_buf));
+  CheckShape(out_buf, {H, W});
+  for (size_t k = 0; k < static_cast<size_t>(H * W); ++k) {
+    const double expected = std::clamp(mean_a[k] * g_d[k] + mean_b[k], 0.0, 1.0);
+    CHECK(std::fabs(static_cast<double>(*TensorElement(out_buf, static_cast<int64_t>(k))) -
+                    expected) < 1e-5);
+  }
+  CHECK(runner.end_run().ok());
+  CHECK(runner.shutdown().ok());
+
+  // Mismatched mask auto-resize + 4-channel RGBA guide + radius=0 passthrough.
+  lmflow::KernelRunner resize_runner("GuidedFilter", 2, 1);
+  CHECK(resize_runner.set_options_json(R"({"radius":0,"auto_resize_mask":true})").ok());
+  CHECK(resize_runner.initialize().ok());
+  CHECK(resize_runner.begin_run().ok());
+  std::vector<uint8_t> rgba_guide(4 * 4 * 4, 200);
+  lmflow::Packet mask_in = MakeU8Plane(2, 2, 3, {0, 255, 0, 255});
+  CHECK(mask_in.SetMetadata("source_tag", "u2net") == LMFLOW_OK);
+  CHECK(resize_runner.add_input(0, MakeHwc(4, 4, 4, rgba_guide)).ok());
+  CHECK(resize_runner.add_input(1, std::move(mask_in)).ok());
+  CHECK(resize_runner.process(2).ok());
+  auto resized_out = resize_runner.try_next(0);
+  CHECK(resized_out.has_value());
+  LMFlowBuffer rb{};
+  CHECK(resized_out->AsBuffer(&rb));
+  CheckShape(rb, {4, 4, 1});
+  CHECK(rb.dtype == LMFLOW_DTYPE_U8);
+  CHECK(Pixel(rb, 0, 0)[0] == 0);
+  CHECK(Pixel(rb, 0, 3)[0] == 255);
+  const char* tag = nullptr;
+  CHECK(resized_out->Metadata("source_tag", &tag) && std::string(tag) == "u2net");
+  CHECK(resize_runner.end_run().ok());
+  CHECK(resize_runner.shutdown().ok());
+}
+
+void TestGaussianBlurU8F32ZeroCopyAndSymmetry() {
+  // 1. sigma=0 zero-copy passthrough preserving metadata & exact bytes.
+  {
+    lmflow::Packet in = MakeHwc(2, 3, 3, {1, 2, 3, 4, 5, 6, 7, 8, 9,
+                                          10, 11, 12, 13, 14, 15, 16, 17, 18});
+    CHECK(in.SetMetadata("frame_id", static_cast<int64_t>(77)) == LMFLOW_OK);
+    lmflow::KernelRunner runner("GaussianBlur", 1, 1);
+    CHECK(runner.set_options_json(R"({"sigma":0})").ok());
+    CHECK(runner.initialize().ok());
+    CHECK(runner.begin_run().ok());
+    CHECK(runner.add_input(0, std::move(in)).ok());
+    CHECK(runner.process(77).ok());
+    auto out = runner.try_next(0);
+    CHECK(out.has_value());
+    int64_t frame_id = 0;
+    CHECK(out->Metadata("frame_id", &frame_id) && frame_id == 77);
+    LMFlowBuffer buf{};
+    CHECK(out->AsBuffer(&buf));
+    CheckShape(buf, {2, 3, 3});
+    CHECK(Pixel(buf, 1, 2)[2] == 18);
+    CHECK(runner.end_run().ok());
+    CHECK(runner.shutdown().ok());
+  }
+
+  // 2. F32 2D impulse blur: symmetry + exact energy conservation (sum == 1.0).
+  {
+    constexpr int64_t N = 11;
+    std::vector<float> impulse(static_cast<size_t>(N * N), 0.0f);
+    impulse[5 * N + 5] = 1.0f;
+    lmflow::KernelRunner runner("GaussianBlur", 1, 1);
+    CHECK(runner.set_options_json(R"({"sigma":1.2})").ok());
+    CHECK(runner.initialize().ok());
+    CHECK(runner.begin_run().ok());
+    CHECK(runner.add_input(0, MakeF32Plane(N, N, 2, impulse)).ok());
+    CHECK(runner.process(0).ok());
+    auto out = runner.try_next(0);
+    CHECK(out.has_value());
+    LMFlowBuffer buf{};
+    CHECK(out->AsBuffer(&buf));
+    CheckShape(buf, {N, N});
+    CHECK(buf.dtype == LMFLOW_DTYPE_F32);
+    double sum = 0.0;
+    for (int64_t y = 0; y < N; ++y) {
+      for (int64_t x = 0; x < N; ++x) {
+        const float v = *TensorElement(buf, y * N + x);
+        sum += static_cast<double>(v);
+        CheckNear(v, *TensorElement(buf, x * N + y));
+        CheckNear(v, *TensorElement(buf, (N - 1 - y) * N + (N - 1 - x)));
+      }
+    }
+    CHECK(std::fabs(sum - 1.0) < 1e-5);
+    CHECK(*TensorElement(buf, 5 * N + 5) > *TensorElement(buf, 5 * N + 6));
+    CHECK(runner.end_run().ok());
+    CHECK(runner.shutdown().ok());
+  }
+
+  // 3. Strided U8 3D constant image stays exactly constant after GaussianBlur.
+  {
+    std::vector<uint8_t> solid(4 * 5 * 3, 123);
+    lmflow::KernelRunner runner("GaussianBlur", 1, 1);
+    CHECK(runner.set_options_json(R"({"sigma":1.5,"kernel_radius":3})").ok());
+    CHECK(runner.initialize().ok());
+    CHECK(runner.begin_run().ok());
+    CHECK(runner.add_input(0, MakeStridedHwc(4, 5, 3, 40, 6, 2, solid)).ok());
+    CHECK(runner.process(0).ok());
+    auto out = runner.try_next(0);
+    CHECK(out.has_value());
+    LMFlowBuffer buf{};
+    CHECK(out->AsBuffer(&buf));
+    CheckShape(buf, {4, 5, 3});
+    for (int64_t y = 0; y < 4; ++y) {
+      for (int64_t x = 0; x < 5; ++x) {
+        for (int64_t c = 0; c < 3; ++c) {
+          CHECK(Pixel(buf, y, x)[c] == 123);
+        }
+      }
+    }
+    CHECK(runner.end_run().ok());
+    CHECK(runner.shutdown().ok());
+  }
+}
+
+void TestAlphaComposeModes() {
+  // 1. 1-input black silhouette RGBA mode + custom fill_color + invert + threshold + premultiply.
+  {
+    lmflow::KernelRunner runner("AlphaCompose", 1, 1);
+    CHECK(runner.set_options_json(R"({"fill_color":[10,20,30]})").ok());
+    CHECK(runner.initialize().ok());
+    CHECK(runner.begin_run().ok());
+    CHECK(runner.add_input(0, MakeU8Plane(1, 3, 2, {0, 128, 255})).ok());
+    CHECK(runner.process(1).ok());
+    auto out = runner.try_next(0);
+    CHECK(out.has_value());
+    LMFlowBuffer buf{};
+    CHECK(out->AsBuffer(&buf));
+    CheckShape(buf, {1, 3, 4});
+    CHECK(Pixel(buf, 0, 0)[0] == 10 && Pixel(buf, 0, 0)[1] == 20 &&
+          Pixel(buf, 0, 0)[2] == 30 && Pixel(buf, 0, 0)[3] == 0);
+    CHECK(Pixel(buf, 0, 1)[3] == 128);
+    CHECK(Pixel(buf, 0, 2)[3] == 255);
+    CHECK(runner.end_run().ok());
+    CHECK(runner.shutdown().ok());
+  }
+
+  // 2. 1-input invert + threshold + premultiply.
+  {
+    lmflow::KernelRunner runner("AlphaCompose", 1, 1);
+    CHECK(runner.set_options_json(
+              R"({"fill_color":[100,200,50],"invert":true,"threshold":0.5,"premultiply":true})").ok());
+    CHECK(runner.initialize().ok());
+    CHECK(runner.begin_run().ok());
+    CHECK(runner.add_input(0, MakeF32Plane(1, 2, 2, {0.2f, 0.8f})).ok());
+    CHECK(runner.process(2).ok());
+    auto out = runner.try_next(0);
+    CHECK(out.has_value());
+    LMFlowBuffer buf{};
+    CHECK(out->AsBuffer(&buf));
+    CheckShape(buf, {1, 2, 4});
+    // 0.2 -> invert 0.8 >= 0.5 -> alpha 1.0 -> premul RGB=(100,200,50), A=255
+    CHECK(Pixel(buf, 0, 0)[0] == 100 && Pixel(buf, 0, 0)[1] == 200 &&
+          Pixel(buf, 0, 0)[2] == 50 && Pixel(buf, 0, 0)[3] == 255);
+    // 0.8 -> invert 0.2 < 0.5 -> alpha 0.0 -> premul RGB=(0,0,0), A=0
+    CHECK(Pixel(buf, 0, 1)[0] == 0 && Pixel(buf, 0, 1)[1] == 0 &&
+          Pixel(buf, 0, 1)[2] == 0 && Pixel(buf, 0, 1)[3] == 0);
+    CHECK(runner.end_run().ok());
+    CHECK(runner.shutdown().ok());
+  }
+
+  // 3. 2-input RGBA image cutout with preserve_input_alpha=true.
+  {
+    lmflow::KernelRunner runner("AlphaCompose", 2, 1);
+    CHECK(runner.set_options_json(R"({"preserve_input_alpha":true})").ok());
+    CHECK(runner.initialize().ok());
+    CHECK(runner.begin_run().ok());
+    // Two RGBA pixels: first has src alpha 0, second has src alpha 128.
+    CHECK(runner.add_input(0, MakeHwc(1, 2, 4, {200, 100, 50, 0,  200, 100, 50, 128})).ok());
+    CHECK(runner.add_input(1, MakeU8Plane(1, 2, 2, {255, 255})).ok());
+    CHECK(runner.process(3).ok());
+    auto out = runner.try_next(0);
+    CHECK(out.has_value());
+    LMFlowBuffer buf{};
+    CHECK(out->AsBuffer(&buf));
+    CheckShape(buf, {1, 2, 4});
+    CHECK(Pixel(buf, 0, 0)[3] == 0);
+    CHECK(Pixel(buf, 0, 1)[0] == 200 && Pixel(buf, 0, 1)[1] == 100 &&
+          Pixel(buf, 0, 1)[2] == 50 && Pixel(buf, 0, 1)[3] == 128);
+    CHECK(runner.end_run().ok());
+    CHECK(runner.shutdown().ok());
+  }
+
+  // 4. 2-input RGB solid background replacement (emits 3-channel RGB).
+  {
+    lmflow::KernelRunner runner("AlphaCompose", 2, 1);
+    CHECK(runner.set_options_json(R"({"background_color":[0,255,0]})").ok());
+    CHECK(runner.initialize().ok());
+    CHECK(runner.begin_run().ok());
+    CHECK(runner.add_input(0, MakeHwc(1, 2, 3, {200, 0, 100,  200, 0, 100})).ok());
+    CHECK(runner.add_input(1, MakeF32Plane(1, 2, 2, {0.5f, 0.0f})).ok());
+    CHECK(runner.process(4).ok());
+    auto out = runner.try_next(0);
+    CHECK(out.has_value());
+    LMFlowBuffer buf{};
+    CHECK(out->AsBuffer(&buf));
+    CheckShape(buf, {1, 2, 3});
+    CHECK(Pixel(buf, 0, 0)[0] == 100 && Pixel(buf, 0, 0)[1] == 128 && Pixel(buf, 0, 0)[2] == 50);
+    CHECK(Pixel(buf, 0, 1)[0] == 0 && Pixel(buf, 0, 1)[1] == 255 && Pixel(buf, 0, 1)[2] == 0);
+    CHECK(runner.end_run().ok());
+    CHECK(runner.shutdown().ok());
+  }
+}
+
+void TestMattingOptionAndPayloadValidation() {
+  // GuidedFilter invalid options.
+  ExpectInitializeFailureN("GuidedFilter", 2, R"({"radius":-1})");
+  ExpectInitializeFailureN("GuidedFilter", 2, R"({"eps":0})");
+  ExpectInitializeFailureN("GuidedFilter", 2, R"({"eps":-0.001})");
+  ExpectInitializeFailureN("GuidedFilter", 2, R"({"eps":"0.001"})");
+  ExpectInitializeFailureN("GuidedFilter", 2, R"({"eps":[0.001]})");
+  ExpectInitializeFailureN("GuidedFilter", 2, R"({"subsample":0})");
+  ExpectInitializeFailureN("GuidedFilter", 2, R"({"output_dtype":"i16"})");
+
+  // GaussianBlur invalid options.
+  ExpectInitializeFailureN("GaussianBlur", 1, R"({"sigma":-0.1})");
+  ExpectInitializeFailureN("GaussianBlur", 1, R"({"sigma":"1.0"})");
+  ExpectInitializeFailureN("GaussianBlur", 1, R"({"kernel_radius":-1})");
+
+  // AlphaCompose invalid options.
+  ExpectInitializeFailureN("AlphaCompose", 1, R"({"fill_color":[0,0]})");
+  ExpectInitializeFailureN("AlphaCompose", 1, R"({"fill_color":[256,0,0]})");
+  ExpectInitializeFailureN("AlphaCompose", 1, R"({"fill_color":[0.5,0,0]})");
+  ExpectInitializeFailureN("AlphaCompose", 1, R"({"fill_color":["0",0,0]})");
+  ExpectInitializeFailureN("AlphaCompose", 1, R"({"background_color":[-1,0,0]})");
+  ExpectInitializeFailureN("AlphaCompose", 1, R"({"threshold":-0.1})");
+  ExpectInitializeFailureN("AlphaCompose", 1, R"({"threshold":1.1})");
+  ExpectInitializeFailureN("AlphaCompose", 1, R"({"invert":"yes"})");
+
+  // Non-finite F32 mask rejected by all three matting kernels.
+  const float nan_val = std::numeric_limits<float>::quiet_NaN();
+  const float inf_val = std::numeric_limits<float>::infinity();
+  ExpectProcessFailure2("GuidedFilter", "{}", MakeHwc(2, 2, 3, std::vector<uint8_t>(12, 100)),
+                        MakeF32Plane(2, 2, 2, {0.5f, nan_val, 0.5f, 0.5f}));
+  ExpectProcessFailure("GaussianBlur", R"({"sigma":0})",
+                       MakeF32Plane(2, 2, 2, {0.5f, inf_val, 0.5f, 0.5f}));
+  ExpectProcessFailure("GaussianBlur", R"({"sigma":1.0})",
+                       MakeF32Plane(2, 2, 2, {0.5f, nan_val, 0.5f, 0.5f}));
+  ExpectProcessFailure("AlphaCompose", "{}",
+                       MakeF32Plane(2, 2, 2, {0.5f, nan_val, 0.5f, 0.5f}));
+
+  // Mismatched shapes with auto_resize_mask=false and unsupported 2-channel guide.
+  ExpectProcessFailure2("GuidedFilter", R"({"auto_resize_mask":false})",
+                        MakeHwc(4, 4, 3, std::vector<uint8_t>(48, 0)),
+                        MakeU8Plane(2, 2, 2, {0, 0, 0, 0}));
+  ExpectProcessFailure2("GuidedFilter", "{}",
+                        MakeHwc(2, 2, 2, std::vector<uint8_t>(8, 0)),
+                        MakeU8Plane(2, 2, 2, {0, 0, 0, 0}));
+  ExpectProcessFailure2("AlphaCompose", R"({"auto_resize_mask":false})",
+                        MakeHwc(4, 4, 3, std::vector<uint8_t>(48, 0)),
+                        MakeU8Plane(2, 2, 2, {0, 0, 0, 0}));
+}
+
+void TestGraphSilhouettePipelineCountersAndReset() {
+  const char* yaml = R"(
+stats: full
+input_ports: [guide, coarse_mask]
+output_ports: [silhouette]
+nodes:
+  - name: refine
+    kernel: GuidedFilter
+    input_ports: [guide, coarse_mask]
+    output_ports: [refined]
+    options:
+      radius: 2
+      eps: 0.0001
+      output_dtype: u8
+  - name: feather
+    kernel: GaussianBlur
+    input_ports: [refined]
+    output_ports: [feathered]
+    options:
+      sigma: 1.0
+  - name: compose
+    kernel: AlphaCompose
+    input_ports: [feathered]
+    output_ports: [silhouette]
+    options:
+      fill_color: [0, 0, 0]
+)";
+
+  GraphPtr graph(lmflow_graph_new(), &lmflow_graph_free);
+  CHECK(graph != nullptr);
+  CHECK(lmflow_graph_init_from_yaml(graph.get(), yaml) == LMFLOW_OK);
+  LMFlowPoller* poller = lmflow_graph_add_poller(graph.get(), "silhouette");
+  CHECK(poller != nullptr);
+
+  constexpr int64_t H = 8;
+  constexpr int64_t W = 8;
+  std::vector<uint8_t> guide_pixels(static_cast<size_t>(H * W * 3), 0);
+  std::vector<uint8_t> mask_pixels(static_cast<size_t>(H * W), 0);
+  for (int64_t y = 0; y < H; ++y) {
+    for (int64_t x = 4; x < W; ++x) {
+      guide_pixels[static_cast<size_t>((y * W + x) * 3 + 0)] = 220;
+      guide_pixels[static_cast<size_t>((y * W + x) * 3 + 1)] = 200;
+      guide_pixels[static_cast<size_t>((y * W + x) * 3 + 2)] = 180;
+      mask_pixels[static_cast<size_t>(y * W + x)] = 255;
+    }
+  }
+
+  const int counts_per_run[2] = {2, 1};
+  for (int run = 0; run < 2; ++run) {
+    if (run > 0) CHECK(lmflow_graph_reset(graph.get()) == LMFLOW_OK);
+    CHECK(lmflow_graph_start(graph.get()) == LMFLOW_OK);
+    LMFlowInput* guide_in = lmflow_graph_input(graph.get(), "guide");
+    LMFlowInput* mask_in = lmflow_graph_input(graph.get(), "coarse_mask");
+    CHECK(guide_in != nullptr && mask_in != nullptr);
+    for (int i = 0; i < counts_per_run[run]; ++i) {
+      lmflow::Packet gp = MakeHwc(H, W, 3, guide_pixels).At(i);
+      lmflow::Packet mp = MakeU8Plane(H, W, 2, mask_pixels).At(i);
+      CHECK(mp.SetMetadata("model", "synthetic") == LMFLOW_OK);
+      CHECK(lmflow_input_send(guide_in, gp.release()) == LMFLOW_OK);
+      CHECK(lmflow_input_send(mask_in, mp.release()) == LMFLOW_OK);
+    }
+    lmflow_input_free(guide_in);
+    lmflow_input_free(mask_in);
+    lmflow_graph_close_all_inputs(graph.get());
+
+    int received = 0;
+    while (true) {
+      LMFlowPacket out_raw{};
+      const LMFlowStatus st = lmflow_poller_next_status(poller, &out_raw);
+      if (st == LMFLOW_ERR_CLOSED) break;
+      CHECK(st == LMFLOW_OK);
+      lmflow::Packet out = lmflow::Packet::Adopt(out_raw);
+      LMFlowBuffer buf{};
+      CHECK(out.AsBuffer(&buf));
+      CheckShape(buf, {H, W, 4});
+      // Solid black RGB, low alpha on left, high alpha on right.
+      CHECK(Pixel(buf, 4, 0)[0] == 0 && Pixel(buf, 4, 0)[1] == 0 && Pixel(buf, 4, 0)[2] == 0);
+      CHECK(Pixel(buf, 4, 0)[3] < 20);
+      CHECK(Pixel(buf, 4, 7)[3] > 235);
+      const char* model = nullptr;
+      CHECK(out.Metadata("model", &model) && std::string(model) == "synthetic");
+      ++received;
+    }
+    CHECK(lmflow_graph_wait_done(graph.get()) == LMFLOW_OK);
+    CHECK(received == counts_per_run[run]);
+    CHECK(lmflow_graph_counter_value(graph.get(), "guided_filter.images_processed") ==
+          counts_per_run[run]);
+    CHECK(lmflow_graph_counter_value(graph.get(), "gaussian_blur.images_processed") ==
+          counts_per_run[run]);
+    CHECK(lmflow_graph_counter_value(graph.get(), "alpha_compose.images_processed") ==
+          counts_per_run[run]);
+  }
+  lmflow_poller_free(poller);
+}
+
 }  // namespace
 
 int main() {
@@ -534,6 +1075,12 @@ int main() {
   TestTensorNonContiguousInput();
   TestOptionAndPayloadValidation();
   TestGraphChainedCountersMetadataAndReset();
+  TestGuidedFilterFull3x3ColorCovarianceOnCorrelatedRamp();
+  TestGuidedFilterGrayscaleOracleAutoResizeRgbaGuideAndStrides();
+  TestGaussianBlurU8F32ZeroCopyAndSymmetry();
+  TestAlphaComposeModes();
+  TestMattingOptionAndPayloadValidation();
+  TestGraphSilhouettePipelineCountersAndReset();
   std::cout << "image_kernel_test: all assertions passed\n";
   return 0;
 }
