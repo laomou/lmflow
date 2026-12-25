@@ -116,4 +116,4 @@ test-environment = { DYLD_LIBRARY_PATH = "$HOME/.lmflow-ffmpeg/lib", LMFLOW_FFMP
 # Windows release builds pass LMFLOW_FFMPEG_ROOT (for compiling the optional
 # runtime-loaded media plugins) and LMFLOW_FFMPEG_LIBRARY_DIR (for wheel tests)
 # via workflow env; no FFmpeg DLLs are redistributed in the wheel.
-environment-pass = ["LMFLOW_FFMPEG_ROOT", "LMFLOW_FFMPEG_LIBRARY_DIR"]
+environment-pass = ["LMFLOW_FFMPEG_ROOT", "LMFLOW_FFMPEG_LIBRARY_DIR", "CMAKE_BUILD_PARALLEL_LEVEL"]

@@ -252,7 +252,7 @@ jobs:
       - name: 动态完整库(core-only)
         run: |
           cmake -B build-shared -DCMAKE_BUILD_TYPE=Release \
-            -DLMFLOW_BUILD_SHARED_LIBS=ON
+            -DLMFLOW_BUILD_SHARED_LIBS=ON -DLMFLOW_BUILD_TESTS=OFF
           cmake --build build-shared -j
           test -f build-shared/liblmflow.so
           test -f build-shared/liblmflow_core.so
@@ -300,9 +300,22 @@ jobs:
 
   # ASan / Miri:硬门禁(连续 46/46 次 CI 零误报通过后由 advisory 晋升,见 docs/qualification-report.md §6)。
   # ASan 跑纯 Rust core 全量 --lib --tests;Miri 跑 --lib 覆盖核心内存/FFI unsafe 路径
-  # (不涵盖外部 C++ 动态符号调用)。
-  sanitizers-extra:
-    name: safety · asan/miri (required)
+  # (不涵盖外部 C++ 动态符号调用)。两者并行跑,由 sanitizers-extra 汇总保持分支保护检查名不变。
+  asan:
+    name: safety · asan (memory)
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: lmflow/core } }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with: { components: rust-src }
+      - uses: ./.github/actions/rust-cache
+        with: { cache-targets: "false" }
+      - name: ASan core
+        run: RUSTFLAGS="-Zsanitizer=address" timeout 1200 cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests
+
+  miri:
+    name: safety · miri (unsafe/FFI)
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: lmflow/core } }
     steps:
@@ -311,10 +324,23 @@ jobs:
         with: { components: 'rust-src, miri' }
       - uses: ./.github/actions/rust-cache
         with: { cache-targets: "false" }
-      - name: ASan core
-        run: RUSTFLAGS="-Zsanitizer=address" timeout 1200 cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests
       - name: Miri(专查 FFI 里的 unsafe)
         run: timeout 1200 cargo +nightly miri test --lib
+
+  sanitizers-extra:
+    name: safety · asan/miri (required)
+    runs-on: ubuntu-latest
+    needs: [asan, miri]
+    if: always()
+    steps:
+      - name: 汇总 ASan 与 Miri 门禁结果
+        env:
+          ASAN_RESULT: ${{ needs.asan.result }}
+          MIRI_RESULT: ${{ needs.miri.result }}
+        run: |
+          echo "asan=$ASAN_RESULT miri=$MIRI_RESULT"
+          test "$ASAN_RESULT" = "success"
+          test "$MIRI_RESULT" = "success"
 
   # ================================ bindings ================================
 
@@ -722,7 +748,12 @@ jobs:
             -DLMFLOW_BUILD_TESTS=ON \
             -DLMFLOW_BUILD_VULKAN_ADAPTER=ON \
             -DLMFLOW_RUST_TARGET=aarch64-linux-android
-          cmake --build /tmp/lmflow-android-vk --parallel
+          cmake --build /tmp/lmflow-android-vk --parallel --target \
+            lmflow_vulkan_test \
+            lmflow_vulkan_pool_test \
+            lmflow_vulkan_resize_test \
+            lmflow_vulkan_chain_test \
+            lmflow_vulkan_gpu_buffer_test
           test -x /tmp/lmflow-android-vk/lmflow/adapters/vulkan/lmflow_vulkan_test \
             || { echo "adapter 测试没被构建 —— 这一步没有真的编译 vulkan.hpp"; exit 1; }
       # 鸿蒙/OpenHarmony 标准系统是 target_os=linux(rustc 已确认),与 Linux 走同一套代码路径,
@@ -749,7 +780,7 @@ jobs:
           cmake -S . -B build-opencv -DCMAKE_BUILD_TYPE=Release \
             -DLMFLOW_BUILD_SHARED_LIBS=OFF \
             -DLMFLOW_BUILD_TESTS=ON -DLMFLOW_BUILD_OPENCV_ADAPTER=ON
-          cmake --build build-opencv --parallel
+          cmake --build build-opencv --parallel --target lmflow_kernels_archive lmflow_opencv_test
           ctest --test-dir build-opencv -R lmflow_opencv_test --output-on-failure
           cmake --install build-opencv --prefix /tmp/lmflow-opencv-sdk
       - name: 已安装 OpenCV component 可消费
@@ -838,7 +869,17 @@ jobs:
             -DLMFLOW_BUILD_TESTS=ON -DLMFLOW_BUILD_BENCHMARKS=ON \
             -DLMFLOW_BUILD_OPENCL_ADAPTER=ON
           set -o pipefail
-          cmake --build build-opencl --parallel
+          cmake --build build-opencl --parallel --target \
+            lmflow_kernels_archive \
+            lmflow_opencl_plugin \
+            lmflow_opencl_test \
+            lmflow_opencl_pool_test \
+            lmflow_opencl_resize_test \
+            lmflow_opencl_chain_test \
+            lmflow_opencl_kernels_test \
+            lmflow_opencl_gpu_buffer_test \
+            lmflow_opencl_failure_test \
+            lmflow_opencl_bench
           ctest --test-dir build-opencl -R "^lmflow_opencl_" --output-on-failure \
             | tee /tmp/lmflow-opencl-pocl.log
           if grep -q "\*\*\*Skipped" /tmp/lmflow-opencl-pocl.log; then
@@ -885,7 +926,21 @@ jobs:
             -DLMFLOW_BUILD_SHARED_LIBS=OFF \
             -DLMFLOW_BUILD_TESTS=ON -DLMFLOW_BUILD_BENCHMARKS=ON \
             -DLMFLOW_BUILD_VULKAN_ADAPTER=ON
-          cmake --build build-vulkan --parallel
+          cmake --build build-vulkan --parallel --target \
+            lmflow_kernels_archive \
+            lmflow_vulkan_plugin \
+            lmflow_vulkan_test \
+            lmflow_vulkan_pool_test \
+            lmflow_vulkan_resize_test \
+            lmflow_vulkan_chain_test \
+            lmflow_vulkan_gpu_buffer_test \
+            lmflow_vulkan_failure_test \
+            lmflow_vulkan_construction_failure_test \
+            lmflow_vulkan_exception_test \
+            lmflow_vulkan_resource_limits_test \
+            lmflow_vulkan_bench \
+            lmflow_vulkan_chain_bench \
+            lmflow_vulkan_gpu_buffer_bench
           ctest --test-dir build-vulkan -R "^lmflow_vulkan_" --output-on-failure
           cmake --install build-vulkan --prefix /tmp/lmflow-vulkan-sdk
       - name: 无 Vulkan 设备时测试应报告 skipped

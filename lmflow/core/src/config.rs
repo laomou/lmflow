@@ -2056,6 +2056,7 @@ output_ports: [out]
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "pure JSON schema check; slow under Miri")]
     fn schema_exposes_nested_runtime_constraints() {
         let schema: serde_yaml::Value =
             serde_yaml::from_str(include_str!("../../../docs/lmflow-config.schema.json")).unwrap();
@@ -2108,6 +2109,7 @@ output_ports: [out]
     /// 反过来 `GraphConfig` 是 `deny_unknown_fields`,schema **多一个字段**就等于放行一个
     /// 引擎其实会拒的键。两边都是静默失败,靠人记着同步已经漏过一次(`trace_capacity`)。
     #[test]
+    #[cfg_attr(miri, ignore = "pure JSON schema check; slow under Miri")]
     fn schema_and_graph_config_agree_on_top_level_fields() {
         // 这个解构是这个测试的关键:给 `GraphConfig` 加字段会让**这里编译不过**,从而强制
         // 把新字段同时补进下面的名单和 schema。没有它,这个测试只是又一处要手动同步的地方。

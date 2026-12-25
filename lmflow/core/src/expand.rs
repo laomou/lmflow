@@ -711,6 +711,7 @@ output_ports: [b]
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "deep pure-Rust config expansion; slow under Miri")]
     fn long_acyclic_subgraph_chain_is_bounded() {
         let build = |depth: usize| {
             let mut cfg = GraphConfig {
