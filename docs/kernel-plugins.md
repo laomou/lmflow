@@ -247,12 +247,13 @@ contributors never need to clone or rebuild the LMFlow monorepo:
   (`ThresholdKernel`), `KernelRunner` unit tests, CLI contract-probing & pipeline smoke tests
   (`--trace` / `--diag-dot`), an options documentation convention, and cross-platform CI.
 - **[`lmflow-ai/lmflow-onnx`](https://github.com/lmflow-ai/lmflow-onnx)** —
-  Flagship out-of-tree ONNX Runtime real-time vision detection and dense segmentation / alpha
-  matting plugin (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`, `OnnxSegment`)
-  demonstrating Python prototyping (`@lmflow.kernel` + `lmflow.load_plugin()`) and zero-Python
-  native CLI deployment on the exact same YAML graph, complete with cross-plugin silhouette/cutout
-  pipelines (`plugins/lmflow-image`), a reproducible 4-arm benchmark, and a `--trace` /
-  `--diag-dot` tuning workflow.
+  Flagship out-of-tree ONNX Runtime general-purpose inference, vision detection, and dense
+  segmentation / alpha matting plugin (`OnnxInfer`, `OnnxDetect`, `OnnxDrawBoxes`,
+  `OnnxJsonSink`, `OnnxSegment`, with configurable Execution Providers and `LMFlowGpuBuffer`
+  zero-copy) demonstrating Python prototyping (`@lmflow.kernel` + `lmflow.load_plugin()`) and
+  zero-Python native CLI deployment on the exact same YAML graph, complete with generic multi-I/O
+  tensor and cross-plugin silhouette/cutout pipelines (`plugins/lmflow-image`), a reproducible
+  4-arm benchmark, and a `--trace` / `--diag-dot` tuning workflow.
 - **[`lmflow-ai/lmflow-whisper`](https://github.com/lmflow-ai/lmflow-whisper)** —
   Streaming audio AI plugin combining Silero/energy Voice Activity Detection (`AudioVadGate`)
   with `whisper.cpp` transcription (`WhisperTranscribe`), demonstrating `type: route` speech
