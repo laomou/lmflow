@@ -201,7 +201,7 @@ pub(crate) fn studio_usage() -> &'static str {
 }
 
 pub(crate) fn run_studio(args: &[String]) -> ExitCode {
-    let config = match parse_studio_args(args) {
+    let mut config = match parse_studio_args(args) {
         Ok(Some(config)) => config,
         Ok(None) => return ExitCode::SUCCESS,
         Err(msg) => {
@@ -225,6 +225,9 @@ pub(crate) fn run_studio(args: &[String]) -> ExitCode {
             config.work_dir.display()
         );
         return ExitCode::from(1);
+    }
+    if let Ok(canonical) = fs::canonicalize(&config.work_dir) {
+        config.work_dir = canonical;
     }
 
     let bind_addr = format!("{}:{}", config.host, config.port);
@@ -1127,13 +1130,13 @@ fn handle_create_job(
             return;
         }
         if yaml.contains("${input}") {
-            params.insert("input".into(), rec.filename.clone());
+            params.insert("input".into(), input_dest.to_string_lossy().into_owned());
         }
     }
 
     let output_path = job_dir.join(&output_name);
     if yaml.contains("${output}") && !params.contains_key("output") {
-        params.insert("output".into(), output_name.clone());
+        params.insert("output".into(), output_path.to_string_lossy().into_owned());
     }
 
     let graph_path = job_dir.join("graph.yaml");
