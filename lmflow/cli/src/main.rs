@@ -31,6 +31,7 @@ const DEFAULT_CLI_TRACE_CAPACITY: usize = 65_536;
 
 mod plugin;
 mod plugin_store;
+mod studio;
 mod ui;
 mod ui_preview;
 
@@ -41,7 +42,7 @@ fn is_user_visible_kernel(name: &str) -> bool {
 }
 
 fn usage() -> &'static str {
-    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [--ui [addr]] [--ui-preview|--no-ui-preview] [--ui-keep-open] [--ui-control [--ui-control-token <token>]] [-- <key=value>...]\n       lmflow kernels [--json] [--contracts]\n       lmflow plugin <search|install|list|remove|verify> ...\n       lmflow --help | --version"
+    "usage: lmflow check-config <graph.yaml> [--json|--dot] [-- <key=value>...]\n       lmflow run <graph.yaml> [--json] [--trace <path>] [--diag-dot <path>] [--ui [addr]] [--ui-preview|--no-ui-preview] [--ui-keep-open] [--ui-control [--ui-control-token <token>]] [-- <key=value>...]\n       lmflow kernels [--json] [--contracts]\n       lmflow plugin <search|install|list|remove|verify> ...\n       lmflow studio [--host <addr>] [--port <port>] [--token <secret> | --no-auth] [--open] [--json]\n       lmflow --help | --version"
 }
 
 fn help() -> &'static str {
@@ -56,7 +57,9 @@ fn help() -> &'static str {
            Pass --contracts to statically probe declared ports and required side packets.\n      \
            Loads plugins from kernels/ next to the executable, LMFLOW_KERNEL_PATH, and $LMFLOW_PLUGIN_HOME.\n  \
        plugin <search|install|list|remove|verify> ...\n      \
-           Discover, install (SHA-256 + ABI verified), list, remove, or verify out-of-tree plugins.\n\n\
+           Discover, install (SHA-256 + ABI verified), list, remove, or verify out-of-tree plugins.\n  \
+       studio [--host <addr>] [--port <port>] [--token <secret> | --no-auth] [--open] [--json]\n      \
+           Start a local/remote HTTP + SSE bridge for LMFlow Studio web workbenches.\n\n\
      Options:\n  \
        -h, --help                   Show this help\n  \
        -V, --version                Show the version\n  \
@@ -97,11 +100,18 @@ fn main() -> ExitCode {
         .position(|arg| arg == "--")
         .unwrap_or(args.len())];
     if option_args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        print!("{}", help());
+        if args[0] == "studio" {
+            println!("{}", studio::studio_usage());
+        } else {
+            print!("{}", help());
+        }
         return ExitCode::SUCCESS;
     }
 
-    if !matches!(args[0].as_str(), "check-config" | "run" | "kernels") {
+    if !matches!(
+        args[0].as_str(),
+        "check-config" | "run" | "kernels" | "studio"
+    ) {
         eprintln!("{}", usage());
         return ExitCode::from(2);
     }
@@ -117,6 +127,7 @@ fn main() -> ExitCode {
         "check-config" => check_config(&args[1..]),
         "run" => run_graph_command(&args[1..]),
         "kernels" => list_kernels(&args[1..]),
+        "studio" => studio::run_studio(&args[1..]),
         _ => {
             eprintln!("{}", usage());
             ExitCode::from(2)
@@ -154,7 +165,7 @@ impl std::fmt::Display for UsageError {
     }
 }
 
-fn is_valid_parameter_key(key: &str) -> bool {
+pub(crate) fn is_valid_parameter_key(key: &str) -> bool {
     let mut chars = key.chars();
     matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
@@ -496,7 +507,7 @@ impl<'a> ParameterSubstituter<'a> {
     }
 }
 
-fn mask_placeholders(text: &str) -> Result<(String, String, Vec<String>)> {
+pub(crate) fn mask_placeholders(text: &str) -> Result<(String, String, Vec<String>)> {
     let mut prefix = "__LMFLOW_TASK_PARAM_".to_string();
     while text.contains(&prefix) {
         prefix.push('_');
@@ -884,6 +895,41 @@ fn format_contract_summary(contract: &KernelContractInfo) -> String {
     }
 }
 
+pub(crate) fn collect_registered_kernels(include_contracts: bool) -> Result<Vec<Value>> {
+    register_file_kernels()?;
+    let names: Vec<String> = registered_names()
+        .into_iter()
+        .filter(|name| is_user_visible_kernel(name))
+        .collect();
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let language = lookup(&name)
+                .map(|registration| registration.language.label().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let mut entry = serde_json::Map::new();
+            entry.insert("name".into(), json!(name));
+            entry.insert("language".into(), json!(language));
+            if include_contracts {
+                let contract = match probe_kernel_contract(&name) {
+                    Ok(info) => contract_json(&info),
+                    Err(error) => json!({
+                        "status": "error",
+                        "inputs": [],
+                        "outputs": [],
+                        "inputs_dynamic": false,
+                        "outputs_dynamic": false,
+                        "required_side_packets": [],
+                        "error": error.to_string(),
+                    }),
+                };
+                entry.insert("contract".into(), contract);
+            }
+            Value::Object(entry)
+        })
+        .collect())
+}
+
 fn list_kernels(args: &[String]) -> ExitCode {
     let mut json_output = false;
     let mut include_contracts = false;
@@ -897,42 +943,11 @@ fn list_kernels(args: &[String]) -> ExitCode {
             }
         }
     }
-    if let Err(error) = register_file_kernels() {
-        return report_error("kernels", None, json_output, &error, 1);
-    }
-
-    let names: Vec<String> = registered_names()
-        .into_iter()
-        .filter(|name| is_user_visible_kernel(name))
-        .collect();
     if json_output {
-        let kernels: Vec<Value> = names
-            .into_iter()
-            .map(|name| {
-                let language = lookup(&name)
-                    .map(|registration| registration.language.label().to_string())
-                    .unwrap_or_else(|| "unknown".to_string());
-                let mut entry = serde_json::Map::new();
-                entry.insert("name".into(), json!(name));
-                entry.insert("language".into(), json!(language));
-                if include_contracts {
-                    let contract = match probe_kernel_contract(&name) {
-                        Ok(info) => contract_json(&info),
-                        Err(error) => json!({
-                            "status": "error",
-                            "inputs": [],
-                            "outputs": [],
-                            "inputs_dynamic": false,
-                            "outputs_dynamic": false,
-                            "required_side_packets": [],
-                            "error": error.to_string(),
-                        }),
-                    };
-                    entry.insert("contract".into(), contract);
-                }
-                Value::Object(entry)
-            })
-            .collect();
+        let kernels = match collect_registered_kernels(include_contracts) {
+            Ok(kernels) => kernels,
+            Err(error) => return report_error("kernels", None, json_output, &error, 1),
+        };
         println!(
             "{}",
             json!({
@@ -941,6 +956,13 @@ fn list_kernels(args: &[String]) -> ExitCode {
             })
         );
     } else {
+        if let Err(error) = register_file_kernels() {
+            return report_error("kernels", None, json_output, &error, 1);
+        }
+        let names: Vec<String> = registered_names()
+            .into_iter()
+            .filter(|name| is_user_visible_kernel(name))
+            .collect();
         for name in names {
             let language = lookup(&name)
                 .map(|registration| registration.language.label())
